@@ -52,7 +52,6 @@ use jush_backend_providers::vault::entries::Vault;
 use jush_plugin_host::{MediaCall, VideoJob};
 use jush_provider_registry::store::StoreError;
 use jush_provider_registry::registry::{RegistryError, MakerOf};
-use jush_provider_registry::rotation::{Choice, USED_UP_FOR_MS};
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
 use jush_backend_device_access::root_of;
 use jush_device_interface::{JobCaller, PortError};
@@ -71,7 +70,7 @@ use jush_provider_common::media_catalog::{
     self, AudioOutput, Catalog, Currency, ImageCapabilities, ImageSize, Modality, PriceUnit, VideoCapabilities, Voices,
 };
 use jush_provider_common::videos::{self, Change, SourceVideo, VideoMaker, VideoRequest, VideoSource};
-use jush_shared_types::{AudioKind, MediaKind, Model, QuotaWindow, Rotation, Timestamp, TurnId, VendorTrace};
+use jush_shared_types::{AudioKind, MediaKind, Model, QuotaWindow, Rotation, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId};
 use jush_web_api_protocol::providers::EntryMediaModel;
 use sha2::{Digest as _, Sha256};
@@ -79,6 +78,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::Shard;
+use super::accounts::{AccountCall, Unmade};
 use super::media_jobs::Reader;
 use super::provider_commands::named;
 use crate::services::Services;
@@ -1745,21 +1745,9 @@ impl Making<'_> {
     }
 }
 
-/// Why a call on an entry ended without what it made.
-pub(super) enum Unmade {
-    /// Jush's, told before a request is sent or instead of the vendor's
-    /// answer, such as every account used up.
-    Refusal(MediaRefusal),
-    /// The vendor's, on the account `label` names to whoever manages the
-    /// entry; none for a key or for anyone else.
-    Vendor { failure: MediaFailure, label: Option<String> },
-}
-
 /// Sends a call on `route`'s entry with `send`: once with the entry's key, or
-/// on the account the entry's rotation takes, and on another at once when the
-/// vendor finds that one used up. Each used-up account is marked as a turn's
-/// failure marks it. `send` is told the account and, when `manages`, its
-/// label.
+/// on its accounts in turn ([`AccountCall::send`]). `send` is told the account
+/// and, when `manages`, its label.
 pub(super) async fn on_accounts<T>(
     shard: &Shard,
     route: &Route,
@@ -1770,95 +1758,25 @@ pub(super) async fn on_accounts<T>(
     if !route.subscription() {
         return send(&route.maker, None, None).await;
     }
-    let entry = &route.entry;
-    let vendor = route.media().name().to_owned();
-    let failed = |error: &dyn std::fmt::Display| Unmade::Refusal(MediaRefusal::Failed { message: error.to_string() });
     let services = shard.services();
-    let provider_registry = &services.provider_registry;
-    let rotation = entry.rotation();
-    // The accounts that refused the call, which it does not ask again.
-    let mut tried: Vec<CredentialId> = Vec::new();
-    let mut last_moment = None;
-    // What the vendor named to trace the last usage limit, which the
-    // call's words end with.
-    let mut last_trace = VendorTrace::default();
-    loop {
-        let used_up = |resets_at, trace: &VendorTrace| {
-            Unmade::Refusal(MediaRefusal::UsedUp { vendor: vendor.clone(), resets_at, trace: trace.clone() })
-        };
-        // Another account is sent to only while the entry may still
-        // make its kind.
-        if !tried.is_empty() && current(services, shard.user(), route).await.map_err(|error| failed(&error))?.is_none() {
-            return Err(used_up(last_moment, &last_trace));
-        }
-        let (account, running) = match rotation {
-            Rotation::Manual => {
-                let active = entry.active().cloned();
-                (active.ok_or(Unmade::Refusal(MediaRefusal::NoProvider))?, None)
-            }
-            Rotation::InOrder | Rotation::Smart => {
-                let (choice, _) =
-                    provider_registry
-                        .take_account(entry, model, route.kind.metered(), &tried)
-                        .await
-                        .map_err(|error| failed(&error))?;
-                match choice {
-                    Some(Choice::Account(running)) => (running.account().clone(), Some(running)),
-                    Some(Choice::AllTried) => return Err(used_up(last_moment, &last_trace)),
-                    None => unreachable!("a rotating entry takes an account or finds them used up"),
-                }
-            }
-        };
-        let provider = provider_registry
-            .for_account(entry, &account)
-            .await
-            .map_err(|error| failed(&error))?
-            .ok_or(Unmade::Refusal(MediaRefusal::NoProvider))?;
-        // The account is named only to whoever manages the entry: on a
-        // shared instance it is the administrator's
-        // (`crates/backend-providers/src/vault/entries.rs`).
-        let label = if manages {
-            let record = services.vault.account(entry.id.clone(), account.clone()).await.ok().flatten();
-            Some(record.map_or_else(|| account.to_string(), |record| record.label))
-        } else {
-            None
-        };
-        let Some(maker) = provider_registry.maker(entry, &provider, route.kind) else {
-            return Err(Unmade::Refusal(MediaRefusal::NoProvider));
-        };
-        let sent = send(&maker, Some(&account), label).await;
-        // The call's account counts no longer: its request ended, and a
-        // video's job, once asked for, is the vendor's.
-        drop(running);
-        let (retry_at, trace) = match sent {
-            Err(Unmade::Vendor { failure: MediaFailure::UsageLimit { retry_at, trace }, .. }) => (retry_at, trace),
-            sent => return sent,
-        };
-        let now = services.clock.now();
-        let moment = retry_at
-            .or_else(|| provider.quota()?.used_up_until(route.kind.metered(), now))
-            .filter(|moment| *moment > now);
-        let source = if moment.is_none() {
-            "default"
-        } else if retry_at.is_some() {
-            "vendor_refusal"
-        } else {
-            "snapshot"
-        };
-        let until = moment.unwrap_or_else(|| {
-            Timestamp::from_millisecond(now.as_millisecond() + USED_UP_FOR_MS)
-                .expect("half an hour from now is a time")
-        });
-        // Used up as a turn's failure marks it, whatever the call does
-        // next.
-        provider_registry.mark_used_up(&entry.id, &account, route.kind.metered(), until, source);
-        if rotation == Rotation::Manual {
-            return Err(used_up(moment, &trace));
-        }
-        tried.push(account);
-        last_moment = moment;
-        last_trace = trace;
-    }
+    let call = AccountCall {
+        entry: &route.entry,
+        vendor: route.media().name(),
+        model,
+        metered: route.kind.metered(),
+        manages,
+    };
+    call.send(
+        shard,
+        async || Ok(current(services, shard.user(), route).await?.is_some()),
+        async |provider, account, label| {
+            let Some(maker) = services.provider_registry.maker(&route.entry, provider, route.kind) else {
+                return Err(Unmade::Refusal(MediaRefusal::NoProvider));
+            };
+            send(&maker, Some(account), label).await
+        },
+    )
+    .await
 }
 
 /// What the plugin is told of a call the vendor did not answer as asked;

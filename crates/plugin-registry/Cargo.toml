@@ -21,6 +21,7 @@ jush-plugin-image = { path = "../plugin-image/plugin" }
 jush-plugin-interface = { path = "../plugin-interface" }
 jush-plugin-mobile = { path = "../plugin-mobile/plugin" }
 jush-plugin-skills = { path = "../plugin-skills/plugin" }
+jush-plugin-skydive = { path = "../plugin-skydive/plugin" }
 jush-plugin-video = { path = "../plugin-video/plugin" }
 jush-plugin-web = { path = "../plugin-web/plugin" }
 jush-plugin-widget = { path = "../plugin-widget/plugin" }

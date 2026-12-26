@@ -1,6 +1,7 @@
 //! A conversation's sequences: the next number of each sequence the model sees.
 //!
-//! The sequences are commands, agents, browser tabs, simulators and attachments.
+//! The sequences are commands, agents, browser tabs, simulators, Skydive's
+//! tasks and attachments.
 //!
 //! A number is advanced past in its own statement before it is given out, so a
 //! crash leaves a gap and never gives a number twice. A Fork's destination goes on

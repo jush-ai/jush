@@ -14,7 +14,8 @@
 //! - the credential pool, its refresh protocol and the account operations in
 //!   [`credentials`];
 //! - an account's quota in [`quota`];
-//! - the media roles in [`media`], [`images`], [`videos`] and [`audio`];
+//! - the media roles in [`media`], [`images`], [`videos`] and [`audio`], and
+//!   the role of realtime sessions in [`realtime`];
 //! - the models.dev document in [`models_dev`];
 //! - a value read from a vendor's service and kept for a while in [`kept`];
 //! - behind the `testing` feature, scripted runtimes and a scripted vendor for
@@ -59,6 +60,7 @@ mod model_words;
 pub mod oauth;
 pub mod openai_request;
 pub mod quota;
+pub mod realtime;
 pub mod release;
 mod secret;
 #[cfg(feature = "testing")]

@@ -1,0 +1,21 @@
+[package]
+name = "jush-live-view-coding"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+bytes.workspace = true
+jush-live-view = { path = "../live-view" }
+jush-shared-h264 = { path = "../shared-h264" }
+jush-shared-openh264 = { path = "../shared-openh264" }
+fast_image_resize = "6"
+tokio.workspace = true
+tracing.workspace = true

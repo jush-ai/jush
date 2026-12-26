@@ -17,8 +17,8 @@ import { agentName } from './subagents'
 export interface ReceiptRow {
   notice: string
   /**
-   * The agent the row names; none for a row the user's own decision or Jush
-   * makes.
+   * The agent the row names, or what a plugin's notice is about; none for a
+   * row the user's own decision or Jush makes.
    */
   title: string | null
   /**
@@ -64,6 +64,9 @@ export function receiptRow(message: AgentMessage): ReceiptRow {
       return plain(t('transcript.receipt.moveFailed', {
         reason: (event.code ? codeText(event.code) : null) ?? event.reason,
       }))
+    // A plugin's notice of what happened in it without the agent.
+    case 'plugin':
+      return { ...plain(t('transcript.receipt.fromPlugin', { plugin: event.plugin })), title: event.subject }
     // A message from another conversation of the user, from the main agent
     // to one of its children, or between agents of the tree.
     case 'message':

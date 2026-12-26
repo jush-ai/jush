@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "処理中", "stopped": "停止済み", "failed": "失敗" },
+  "stop": "停止",
+  "send": "送信",
+  "message": "Skydiveにメッセージを送信",
+  "speakers": { "agent": "エージェント", "user": "あなた", "skydive": "Skydive" },
+  "region": {
+    "connecting": "デバイスに接続しています…",
+    "downloading": "ダウンロード中…",
+    "screen": "画面を待っています…",
+    "waiting": "デバイスを待っています…",
+    "couldntShow": "画面を表示できませんでした",
+    "unsupported": "このブラウザではライブビデオを表示できません。"
+  },
+  "failures": {
+    "send": "メッセージを送信できませんでした",
+    "stop": "タスクを停止できませんでした"
+  },
+  "reasons": {
+    "invalid_input": "Skydiveはその内容を受け付けません。",
+    "task_not_found": "このタスクのファイルはデバイスに残っていません。",
+    "surface_gone": "このタスクが操作していた画面はもう開いていません。",
+    "task_failed": "Skydiveを続行できませんでした。",
+    "io_error": "デバイスでタスクを開始できませんでした。",
+    "cancelled": "要求はキャンセルされました。",
+    "skydive_unavailable": "このデバイスでSkydiveを開始できませんでした。",
+    "picture_failed": "デバイスから画面を送信できませんでした。",
+    "conversation_not_found": "この会話はもう存在しません。",
+    "conversation_archived": "この会話はアーカイブされています。",
+    "conversation_busy": "会話がビジー状態です。しばらくしてからもう一度お試しください。",
+    "device_stopped": "デバイスは停止しています。",
+    "device_offline": "デバイスはオフラインです。",
+    "device_not_found": "そのデバイスはもう存在しません。",
+    "cloud_unavailable": "現在クラウドを使用できません。",
+    "cloud_resetting": "クラウドをリセットしています。",
+    "cloud_capacity": "現在クラウドに空きがありません。",
+    "cloud_crash_loop": "クラウドが停止を繰り返しています。",
+    "device_operation_failed": "デバイスで実行できませんでした。",
+    "unknown_plugin_method": "このページは古くなっています。再読み込みしてください。",
+    "plugin_disabled": "Skydiveはオフになっています。"
+  },
+  "status": "デバイスはステータス{status}で応答しました。"
+}

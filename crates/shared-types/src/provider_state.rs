@@ -318,6 +318,14 @@ impl MediaKind {
 serde_plain::derive_display_from_serialize!(MediaKind);
 serde_plain::derive_fromstr_from_deserialize!(MediaKind);
 
+/// The kinds of live session a subscription opens for a program on a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RealtimeKind {
+    /// Skydive, the model of Codex that operates a screen.
+    Skydive,
+}
+
 /// The shapes in which an entry makes each kind of media, none for a kind
 /// it does not make.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -5546,6 +5546,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-command-package-skydive-protocol"
+version = "0.1.65"
+dependencies = [
+ "garde",
+ "jush-live-view-protocol",
+ "jush-shared-types",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_plain",
+ "serde_with",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "jush-command-package-subscription-cli-protocol"
 version = "0.1.65"
 dependencies = [
@@ -5702,6 +5717,7 @@ dependencies = [
  "jush-command-sdk",
  "jush-live-view",
  "jush-live-view-protocol",
+ "jush-shared-local-socket",
  "jush-shared-types",
  "serde",
  "serde_json",
@@ -5709,6 +5725,19 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "jush-live-view-coding"
+version = "0.1.65"
+dependencies = [
+ "bytes",
+ "fast_image_resize",
+ "jush-live-view",
+ "jush-shared-h264",
+ "jush-shared-openh264",
+ "tokio",
  "tracing",
 ]
 
@@ -5804,6 +5833,7 @@ dependencies = [
  "jush-command-protocol",
  "jush-command-sdk",
  "jush-live-view",
+ "jush-live-view-coding",
  "jush-live-view-protocol",
  "jush-shared-artifacts",
  "jush-shared-cli",
@@ -5867,7 +5897,6 @@ dependencies = [
  "serde_json",
  "serde_plain",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -5953,6 +5982,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
+ "tokio",
  "tokio-util",
  "url",
 ]
@@ -6004,6 +6034,7 @@ dependencies = [
  "jush-plugin-interface",
  "jush-plugin-mobile",
  "jush-plugin-skills",
+ "jush-plugin-skydive",
  "jush-plugin-video",
  "jush-plugin-web",
  "jush-plugin-widget",
@@ -6027,6 +6058,25 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "jush-plugin-skydive"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-command-declarations",
+ "jush-command-package-skydive-protocol",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_plain",
  "tokio",
  "tracing",
 ]
@@ -6393,6 +6443,7 @@ dependencies = [
  "jush-runner-shell",
  "jush-shared-artifacts",
  "jush-shared-cli",
+ "jush-shared-local-socket",
  "jush-shared-recording-protocol",
  "jush-shared-types",
  "libc",
@@ -6528,6 +6579,7 @@ dependencies = [
  "jush-runner-process",
  "jush-runner-protocol",
  "jush-shared-artifacts",
+ "jush-shared-local-socket",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6551,6 +6603,7 @@ dependencies = [
  "jush-runner-protocol",
  "jush-shared-artifacts",
  "jush-shared-lanes",
+ "jush-shared-local-socket",
  "libc",
  "mach2",
  "process-wrap",
@@ -6561,12 +6614,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
- "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -6609,6 +6660,7 @@ dependencies = [
  "jush-command-sdk",
  "jush-runner-process",
  "jush-runner-protocol",
+ "jush-shared-local-socket",
  "libc",
  "process-wrap",
  "rlimit",
@@ -6728,6 +6780,7 @@ dependencies = [
 name = "jush-shared-h264"
 version = "0.1.65"
 dependencies = [
+ "bytes",
  "jush-shared-openh264",
  "openh264",
  "openh264-sys2",
@@ -6742,6 +6795,19 @@ name = "jush-shared-lanes"
 version = "0.1.65"
 dependencies = [
  "bytes",
+]
+
+[[package]]
+name = "jush-shared-local-socket"
+version = "0.1.65"
+dependencies = [
+ "jush-command-sdk",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6819,6 +6885,37 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width 0.2.2",
+]
+
+[[package]]
+name = "jush-skydive"
+version = "0.1.65"
+dependencies = [
+ "bytes",
+ "fast_image_resize",
+ "flate2",
+ "garde",
+ "image",
+ "jush-command-package-skydive-protocol",
+ "jush-command-protocol",
+ "jush-command-sdk",
+ "jush-live-view",
+ "jush-live-view-coding",
+ "jush-live-view-protocol",
+ "jush-shared-cli",
+ "jush-shared-h264",
+ "jush-shared-local-socket",
+ "jush-shared-openh264",
+ "jush-shared-types",
+ "openh264",
+ "serde",
+ "serde_json",
+ "str0m",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -12309,6 +12406,7 @@ dependencies = [
  "jush-command-package-fetch-protocol",
  "jush-command-package-file-protocol",
  "jush-command-package-mobile-protocol",
+ "jush-command-package-skydive-protocol",
  "jush-command-package-subscription-cli-protocol",
  "jush-command-protocol",
  "jush-conversation-lane-protocol",

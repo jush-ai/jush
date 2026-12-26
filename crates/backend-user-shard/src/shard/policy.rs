@@ -281,6 +281,7 @@ impl LinkPolicy for ShardPolicy {
             let sequence = match sequence {
                 ResidentSequence::Tab => Sequence::Tab,
                 ResidentSequence::Device => Sequence::Device,
+                ResidentSequence::Skydive => Sequence::Skydive,
             };
             shard
                 .services()

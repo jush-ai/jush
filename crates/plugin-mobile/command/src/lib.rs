@@ -54,7 +54,6 @@ mod keys;
 mod live;
 pub mod log;
 mod operations;
-mod pictures;
 mod refs;
 mod scale;
 mod target;

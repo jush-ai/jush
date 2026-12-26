@@ -90,7 +90,7 @@ CREATE INDEX side_questions_in_order ON side_questions (asked_at, node_id);
 -- number is advanced past in its own transaction before it is given out,
 -- so a crash leaves a gap and never gives a number twice.
 CREATE TABLE sequences (
-  name TEXT PRIMARY KEY CHECK (name IN ('command', 'agent', 'tab', 'attachment', 'device')),
+  name TEXT PRIMARY KEY CHECK (name IN ('command', 'agent', 'tab', 'attachment', 'device', 'skydive')),
   next INTEGER NOT NULL CHECK (next >= 1)
 ) STRICT;
 

@@ -5,7 +5,7 @@
 //!
 //! - package calls and reads of a conversation through its device access;
 //! - the user's blobs;
-//! - the Providers service's images.
+//! - the Providers service's media and realtime sessions.
 //!
 //! The plugin host answers the rest itself.
 
@@ -13,7 +13,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use jush_backend_device_access::DeviceShard;
+use jush_backend_device_access::{DeviceShard, root_of};
 use jush_backend_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
@@ -21,17 +21,17 @@ use jush_backend_device_access::access::DeviceAccessError;
 use jush_backend_device_access::plugin_files::ReadFilesError;
 use jush_backend_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_backend_device_access::device_commands::reachable;
-use jush_plugin_host::{Lost, MediaCall, ProductPort, ReadOn, VideoJob};
+use jush_plugin_host::{AgentNotice, Lost, MediaCall, ProductPort, ReadOn, VideoJob};
 use jush_backend_providers::vault::seal::Row;
 use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioVoices, CallKind, ImageAsk, MadeAudio, MediaListing, MadeImage, PluginId,
-    PortFailure, PortRefusal, VideoAsk,
+    PortFailure, PortRefusal, RealtimeAsk, RealtimeSession, VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind, Timestamp};
+use jush_shared_types::{AgentMessage, B64Bytes, BlobRef, MediaKind, NodeId, Timestamp};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use futures_util::future::LocalBoxFuture;
@@ -219,6 +219,50 @@ impl ProductPort for ShardPort {
                     .map(|(path, blob)| GitFile { path, blob })
                     .collect(),
             })
+        })
+    }
+
+    fn start_realtime<'a>(
+        &'a self,
+        device: Option<&'a DeviceId>,
+        ask: RealtimeAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<RealtimeSession, PortFailure>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            super::realtime::start(&shard, device, ask, cancel).await
+        })
+    }
+
+    fn tell_agent<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        notice: AgentNotice,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            let failed = |error: String| PortFailure::from(PortError::Failed(error));
+            let record = shard
+                .services()
+                .control
+                .conversation(conversation.clone())
+                .await
+                .map_err(|error| failed(error.to_string()))?;
+            if !record.is_some_and(|record| record.owner == *shard.user() && !record.archived()) {
+                return Ok(());
+            }
+            let message = |recipient: &NodeId| AgentMessage {
+                id: notice.id.clone(),
+                sender: None,
+                recipient_id: recipient.clone(),
+                timestamp: notice.at,
+                content: notice.content.clone(),
+                event: notice.event.clone(),
+                origin: None,
+            };
+            shard.wake_agent(conversation, &root_of(conversation), &message).await.map_err(failed)?;
+            tracing::info!(event = "agent_message.sent", conversation = %conversation, kind = "plugin", message = %notice.id, "a plugin's notice was accepted");
+            Ok(())
         })
     }
 

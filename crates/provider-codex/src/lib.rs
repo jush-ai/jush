@@ -10,7 +10,8 @@
 //! - keeps the account's quota from response headers, WebSocket events and
 //!   a free usage probe;
 //! - reads the account's model catalog;
-//! - makes images through the backend's image endpoints.
+//! - makes images through the backend's image endpoints;
+//! - opens the realtime sessions of Skydive.
 
 mod auth;
 mod failure;
@@ -18,6 +19,7 @@ mod images;
 mod login;
 mod models;
 mod quota;
+mod realtime;
 mod releases;
 mod request;
 mod run;
@@ -36,6 +38,7 @@ use jush_provider_common::{
     credentials::{Accounts, CredentialPool, SubscriptionAccounts},
     images::ImageMaker,
     quota::{ProviderQuota, QuotaSnapshotStore},
+    realtime::RealtimeMaker,
 };
 use jush_shared_types::{
     AuthState, Clock, Model, ModelWire, ProviderErrorDiagnostics, ProviderFailureFacts,
@@ -133,6 +136,8 @@ struct Shared {
     models_url: Url,
     image_generations_url: Url,
     image_edits_url: Url,
+    /// Where a Skydive session is offered, beside the backend's own paths.
+    skydive_url: Url,
     releases: CodexReleases,
     transport: TransportMode,
     header_timeout: Duration,
@@ -198,6 +203,7 @@ impl CodexProvider {
                 models_url: codex_url(&config.backend_url, "/models"),
                 image_generations_url: codex_url(&config.backend_url, "/images/generations"),
                 image_edits_url: codex_url(&config.backend_url, "/images/edits"),
+                skydive_url: config.backend_url.join("/realtime/sd").expect("a path joins any HTTP URL"),
                 releases: config.releases,
                 transport: config.transport,
                 header_timeout: config.header_timeout,
@@ -286,6 +292,10 @@ impl Provider for CodexProvider {
     }
 
     fn images(&self) -> Option<&dyn ImageMaker> {
+        Some(self)
+    }
+
+    fn realtime(&self) -> Option<&dyn RealtimeMaker> {
         Some(self)
     }
 

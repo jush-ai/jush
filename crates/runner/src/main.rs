@@ -123,10 +123,10 @@ mod update;
 use jush_command_protocol::{LocalInvocation, host_target};
 use jush_runner_process::{
     command_client::{self, RAW, RawCommand, Stdio},
-    local_socket,
     stdio::{self, standard_file},
 };
 use jush_runner_process::backend::Backend;
+use jush_shared_local_socket as local_socket;
 use jush_runner_protocol::{
     boot::{BACKEND_SOCKET, ManagedBoot, TEMPORARY_DIRECTORY},
     values::BackendUrl,

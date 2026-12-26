@@ -6,6 +6,7 @@ import { IconButton } from '@jush-ai/plugin-sdk'
 import { Menu } from '@jush-ai/plugin-sdk'
 import { MenuItem } from '@jush-ai/plugin-sdk'
 import { Dropdown } from '@jush-ai/plugin-sdk'
+import { LiveNote } from '@jush-ai/plugin-sdk'
 import { ProgressLine } from '@jush-ai/plugin-sdk'
 import { RegionStatus } from '@jush-ai/plugin-sdk'
 import { Tooltip } from '@jush-ai/plugin-sdk'
@@ -13,7 +14,6 @@ import { PaneReading, downloadProgress, downloadUrl, formatByteRatio, formatByte
 import { clientPlatform } from '@jush-ai/utils'
 import type { LiveDownload } from '../generated/plugin'
 import LiveView from './LiveView.vue'
-import WaitingNote from './WaitingNote.vue'
 import { t } from '../locales/text'
 import { browserShortcut } from './input'
 import { startingLabel, type BrowserTabData, type BrowserTabsController, type KeptPicture } from './tabs'
@@ -388,7 +388,7 @@ function stop(): void {
         class="relative min-h-0 flex-1"
         :class="BLANK_PAGE"
       >
-        <WaitingNote v-if="session.waiting()" />
+        <LiveNote v-if="session.waiting()" class="top-0" :label="t('region.waiting')" />
       </div>
     </div>
   </div>

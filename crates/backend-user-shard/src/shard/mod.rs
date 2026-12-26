@@ -7,6 +7,7 @@
 //! channel. tokio-util's `LocalPoolHandle` is not used: it gives each worker a
 //! runtime of its own, which a test's paused clock cannot reach.
 
+mod accounts;
 mod adoption;
 pub(crate) mod agent_profiles;
 pub(crate) mod credential_commands;
@@ -30,6 +31,7 @@ mod plugins;
 pub mod device_requests;
 mod policy;
 pub mod port_forwards;
+mod realtime;
 pub mod storage;
 pub mod subagents;
 mod worktrees;

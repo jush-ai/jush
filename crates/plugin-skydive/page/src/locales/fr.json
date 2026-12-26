@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "En cours", "stopped": "Arrêté", "failed": "Échec" },
+  "stop": "Arrêter",
+  "send": "Envoyer",
+  "message": "Message à Skydive",
+  "speakers": { "agent": "Agent", "user": "Vous", "skydive": "Skydive" },
+  "region": {
+    "connecting": "Connexion à l’appareil…",
+    "downloading": "Téléchargement…",
+    "screen": "En attente de l’écran…",
+    "waiting": "En attente de l’appareil…",
+    "couldntShow": "Impossible d’afficher l’écran",
+    "unsupported": "Ce navigateur ne peut pas afficher de vidéo en direct."
+  },
+  "failures": {
+    "send": "Impossible d’envoyer le message",
+    "stop": "Impossible d’arrêter la tâche"
+  },
+  "reasons": {
+    "invalid_input": "Skydive ne peut pas accepter cela.",
+    "task_not_found": "Les fichiers de cette tâche ne sont plus sur l’appareil.",
+    "surface_gone": "L’écran sur lequel cette tâche travaillait n’est plus ouvert.",
+    "task_failed": "Skydive n’a pas pu continuer.",
+    "io_error": "L’appareil n’a pas pu démarrer la tâche.",
+    "cancelled": "La demande a été annulée.",
+    "skydive_unavailable": "Skydive n’a pas pu démarrer sur cet appareil.",
+    "picture_failed": "L’appareil n’a pas pu envoyer l’image.",
+    "conversation_not_found": "Cette conversation n’existe plus.",
+    "conversation_archived": "Cette conversation est archivée.",
+    "conversation_busy": "La conversation est occupée. Réessayez dans un instant.",
+    "device_stopped": "L’appareil est arrêté.",
+    "device_offline": "L’appareil est hors ligne.",
+    "device_not_found": "Cet appareil n’existe plus.",
+    "cloud_unavailable": "Le cloud n’est pas disponible pour le moment.",
+    "cloud_resetting": "Le cloud est en cours de réinitialisation.",
+    "cloud_capacity": "Le cloud n’a plus de place pour le moment.",
+    "cloud_crash_loop": "Le cloud ne cesse de s’arrêter.",
+    "device_operation_failed": "L’appareil n’a pas pu le faire.",
+    "unknown_plugin_method": "Cette page n’est plus à jour. Rechargez-la.",
+    "plugin_disabled": "Skydive est désactivé."
+  },
+  "status": "L’appareil a répondu avec le statut {status}."
+}

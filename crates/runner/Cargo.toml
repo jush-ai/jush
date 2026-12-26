@@ -13,6 +13,7 @@ jush-runner-direct = { path = "../runner-direct" }
 jush-runner-device = { path = "../runner-device" }
 jush-runner-jobs = { path = "../runner-jobs" }
 jush-runner-process = { path = "../runner-process" }
+jush-shared-local-socket = { path = "../shared-local-socket" }
 jush-runner-protocol = { path = "../runner-protocol" }
 jush-shared-recording-protocol = { path = "../shared-recording-protocol" }
 jush-runner-command-packages = { path = "../runner-command-packages" }

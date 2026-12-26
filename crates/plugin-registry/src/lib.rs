@@ -16,6 +16,7 @@ use jush_plugin_video::Video;
 use jush_plugin_interface::PluginFactory;
 use jush_plugin_mobile::Mobile;
 use jush_plugin_skills::Skills;
+use jush_plugin_skydive::Skydive;
 use jush_plugin_web::Web;
 use jush_plugin_widget::Widgets;
 
@@ -25,6 +26,7 @@ pub fn builtin(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
         Box::new(File::new()),
         Box::new(Browser::new()),
         Box::new(Mobile::new()),
+        Box::new(Skydive::new()),
         Box::new(Skills::new(data_dir.join("tmp/skill-fetches"))),
         Box::new(Web::new()),
         Box::new(Image::new()),

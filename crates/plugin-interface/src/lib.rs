@@ -50,7 +50,9 @@ mod manifest;
 mod plugin;
 mod port;
 mod providers;
+mod realtime;
 mod request;
+mod stops;
 mod web;
 
 pub use manifest::{
@@ -74,7 +76,9 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
+pub use realtime::{RealtimeAsk, RealtimeRefusal, RealtimeSession};
 pub use request::{PluginError, Reply, Request, SourceBlock};
+pub use stops::{Stops, Tidied};
 /// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;
 pub use jush_web_api_protocol::workflows::WatchSubject;

@@ -31,7 +31,7 @@ use jush_command_package_browser_protocol::browser::{BrowserMessage, TabsChange}
 use jush_command_package_browser_protocol::{PACKAGE, live};
 use jush_plugin_interface::{
     CommandPlugin, Manifest, Placement, Plugin, PluginError, PluginFactory,
-    PluginId, PluginPort, Reply, Request, Scope, Stream,
+    PluginId, PluginPort, Reply, Request, Scope, Stops, Stream,
 };
 use futures_util::future::LocalBoxFuture;
 
@@ -73,7 +73,7 @@ impl PluginFactory for Browser {
         Rc::new(Instance {
             commands: commands(),
             work: tabs::Work::default(),
-            pruning: pruning::Pruning::default(),
+            stops: Stops::default(),
         })
     }
 }
@@ -131,7 +131,7 @@ fn commands() -> CommandPlugin {
 struct Instance {
     commands: CommandPlugin,
     work: tabs::Work,
-    pruning: pruning::Pruning,
+    stops: Stops,
 }
 
 impl Plugin for Instance {
@@ -197,7 +197,9 @@ impl Plugin for Instance {
                     running,
                     ..
                 } => {
-                    self.pruning.changed(&conversation, running, &port).await;
+                    self.stops
+                        .changed(&conversation, running, pruning::PRUNE_AFTER, async || pruning::prune(&port).await)
+                        .await;
                     Ok(Reply::Done)
                 }
                 Request::PageState {

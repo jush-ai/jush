@@ -4,7 +4,7 @@
  * protocol, so the view's pictures, input, controls and dialogs show here.
  */
 import { LIVE_CAPTURE_STOPPED, LIVE_CAPTURE_UNAVAILABLE } from '@jush-ai/plugin-browser/generated/plugin'
-import { LIVE_CONTROL_FRAME, LIVE_VIDEO_CODEC, type ViewerInput } from '@jush-ai/protocol'
+import { LIVE_CONTROL_FRAME, type ViewerInput } from '@jush-ai/protocol'
 import type {
   BrowserTab,
   BrowserViewport,
@@ -16,43 +16,21 @@ import type {
   LiveViewerMessage,
 } from '@jush-ai/plugin-browser/generated/plugin'
 import { shallowRef, type ShallowRef } from 'vue'
-import { encodeControl, encodeVideo } from '@jush-ai/web-ui/live/frames'
+import { encodeControl } from '@jush-ai/web-ui/live/frames'
 import type { OpenUserStream, UserStreamHandlers } from '@jush-ai/web-ui/plugins/streams'
 import { CONTROL, META } from '@jush-ai/web-ui/live/input'
 import { BrowserTabsError, type BrowserTabList, type StartingPhase } from '@jush-ai/plugin-browser/live/tabs'
 import type { DeviceDownload } from '@jush-ai/web-ui/devices/installed'
 import type { ControlReason } from '@jush-ai/plugin-browser/generated/plugin'
+import { PaintedPictures } from './painted-pictures'
 import { PROJECT_ROOT } from './project'
 import { GALLERY_DEVICE } from './devices'
 import { productWould } from '../product-would'
 
-/** How often the drawn page is painted and sent: a still page needs few frames. */
-const FPS = 10
 const decoder = new TextDecoder()
 
 function message(value: LiveModuleMessage): Uint8Array {
   return encodeControl(value)
-}
-
-function picture(
-  tab: string,
-  generation: number,
-  sequence: number,
-  chunk: EncodedVideoChunk,
-  size: { width: number; height: number },
-): Uint8Array {
-  const data = new Uint8Array(chunk.byteLength)
-  chunk.copyTo(data)
-  return encodeVideo({
-    source: tab,
-    generation,
-    sequence,
-    key: chunk.type === 'key',
-    timestamp: chunk.timestamp,
-    width: size.width,
-    height: size.height,
-    data,
-  })
 }
 
 const SELECT: LiveControl = {
@@ -192,6 +170,7 @@ function galleryTabs(): LiveTab[] {
       url: 'https://example.test/orders',
       createdBy: { kind: 'agent', number: 0 },
       viewport: { width: 800, height: 600, devicePixelRatio: 2, mode: 'web' },
+      operated: false,
       loading: false,
       canGoBack: false,
       canGoForward: false,
@@ -203,6 +182,7 @@ function galleryTabs(): LiveTab[] {
       url: 'https://plain.test/docs',
       createdBy: { kind: 'user' },
       viewport: { width: 800, height: 600, devicePixelRatio: 2, mode: 'web' },
+      operated: false,
       loading: false,
       canGoBack: false,
       canGoForward: false,
@@ -233,14 +213,9 @@ export interface GalleryPage {
 /** One view of the gallery's conversation browser: a page it draws, and its controls. */
 class GalleryBrowserView {
   private watched: string | null = null
-  private generation = 0
-  private sequence = 0
-  private encoder: VideoEncoder | null = null
-  private canvas = document.createElement('canvas')
-  private painting: ReturnType<typeof setInterval> | null = null
+  private readonly pictures = new PaintedPictures((frame) => this.handlers.data(frame), 4_000_000)
   private heartbeat: ReturnType<typeof setInterval> | null = null
 
-  private started = performance.now()
   private typed = 'Ship it'
   private selection: 'caret' | 'all' = 'caret'
   private pressed = false
@@ -489,7 +464,7 @@ class GalleryBrowserView {
   }
 
   private restart(): void {
-    this.stopPictures()
+    this.pictures.stop()
     const tab = this.tab()
     if (!tab) {
       return
@@ -499,10 +474,6 @@ class GalleryBrowserView {
       width: even(Math.ceil(tab.viewport.width * tab.viewport.devicePixelRatio)),
       height: even(Math.ceil(tab.viewport.height * tab.viewport.devicePixelRatio)),
     }
-    this.generation += 1
-    this.sequence = 0
-    this.canvas.width = size.width
-    this.canvas.height = size.height
     this.send({ type: 'controls', tab: tab.id, controls: [{ ...SELECT, value: this.status }] })
     this.send({ type: 'cursors', tab: tab.id, regions: pageCursors(tab.viewport) })
     this.send({ type: 'downloads', tab: tab.id, downloads: this.downloads.of(tab.id) })
@@ -518,54 +489,17 @@ class GalleryBrowserView {
     this.send({
       type: 'stream',
       tab: tab.id,
-      generation: this.generation,
+      generation: this.pictures.begin(size.width, size.height),
       width: size.width,
       height: size.height,
       viewport: { ...tab.viewport },
       scale: 1,
     })
-    const generation = this.generation
-    this.encoder = new VideoEncoder({
-      output: (chunk) => {
-        if (generation !== this.generation) {
-          return
-        }
-        this.sequence += 1
-        this.handlers.data(picture(tab.id, generation, this.sequence, chunk, size))
-      },
-      error: () => this.stopPictures(),
-    })
-    this.encoder.configure({
-      codec: LIVE_VIDEO_CODEC,
-      width: size.width,
-      height: size.height,
-      framerate: FPS,
-      bitrate: 4_000_000,
-      latencyMode: 'realtime',
-      hardwareAcceleration: 'prefer-software',
-      avc: { format: 'annexb' },
-    })
-    let frames = 0
-    this.painting = setInterval(() => {
-      this.paint(tab)
-      const frame = new VideoFrame(this.canvas, {
-        timestamp: Math.round((performance.now() - this.started) * 1000),
-      })
-      try {
-        this.encoder?.encode(frame, { keyFrame: frames % (FPS * 2) === 0 })
-      } finally {
-        frame.close()
-        frames += 1
-      }
-    }, 1000 / FPS)
+    this.pictures.run(tab.id, (context) => this.paint(context, tab))
   }
 
   /** A page worth looking at: a heading, a button, a field and a select; a blank page on `about:blank`. */
-  private paint(tab: LiveTab): void {
-    const context = this.canvas.getContext('2d')
-    if (!context) {
-      return
-    }
+  private paint(context: CanvasRenderingContext2D, tab: LiveTab): void {
     const viewport = tab.viewport
     const ratio = viewport.devicePixelRatio
     context.setTransform(ratio, 0, 0, ratio, 0, 0)
@@ -579,7 +513,7 @@ class GalleryBrowserView {
       return
     }
     if (this.page) {
-      this.page.paint(context, tab, (performance.now() - this.started) / 1000)
+      this.page.paint(context, tab, this.pictures.seconds)
       return
     }
     context.fillStyle = '#0f172a'
@@ -612,7 +546,7 @@ class GalleryBrowserView {
       context.fillText(link.label, link.x, link.y + 14)
     }
     // A moving mark, so a still picture is told from a stalled one.
-    const seconds = (performance.now() - this.started) / 1000
+    const { seconds } = this.pictures
     context.fillStyle = '#22c55e'
     context.beginPath()
     context.arc(
@@ -625,19 +559,8 @@ class GalleryBrowserView {
     context.fill()
   }
 
-  private stopPictures(): void {
-    if (this.painting !== null) {
-      clearInterval(this.painting)
-      this.painting = null
-    }
-    if (this.encoder && this.encoder.state !== 'closed') {
-      this.encoder.close()
-    }
-    this.encoder = null
-  }
-
   stop(): void {
-    this.stopPictures()
+    this.pictures.stop()
     if (this.heartbeat !== null) {
       clearInterval(this.heartbeat)
       this.heartbeat = null
@@ -1024,6 +947,7 @@ export function galleryBrowser(
       url,
       createdBy: { kind: 'page', opener },
       viewport: viewport(),
+      operated: false,
       loading: false,
       canGoBack: false,
       canGoForward: false,
@@ -1046,6 +970,7 @@ export function galleryBrowser(
         url,
         createdBy: { kind: 'user' },
         viewport: viewport(),
+        operated: false,
         loading: false,
         canGoBack: false,
         canGoForward: false,
@@ -1130,6 +1055,7 @@ export function galleryBrowser(
         url,
         createdBy: { kind: 'agent', number: 0 },
         viewport: viewport(),
+        operated: false,
         loading: false,
         canGoBack: false,
         canGoForward: false,

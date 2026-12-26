@@ -8,14 +8,14 @@ use std::rc::Rc;
 
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceFile, DeviceRead, PortError, PortRequest, PortResponse, PortTransport, RpcPort};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind};
+use jush_shared_types::{B64Bytes, BlobRef, MediaKind, Timestamp};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
 use jush_web_api_protocol::work::{CreateWorkTab, Work};
 
 use crate::{
-    AskedVideo, AudioAsk, AudioVoices, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, PluginId, Scope, SecretName, StoredSecret,
-    VideoAsk, VideoStep, WebFailure, WebRequest, WebResponse,
+    AskedVideo, AudioAsk, AudioVoices, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, PluginId, RealtimeAsk, RealtimeRefusal,
+    RealtimeSession, Scope, SecretName, StoredSecret, VideoAsk, VideoStep, WebFailure, WebRequest, WebResponse,
 };
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
@@ -231,6 +231,30 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
     },
+    /// Opens a realtime session through a subscription of the user's, for a
+    /// program on `device`, the request's own without one.
+    ///
+    /// The offer goes out as every request of the subscription does. Where
+    /// the vendor refuses that place, it goes out from the device, when both
+    /// the subscription and the device are the user's own.
+    StartRealtime {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
+        ask: RealtimeAsk,
+    },
+    /// Tells the main agent of the request's conversation `content`, which
+    /// happened in the plugin at `at` without it, and wakes it. One told
+    /// again under its `id`, the same in every part, is told once.
+    ///
+    /// Done as well when nobody is there to hear it: the conversation is
+    /// archived or gone.
+    TellAgent {
+        id: String,
+        at: Timestamp,
+        /// What it is about, by the name the user knows it by.
+        subject: String,
+        content: String,
+    },
 }
 
 /// The answer to one [`PortMessage`].
@@ -351,6 +375,9 @@ pub enum PortAnswer {
     AudioVoices {
         voices: AudioVoices,
     },
+    RealtimeStarted {
+        session: RealtimeSession,
+    },
     Refused {
         refusal: PortRefusal,
     },
@@ -389,6 +416,7 @@ impl PortAnswer {
             Self::VideoProgress { .. } => "video_progress",
             Self::Audio { .. } => "audio",
             Self::AudioVoices { .. } => "audio_voices",
+            Self::RealtimeStarted { .. } => "realtime_started",
             Self::Refused { .. } => "refused",
         }
     }
@@ -669,6 +697,9 @@ pub enum PortRefusal {
     /// A device's `git` answered nothing.
     #[error("{refusal}")]
     Git { refusal: GitRefusal },
+    /// No realtime session was opened.
+    #[error("{refusal}")]
+    Realtime { refusal: RealtimeRefusal },
 }
 
 /// Why a typed port operation did not answer.
@@ -1155,6 +1186,30 @@ impl PluginPort {
             PortAnswer::AudioVoices { voices } => Ok(voices),
             answer => Err(unexpected("audio_voices", &answer)),
         }
+    }
+
+    /// Opens the realtime session `ask` offers for a program on the port's
+    /// device; [`PortRefusal::Realtime`] when none was opened.
+    pub async fn start_realtime(&self, ask: RealtimeAsk) -> Result<RealtimeSession, PortFailure> {
+        let message = PortMessage::StartRealtime { device: self.device.clone(), ask };
+        match self.ask(message).await? {
+            PortAnswer::RealtimeStarted { session } => Ok(session),
+            answer => Err(unexpected("start_realtime", &answer)),
+        }
+    }
+
+    /// Wakes the main agent of the request's conversation with `content`
+    /// ([`PortMessage::TellAgent`]).
+    pub async fn tell_agent(
+        &self,
+        id: impl Into<String>,
+        at: Timestamp,
+        subject: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Result<(), PortFailure> {
+        let message =
+            PortMessage::TellAgent { id: id.into(), at, subject: subject.into(), content: content.into() };
+        self.done("tell_agent", message).await
     }
 
     async fn work_change(

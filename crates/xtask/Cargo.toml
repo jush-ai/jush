@@ -14,6 +14,7 @@ test = false
 jush-shared-artifacts = { path = "../shared-artifacts" }
 jush-command-package-browser-protocol = { path = "../plugin-browser/protocol" }
 jush-command-package-mobile-protocol = { path = "../plugin-mobile/protocol" }
+jush-command-package-skydive-protocol = { path = "../plugin-skydive/protocol" }
 jush-live-view-protocol = { path = "../live-view-protocol" }
 jush-command-package-file-protocol = { path = "../plugin-file/protocol" }
 jush-command-package-fetch-protocol = { path = "../plugin-web/protocol" }

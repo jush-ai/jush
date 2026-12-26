@@ -601,6 +601,7 @@ impl Session<'_> {
                     url,
                     created_by: listed.tab.created_by().clone(),
                     viewport: listed.tab.viewport(),
+                    operated: listed.tab.operated(),
                     loading: listed.tab.loading(),
                     can_go_back: listed.tab.history().back,
                     can_go_forward: listed.tab.history().forward,

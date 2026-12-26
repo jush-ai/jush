@@ -216,6 +216,10 @@ pub enum Sequence {
     /// service reserves them as it opens devices
     /// (`crates/plugin-mobile/command/src/operations.rs`).
     Device,
+    /// Tasks handed to Skydive, from 1: `sd1`. The `jush.skydive` service
+    /// reserves them as they start
+    /// (`crates/plugin-skydive/command/src/tasks.rs`).
+    Skydive,
     /// The conversation's attachments, from 1: `a3`. Each file a message
     /// sends and each one `jush attachment upload` stores takes one
     /// (`crates/backend-device-access/src/attachment_commands.rs`).

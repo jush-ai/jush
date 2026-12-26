@@ -16,6 +16,7 @@
     "@jush-ai/plugin-file-browser": "workspace:^",
     "@jush-ai/plugin-sdk": "workspace:^",
     "@jush-ai/plugin-skills": "workspace:^",
+    "@jush-ai/plugin-skydive": "workspace:^",
     "@jush-ai/plugin-web": "workspace:^",
     "@jush-ai/plugin-widget": "workspace:^",
     "@jush-ai/protocol": "workspace:^",

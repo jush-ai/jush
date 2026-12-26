@@ -52,7 +52,15 @@
 //! share, which repeats until the frames' QP converges; a fixed span needs no
 //! QP and costs a few kilobytes more.
 
-use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use tokio::{
@@ -97,6 +105,9 @@ pub struct EncodedFrame {
     pub timestamp: f64,
     pub width: u16,
     pub height: u16,
+    /// The newest [`Capture::mark`] the capture had as it took the picture;
+    /// 0 before the first.
+    pub mark: u32,
     pub data: Bytes,
 }
 
@@ -125,6 +136,11 @@ pub trait Capture: Send + 'static {
     /// picture that changed meanwhile, or a key frame, is coded instead,
     /// unmarked.
     fn repeat(&self);
+    /// Codes the picture once more as [`Capture::repeat`] does, and says
+    /// `mark` in it and in every one after it: those show what the source
+    /// showed as this was asked, or something newer, however long the frames
+    /// before them wait on their way.
+    fn mark(&self, mark: u32);
 }
 
 /// Why a capture did not start.
@@ -222,12 +238,16 @@ struct Pacing {
     encoding: Option<(u32, u32, f64)>,
     /// Counts the key frames the viewer asked for.
     key_frames: u64,
+    /// The last mark the viewer took; 0 before the first.
+    mark: u32,
 }
 
 /// A viewer's side of the stream it watches.
 pub struct StreamView<L> {
     pub events: mpsc::Receiver<Event<L>>,
     pacing: watch::Sender<Pacing>,
+    /// The stream's last mark, which its viewers take in turn.
+    marks: Arc<AtomicU32>,
     /// Wakes the stream to read its viewers' pacing.
     wake: watch::Sender<u64>,
 }
@@ -245,6 +265,16 @@ impl<L> StreamView<L> {
 
     pub fn key_frame(&self) {
         self.change(|pacing| pacing.key_frames += 1);
+    }
+
+    /// Takes a mark, and asks for a picture: the first frame that has this
+    /// mark or a later one, and all after it, show the source as it is now or
+    /// newer. A capture that starts meanwhile knows no mark, so a viewer that
+    /// waits for one takes another after a restart.
+    pub fn mark(&self) -> u32 {
+        let mark = self.marks.fetch_add(1, Ordering::Relaxed) + 1;
+        self.change(|pacing| pacing.mark = mark);
+        mark
     }
 
     fn change(&self, change: impl FnOnce(&mut Pacing)) {
@@ -276,6 +306,7 @@ type Members<L> = Arc<HashMap<u64, Member<L>>>;
 pub struct StreamHandle<L> {
     members: watch::Sender<Members<L>>,
     wake: watch::Sender<u64>,
+    marks: Arc<AtomicU32>,
     /// Whether the owner made the source ready for its viewers, as a hub
     /// sizes a browser tab for their panels.
     ready: watch::Sender<bool>,
@@ -290,6 +321,7 @@ impl<L: Clone + Send + Sync + 'static> StreamHandle<L> {
         Self {
             members,
             wake,
+            marks: Arc::default(),
             ready,
         }
     }
@@ -317,6 +349,7 @@ impl<L: Clone + Send + Sync + 'static> StreamHandle<L> {
         StreamView {
             events: receiver,
             pacing,
+            marks: self.marks.clone(),
             wake: self.wake.clone(),
         }
     }
@@ -343,6 +376,8 @@ struct Viewer<L> {
     pacing: watch::Receiver<Pacing>,
     /// The key frame requests already served.
     key_frames: u64,
+    /// The last mark already asked for.
+    mark: u32,
     floor: u32,
     window: u32,
     following: Following,
@@ -712,6 +747,7 @@ async fn run<S: Source>(
                         events: member.events.clone(),
                         pacing: member.pacing.clone(),
                         key_frames: 0,
+                        mark: 0,
                         floor: running.as_ref().map_or(0, |running| running.sequence),
                         window: 1,
                         following: Following::Yes { held: None },
@@ -907,10 +943,11 @@ impl KeyFrames {
 }
 
 /// Takes in what the viewers told the stream since it last looked: the latest
-/// pace and encoding of each; answers whether one asked for a key frame.
+/// pace, encoding and mark of each; answers whether one asked for a key frame.
 fn paced<C: Capture, L>(viewers: &mut HashMap<u64, Viewer<L>>, running: Option<&Running<C, L>>) -> bool {
     let mut key_frame = false;
     let mut acknowledged = false;
+    let mut marked = None;
     for viewer in viewers.values_mut() {
         if !viewer.pacing.has_changed().unwrap_or(false) {
             continue;
@@ -935,9 +972,16 @@ fn paced<C: Capture, L>(viewers: &mut HashMap<u64, Viewer<L>>, running: Option<&
             viewer.key_frames = pacing.key_frames;
             key_frame |= viewer.follows();
         }
+        if pacing.mark != viewer.mark {
+            viewer.mark = pacing.mark;
+            marked = marked.max(Some(pacing.mark));
+        }
     }
     if acknowledged {
         allow(viewers, running);
+    }
+    if let (Some(mark), Some(running)) = (marked, running) {
+        running.capture.mark(mark);
     }
     key_frame
 }

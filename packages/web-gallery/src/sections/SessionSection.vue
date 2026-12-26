@@ -10,7 +10,7 @@ import { Layers, Play } from '@lucide/vue'
 import { countOf } from '@jush-ai/utils'
 import ThinkingBlock from '@jush-ai/web-ui/agent/blocks/ThinkingBlock.vue'
 import AgentReceiptBlock from '@jush-ai/web-ui/agent/blocks/AgentReceiptBlock.vue'
-import { callBeingWrittenBlocks, commandLookBlocks, vendorSearchBlocks, vendorStepBlocks, editedFile, viewedMediaBlocks, movedReceiptMessage, organizeReceiptMessages, permissionReceiptMessages } from '../fixtures/blocks'
+import { callBeingWrittenBlocks, commandLookBlocks, vendorSearchBlocks, vendorStepBlocks, editedFile, viewedMediaBlocks, movedReceiptMessage, organizeReceiptMessages, permissionReceiptMessages, pluginReceiptMessage } from '../fixtures/blocks'
 import {
   SUBAGENT,
   subagentBlocks,
@@ -335,6 +335,8 @@ function receiptVariant(message: AgentMessage): string {
       return 'moved, the agent told'
     case 'move_failed':
       return 'move failed'
+    case 'plugin':
+      return 'a plugin’s notice'
     case 'permission':
       return event.action.includes(' and ') ? `${event.outcome}, two categories` : event.outcome
     default:
@@ -826,6 +828,8 @@ function exhibitAgentOpens() {
 }
 /** The simulators specimen: a strip with no browser tab, where the agent opens devices. */
 const mobileWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const skydiveWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const undecodedSkydiveWork = useWorkTabs('file', { browser: galleryBrowser([]), pictures: async () => false })
 const editWork = useWorkTabs('change')
 // The gallery's own conversation browser stands behind every specimen's `browser`
 // kind, which lists its tabs as it is made.
@@ -2556,12 +2560,12 @@ onBeforeUnmount(() => {
         </div>
       </GallerySection>
 
-      <GallerySection title="AgentReceiptBlock" note="Agent updates and the notices of an agent’s end read as a command’s notice: what happened, then the agent by its description, underlined with dots, with Failed or Stopped after it when it went wrong. The name has no tip. A click on the agent’s name opens the Agents window over the specimens on that agent’s tab, a finished one as Completed picks it, and marks the block the receipt came from: the call that sent the update, the failed agent’s failure record; a finished or stopped agent’s notice names none, so its tab opens at its latest. Close (×) closes the window. A message from the main agent that a child’s transcript holds among its steps, as one stored before such messages ended a run, reads Message from main agent, main agent the name, and it brings the call that sent it into view in the main transcript; one that ended a run shows as a bubble (Messages from Other Agents). A notice row does not open, as no notice row does: no chevron, no body; what it would show is where the agent’s name leads, so the name is its one control, reached with Tab. On a narrow row the name gives way first, down to a few characters, then the words. The user’s decisions on permission requests, a move the user told the agent of, and Jush’s notice that a move the agent asked for failed name no agent and say all there is in their words, the failed move why: Move failed: the project no longer exists. These rows have no human message controls.">
+      <GallerySection title="AgentReceiptBlock" note="Agent updates and the notices of an agent’s end read as a command’s notice: what happened, then the agent by its description, underlined with dots, with Failed or Stopped after it when it went wrong. The name has no tip. A click on the agent’s name opens the Agents window over the specimens on that agent’s tab, a finished one as Completed picks it, and marks the block the receipt came from: the call that sent the update, the failed agent’s failure record; a finished or stopped agent’s notice names none, so its tab opens at its latest. Close (×) closes the window. A message from the main agent that a child’s transcript holds among its steps, as one stored before such messages ended a run, reads Message from main agent, main agent the name, and it brings the call that sent it into view in the main transcript; one that ended a run shows as a bubble (Messages from Other Agents). A notice row does not open, as no notice row does: no chevron, no body; what it would show is where the agent’s name leads, so the name is its one control, reached with Tab. On a narrow row the name gives way first, down to a few characters, then the words. The user’s decisions on permission requests, a move the user told the agent of, and Jush’s notice that a move the agent asked for failed name no agent and say all there is in their words, the failed move why: Move failed: the project no longer exists. A plugin’s notice names the plugin and what it is about, such as the screen of a Skydive task the user went on with in its window: Message from Skydive: Browser t1. These rows have no human message controls.">
         <div class="gallery-frame gallery-block-frame bg-surface">
           <GalleryReceipts :agents="agents" @abort="sessionFlow.abortSubagents" @abort-agent="sessionFlow.abortSubagent">
             <div class="specimen-stack [--agent-pad-x:0px]">
               <GallerySpecimen
-                v-for="message in [...agentReceiptMessages, mainAgentMessage, ...permissionReceiptMessages, movedReceiptMessage, ...organizeReceiptMessages]"
+                v-for="message in [...agentReceiptMessages, mainAgentMessage, ...permissionReceiptMessages, movedReceiptMessage, ...organizeReceiptMessages, pluginReceiptMessage]"
                 :key="message.id"
                 :variant="receiptVariant(message)"
                 wide
@@ -4337,6 +4341,31 @@ onBeforeUnmount(() => {
             <Button size="sm" @click="mobileWork.mobile.runnerRestarts()">Restart the Runner</Button>
             <Button size="sm" @click="mobileWork.mobile.runnerUpdates()">Update the Runner</Button>
             <span>The agent’s tap shows its note and ring on the device it uses, the note for three seconds after.</span>
+          </div>
+        </GallerySpecimen>
+      </GallerySection>
+      <GallerySection
+        title="Skydive"
+        note="The screen tasks the agent handed to Skydive, a tab each in their window, the skydive plugin’s `skydive` kind (`crates/plugin-skydive/page/src/index.ts`). Hand Over a Task as the Agent starts one as jush skydive run does: the window shows the picture Skydive gets, a mark where it last acted, how the task goes and for how long, and what was written. Skydive fills the form in, then asks and stops; what you send goes to it, and a task that stopped goes on. Stop, or closing the tab, stops the task. Every part keeps its room in every state."
+      >
+        <GallerySpecimen variant="tabs · the conversation’s tasks · live" wide>
+          <div class="gallery-frame flex h-[34rem] overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="skydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="skydiveWork.skydive.agentRuns()">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.agentTells()">Tell It Something as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.fails()">Break the Connection</Button>
+            <Button size="sm" @click="skydiveWork.skydive.pictureFails()">Fail the Picture</Button>
+            <Button size="sm" @click="skydiveWork.skydive.runnerRestarts()">Restart the Runner</Button>
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="a web browser that can’t show live video · the texts alone" wide>
+          <div class="gallery-frame flex h-[34rem] overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="undecodedSkydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="undecodedSkydiveWork.skydive.agentRuns()">Hand Over a Task as the Agent</Button>
           </div>
         </GallerySpecimen>
       </GallerySection>

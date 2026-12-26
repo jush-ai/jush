@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ErrorCode, ProviderFailure, audio::AudioMaker, credentials::SubscriptionAccounts, images::ImageMaker,
-    quota::ProviderQuota, videos::VideoMaker,
+    quota::ProviderQuota, realtime::RealtimeMaker, videos::VideoMaker,
 };
 
 /// One provider entry and account, shared by every user and request of the
@@ -110,6 +110,11 @@ pub trait Provider: std::any::Any + Send + Sync {
 
     /// The audio role of a provider that makes audio.
     fn audio(&self) -> Option<&dyn AudioMaker> {
+        None
+    }
+
+    /// The realtime role of a provider that opens live sessions.
+    fn realtime(&self) -> Option<&dyn RealtimeMaker> {
         None
     }
 

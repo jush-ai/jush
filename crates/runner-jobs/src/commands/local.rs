@@ -3,7 +3,7 @@
 
 use jush_command_protocol::LocalInvocation;
 use jush_command_sdk::{Handler, ResidentError};
-use jush_runner_process::local_socket::Listener;
+use jush_shared_local_socket::Listener;
 use std::io;
 use std::sync::Arc;
 use tokio::sync::watch;

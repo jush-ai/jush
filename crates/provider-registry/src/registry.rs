@@ -30,7 +30,7 @@ use jush_provider_common::quota::{ProbeAsk, QuotaError};
 use jush_provider_common::{DeviceRoute, ModelWires, Provider, ProviderHttp, ProviderRuntime};
 use jush_provider_subscription_cli::{Cli, Placement};
 use jush_shared_types::{AudioShape, CacheTtl, Clock, MediaKind, MediaShapes, Metered, Model, Rotation};
-use jush_web_api_protocol::ids::{CredentialId, ProviderId};
+use jush_web_api_protocol::ids::{CredentialId, DeviceId, ProviderId};
 use jush_provider_common::models_dev::ModelsDevError;
 use jush_web_api_protocol::providers::{ModelKind, ProviderDto, SETUP_MESSAGE, SetupPart, Vendor};
 use jush_web_api_protocol::text::EndpointUrl;
@@ -212,6 +212,13 @@ impl ProviderRegistry {
     /// to the network.
     pub fn http_for(&self, entry: &ProviderEntry, client: reqwest::Client) -> ProviderHttp {
         self.http_of(Some(entry), client)
+    }
+
+    /// The client of requests of `entry` that go out from `device`, one of the
+    /// owner's, whatever the entry connects through.
+    pub fn http_from(&self, entry: &ProviderEntry, client: reqwest::Client, device: &DeviceId) -> ProviderHttp {
+        let entry = ProviderEntry { through_device: Some(device.clone()), ..entry.clone() };
+        self.http_of(Some(&entry), client)
     }
 
     fn http_of(&self, entry: Option<&ProviderEntry>, client: reqwest::Client) -> ProviderHttp {

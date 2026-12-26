@@ -77,6 +77,8 @@ pub struct TabState {
     pub shows: watch::Sender<u64>,
     /// Whether the user acted in the tab in its live view.
     used: AtomicBool,
+    /// Whether a program operates the tab, one at a time.
+    operated: AtomicBool,
     /// Counts the changes to what the browser shows, the environment's.
     pub changes: watch::Sender<u64>,
     /// The environment's tasks, which retirement joins: work for the tab that
@@ -131,11 +133,28 @@ impl TabState {
             favicon,
             shows: watch::channel(0).0,
             used: AtomicBool::new(false),
+            operated: AtomicBool::new(false),
             changes,
             tasks: tasks.clone(),
             inputs: Default::default(),
             pointer,
         }))
+    }
+}
+
+/// A program's operation of a tab, until it is dropped.
+pub(crate) struct Operated(Arc<TabState>);
+
+impl Operated {
+    fn set(state: &TabState, operated: bool) {
+        state.operated.store(operated, Ordering::Relaxed);
+        state.changes.send_modify(|revision| *revision += 1);
+    }
+}
+
+impl Drop for Operated {
+    fn drop(&mut self) {
+        Self::set(&self.0, false);
     }
 }
 
@@ -245,6 +264,17 @@ impl BrowserTab {
     /// The user acted in the tab.
     pub fn mark_used(&self) {
         self.state.used.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a program operates the tab.
+    pub fn operated(&self) -> bool {
+        self.state.operated.load(Ordering::Relaxed)
+    }
+
+    /// A program operates the tab until the answer is dropped.
+    pub(crate) fn operate(&self) -> Operated {
+        Operated::set(&self.state, true);
+        Operated(self.state.clone())
     }
 
     /// Who opened the tab.

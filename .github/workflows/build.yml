@@ -159,7 +159,7 @@ jobs:
           - group: runner
             packages: --package jush-runner
           - group: commands
-            packages: --package jush-file --package jush-fetch --package jush-browser --package jush-subscription-cli --package jush-mobile
+            packages: --package jush-file --package jush-fetch --package jush-browser --package jush-subscription-cli --package jush-mobile --package jush-skydive
     defaults:
       run:
         shell: bash

@@ -11,6 +11,7 @@
     "packages/plugin-sdk",
     "crates/plugin-browser/page",
     "crates/plugin-mobile/page",
+    "crates/plugin-skydive/page",
     "crates/plugin-changes/page",
     "crates/plugin-file-browser/page",
     "crates/plugin-skills/page",

@@ -49,6 +49,7 @@ operations! {
     "read" => ReadInput, ReadResult, "Read a matched element’s text, HTML, value, attribute or visible/enabled/checked state.";
     "screenshot" => ScreenshotInput, ScreenshotResult, "Capture a tab: its PNG's bytes on stdout, so jush browser screenshot t1 | jush file view shows it to you and > shot.png saves it; or save a new PNG file with --output. Several tabs: a loop in one shell call.";
     "record" => RecordInput, RecordResult, record_about("tab", "t1");
+    "surface" => SurfaceInput, SurfaceResult, "Print the address that offers a tab to a command that operates screens, such as jush skydive run --surface; it stays the same until the tab closes.";
     "probe" => ProbeInput, ProbeResult, "Find elements at viewport coordinates and optionally save an annotated screenshot.";
     "click" => ClickInput, ActionResult, "Click one actionable element or an explicit viewport coordinate. Waits for a navigation the click starts, not for one the page starts later, which wait --url or --wait-url waits for.";
     "move" => MoveInput, ActionResult, "Move the pointer to an element or viewport coordinate.";

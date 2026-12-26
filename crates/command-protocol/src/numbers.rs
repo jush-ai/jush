@@ -31,6 +31,8 @@ pub enum ResidentSequence {
     Tab,
     /// The simulators `jush mobile` opens (`crates/plugin-mobile/command/src/operations.rs`).
     Device,
+    /// The tasks `jush skydive` runs (`crates/plugin-skydive/command/src/tasks.rs`).
+    Skydive,
 }
 
 /// The metadata that opens a stream the runner answers a resident's requests

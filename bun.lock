@@ -93,6 +93,21 @@
         "typescript": "^6.0.3",
       },
     },
+    "crates/plugin-skydive/page": {
+      "name": "@jush-ai/plugin-skydive",
+      "version": "0.0.0",
+      "dependencies": {
+        "@jush-ai/plugin-sdk": "workspace:^",
+        "@lucide/vue": "^1.40.0",
+        "vue": "^3.5.38",
+        "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@vue/tsconfig": "^0.9.1",
+        "pinia": "^3.0.3",
+        "typescript": "^6.0.3",
+      },
+    },
     "crates/plugin-web/page": {
       "name": "@jush-ai/plugin-web",
       "version": "0.0.0",
@@ -198,6 +213,7 @@
         "@jush-ai/plugin-mobile": "workspace:^",
         "@jush-ai/plugin-sdk": "workspace:^",
         "@jush-ai/plugin-skills": "workspace:^",
+        "@jush-ai/plugin-skydive": "workspace:^",
         "@jush-ai/plugin-web": "workspace:^",
         "@jush-ai/plugin-widget": "workspace:^",
         "@jush-ai/protocol": "workspace:^",
@@ -234,6 +250,7 @@
         "@jush-ai/plugin-mobile": "workspace:^",
         "@jush-ai/plugin-sdk": "workspace:^",
         "@jush-ai/plugin-skills": "workspace:^",
+        "@jush-ai/plugin-skydive": "workspace:^",
         "@jush-ai/plugin-web": "workspace:^",
         "@jush-ai/plugin-widget": "workspace:^",
         "@jush-ai/protocol": "workspace:^",
@@ -593,6 +610,8 @@
     "@jush-ai/plugin-sdk": ["@jush-ai/plugin-sdk@workspace:packages/plugin-sdk"],
 
     "@jush-ai/plugin-skills": ["@jush-ai/plugin-skills@workspace:crates/plugin-skills/page"],
+
+    "@jush-ai/plugin-skydive": ["@jush-ai/plugin-skydive@workspace:crates/plugin-skydive/page"],
 
     "@jush-ai/plugin-web": ["@jush-ai/plugin-web@workspace:crates/plugin-web/page"],
 

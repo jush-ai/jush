@@ -88,7 +88,7 @@ use jush_shared_recording::{Answer, Library, Live, Reading};
 use crate::protocol::{
     self, ActionProgress, RecordAction, RecordInput, RecordTarget, BrowserCreatedBy, BrowserErrorCode, BrowserFailure, BrowserInput, BrowserOperation, CapabilitiesResult,
     ContentReadResult, DEFAULT_NODES, FailureDocument, ImageMime, InstallResult,
-    ScreenshotResult, ShowResult, TabCloseResult, TabListResult, TabNewInput, TabNewResult, TabPruneResult,
+    ScreenshotResult, ShowResult, SurfaceResult, TabCloseResult, TabListResult, TabNewInput, TabNewResult, TabPruneResult,
 };
 use crate::tab_record::{self, RecordedTab, TabRecord};
 use jush_command_package_browser_chrome::traced::SpawnTraced as _;
@@ -1759,6 +1759,14 @@ impl Conversations {
         }
         if let BrowserOperation::Record(input) = command {
             return start_recording(browser, &environment, tab, input).await;
+        }
+        if matches!(command, BrowserOperation::Surface(_)) {
+            tab.mark_used();
+            let started = browser.started(None, cancellation).await?;
+            let live = started.ok_or(BrowserError::Closed)?.live;
+            return Ok(CommandOutput::Json(output::value(SurfaceResult {
+                address: live.surface(tab).await?,
+            })?));
         }
         if matches!(command, BrowserOperation::Stop(_)) {
             // Only the user stops a load.

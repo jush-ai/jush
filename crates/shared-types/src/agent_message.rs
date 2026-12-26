@@ -11,7 +11,9 @@
 //!   asked the same way;
 //! - the user's move of the conversation, which the user tells the root of;
 //! - Jush's notice that a move the agent asked for failed
-//!   (`crates/backend-device-access/src/transition.rs`).
+//!   (`crates/backend-device-access/src/transition.rs`);
+//! - a plugin's notice of what happened in it without the agent
+//!   (`PluginPort::tell_agent` in `crates/plugin-interface/src/port.rs`).
 //!
 //! It is structured input, neither a human message nor the receiving agent's
 //! output. The supervisor supplies the sender from the invoking node, so a
@@ -43,11 +45,11 @@ pub struct AgentMessage {
     /// conversation's turn, its [`done_id`]; a permission decision's is
     /// `permission:<request id>`; a move the user told of `moved:<revision>`,
     /// the execution-context revision the move made; a failed move's
-    /// `move-failed:<move id>`.
+    /// `move-failed:<move id>`; a plugin's `plugin:<plugin id>:<notice id>`.
     #[garde(custom(names_completed_round(&self.sender, &self.event)))]
     pub id: BlockId,
     /// The agent that sent it; none for the user's permission decision and
-    /// move, and Jush's notice of a failed move.
+    /// move, Jush's notice of a failed move and a plugin's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(custom(sent_by_an_agent_unless_the_products(&self.event)), dive)]
     pub sender: Option<Sender>,
@@ -187,14 +189,30 @@ pub enum AgentMessageEvent {
         #[garde(skip)]
         code: Option<String>,
     },
+    /// A plugin's notice of what happened in it without the agent, such as
+    /// a task the user went on with in its window; the receipt row says that
+    /// it is from `plugin`, and names `subject`.
+    Plugin {
+        /// The plugin's name as Settings shows it: `Skydive`.
+        #[garde(length(min = 1))]
+        plugin: String,
+        /// What the notice is about, by the name the user knows it by:
+        /// `Browser t1`.
+        #[garde(length(min = 1))]
+        subject: String,
+    },
 }
 
 impl AgentMessageEvent {
     /// Whether the user or Jush sends it rather than an agent: a permission
-    /// decision, a move the user told of or a failed move, which wake the
-    /// recipient while it is idle even after the user stopped its last turn.
+    /// decision, a move the user told of, a failed move or a plugin's notice,
+    /// which wake the recipient while it is idle even after the user stopped
+    /// its last turn.
     pub fn is_from_product(&self) -> bool {
-        matches!(self, Self::Permission { .. } | Self::Moved { .. } | Self::MoveFailed { .. })
+        matches!(
+            self,
+            Self::Permission { .. } | Self::Moved { .. } | Self::MoveFailed { .. } | Self::Plugin { .. }
+        )
     }
 }
 
@@ -289,14 +307,14 @@ impl FromStr for CompletionId {
 }
 
 /// The user sends a permission decision and a move, Jush a failed move's
-/// notice, and an agent every other message.
+/// notice and a plugin's, and an agent every other message.
 fn sent_by_an_agent_unless_the_products(
     event: &AgentMessageEvent,
 ) -> impl FnOnce(&Option<Sender>, &()) -> garde::Result + '_ {
     move |sender, _| {
         match (sender, event.is_from_product()) {
             (Some(_), true) => Err(garde::Error::new(
-                "a permission decision, a move or a failed move's notice names no agent sender",
+                "a permission decision, a move, a failed move's notice or a plugin's names no agent sender",
             )),
             (None, false) => Err(garde::Error::new("an agent message names its sender")),
             _ => Ok(()),

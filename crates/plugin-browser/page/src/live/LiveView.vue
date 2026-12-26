@@ -5,16 +5,15 @@ import { LIVE_CAPTURE_FAILED, LIVE_CAPTURE_STOPPED, type AppAnswer, type LiveTab
 import LiveControls from './LiveControls.vue'
 import LiveDialog from './LiveDialog.vue'
 import LiveAppDialog from './LiveAppDialog.vue'
-import { CanvasPictures, ClickCount, Menu, MenuDivider, MenuItem, Popover, RegionStatus, keyInput, pointerInput, usePage, wheelInput } from '@jush-ai/plugin-sdk'
+import { CanvasPictures, ClickCount, LiveNote, Menu, MenuDivider, MenuItem, Popover, RegionStatus, keyInput, pointerInput, usePage, wheelInput } from '@jush-ai/plugin-sdk'
 import { reasonSentence } from './tabs'
 import { t } from '../locales/text'
 import { stalled as waitsForDevice, type LiveSession, type LiveStream } from './session'
-import WaitingNote from './WaitingNote.vue'
 import type { KeptPicture } from './tabs'
 import { viewerClipboard } from './clipboard'
 import { clientPlatform, composingKey } from '@jush-ai/utils'
 import { editingKey, inputMessage, localKey, shortcutKeys } from './input'
-import { BLANK_PAGE, cursorAt, panelRect, placePicture, tabPoint, type PanelSize } from './view'
+import { BLANK_PAGE, cursorAt, deviceSnap, panelRect, placePicture, tabPoint, type PanelSize } from './view'
 
 /**
  * A tab of the conversation's browser, live: its pictures on a canvas, the
@@ -69,9 +68,26 @@ const generation = computed<LiveStream>(() => picture.value ?? {
   viewport: props.tab.viewport,
   scale: 1,
 })
+/**
+ * Whether the picture is shown whole at a size the panel did not choose: while
+ * a program operates the tab, and after it until a picture at another size
+ * arrives, so that nothing moves in between.
+ */
+const whole = ref(props.tab.operated)
+watch([() => props.tab.operated, () => generation.value.viewport], ([operated, viewport], [, before]) => {
+  if (operated) {
+    whole.value = true
+  } else if (viewport.width !== before.width || viewport.height !== before.height) {
+    whole.value = false
+  }
+})
 const placement = computed(() => {
-  const placed = placePicture(generation.value, props.panel)
-  return { ...placed, left: placed.left + props.snap.x, top: placed.top + props.snap.y }
+  const placed = placePicture(generation.value, props.panel, whole.value)
+  return {
+    ...placed,
+    left: placed.left + deviceSnap(placed.left, devicePixelRatio) + props.snap.x,
+    top: placed.top + deviceSnap(placed.top, devicePixelRatio) + props.snap.y,
+  }
 })
 const state = computed(() => props.session?.state ?? null)
 
@@ -527,7 +543,7 @@ onBeforeUnmount(() => {
       :controls="session.state.controls"
       :placement="placement"
     />
-    <WaitingNote v-if="stalled" />
+    <LiveNote v-if="stalled" class="top-0" :label="t('region.waiting')" />
     <LiveDialog
       v-if="watching && session?.state.dialog"
       :dialog="session.state.dialog.dialog"

@@ -3,7 +3,13 @@
 //! keeps for a conversation through its [`Messages`], and the runner answers
 //! each message once its connection to the backend took it.
 
-use tokio::sync::mpsc;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+use tokio::sync::{Notify, mpsc};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::ResidentError;
 use crate::asking::{Answered, Asked, Asker, Pending};
@@ -89,5 +95,73 @@ impl Messages {
             .await
             .ok_or_else(|| ResidentError::Messages("the messages stream has ended".into()))?
             .map_err(ResidentError::Messages)
+    }
+}
+
+/// Tells the plugin which conversations' state changed, once per burst: a
+/// change while the last message is on its way goes out with the next.
+pub struct Announcer {
+    shared: Arc<Announced>,
+}
+
+#[derive(Default)]
+struct Announced {
+    pending: Mutex<BTreeSet<String>>,
+    wake: Notify,
+    messages: OnceLock<Messages>,
+    attached: Notify,
+}
+
+impl Announcer {
+    /// Announces on `tasks` until `stopping`; `message` is what a
+    /// conversation's plugin is told, made as it is sent.
+    pub fn start(
+        tasks: &TaskTracker,
+        stopping: CancellationToken,
+        message: impl Fn(&str) -> serde_json::Value + Send + 'static,
+    ) -> Self {
+        let shared = Arc::<Announced>::default();
+        let told = shared.clone();
+        tasks.spawn(async move { stopping.run_until_cancelled(announce(&told, message)).await });
+        Self { shared }
+    }
+
+    /// Where the messages go. The SDK gives it once per connection, before
+    /// any call.
+    pub fn attach(&self, messages: Messages) {
+        let _first = self.shared.messages.set(messages);
+        self.shared.attached.notify_one();
+    }
+
+    pub fn announce(&self, conversation: &str) {
+        self.shared
+            .pending
+            .lock()
+            .expect("the pending set is intact")
+            .insert(conversation.to_owned());
+        self.shared.wake.notify_one();
+    }
+}
+
+async fn announce(shared: &Announced, message: impl Fn(&str) -> serde_json::Value) {
+    // A resident whose runner never opens the messages stream, as in a test
+    // without a plugin, has nobody to tell.
+    let messages = loop {
+        if let Some(messages) = shared.messages.get() {
+            break messages;
+        }
+        shared.attached.notified().await;
+    };
+    loop {
+        let next = shared.pending.lock().expect("the pending set is intact").pop_first();
+        let Some(conversation) = next else {
+            shared.wake.notified().await;
+            continue;
+        };
+        if let Err(error) = messages.send(&conversation, message(&conversation)).await {
+            // The stream ends with the resident; nobody is left to tell.
+            tracing::warn!(event = "plugin.announce_failed", %conversation, %error, "the plugin was not told of a conversation's change");
+            return;
+        }
     }
 }

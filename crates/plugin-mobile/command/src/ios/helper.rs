@@ -387,7 +387,8 @@ async fn read(
                             timestamp,
                             width,
                             height,
-                            data: if key { crate::pictures::without_reordering(payload) } else { payload },
+                            mark: 0,
+                            data: if key { jush_shared_h264::parameters::without_reordering(payload) } else { payload },
                         }));
                     }
                 }

@@ -253,7 +253,11 @@ impl BrowserTab {
     ///   to commit (`committed`).
     /// - The page's captures end first, and none starts until the new viewport
     ///   is published (`CaptureGate`).
+    /// - A tab a program operates is busy: another size would move the places
+    ///   in its page the program aims at.
     pub async fn set_viewport(&self, viewport: BrowserViewport) -> Result<()> {
+        let free = || if self.operated() { Err(BrowserError::Busy) } else { Ok(()) };
+        free()?;
         // Chrome holds the page's metrics while a navigation is under way but
         // resizes the window at once: the page would stand at its old size in
         // a window of the new one, which its capture letterboxes in black, until
@@ -264,6 +268,8 @@ impl BrowserTab {
             resizing = self.state.capture.resize() => Some(resizing),
             () = self.ended.cancelled() => None,
         };
+        // A program may have come meanwhile.
+        free()?;
         let mobile = viewport.mode == ViewportMode::Mobile;
         if mobile != (self.viewport().mode == ViewportMode::Mobile) {
             let agent = if mobile {

@@ -98,6 +98,9 @@ export type { OverlayStore } from '@jush-ai/web-ui/overlay/overlayStore'
 export { errorMessage } from '@jush-ai/web-ui/infra/errors'
 // A copy button's copy: Copied for a moment after, and the app's toast when it fails.
 export { useCopy } from '@jush-ai/web-ui/composables/useCopy'
+// How long something has run, on the page's one clock, and as a player shows it.
+export { useElapsedTime } from '@jush-ai/web-ui/composables/useElapsedTime'
+export { clock } from '@jush-ai/web-ui/files/clock'
 export type { SettingsRowStatus } from '@jush-ai/web-ui/settings/types'
 // The style a plugin's own prop of UI text declares (the gallery's Writing page).
 export type { HeadlineText, PlaceholderText, SentenceText, TitleText } from '@jush-ai/web-ui/ui/ui-text'
@@ -142,6 +145,12 @@ export {
   type PictureSink,
 } from '@jush-ai/web-ui/live/pictures'
 export {
+  LiveMessageFrames,
+  PictureStream,
+  type LiveMessageFrame,
+  type PictureStreamOptions,
+} from '@jush-ai/web-ui/live/picture-stream'
+export {
   ALT,
   CONTROL,
   ClickCount,
@@ -185,6 +194,7 @@ export {
 } from '@jush-ai/web-ui/live/drawn-frame'
 export { default as LiveDrawnFrame } from '@jush-ai/web-ui/live/LiveDrawnFrame.vue'
 export { default as LiveActivityOverlay } from '@jush-ai/web-ui/live/LiveActivityOverlay.vue'
+export { default as LiveNote } from '@jush-ai/web-ui/live/LiveNote.vue'
 // Whether the person asked for less motion, as the system's Reduce Motion does.
 export { prefersReducedMotion } from '@jush-ai/web-ui/ui/stream-reveal'
 // Composables.
@@ -263,10 +273,12 @@ export { default as Popover } from '@jush-ai/web-ui/ui/Popover.vue'
 export { default as ProgressLine } from '@jush-ai/web-ui/ui/ProgressLine.vue'
 export { default as RegionStatus } from '@jush-ai/web-ui/ui/RegionStatus.vue'
 export { default as ScrollArea } from '@jush-ai/web-ui/ui/ScrollArea.vue'
+export { useFollowEnd } from '@jush-ai/web-ui/composables/useFollowEnd'
 export { default as SettingsGroup } from '@jush-ai/web-ui/settings/SettingsGroup.vue'
 export { default as SettingsPage } from '@jush-ai/web-ui/settings/SettingsPage.vue'
 export { default as SettingsRow } from '@jush-ai/web-ui/settings/SettingsRow.vue'
 export { default as Slider } from '@jush-ai/web-ui/ui/Slider.vue'
+export { default as StatusDot } from '@jush-ai/web-ui/ui/StatusDot.vue'
 export { default as Switch } from '@jush-ai/web-ui/ui/Switch.vue'
 export { default as TextInput } from '@jush-ai/web-ui/ui/TextInput.vue'
 export { default as Toolbar } from '@jush-ai/web-ui/ui/Toolbar.vue'

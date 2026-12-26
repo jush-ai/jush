@@ -1662,7 +1662,7 @@ enum EnvelopeSender<'a> {
         description: &'a str,
     },
     /// `"user"` for a permission decision, `"jush"` for a failed move's
-    /// notice.
+    /// notice and a plugin's.
     Product(&'static str),
 }
 
@@ -1681,6 +1681,7 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
         }
         AgentMessageEvent::Moved { .. } => ("moved", None),
         AgentMessageEvent::MoveFailed { .. } => ("move_failed", None),
+        AgentMessageEvent::Plugin { .. } => ("plugin", None),
     };
     let sender = match (&message.sender, &message.event) {
         (Some(sender), _) => match &sender.conversation {
@@ -1696,7 +1697,9 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
                 round: sender.round,
             },
         },
-        (None, AgentMessageEvent::MoveFailed { .. }) => EnvelopeSender::Product("jush"),
+        (None, AgentMessageEvent::MoveFailed { .. } | AgentMessageEvent::Plugin { .. }) => {
+            EnvelopeSender::Product("jush")
+        }
         (None, _) => EnvelopeSender::Product("user"),
     };
     let envelope = Envelope {
@@ -1725,6 +1728,7 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
         (None, AgentMessageEvent::MoveFailed { .. }) => {
             "Jush\u{2019}s notice that a move this conversation\u{2019}s agent asked for failed.".to_owned()
         }
+        (None, AgentMessageEvent::Plugin { plugin, .. }) => format!("A notice from Jush\u{2019}s {plugin} plugin."),
         (None, _) => "The user\u{2019}s decision on a permission request of this conversation.".to_owned(),
     };
     [

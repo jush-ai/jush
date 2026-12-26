@@ -92,7 +92,8 @@ fn place(block: &Block, sender_below: bool) -> Place {
             AgentMessageEvent::Message {} => Place::Ends,
             AgentMessageEvent::Permission { .. }
             | AgentMessageEvent::Moved { .. }
-            | AgentMessageEvent::MoveFailed { .. } => Place::Ends,
+            | AgentMessageEvent::MoveFailed { .. }
+            | AgentMessageEvent::Plugin { .. } => Place::Ends,
         },
         // A boundary shows only where an edit removed its marker, which an
         // edit does only by cutting every block after it; its marker is the

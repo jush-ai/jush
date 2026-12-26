@@ -12,7 +12,7 @@
  *
  * The window's tabs, controls, touches and the agent's activity show here.
  */
-import { LIVE_CONTROL_FRAME, LIVE_VIDEO_CODEC, type LiveActivity, type ViewerInput } from '@jush-ai/protocol'
+import { LIVE_CONTROL_FRAME, type LiveActivity, type ViewerInput } from '@jush-ai/protocol'
 import {
   closeResultSchema,
   foldDeviceSchema,
@@ -36,19 +36,18 @@ import {
 } from '@jush-ai/plugin-mobile'
 import { PluginCallError } from '@jush-ai/web-ui/plugins/page'
 import type { DeviceDownload } from '@jush-ai/web-ui/devices/installed'
-import { encodeControl, encodeVideo } from '@jush-ai/web-ui/live/frames'
+import { encodeControl } from '@jush-ai/web-ui/live/frames'
 import type { OpenUserStream, UserStreamHandlers } from '@jush-ai/web-ui/plugins/streams'
 import type { WorkTab } from '@jush-ai/web-ui/agent/work-tabs'
 import { addedWorkTab } from '@jush-ai/plugin-mobile/live/controller'
 import { shallowRef } from 'vue'
 import { productWould } from '../product-would'
 import { GALLERY_DEVICE } from './devices'
+import { PaintedPictures } from './painted-pictures'
 import type { GalleryWorkRecord } from './work-record'
 import type { GalleryPlugin } from './plugins'
 import { PROJECT_ROOT } from './project'
 
-/** How often a screen is painted and sent: a still screen needs few frames. */
-const FPS = 10
 /** How long the gallery's runner takes to restart. */
 const RESTART_MS = 6000
 /** The plugin's program as an updated runner downloads it, of a typical size. */
@@ -728,13 +727,8 @@ class MobileView {
   /** The foldable's display whose pictures it carries; none for the lit one. */
   private display: 'outer' | 'inner' | null = null
   looked = false
-  private encoder: VideoEncoder | null = null
-  private painting: ReturnType<typeof setInterval> | null = null
+  private readonly pictures = new PaintedPictures((frame) => this.handlers.data(frame), 2_000_000, () => this.restart())
   private readonly heartbeat: ReturnType<typeof setInterval>
-  private readonly canvas = document.createElement('canvas')
-  private generation = 0
-  private sequence = 0
-  private readonly started = performance.now()
 
   /** The finger on the watched screen. */
   private finger: { x: number; y: number } | null = null
@@ -839,7 +833,7 @@ class MobileView {
           this.state()
           this.restart()
         } else {
-          this.pause()
+          this.pictures.stop()
         }
         break
       case 'input':
@@ -932,20 +926,8 @@ class MobileView {
     }
   }
 
-  /** Nobody looks at the stream: its pictures stop. */
-  private pause(): void {
-    if (this.painting !== null) {
-      clearInterval(this.painting)
-      this.painting = null
-    }
-    if (this.encoder && this.encoder.state !== 'closed') {
-      this.encoder.close()
-    }
-    this.encoder = null
-  }
-
   restart(): void {
-    this.pause()
+    this.pictures.stop()
     const device = this.device()
     if (!device) {
       return
@@ -957,16 +939,12 @@ class MobileView {
       width: Math.round((points.width * SCALE * scale) / 2) * 2,
       height: Math.round((points.height * SCALE * scale) / 2) * 2,
     }
-    this.generation += 1
-    this.sequence = 0
-    this.canvas.width = size.width
-    this.canvas.height = size.height
     this.send({ type: 'inputs', inputs: { pointer: 'touch' } })
     this.send({ type: 'activity', activity: device.activity })
     this.screen(device)
     this.send({
       type: 'stream',
-      generation: this.generation,
+      generation: this.pictures.begin(size.width, size.height),
       width: size.width,
       height: size.height,
       pointsWidth: points.width,
@@ -976,63 +954,22 @@ class MobileView {
     })
     // A turn draws the frame again, turned.
     this.frame()
-    const generation = this.generation
-    this.encoder = new VideoEncoder({
-      output: (chunk) => {
-        if (generation !== this.generation) {
-          return
-        }
-        this.sequence += 1
-        const data = new Uint8Array(chunk.byteLength)
-        chunk.copyTo(data)
-        this.handlers.data(encodeVideo({
-          source: this.display ? `${device.id}.${this.display}` : device.id,
-          generation,
-          sequence: this.sequence,
-          key: chunk.type === 'key',
-          timestamp: chunk.timestamp,
-          width: size.width,
-          height: size.height,
-          data,
-        }))
-      },
-      error: () => this.restart(),
-    })
-    this.encoder.configure({
-      codec: LIVE_VIDEO_CODEC,
-      width: size.width,
-      height: size.height,
-      framerate: FPS,
-      bitrate: 2_000_000,
-      latencyMode: 'realtime',
-      hardwareAcceleration: 'prefer-software',
-      avc: { format: 'annexb' },
-    })
-    let frames = 0
     const display = this.display
-    this.painting = setInterval(() => {
+    this.pictures.run(display ? `${device.id}.${display}` : device.id, (context) => {
       // A display the device does not light is black.
       if (display && display !== (innerLit(device) ? 'inner' : 'outer')) {
-        const context = this.canvas.getContext('2d')
-        context?.setTransform(1, 0, 0, 1, 0, 0)
-        context?.fillRect(0, 0, this.canvas.width, this.canvas.height)
+        context.setTransform(1, 0, 0, 1, 0, 0)
+        context.fillStyle = '#000000'
+        context.fillRect(0, 0, size.width, size.height)
       } else {
-        this.paint(device, points, size.width / points.width)
+        this.paint(context, device, points, size.width / points.width)
       }
-      const frame = new VideoFrame(this.canvas, { timestamp: Math.round((performance.now() - this.started) * 1000) })
-      try {
-        this.encoder?.encode(frame, { keyFrame: frames % (FPS * 2) === 0 })
-      } finally {
-        frame.close()
-        frames += 1
-      }
-    }, 1000 / FPS)
+    })
   }
 
   /** A phone's screen worth looking at: a home screen of app icons or Settings; a screen that is off keeps its last picture. */
-  private paint(device: OpenDevice, points: { width: number; height: number }, ratio: number): void {
-    const context = this.canvas.getContext('2d')
-    if (!context || device.off) {
+  private paint(context: CanvasRenderingContext2D, device: OpenDevice, points: { width: number; height: number }, ratio: number): void {
+    if (device.off) {
       return
     }
     context.setTransform(ratio, 0, 0, ratio, 0, 0)
@@ -1102,6 +1039,6 @@ class MobileView {
 
   stop(): void {
     clearInterval(this.heartbeat)
-    this.pause()
+    this.pictures.stop()
   }
 }

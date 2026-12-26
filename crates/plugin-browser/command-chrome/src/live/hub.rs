@@ -43,6 +43,7 @@ use crate::live::protocol::{BrowserViewport, TabId, ViewportMode};
 use crate::live::{
     observers::{self, Observed},
     stream::{self, StreamHandle, StreamView},
+    surface,
 };
 use crate::traced::SpawnTraced as _;
 
@@ -101,8 +102,11 @@ enum Request {
     },
 }
 
-/// A tab's observer, once a viewer watched the tab.
+/// A tab's observer, once a viewer watched the tab or a program operated it.
 type Observer = Arc<tokio::sync::OnceCell<Arc<Observed>>>;
+
+/// Where a tab is offered as a surface, once a command asked for it.
+type Address = Arc<tokio::sync::OnceCell<String>>;
 
 /// When viewers operated, which never waits for the hub: each viewer keeps
 /// the stamp of its latest operation, newer than every earlier one of any
@@ -124,6 +128,8 @@ pub struct Hub {
     /// Each watched tab's observer, with the tab's end. A std mutex, held
     /// only to find or add a tab's entry, never across an await.
     observers: Mutex<HashMap<TabId, (CancellationToken, Observer)>>,
+    /// Each offered tab's address, with the tab's end; locked as `observers`.
+    surfaces: Mutex<HashMap<TabId, (CancellationToken, Address)>>,
     /// The conversation's downloads, which the observers follow.
     downloads: crate::tabs::downloads::Downloads,
 }
@@ -155,6 +161,7 @@ impl Hub {
             changes: environment.changes().clone(),
             tasks,
             observers: Mutex::default(),
+            surfaces: Mutex::default(),
             downloads: environment.downloads().clone(),
         }
     }
@@ -169,7 +176,8 @@ impl Hub {
         self.changes.subscribe()
     }
 
-    /// The observer of `tab`, started the first time a viewer watches it.
+    /// The observer of `tab`, started the first time a viewer watches it or a
+    /// program operates it.
     pub(crate) async fn observer(&self, tab: &BrowserTab) -> Result<Arc<Observed>> {
         let observer = {
             let mut observers = self
@@ -186,6 +194,28 @@ impl Hub {
         };
         observer
             .get_or_try_init(|| observers::start(tab, &self.downloads, &self.tasks))
+            .await
+            .cloned()
+    }
+
+    /// The address `tab` is offered at to the device's other programs
+    /// (`crates/plugin-browser/command-chrome/src/live/surface.rs`), the same
+    /// one until the tab closes.
+    pub async fn surface(self: &Arc<Self>, tab: &BrowserTab) -> Result<String> {
+        let address = {
+            let mut surfaces = self
+                .surfaces
+                .lock()
+                .expect("the live view's surfaces are intact");
+            surfaces.retain(|_, (ended, _)| !ended.is_cancelled());
+            surfaces
+                .entry(tab.id().clone())
+                .or_insert_with(|| (tab.ended().clone(), Address::default()))
+                .1
+                .clone()
+        };
+        address
+            .get_or_try_init(|| surface::offer(self, tab, &self.tasks))
             .await
             .cloned()
     }
@@ -553,9 +583,13 @@ impl Owner {
                     ratio: used.map_or(ratio, |used| used.max(ratio)),
                 }
             });
+        // A program that operates a tab aims at places in its page, which
+        // another size would move: the tab keeps its size until the program
+        // leaves.
         let mut tabs: Vec<(BrowserTab, Panel)> = Vec::new();
         for viewer in self.viewers.values() {
             if let Some(tab) = &viewer.watching
+                && !tab.operated()
                 && !tabs.iter().any(|(listed, _)| listed.id() == tab.id())
                 && let Some(panel) = self.decider(tab.id())
             {
@@ -629,6 +663,12 @@ impl Owner {
     async fn apply_modes(&mut self) {
         let mut waiting = Vec::new();
         for request in std::mem::take(&mut self.modes) {
+            // Refused at once, not once its document commits: by then the
+            // program may have left, and the mode would come as a surprise.
+            if request.tab.operated() {
+                let _left = request.reply.send(Err(BrowserError::Busy));
+                continue;
+            }
             let navigating = request.tab.navigating() && !request.tab.ended().is_cancelled();
             let behind = waiting
                 .iter()

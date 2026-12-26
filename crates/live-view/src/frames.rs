@@ -2,7 +2,7 @@
 //! kind, then the payload. The stream itself has no message boundaries; a
 //! picture travels in chunks of at most 16 KiB.
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use serde::Serialize;
 
 use jush_command_sdk::{Input, ResidentError};
@@ -49,11 +49,17 @@ impl Reader {
     }
 }
 
+/// What precedes the payload of a frame of `kind`, `payload_length` bytes
+/// long, for a payload that is written as it is.
+pub fn head(kind: u8, payload_length: usize) -> [u8; 5] {
+    let length = u32::try_from(1 + payload_length).expect("live frames are bounded").to_be_bytes();
+    [length[0], length[1], length[2], length[3], kind]
+}
+
 /// A frame of `kind` whose payload `write` appends, `payload_length` bytes.
 pub fn framed(kind: u8, payload_length: usize, write: impl FnOnce(&mut BytesMut)) -> Bytes {
     let mut bytes = BytesMut::with_capacity(5 + payload_length);
-    bytes.put_u32(u32::try_from(1 + payload_length).expect("live frames are bounded"));
-    bytes.put_u8(kind);
+    bytes.extend_from_slice(&head(kind, payload_length));
     write(&mut bytes);
     bytes.freeze()
 }

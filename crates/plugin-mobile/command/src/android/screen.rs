@@ -42,12 +42,7 @@ use super::{
     proto::{ImageFormat, ImageTransport, image_format::ImgFormat, image_transport::TransportChannel},
 };
 
-/// One picture of the screen: RGBA, rows from the top, no padding.
-pub struct Picture {
-    pub rgba: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
+pub use jush_live_view_coding::Picture;
 
 /// What the stream tells its readers.
 pub enum Event {

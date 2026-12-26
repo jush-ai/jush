@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RegionStatus, type DeviceDownload } from '@jush-ai/plugin-sdk'
+import { LiveNote, RegionStatus, type DeviceDownload } from '@jush-ai/plugin-sdk'
 import { deviceStatus, type ShownPictures } from './status'
 import { t } from '../locales/text'
 
@@ -42,7 +42,9 @@ const { progress, progressText, waitingLabel, stalled, reconnecting } = deviceSt
     :label="waitingLabel"
     :progress="progress"
   />
-  <div v-if="stalled || reconnecting" role="status" class="pointer-events-none absolute inset-x-0 bottom-0 flex justify-center p-2">
-    <span class="rounded-md bg-surface px-2 py-1 text-[12px] text-fg-subtle shadow-float">{{ reconnecting ? (progress ? `${t('region.downloading')} ${progressText}` : t('region.reconnecting')) : t('region.waiting') }}</span>
-  </div>
+  <LiveNote
+    v-if="stalled || reconnecting"
+    class="bottom-0"
+    :label="reconnecting ? (progress ? `${t('region.downloading')} ${progressText}` : t('region.reconnecting')) : t('region.waiting')"
+  />
 </template>

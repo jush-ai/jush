@@ -1,6 +1,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { browserPage } from '@jush-ai/plugin-browser'
 import { mobilePage } from '@jush-ai/plugin-mobile'
+import { skydivePage } from '@jush-ai/plugin-skydive'
 import { WorkTabs, closeWorkTabs, updateWorkTab } from '@jush-ai/web-ui/agent/work-changes'
 import {
   openIntent,
@@ -31,6 +32,7 @@ import { readGalleryEdit } from './blobs'
 import { galleryRequest } from './transcripts'
 import { galleryBrowser, type GalleryBrowser } from './live-browser'
 import { galleryMobile, type GalleryScreen } from './live-mobile'
+import { gallerySkydive } from './live-skydive'
 import { GalleryWorkRecord, galleryBrowserPlugin } from './work-record'
 import { SLOT_ROOT, createSlotChangeSet, type createGalleryProject } from './project'
 import { sharedHistory } from './history'
@@ -111,7 +113,16 @@ export function useGalleryWork(
     if (!pictures) {
       return page
     }
-    return page.plugin === 'browser' ? browserPage({ pictures }) : page.plugin === 'mobile' ? mobilePage({ pictures }) : page
+    switch (page.plugin) {
+      case 'browser':
+        return browserPage({ pictures })
+      case 'mobile':
+        return mobilePage({ pictures })
+      case 'skydive':
+        return skydivePage({ pictures })
+      default:
+        return page
+    }
   })
   /** The plugins the specimen has turned off, as the user turns one off in Settings. */
   const off = reactive(new Set<string>())
@@ -121,6 +132,8 @@ export function useGalleryWork(
   const othersPlugins = new Map(others.map((other) => [other.device, galleryBrowserPlugin(other, backend)]))
   // The conversation's simulators, whose plugin opens and closes devices for the work's `mobile` tabs.
   const mobile = galleryMobile(backend, screen)
+  // The tasks the conversation's agent handed to Skydive, whose plugin opens the work's `skydive` tabs.
+  const skydive = gallerySkydive(backend)
   // Each browser tells the plugin of every change of its tabs, as the browser package does
   // (`crates/command-protocol/src/messages.rs`).
   watch(browser.listed, () => void plugin.tabsChanged())
@@ -159,6 +172,8 @@ export function useGalleryWork(
   backend.removed = (tab) => {
     if (tab.kind === 'mobile') {
       mobile.removed(tab)
+    } else if (tab.kind === 'skydive') {
+      skydive.removed(tab)
     } else if (tab.kind === 'browser') {
       void (othersPlugins.get(tab.device ?? '') ?? plugin).removed(tab)
     }
@@ -324,7 +339,7 @@ export function useGalleryWork(
     select(opened.selection)
   }
 
-  const host = galleryPageHost({ browser: browserPlugin(browser, others), mobile: mobile.plugin, widget: galleryWidgets }, {
+  const host = galleryPageHost({ browser: browserPlugin(browser, others), mobile: mobile.plugin, skydive: skydive.plugin, widget: galleryWidgets }, {
     files,
     enabled,
     // A Markdown document the windows preview draws the blocks of these pages.
@@ -375,6 +390,8 @@ export function useGalleryWork(
       if (tab.kind === 'mobile') {
         // Its package closes the simulator, as the release of the plugin's device resources does.
         mobile.removed(tab)
+      } else if (tab.kind === 'skydive') {
+        skydive.removed(tab)
       }
       backend.apply({ type: 'remove', id: tab.id })
     }
@@ -434,6 +451,7 @@ export function useGalleryWork(
     devices,
     setOffline,
     mobile,
+    skydive,
     agentShows,
     agentOpens,
     enabled,

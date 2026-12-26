@@ -43,12 +43,12 @@ import { reactive } from 'vue'
 import { z } from 'zod'
 import {
   CanvasPictures,
-  LiveFrameReader,
   LiveLink,
+  LiveMessageFrames,
   encodeControl,
   type LiveActivity,
   type LiveConnection,
-  type LiveRawFrame,
+  type LiveMessageFrame,
   type OpenUserStream,
   type PluginCache,
   type ViewerInput,
@@ -235,29 +235,7 @@ export interface DeviceSessionOptions {
 
 const IDLE: LiveActivity = { active: false }
 
-export type Frame = { kind: 'message'; message: LiveModuleMessage } | Extract<LiveRawFrame, { kind: 'video' }>
-
-/** JSON is UTF-8, so a control message that is not is refused rather than repaired. */
-const strictDecoder = new TextDecoder('utf-8', { fatal: true })
-
-/** The `mobile` stream's frames, its control messages checked against the protocol. */
-/** Reads a device stream's frames: its pictures, and its messages as the protocol has them. */
-export class DeviceFrames {
-  private readonly raw = new LiveFrameReader()
-
-  read(chunk: Uint8Array): Frame[] {
-    return this.raw.read(chunk).map((frame) => {
-      if (frame.kind === 'video') {
-        return frame
-      }
-      const parsed = liveModuleMessageSchema.safeParse(JSON.parse(strictDecoder.decode(frame.payload)))
-      if (!parsed.success) {
-        throw new Error('the live stream sent a control message the protocol refuses', { cause: parsed.error })
-      }
-      return { kind: 'message', message: parsed.data }
-    })
-  }
-}
+type Frame = LiveMessageFrame<LiveModuleMessage>
 
 /**
  * Whether a drawn frame's screen has the shape of the screen it names: a
@@ -339,7 +317,7 @@ export class DeviceSession {
     this.link = new LiveLink(this.state, {
       view: 'mobile',
       open: options.open,
-      frames: () => new DeviceFrames(),
+      frames: () => new LiveMessageFrames(liveModuleMessageSchema),
       opened: () => {
         // A new connection's runner knows nothing the last one was told.
         this.asked = null
@@ -445,7 +423,7 @@ export class DeviceSession {
     this.link.start()
     this.update()
     for (const pictures of this.displays.values()) {
-      pictures.enable()
+      pictures.stream.enable()
     }
   }
 
@@ -454,7 +432,7 @@ export class DeviceSession {
     this.visible = visible
     this.update()
     for (const pictures of this.displays.values()) {
-      pictures.visibility(visible)
+      pictures.stream.visibility(visible)
     }
   }
 
@@ -473,9 +451,9 @@ export class DeviceSession {
       now: this.options.now,
     })
     this.displays.set(display, pictures)
-    pictures.visibility(this.visible)
+    pictures.stream.visibility(this.visible)
     if (this.enabled) {
-      pictures.enable()
+      pictures.stream.enable()
     }
     return pictures
   }
@@ -1029,7 +1007,7 @@ export class DeviceSession {
   tick(): void {
     this.link.tick()
     for (const pictures of this.displays.values()) {
-      pictures.tick()
+      pictures.stream.tick()
     }
   }
 
@@ -1088,7 +1066,7 @@ export class DeviceSession {
     this.link.close()
     this.pictures?.stop()
     for (const pictures of this.displays.values()) {
-      pictures.close()
+      pictures.stream.close()
     }
   }
 }

@@ -392,6 +392,10 @@ pub struct LiveTab {
     pub created_by: BrowserCreatedBy,
     #[garde(dive)]
     pub viewport: BrowserViewport,
+    /// Whether a program operates the tab, which then keeps its size whatever
+    /// the panel's is.
+    #[garde(skip)]
+    pub operated: bool,
     /// Whether the browser loads the tab's top-level page.
     #[garde(skip)]
     pub loading: bool,

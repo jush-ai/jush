@@ -65,11 +65,12 @@ export function pictureExtent(stream: LiveStream): PanelSize {
  * - A Web picture stands at its own CSS size from the top-left corner, never
  *   scaled: the panel cuts it while it shrinks, and shows white beside it while
  *   it grows, until a picture at the new size arrives.
- * - Mobile and Custom keep their size, scaled down to fit and centered.
+ * - Mobile and Custom keep their size, scaled down to fit and centered, and so
+ *   does a Web picture shown `whole`, as of a tab a program operates.
  */
-export function placePicture(stream: LiveStream, panel: PanelSize): Placement {
+export function placePicture(stream: LiveStream, panel: PanelSize, whole: boolean): Placement {
   const extent = pictureExtent(stream)
-  if (stream.viewport.mode === 'web') {
+  if (stream.viewport.mode === 'web' && !whole) {
     return { scale: 1, left: 0, top: 0, width: extent.width, height: extent.height }
   }
   const scale = Math.min(1, panel.width / stream.viewport.width, panel.height / stream.viewport.height)

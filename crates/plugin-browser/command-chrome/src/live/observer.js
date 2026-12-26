@@ -333,6 +333,64 @@
     rightPress = false;
   }, true);
 
+  // A select opens its list in the page, where the pictures show it. The
+  // browser's own list is a window beside the page, which no picture shows, so
+  // who operates the page by its pictures would choose blindly; a viewer has
+  // the choices from `controls`. The select looks as it did but while its list
+  // is open.
+  const MAC = navigator.platform.startsWith('Mac');
+  let opening = null;
+  const openInPage = event => {
+    const select = event.composedPath().find(node => node instanceof HTMLSelectElement);
+    if (!select || select === opening || select.multiple || select.size > 1 || select.disabled) return;
+    const root = select.getRootNode();
+    const style = getComputedStyle(select);
+    if (!root.adoptedStyleSheets || style.appearance === 'base-select') return;
+    opening = select;
+    const { width, height } = select.getBoundingClientRect();
+    const styled = select.hasAttribute('style');
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync('::picker(select) { appearance: base-select; }');
+    root.adoptedStyleSheets.push(sheet);
+    const changes = Object.entries({
+      'appearance': 'base-select',
+      'box-sizing': 'border-box',
+      'width': `${width}px`,
+      'height': `${height}px`,
+      'display': style.display === 'block' || style.display === 'flex' ? 'flex' : 'inline-flex',
+    }).map(([name, value]) => {
+      const before = [select.style.getPropertyValue(name), select.style.getPropertyPriority(name)];
+      select.style.setProperty(name, value, 'important');
+      return { name, before, value: select.style.getPropertyValue(name) };
+    });
+    const closed = () => {
+      if (select.isConnected && select.matches(':open')) {
+        setTimeout(closed, 100);
+        return;
+      }
+      opening = null;
+      root.adoptedStyleSheets = root.adoptedStyleSheets.filter(each => each !== sheet);
+      // What the page's own handlers set meanwhile stays.
+      for (const { name, before, value } of changes) {
+        if (select.style.getPropertyValue(name) !== value || select.style.getPropertyPriority(name) !== 'important') continue;
+        if (before[0]) select.style.setProperty(name, ...before);
+        else select.style.removeProperty(name);
+      }
+      if (!styled && select.style.length === 0) select.removeAttribute('style');
+    };
+    // The browser opens the list once the page's own handlers ran.
+    setTimeout(closed, 0);
+  };
+  addEventListener('mousedown', event => {
+    if (event.button === 0) openInPage(event);
+  }, true);
+  addEventListener('keydown', event => {
+    // The keys that open the browser's list, which on other systems than a Mac
+    // the arrows alone do not.
+    const arrow = event.key === 'ArrowDown' || event.key === 'ArrowUp';
+    if (event.key === ' ' || (arrow && (MAC || event.altKey))) openInPage(event);
+  }, true);
+
   // A right click the page leaves to the browser: what lies under it, for the
   // browser's menu the viewer's page builds. The page's own handlers run
   // first, on the element and at the window alike, so the menu is decided

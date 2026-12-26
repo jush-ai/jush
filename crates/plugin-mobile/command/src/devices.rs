@@ -31,13 +31,13 @@
 //! hears of each change of a conversation's devices, when it happens.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use tokio::{
-    sync::{Notify, watch},
+    sync::watch,
     time::Instant,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -47,7 +47,7 @@ use jush_command_package_mobile_protocol::mobile::{
     Simulator, Unavailable,
 };
 use jush_command_protocol::ResidentSequence;
-use jush_command_sdk::{Messages, Numbers};
+use jush_command_sdk::{Announcer, Messages, Numbers};
 use jush_live_view_protocol::{LiveActivity, LivePoint};
 use jush_shared_recording::Live;
 use jush_shared_recording_protocol::{EndReason, Input, InputBy, InputPhase, RecordingId};
@@ -457,7 +457,9 @@ impl Devices {
             state: Mutex::default(),
             turns: tokio::sync::Mutex::new(()),
             numbers: OnceLock::new(),
-            announcer: Announcer::start(&tasks, stopping.clone()),
+            announcer: Announcer::start(&tasks, stopping.clone(), |_| {
+                serde_json::to_value(MobileMessage { devices: DevicesChange::Changed }).expect("the message serializes")
+            }),
             revision: watch::Sender::new(0),
             tasks,
             stopping,
@@ -1441,76 +1443,6 @@ pub struct Ended {
     pub failure: Option<String>,
 }
 
-
-/// Tells the plugin, once per burst, which conversations' devices changed
-/// (`crates/command-protocol/src/messages.rs`).
-struct Announcer {
-    pending: Arc<Mutex<BTreeMap<String, ()>>>,
-    wake: Arc<Notify>,
-    messages: Arc<OnceLock<Messages>>,
-    attached: Arc<Notify>,
-}
-
-impl Announcer {
-    fn start(tasks: &TaskTracker, stopping: CancellationToken) -> Self {
-        let announcer = Self {
-            pending: Arc::default(),
-            wake: Arc::default(),
-            messages: Arc::default(),
-            attached: Arc::default(),
-        };
-        let pending = announcer.pending.clone();
-        let wake = announcer.wake.clone();
-        let messages = announcer.messages.clone();
-        let attached = announcer.attached.clone();
-        let message = serde_json::to_value(MobileMessage {
-            devices: DevicesChange::Changed,
-        })
-        .expect("the message serializes");
-        tasks.spawn(async move {
-            stopping.run_until_cancelled(async move {
-            // A resident whose runner never opens the messages stream, as in
-            // a test without a plugin, has nobody to tell.
-            let messages = loop {
-                if let Some(messages) = messages.get() {
-                    break messages.clone();
-                }
-                attached.notified().await;
-            };
-            loop {
-                let next = pending
-                    .lock()
-                    .expect("the pending set is intact")
-                    .pop_first();
-                let Some((conversation, ())) = next else {
-                    wake.notified().await;
-                    continue;
-                };
-                if let Err(error) = messages.send(&conversation, message.clone()).await {
-                    // The stream ends with the resident; nobody is left to tell.
-                    tracing::warn!(event = "mobile_plugin.announce_failed", %conversation, %error, "the plugin was not told of a conversation's devices");
-                    return;
-                }
-            }
-            })
-            .await;
-        });
-        announcer
-    }
-
-    fn attach(&self, messages: Messages) {
-        let _first = self.messages.set(messages);
-        self.attached.notify_one();
-    }
-
-    fn announce(&self, conversation: &str) {
-        self.pending
-            .lock()
-            .expect("the pending set is intact")
-            .insert(conversation.to_owned(), ());
-        self.wake.notify_one();
-    }
-}
 
 impl From<DriverError> for MobileError {
     fn from(error: DriverError) -> Self {

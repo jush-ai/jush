@@ -90,6 +90,7 @@ pub async fn execute(
             | BrowserOperation::TabClose(_)
             | BrowserOperation::Screenshot(_)
             | BrowserOperation::Record(_)
+            | BrowserOperation::Surface(_)
             | BrowserOperation::Capabilities(_)
     ) {
         return Err(BrowserError::Configuration(
@@ -964,6 +965,7 @@ async fn command_run(
             | BrowserOperation::TabPrune(_)
             | BrowserOperation::Screenshot(_)
             | BrowserOperation::Record(_)
+            | BrowserOperation::Surface(_)
             | BrowserOperation::Capabilities(_)
             | BrowserOperation::Upload(_)
             | BrowserOperation::Download(_)

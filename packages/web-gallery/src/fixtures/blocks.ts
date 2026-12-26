@@ -160,6 +160,14 @@ export const movedReceiptMessage: AgentMessage = {
   content: 'The user moved this conversation from Cloud (/home/jush/sessions/0f4e2a1c) to MacBook Pro (/Users/alex/code/photo-album). Files did not move. Check what this means for the work so far, and tell the user.',
   event: { type: 'moved', device: 'MacBook Pro', path: '/Users/alex/code/photo-album', home: '/Users/alex' },
 }
+/** A plugin's notice: the user went on with a Skydive task in its window, and it stopped. */
+export const pluginReceiptMessage: AgentMessage = {
+  id: 'plugin:skydive:7d0f2c1a',
+  recipientId: 'gallery-parent',
+  timestamp: '2026-09-12T12:10:00.000Z',
+  content: 'The user went on with sd1 on Browser t1 in its window.\nThe user: Yes, place it.\nSkydive: Order placed. Order number: 4821.\nsd1 stopped after 2 s.\nAnswer or go on with jush skydive send sd1 "<text>".\n',
+  event: { type: 'plugin', plugin: 'Skydive', subject: 'Browser t1' },
+}
 /** A decision on a request to reach a device, and Jush's notice that a move the agent asked for failed. */
 export const organizeReceiptMessages: AgentMessage[] = [
   {

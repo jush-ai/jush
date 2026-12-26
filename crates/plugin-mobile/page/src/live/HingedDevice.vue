@@ -172,8 +172,8 @@ let observer: ResizeObserver | null = null
 const self = {}
 watch(() => props.shown, (shown) => {
   props.session.showIn(self, shown)
-  pictures.outer.showIn(self, shown)
-  pictures.inner.showIn(self, shown)
+  pictures.outer.stream.showIn(self, shown)
+  pictures.inner.stream.showIn(self, shown)
 }, { immediate: true })
 
 onMounted(() => {
@@ -185,7 +185,7 @@ onMounted(() => {
   props.session.unshow()
   const drawing = new FoldScene(
     canvas.value,
-    { outer: pictures.outer.canvas, inner: pictures.inner.canvas },
+    { outer: pictures.outer.stream.canvas, inner: pictures.inner.stream.canvas },
     props.fold.outer,
     props.fold.inner,
     !!props.bodyUrl,
@@ -222,8 +222,8 @@ onMounted(() => {
   // Each display's pictures come no larger than the view shows the device.
   const ask = (width: number, height: number) => {
     const ratio = window.devicePixelRatio
-    pictures.outer.showsAt(width * ratio, height * ratio)
-    pictures.inner.showsAt(width * ratio, height * ratio)
+    pictures.outer.stream.showsAt(width * ratio, height * ratio)
+    pictures.inner.stream.showsAt(width * ratio, height * ratio)
   }
   let asked = false
   observer = new ResizeObserver(([entry]) => {
@@ -250,8 +250,8 @@ onBeforeUnmount(() => {
   observer?.disconnect()
   stopSizing?.()
   props.session.showIn(self, false)
-  pictures.outer.showIn(self, false)
-  pictures.inner.showIn(self, false)
+  pictures.outer.stream.showIn(self, false)
+  pictures.inner.stream.showIn(self, false)
   scene.value?.dispose()
 })
 

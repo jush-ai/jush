@@ -9,8 +9,6 @@
 //! which it waits for, from one that is gone, which fails it at once.
 
 use std::io;
-#[cfg(unix)]
-use crate::private_files::chmod;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
@@ -150,6 +148,13 @@ fn liveness(endpoint: &str) -> Liveness {
         Err(error) if jush_command_sdk::descriptors::exhausted(&error) => Liveness::Unknown,
         Err(_) => Liveness::Gone,
     }
+}
+
+/// Sets `path`'s permission bits to `mode`.
+#[cfg(unix)]
+async fn chmod(path: &std::path::Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await
 }
 
 pub struct Listener {

@@ -22,6 +22,7 @@ jush-command-package-mobile-protocol = { path = "../protocol" }
 jush-command-protocol = { path = "../../command-protocol" }
 jush-command-sdk = { path = "../../command-sdk" }
 jush-live-view = { path = "../../live-view" }
+jush-live-view-coding = { path = "../../live-view-coding" }
 jush-live-view-protocol = { path = "../../live-view-protocol" }
 jush-shared-artifacts = { path = "../../shared-artifacts" }
 jush-shared-h264 = { path = "../../shared-h264" }

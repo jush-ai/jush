@@ -58,6 +58,6 @@ pub use registry::{Registry, RegistryError};
 pub use commands::PluginCapability;
 pub use user::{
     ReadOn,
-    ContextAsk, Lost, MediaCall, PageCall, PageCallError, WorkError, PluginToolset, ProductPort,
+    AgentNotice, ContextAsk, Lost, MediaCall, PageCall, PageCallError, WorkError, PluginToolset, ProductPort,
     SwitchError, Switched, UserPlugins, VideoJob,
 };

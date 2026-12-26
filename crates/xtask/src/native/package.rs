@@ -207,6 +207,12 @@ impl Release {
                     .map(String::from)
                     .collect(),
             },
+            Executable::Skydive => Self::Package {
+                id: jush_command_package_skydive_protocol::PACKAGE,
+                operations: jush_command_package_skydive_protocol::Operation::names()
+                    .map(String::from)
+                    .collect(),
+            },
             Executable::SubscriptionCli => Self::Package {
                 id: jush_command_package_subscription_cli_protocol::PACKAGE,
                 operations: jush_command_package_subscription_cli_protocol::Operation::ALL

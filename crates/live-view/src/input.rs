@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use jush_live_view_protocol::{PointerAction, PointerKind, ViewerInput};
@@ -30,6 +30,9 @@ pub enum Item<M, T> {
     Watch(Option<T>),
     /// Release what this viewer holds.
     Release,
+    /// Say `mark` to `taken` once the source took all input before this,
+    /// or once that was discarded.
+    Mark { mark: u32, taken: watch::Sender<u32> },
 }
 
 /// What delivers one viewer's input to the source it watches: the source's
@@ -138,6 +141,7 @@ async fn run<D: Deliver>(
             for item in pending {
                 match item {
                     Item::Watch(next) => target = next,
+                    Item::Mark { mark, taken } => drop(taken.send_replace(mark)),
                     Item::Message(_) | Item::Release => {}
                 }
             }
@@ -155,6 +159,7 @@ async fn run<D: Deliver>(
                     .release(target.as_ref(), std::mem::take(&mut held))
                     .await;
             }
+            Item::Mark { mark, taken } => drop(taken.send_replace(mark)),
             Item::Message(message) => {
                 let Some(target) = &target else { continue };
                 let (message, next) = newest::<D>(message, &mut items);

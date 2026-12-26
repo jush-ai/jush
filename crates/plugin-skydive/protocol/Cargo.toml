@@ -1,0 +1,23 @@
+[package]
+name = "jush-command-package-skydive-protocol"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-live-view-protocol = { path = "../../live-view-protocol" }
+jush-shared-types = { path = "../../shared-types" }
+garde.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_plain.workspace = true
+serde_with.workspace = true
+thiserror.workspace = true

@@ -50,6 +50,7 @@
       "mainAgent": "main agent",
       "fromAgent": "Message from agent",
       "fromConversation": "Message from conversation",
+      "fromPlugin": "Message from {plugin}",
       "finished": "Agent finished",
       "failed": "Agent failed",
       "stopped": "Agent stopped",

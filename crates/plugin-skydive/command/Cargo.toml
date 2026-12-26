@@ -1,0 +1,49 @@
+[package]
+name = "jush-skydive"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[[bin]]
+name = "jush-skydive"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+bytes.workspace = true
+jush-command-package-skydive-protocol = { path = "../protocol" }
+jush-command-protocol = { path = "../../command-protocol" }
+jush-command-sdk = { path = "../../command-sdk" }
+jush-live-view = { path = "../../live-view" }
+jush-live-view-coding = { path = "../../live-view-coding" }
+jush-live-view-protocol = { path = "../../live-view-protocol" }
+jush-shared-cli = { path = "../../shared-cli", features = ["device-allocator"] }
+jush-shared-h264 = { path = "../../shared-h264" }
+jush-shared-local-socket = { path = "../../shared-local-socket" }
+jush-shared-openh264 = { path = "../../shared-openh264" }
+jush-shared-types = { path = "../../shared-types" }
+# A page of Skydive's memory, which it asks for compressed.
+flate2 = "1"
+garde.workspace = true
+# The pictures: scaled and coded again as Skydive takes them, decoded where a
+# surface sends JPEGs, and the last one saved.
+fast_image_resize = "6"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+serde.workspace = true
+serde_json.workspace = true
+# WebRTC, sans IO: ICE, DTLS, SRTP and SCTP. Its aws-lc-rs crypto is the one
+# provider the workspace builds.
+str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4"] }

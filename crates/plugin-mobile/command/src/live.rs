@@ -43,7 +43,7 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
@@ -58,13 +58,13 @@ use jush_command_sdk::{InvocationContext, ResidentError};
 use jush_shared_recording_protocol::{Input as RecordedInput, InputBy, InputPhase};
 use jush_live_view::{
     delivery::Delivery,
-    frames::Reader,
     input::{self, Deliver, Input, Item},
     stream::{Capture, CaptureEvent, Change, Event, Source, StartError, StreamHandle, StreamView},
+    viewer::{FromPage, Shares, even, read, share},
     writer::Writer,
 };
 use jush_live_view_protocol::{
-    ACK_FRAME, CONTROL_FRAME, ChunkAck, KeyAction, LiveInputs, LiveKeyframe, LiveRelease, PointerAction,
+    KeyAction, LiveInputs, LiveKeyframe, LiveRelease, PointerAction,
     PointerKind, SourceId, TouchAction, ViewerInput,
 };
 
@@ -92,23 +92,9 @@ pub struct Layout {
 /// faces.
 #[derive(Default)]
 pub struct Hub {
-    streams: Mutex<HashMap<(String, Option<FoldDisplay>), (Arc<StreamHandle<Layout>>, Fit)>>,
+    streams: Mutex<HashMap<(String, Option<FoldDisplay>), (Arc<StreamHandle<Layout>>, Shares)>>,
     viewers: AtomicU64,
     tasks: TaskTracker,
-}
-
-/// The share of a device's screen pixels each of its viewers shows it at, at
-/// most all of them. Its pictures take the largest, so each viewer's panel
-/// shows them at its own pixels or scaled down from a larger panel's; none
-/// until a viewer says. A view says its size once it settled, so a drag of
-/// the panel's edge restarts no capture at every step.
-type Fit = Arc<watch::Sender<HashMap<u64, f64>>>;
-
-/// The share of a screen of `pixels` that a view showing it at `shown`
-/// device pixels needs, by the long sides, so a turn changes nothing.
-fn fit(shown: (u32, u32), pixels: (u32, u32)) -> f64 {
-    let long = |(width, height): (u32, u32)| f64::from(width.max(height).max(1));
-    (long(shown) / long(pixels)).min(1.0)
 }
 
 /// The most of a screen of `pixels` a view laying the device out in `area`
@@ -122,13 +108,6 @@ fn bound(area: FrameArea, pixels: (u32, u32)) -> f64 {
     upright.max(turned).min(1.0)
 }
 
-/// Viewer `viewer` shows the screen at `share` of its pixels.
-fn show(fit: &Fit, viewer: u64, share: f64) {
-    fit.send_if_modified(|shares| {
-        shares.insert(viewer, share) != Some(share)
-    });
-}
-
 impl Hub {
     /// Viewer `viewer`'s view of the pictures `shows` of `open`.
     fn join(
@@ -136,12 +115,12 @@ impl Hub {
         open: &Arc<OpenDevice>,
         shows: &Shows,
         viewer: u64,
-    ) -> (Arc<StreamHandle<Layout>>, Fit, StreamView<Layout>) {
+    ) -> (Arc<StreamHandle<Layout>>, Shares, StreamView<Layout>) {
         let mut streams = self.streams.lock().expect("the streams are intact");
         let (handle, fit) = streams
             .entry((open.native_id.clone(), shows.display))
             .or_insert_with(|| {
-                let fit = Arc::new(watch::Sender::new(HashMap::new()));
+                let fit = Shares::default();
                 let handle = StreamHandle::start(
                     DeviceSource {
                         open: open.clone(),
@@ -210,7 +189,7 @@ impl Shows {
 struct DeviceSource {
     open: Arc<OpenDevice>,
     shows: Shows,
-    fit: Fit,
+    fit: Shares,
 }
 
 struct DeviceCaptureOf(Box<dyn DeviceCapture>);
@@ -235,12 +214,10 @@ impl Capture for DeviceCaptureOf {
     fn repeat(&self) {
         self.0.repeat();
     }
-}
 
-/// `side` scaled, made even, which H.264's chroma needs.
-fn even(side: u32, scale: f64) -> u32 {
-    let scaled = (f64::from(side) * scale).round() as u32;
-    (scaled & !1).max(2)
+    /// Only the operator of a surface takes marks, and no device's screen is
+    /// offered as one.
+    fn mark(&self, _mark: u32) {}
 }
 
 impl Source for DeviceSource {
@@ -259,8 +236,7 @@ impl Source for DeviceSource {
         let screen = self.shows.screen.borrow().as_held();
         let (width, height) = screen.pixels;
         // Scaled to the largest panel's size before it is encoded.
-        let share = self.fit.borrow().values().copied().reduce(f64::max).unwrap_or(1.0);
-        let scale = scale * share;
+        let scale = scale * self.fit.largest().unwrap_or(1.0);
         (
             Layout {
                 orientation: screen.orientation,
@@ -273,7 +249,7 @@ impl Source for DeviceSource {
     /// Not before a viewer said the size it shows the screen at, so no
     /// capture starts at a size it is about to replace.
     fn capturable(&mut self) -> bool {
-        !self.fit.borrow().is_empty()
+        self.fit.largest().is_some()
     }
 
     fn changed(&mut self, _stopped: bool) -> impl std::future::Future<Output = Change> + Send {
@@ -593,7 +569,7 @@ struct Watched {
 /// of.
 struct Joined {
     handle: Arc<StreamHandle<Layout>>,
-    fit: Fit,
+    fit: Shares,
     stream: StreamView<Layout>,
 }
 
@@ -614,8 +590,8 @@ impl Joined {
         let (handle, fit, stream) = hub.join(open, shows, viewer);
         let pixels = shows.screen.borrow().pixels;
         match (shown, area) {
-            (Some(shown), _) => show(&fit, viewer, self::fit(shown, pixels)),
-            (None, Some(area)) => show(&fit, viewer, bound(area, pixels)),
+            (Some(shown), _) => fit.show(viewer, share(shown, pixels)),
+            (None, Some(area)) => fit.show(viewer, bound(area, pixels)),
             (None, None) => {}
         }
         if let Some((bitrate, fps, scale)) = delivery.applied() {
@@ -627,9 +603,7 @@ impl Joined {
     /// Viewer `viewer` leaves the capture: a device nobody watches is no
     /// longer captured.
     fn leave(self, hub: &Hub, open: &OpenDevice, shows: &Shows, viewer: u64, delivery: &mut Delivery) {
-        self.fit.send_modify(|shares| {
-            shares.remove(&viewer);
-        });
+        self.fit.leave(viewer);
         hub.leave(open, shows, &self.handle, viewer);
         delivery.rewatch();
     }
@@ -683,56 +657,6 @@ pub async fn serve(
     }
 }
 
-/// The page's messages, read by one task: a read the loop's other events
-/// interrupted would leave its demand for input open, and the next read
-/// would make a second one, which the runner refuses. The channel ends with
-/// the page's side, after a refusal of a frame the protocol refuses.
-fn read(mut reader: Reader) -> (mpsc::Receiver<Result<FromPage, String>>, AbortOnDropHandle<()>) {
-    // Bounded: a loop that stops reading holds back the page, not memory.
-    let (messages, inbound) = mpsc::channel(64);
-    let task = tokio::spawn(async move {
-        loop {
-            let delivered = match next(&mut reader).await {
-                Ok(None) => break,
-                Err(error) => {
-                    // A view that ended meanwhile hears of nothing more.
-                    let _ended = messages.send(Err(error)).await;
-                    break;
-                }
-                Ok(Some(message)) => messages.send(Ok(message)).await.is_ok(),
-            };
-            if !delivered {
-                break;
-            }
-        }
-    });
-    (inbound, AbortOnDropHandle::new(task))
-}
-
-/// What the page sends: control messages, and acknowledgements of the video
-/// chunks.
-enum FromPage {
-    Message(LiveViewerMessage),
-    Acks(Vec<ChunkAck>),
-}
-
-/// The page's next message; none once it ended its side, a refusal for a
-/// frame the protocol refuses.
-async fn next(reader: &mut Reader) -> Result<Option<FromPage>, String> {
-    let Some(frame) = reader.next().await.map_err(|error| error.to_string())? else {
-        return Ok(None);
-    };
-    match frame.kind {
-        CONTROL_FRAME => jush_shared_types::decode_slice(&frame.payload)
-            .map(|message| Some(FromPage::Message(message)))
-            .map_err(|error| error.to_string()),
-        ACK_FRAME => ChunkAck::split(&frame.payload)
-            .map(|acks| Some(FromPage::Acks(acks)))
-            .map_err(|error| error.to_string()),
-        kind => Err(format!("the page sent a frame of kind {kind}, which it does not send")),
-    }
-}
-
 /// The view itself; `Err(None)` when it was cancelled, `Err(Some(_))` when
 /// the page broke the protocol.
 async fn view(
@@ -748,7 +672,7 @@ async fn view(
         cancellation,
         ..
     } = context;
-    let (mut inbound, _reading) = read(Reader::new(page));
+    let (mut inbound, _reading) = read::<LiveViewerMessage>(page);
     let (device, display) = tokio::select! {
         _ = cancellation.cancelled() => return Err(None),
         first = inbound.recv() => match first.transpose().map_err(Some)? {
@@ -896,7 +820,7 @@ async fn view(
                                 // The screen shows no larger than the area, which
                                 // the capture fits until the view says its size.
                                 Some(joined) if shown.is_none() => {
-                                    show(&joined.fit, viewer, bound(laid, shows.screen.borrow().pixels));
+                                    joined.fit.show(viewer, bound(laid, shows.screen.borrow().pixels));
                                 }
                                 Some(_) => {}
                                 None => {
@@ -939,7 +863,7 @@ async fn view(
                             match watched.joined.as_ref() {
                                 Some(joined) => {
                                     let pixels = shows.screen.borrow().pixels;
-                                    show(&joined.fit, viewer, fit((width, height), pixels));
+                                    joined.fit.show(viewer, share((width, height), pixels));
                                 }
                                 None => {
                                     watched.joined = Some(Joined::new(hub, &open, &shows, viewer, &mut delivery, shown, area));
@@ -1241,7 +1165,7 @@ async fn picture(
             // The share of the screen's pixels the pictures have, the
             // panel's fit and the path's scale together.
             let pixels = watched.shows.borrow().pixels;
-            let share = fit((width, height), pixels);
+            let share = share((width, height), pixels);
             writer
                 .control(&LiveModuleMessage::Stream {
                     generation,

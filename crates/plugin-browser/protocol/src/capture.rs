@@ -45,6 +45,12 @@ pub enum CaptureCommand {
     Repeat {
         capture: u32,
     },
+    /// Encode the latest frame once more as after `Repeat`, and say `mark` in
+    /// the header of it and of every frame after it.
+    Mark {
+        capture: u32,
+        mark: u32,
+    },
     Encoding {
         capture: u32,
         bitrate: u32,
@@ -133,10 +139,12 @@ pub struct Changed {
 
 /// An encoded frame's header, big-endian: the capture (u32), the sequence
 /// number (u32), flags (u8, 1 = key frame, 2 = the area that changed follows,
-/// 4 = the picture coded again at the module's asking), three reserved bytes, the timestamp in microseconds (f64), the picture's
-/// width and height in pixels (u16 each), and the area that changed, x, y,
-/// width and height (u16 each), which a recording's pictures have and the
-/// live view's do not.
+/// 4 = the picture coded again at the module's asking), three reserved bytes,
+/// the timestamp in microseconds (f64), the picture's width and height in
+/// pixels (u16 each), the area that changed, x, y, width and height (u16
+/// each), which a recording's pictures have and the live view's do not, and
+/// the newest mark the extension had as it took the picture (u32), 0 before
+/// the first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameHeader {
     pub capture: u32,
@@ -148,10 +156,11 @@ pub struct FrameHeader {
     pub width: u16,
     pub height: u16,
     pub changed: Option<Changed>,
+    pub mark: u32,
 }
 
 impl FrameHeader {
-    pub const BYTES: usize = 32;
+    pub const BYTES: usize = 36;
 
     /// Splits a binary message into its header and the H.264 data after it.
     pub fn split(message: &[u8]) -> Result<(Self, &[u8]), DecodeError> {
@@ -176,6 +185,7 @@ impl FrameHeader {
                 width: u16::from_be_bytes(field(28, 30).try_into().expect("two bytes")),
                 height: u16::from_be_bytes(field(30, 32).try_into().expect("two bytes")),
             }),
+            mark: u32::from_be_bytes(field(32, 36).try_into().expect("four bytes")),
         };
         Ok((header, data))
     }

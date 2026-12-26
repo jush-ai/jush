@@ -612,6 +612,22 @@ pub struct ScreenshotResult {
 
 input! {
     tab
+    /// `surface`: offers a tab to a program on the device that operates
+    /// screens.
+    pub struct SurfaceInput {
+    }
+}
+
+/// What `surface` answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SurfaceResult {
+    /// The address of the socket that offers the tab.
+    pub address: String,
+}
+
+input! {
+    tab
     /// `probe`: lists the nodes under a viewport point.
     pub struct ProbeInput {
         /// Viewport CSS coordinates: x,y
@@ -1680,6 +1696,7 @@ operations! {
     "read" => Read(ReadInput),
     "screenshot" => Screenshot(ScreenshotInput),
     "record" => Record(RecordInput),
+    "surface" => Surface(SurfaceInput),
     "probe" => Probe(ProbeInput),
     "click" => Click(ClickInput),
     "move" => Move(MoveInput),

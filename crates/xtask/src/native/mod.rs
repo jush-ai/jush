@@ -126,6 +126,8 @@ pub enum Executable {
     SubscriptionCli,
     #[value(name = "jush-mobile")]
     Mobile,
+    #[value(name = "jush-skydive")]
+    Skydive,
     #[value(name = "jush-backend")]
     Backend,
     #[value(name = "jush-machine-manager")]
@@ -137,21 +139,23 @@ pub enum Executable {
 impl Executable {
     /// The executables a build makes unless named: the runner and the
     /// command programs.
-    pub const DEFAULT: [Self; 6] = [
+    pub const DEFAULT: [Self; 7] = [
         Self::Runner,
         Self::File,
         Self::Fetch,
         Self::Browser,
         Self::SubscriptionCli,
         Self::Mobile,
+        Self::Skydive,
     ];
     /// The command programs, each the program of a command package.
-    pub const COMMANDS: [Self; 5] = [
+    pub const COMMANDS: [Self; 6] = [
         Self::File,
         Self::Fetch,
         Self::Browser,
         Self::SubscriptionCli,
         Self::Mobile,
+        Self::Skydive,
     ];
 
     /// The Cargo package, which is also the executable's name.
@@ -163,6 +167,7 @@ impl Executable {
             Self::Browser => "jush-browser",
             Self::SubscriptionCli => "jush-subscription-cli",
             Self::Mobile => "jush-mobile",
+            Self::Skydive => "jush-skydive",
             Self::Backend => "jush-backend",
             Self::Machines => "jush-machine-manager",
             Self::Server => "jush-server",
@@ -178,7 +183,8 @@ impl Executable {
             | Self::Fetch
             | Self::Browser
             | Self::SubscriptionCli
-            | Self::Mobile => true,
+            | Self::Mobile
+            | Self::Skydive => true,
             Self::Backend | Self::Machines | Self::Server => false,
         }
     }
@@ -191,7 +197,8 @@ impl Executable {
             | Self::Fetch
             | Self::Browser
             | Self::SubscriptionCli
-            | Self::Mobile => TARGETS,
+            | Self::Mobile
+            | Self::Skydive => TARGETS,
             // Servers run Linux; a developer may also run the backend on a
             // Mac, with the Cloud in a Lima VM.
             Self::Backend => &[

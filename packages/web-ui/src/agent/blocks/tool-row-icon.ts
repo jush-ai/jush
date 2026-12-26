@@ -1,7 +1,7 @@
 import type { Component } from 'vue'
 import type { AgentMessage } from '@jush-ai/protocol'
 import type { OpaqueView } from '@jush-ai/protocol'
-import { AtSign, Bell, Bot, Brain, Cloud, Clapperboard, Globe, Image, MoveRight, ShieldCheck, SquareTerminal, Zap } from '@lucide/vue'
+import { AtSign, Bell, Blocks, Bot, Brain, Cloud, Clapperboard, Globe, Image, MoveRight, ShieldCheck, SquareTerminal, Zap } from '@lucide/vue'
 import { searchKind } from '../opaque-steps'
 import { toolRenderKind } from '../tool-rendering'
 
@@ -43,8 +43,8 @@ export function toolRowIcon(toolName: string): Component {
 }
 
 /**
- * The icon of a receipt's row: the user's permission decision, a move, or
- * another agent.
+ * The icon of a receipt's row: the user's permission decision, a move, a
+ * plugin's notice, or another agent.
  */
 export function receiptIcon(message: AgentMessage): Component {
   switch (message.event.type) {
@@ -53,6 +53,8 @@ export function receiptIcon(message: AgentMessage): Component {
     case 'moved':
     case 'move_failed':
       return MoveRight
+    case 'plugin':
+      return Blocks
     default:
       return Bot
   }

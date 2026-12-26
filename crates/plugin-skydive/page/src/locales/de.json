@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "In Arbeit", "stopped": "Gestoppt", "failed": "Fehlgeschlagen" },
+  "stop": "Stoppen",
+  "send": "Senden",
+  "message": "Nachricht an Skydive",
+  "speakers": { "agent": "Agent", "user": "Du", "skydive": "Skydive" },
+  "region": {
+    "connecting": "Verbindung zum Gerät wird hergestellt …",
+    "downloading": "Wird heruntergeladen …",
+    "screen": "Warten auf den Bildschirm …",
+    "waiting": "Warten auf das Gerät …",
+    "couldntShow": "Bildschirm kann nicht angezeigt werden",
+    "unsupported": "Dieser Browser kann kein Live-Video anzeigen."
+  },
+  "failures": {
+    "send": "Nachricht konnte nicht gesendet werden",
+    "stop": "Aufgabe konnte nicht gestoppt werden"
+  },
+  "reasons": {
+    "invalid_input": "Skydive kann das nicht annehmen.",
+    "task_not_found": "Die Dateien dieser Aufgabe sind nicht mehr auf dem Gerät.",
+    "surface_gone": "Der Bildschirm, an dem diese Aufgabe gearbeitet hat, ist nicht mehr geöffnet.",
+    "task_failed": "Skydive konnte nicht weitermachen.",
+    "io_error": "Das Gerät konnte die Aufgabe nicht starten.",
+    "cancelled": "Die Anfrage wurde abgebrochen.",
+    "skydive_unavailable": "Skydive konnte auf diesem Gerät nicht starten.",
+    "picture_failed": "Das Gerät konnte das Bild nicht senden.",
+    "conversation_not_found": "Dieser Chat existiert nicht mehr.",
+    "conversation_archived": "Dieser Chat ist archiviert.",
+    "conversation_busy": "Der Chat ist beschäftigt. Versuche es gleich noch einmal.",
+    "device_stopped": "Das Gerät ist gestoppt.",
+    "device_offline": "Das Gerät ist offline.",
+    "device_not_found": "Dieses Gerät existiert nicht mehr.",
+    "cloud_unavailable": "Die Cloud ist gerade nicht verfügbar.",
+    "cloud_resetting": "Die Cloud wird zurückgesetzt.",
+    "cloud_capacity": "In der Cloud ist gerade kein Platz.",
+    "cloud_crash_loop": "Die Cloud stoppt immer wieder.",
+    "device_operation_failed": "Das Gerät konnte das nicht ausführen.",
+    "unknown_plugin_method": "Diese Seite ist veraltet. Lade sie neu.",
+    "plugin_disabled": "Skydive ist deaktiviert."
+  },
+  "status": "Das Gerät hat mit Status {status} geantwortet."
+}

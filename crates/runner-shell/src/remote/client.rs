@@ -19,10 +19,10 @@ use jush_runner_process::{
     command_client::ENDPOINT_ENV,
     job_shell::{JobShell, JobStart, ShellJob},
     lines,
-    local_socket,
     process::{JOB_ID_ENV, OutputChunk, ProcessExit, ProcessInput},
 };
 use jush_runner_protocol::wire::{OutputStream, Signal};
+use jush_shared_local_socket as local_socket;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::{

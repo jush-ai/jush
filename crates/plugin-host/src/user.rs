@@ -35,11 +35,11 @@ use jush_device_interface::{CommandSet, GroupBuilder, JobCaller, PortError, RpcP
 use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioVoices, Feature, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
-    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
+    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, RealtimeAsk, RealtimeSession, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, Workspaces, DeviceName, GitTree, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{B64Bytes, BlobRef, MediaKind, NodeId, Timestamp, TurnId};
+use jush_shared_types::{AgentMessageEvent, B64Bytes, BlobRef, BlockId, MediaKind, NodeId, Timestamp, TurnId};
 use jush_web_api_protocol::conversations::PluginRevision;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -95,6 +95,15 @@ impl MediaCall {
     pub fn comes_back(&self) -> bool {
         self.rpc.as_ref().is_some_and(RpcPort::comes_back)
     }
+}
+
+/// What a plugin tells an agent, as the message the agent gets
+/// ([`PortMessage::TellAgent`]).
+pub struct AgentNotice {
+    pub id: BlockId,
+    pub at: Timestamp,
+    pub content: String,
+    pub event: AgentMessageEvent,
 }
 
 /// What the product does for the plugins' port: the operations that reach
@@ -209,6 +218,23 @@ pub trait ProductPort {
         search: Option<String>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<AudioVoices, PortFailure>>;
+
+    /// Opens the realtime session `ask` offers through a subscription of the
+    /// user's, for a program on `device` ([`PortMessage::StartRealtime`]).
+    fn start_realtime<'a>(
+        &'a self,
+        device: Option<&'a DeviceId>,
+        ask: RealtimeAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<RealtimeSession, PortFailure>>;
+
+    /// Wakes the main agent of `conversation` with `notice`, once for each
+    /// id; nobody hears it in a conversation that is archived or gone.
+    fn tell_agent<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        notice: AgentNotice,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>>;
 
     /// Stores `bytes` in the user's blob namespace.
     fn put_blob(&self, bytes: B64Bytes) -> LocalBoxFuture<'_, Result<BlobRef, PortFailure>>;
@@ -2138,6 +2164,23 @@ impl RequestPort {
             PortMessage::AudioVoices { model, search } => PortAnswer::AudioVoices {
                 voices: product.audio_voices(self.conversation()?, model, search, &self.cancel).await?,
             },
+            PortMessage::StartRealtime { device, ask } => {
+                let device = self.device_of(device).await?;
+                PortAnswer::RealtimeStarted {
+                    session: product.start_realtime(device.as_ref(), ask, &self.cancel).await?,
+                }
+            }
+            PortMessage::TellAgent { id, at, subject, content } => {
+                let manifest = shared.registry.plugins[self.plugin].factory.manifest();
+                let notice = AgentNotice {
+                    id: BlockId::try_from(format!("plugin:{}:{id}", manifest.id)).expect("the id is not empty"),
+                    at,
+                    content,
+                    event: AgentMessageEvent::Plugin { plugin: manifest.name.clone(), subject },
+                };
+                product.tell_agent(self.conversation()?, notice).await?;
+                PortAnswer::Done
+            }
             PortMessage::VideoProgress => {
                 // Taken out for the wait, so no borrow is held across it.
                 let Some(mut job) = self.video.take() else {

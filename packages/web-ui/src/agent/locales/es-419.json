@@ -50,6 +50,7 @@
       "mainAgent": "agente principal",
       "fromAgent": "Mensaje de un agente",
       "fromConversation": "Mensaje de un chat",
+      "fromPlugin": "Mensaje de {plugin}",
       "finished": "El agente terminó",
       "failed": "El agente falló",
       "stopped": "El agente se detuvo",

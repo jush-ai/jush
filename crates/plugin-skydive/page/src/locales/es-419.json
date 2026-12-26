@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "Trabajando", "stopped": "Detenido", "failed": "Falló" },
+  "stop": "Detener",
+  "send": "Enviar",
+  "message": "Mensaje para Skydive",
+  "speakers": { "agent": "Agente", "user": "Tú", "skydive": "Skydive" },
+  "region": {
+    "connecting": "Conectando con el dispositivo…",
+    "downloading": "Descargando…",
+    "screen": "Esperando la pantalla…",
+    "waiting": "Esperando el dispositivo…",
+    "couldntShow": "No se pudo mostrar la pantalla",
+    "unsupported": "Este navegador no puede mostrar video en vivo."
+  },
+  "failures": {
+    "send": "No se pudo enviar el mensaje",
+    "stop": "No se pudo detener la tarea"
+  },
+  "reasons": {
+    "invalid_input": "Skydive no puede aceptar eso.",
+    "task_not_found": "Los archivos de esta tarea ya no están en el dispositivo.",
+    "surface_gone": "La pantalla en la que trabajaba esta tarea ya no está abierta.",
+    "task_failed": "Skydive no pudo continuar.",
+    "io_error": "El dispositivo no pudo iniciar la tarea.",
+    "cancelled": "Se canceló la solicitud.",
+    "skydive_unavailable": "Skydive no pudo iniciarse en este dispositivo.",
+    "picture_failed": "El dispositivo no pudo enviar la imagen.",
+    "conversation_not_found": "Este chat ya no existe.",
+    "conversation_archived": "Este chat está archivado.",
+    "conversation_busy": "El chat está ocupado. Vuelve a intentarlo en un momento.",
+    "device_stopped": "El dispositivo está detenido.",
+    "device_offline": "El dispositivo está sin conexión.",
+    "device_not_found": "Ese dispositivo ya no existe.",
+    "cloud_unavailable": "La nube no está disponible en este momento.",
+    "cloud_resetting": "La nube se está restableciendo.",
+    "cloud_capacity": "La nube no tiene espacio en este momento.",
+    "cloud_crash_loop": "La nube se sigue deteniendo.",
+    "device_operation_failed": "El dispositivo no pudo hacer eso.",
+    "unknown_plugin_method": "Esta página está desactualizada. Vuelve a cargarla.",
+    "plugin_disabled": "Skydive está desactivado."
+  },
+  "status": "El dispositivo respondió con el estado {status}."
+}
