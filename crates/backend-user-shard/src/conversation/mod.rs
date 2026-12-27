@@ -24,6 +24,7 @@ mod cost_report;
 mod creation;
 mod deletion;
 pub(crate) mod delegation;
+mod delegation_host;
 pub(crate) mod rest;
 mod ended_output;
 mod attachment_facts;
@@ -210,7 +211,7 @@ pub(crate) fn conversation_parts(
                     // A conversation no longer loaded runs no more.
                     let running = tree.as_ref().is_some_and(|tree| tree.is_running());
                     if is_subagent && !running && tree.is_some() {
-                        shard.settle_rested_subagent(conversation.clone());
+                        shard.delegation().recheck(conversation.clone());
                     }
                     // Skip suggested replies on subagents and on roots that still
                     // have live subagents working.

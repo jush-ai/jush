@@ -942,24 +942,10 @@ async fn abort<H: DeviceResolver>(
         if !command.invocation.is_empty() {
             command.invocation.push_str(&format!(":{index}"));
         }
-        match coordinator.abort(&call.caller, command, vec![target.clone()]).await {
-            Ok(aborted) if !aborted.is_empty() => {
-                let first_number = aborted[0].number;
-                if call.json {
-                    return json(
-                        &port,
-                        &Aborted {
-                            id: first_number,
-                            aborted: true,
-                        },
-                    )
-                    .await;
-                }
-                out(&port, format!("aborted {first_number}\n")).await?;
-            }
-            Ok(_) => {
-                failed = true;
-                fail_one(&port, &call.command, target, "not a running target you may abort").await?;
+        match coordinator.abort(&call.caller, command, target.clone()).await {
+            Ok(id) if call.json => return json(&port, &Aborted { id, aborted: true }).await,
+            Ok(id) => {
+                out(&port, format!("aborted {id}\n")).await?;
             }
             Err(error) => {
                 failed = true;

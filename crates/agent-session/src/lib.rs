@@ -121,6 +121,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 pub use compaction::{CompactionConfig, compaction_refusal, token_threshold};
 pub use editing::ForkError;
+pub use input::Notice;
 pub use editing::{
     Edit, EditCheck, EditComment, EditContent, EditError, EditSubmission, ForkSeed, accepted, edit_digest, fork_seed, regenerate_digest,
 };
@@ -316,6 +317,9 @@ impl SteerError {
         Refusal::new(code, self.to_string())
     }
 }
+
+/// The coordinator's exclusive turn for the conversation receiving work.
+pub type AssignmentPermit = jush_shared_gates::KeyedPermit<NodeId>;
 
 /// Whether an admitted agent message woke the session (or queued into a
 /// running turn) or was held in the transcript of a failed turn.
@@ -1345,11 +1349,13 @@ impl AgentSession {
     /// admission is saved (`crates/agent-session/src/input.rs`).
     pub async fn accept_agent_message(
         &self,
+        notice: Notice<'_>,
         message: AgentMessage,
     ) -> Result<AgentMessageDelivery, AgentMessageError> {
         if let Err(report) = garde::Validate::validate(&message) {
             return Err(AgentMessageError::Invalid(report.to_string()));
         }
+        notice.admit(&message, |turn, path| self.shared.runtime.holds_assignment(turn, path))?;
         // A message whose block is before the window is admitted once too:
         // its block is read from the store, while the save order keeps the
         // window where it is.

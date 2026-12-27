@@ -13,7 +13,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use jush_backend_device_access::{DeviceShard, root_of};
+use jush_backend_device_access::DeviceShard;
 use jush_backend_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
@@ -260,7 +260,7 @@ impl ProductPort for ShardPort {
                 event: notice.event.clone(),
                 origin: None,
             };
-            shard.wake_agent(conversation, &root_of(conversation), &message).await.map_err(failed)?;
+            shard.wake_agent(conversation, jush_agent_session::Notice::Message, &message).await.map_err(failed)?;
             tracing::info!(event = "agent_message.sent", conversation = %conversation, kind = "plugin", message = %notice.id, "a plugin's notice was accepted");
             Ok(())
         })

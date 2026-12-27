@@ -7,52 +7,38 @@
 //! the wake holds the notice to deliver, which a failed delivery keeps, so
 //! the next try sends the same message, which the sender's agent takes once.
 //! Either conversation's deletion drops it.
+//!
+//! Automatic reports share the table, not the admission rules. Only
+//! `Assignments` can prepare and acknowledge an addressed handoff.
 
 use jush_shared_types::{AgentMessage, BlockId, NodeId};
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, UserId};
 use rusqlite::{Row, params};
 
 use super::StorageError;
-use super::columns::{decode, json, to_json};
+use super::columns::{decode, integer, json, to_json};
 use super::control::ControlService;
+use super::delegation::Assignments;
 
 const TABLE: &str = "pending_wakes";
 
-const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node, wake_kind, sender_round, report";
+const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node";
 
-/// What kind of work created a wake, determining how its completion notice is formatted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WakeKind {
-    /// From `jush conversation send --wake-when-done` or `jush conversation new --wake-when-done`.
-    #[default]
-    Conversation,
-    /// From `jush agent spawn` or `jush agent send` reopening a subagent conversation.
-    Subagent,
-}
+// A report belongs to one assignment even while its member is on loan.
+// A legacy report with an unproven address is never deliverable.
+const ADDRESSED: &str = "wake_kind = 'subagent' AND recipient_id = ?1 AND message_id = ?2
+    AND sender_id = ?3 AND sender_round IS ?4 AND report IN ('prepare', 'ready')";
 
-impl WakeKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Conversation => "conversation",
-            Self::Subagent => "subagent",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "conversation" => Some(Self::Conversation),
-            "subagent" => Some(Self::Subagent),
-            _ => None,
-        }
-    }
-}
-
-/// Only reports have these phases. Open conversation wakes have no notice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Report {
+pub enum ReportPhase {
     Prepare,
     Ready,
-    Unproven,
+}
+
+pub struct PendingReport {
+    pub notice: AgentMessage,
+    pub site: Option<BlockId>,
+    pub phase: ReportPhase,
 }
 
 /// A wake a message asked for, until its sender is woken.
@@ -68,10 +54,6 @@ pub struct PendingWake {
     pub sender_node: NodeId,
     /// The notice to deliver, once the work the message started ended.
     pub notice: Option<AgentMessage>,
-    /// Whether this wake originated from cross-conversation send or a subagent round.
-    pub kind: WakeKind,
-    pub sender_round: Option<u64>,
-    pub report: Option<Report>,
 }
 
 /// Only the address travels with a close or a restart. Read the payload by
@@ -85,9 +67,15 @@ pub struct Handoff {
     pub pool: Option<(ProjectId, String)>,
 }
 
-impl ControlService {
+impl Handoff {
+    fn key(&self) -> impl rusqlite::Params + '_ {
+        (self.child.as_str(), self.message.as_str(), self.to.as_str(), self.round.map(integer))
+    }
+}
+
+impl Assignments<'_> {
     pub async fn handoffs(&self, user: UserId) -> Result<Vec<Handoff>, StorageError> {
-        self.call(move |db, _| {
+        self.0.call(move |db, _| {
             let mut query = db.prepare_cached(
                 "SELECT w.recipient_id, w.message_id, w.sender_id, w.sender_round, w.report, sc.project_id, sc.workflow_id
                    FROM pending_wakes w JOIN conversations c ON c.id = w.sender_id
@@ -115,68 +103,75 @@ impl ControlService {
         }).await
     }
 
-    pub async fn pending_report(
-        &self, child: ConversationId, message: BlockId,
-    ) -> Result<Option<(PendingWake, Option<BlockId>)>, StorageError> {
-        self.call(move |db, _| {
+    pub async fn pending_report(&self, handoff: &Handoff) -> Result<Option<PendingReport>, StorageError> {
+        let address = handoff.clone();
+        self.0.call(move |db, _| {
             let mut statement = db.prepare_cached(&format!(
-                "SELECT {COLUMNS}, dispatch_site FROM pending_wakes WHERE recipient_id = ?1 AND message_id = ?2
-                  AND report IN ('prepare', 'ready')"))?;
-            let mut rows = statement.query(params![child.as_str(), message.as_str()])?;
+                "SELECT notice, dispatch_site, report FROM pending_wakes WHERE {ADDRESSED}"))?;
+            let mut rows = statement.query(address.key())?;
             let Some(row) = rows.next()? else { return Ok(None) };
-            let site = row.get::<_, Option<String>>("dispatch_site")?
+            let notice = json(TABLE, "notice", &row.get::<_, String>(0)?)?;
+            let site = row.get::<_, Option<String>>(1)?
                 .map(|site| decode(TABLE, "dispatch_site", BlockId::try_from(site))).transpose()?;
-            Ok(Some((wake(row)?, site)))
+            let phase = match row.get::<_, String>(2)?.as_str() {
+                "prepare" => ReportPhase::Prepare,
+                "ready" => ReportPhase::Ready,
+                _ => return Err(StorageError::Corrupt {
+                    table: TABLE, column: "report", reason: "unknown report phase".to_owned(),
+                }),
+            };
+            Ok(Some(PendingReport { notice, site, phase }))
         }).await
     }
 
-    /// Keeps `wake`, open; a repeated one changes nothing.
-    pub async fn keep_wake(&self, wake: PendingWake) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, notice, recipient_node, wake_kind)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    wake.recipient.as_str(),
-                    wake.message.as_str(),
-                    wake.sender.as_str(),
-                    wake.sender_node.as_str(),
-                    wake.notice.as_ref().map(to_json),
-                    wake.recipient_node.as_ref().map(NodeId::as_str),
-                    wake.kind.as_str(),
-                ],
-            )?;
+    pub async fn acknowledge(&self, handoff: &Handoff) -> Result<(), StorageError> {
+        let address = handoff.clone();
+        self.0.call(move |db, _| {
+            db.execute(&format!("DELETE FROM pending_wakes WHERE {ADDRESSED}"), address.key())?;
             Ok(())
-        })
-        .await
+        }).await
     }
 
-    /// Fixes the attachment numbers before any delivery attempt. A scope
-    /// change or another attempt may have taken the report in the meantime.
-    pub async fn prepare_report(
-        &self, child: ConversationId, notice: AgentMessage,
-    ) -> Result<bool, StorageError> {
-        self.call(move |db, _| {
-            Ok(db.execute(
-                "UPDATE pending_wakes SET notice = ?3, report = 'ready'
-                  WHERE recipient_id = ?1 AND message_id = ?2 AND report = 'prepare'",
-                params![child.as_str(), notice.id.as_str(), to_json(&notice)],
+    /// Fix the attachment numbers before delivery. A scope change can
+    /// withdraw this report while the attachments are being copied.
+    pub async fn prepare_report(&self, handoff: &Handoff, notice: &AgentMessage) -> Result<bool, StorageError> {
+        let address = handoff.clone();
+        let notice = to_json(notice);
+        self.0.call(move |db, _| {
+            Ok(db.execute(&format!(
+                "UPDATE pending_wakes SET notice = ?5, report = 'ready' WHERE {ADDRESSED} AND report = 'prepare'"),
+                params![address.child.as_str(), address.message.as_str(), address.to.as_str(), address.round.map(integer), notice],
             )? == 1)
         }).await
     }
 
-    /// A snapshot is not permission to deliver. Recheck a report
-    /// after opening the receiving tree and acquiring its admission gate.
-    pub async fn report_waiting(&self, wake: PendingWake) -> Result<bool, StorageError> {
-        self.call(move |db, _| {
-            Ok(db.query_row(
+    /// A snapshot is not permission to deliver. Recheck a report after
+    /// opening the receiving tree and acquiring its admission gate.
+    pub async fn report_waiting(&self, handoff: &Handoff) -> Result<bool, StorageError> {
+        let address = handoff.clone();
+        self.0.call(move |db, _| {
+            Ok(db.query_row(&format!(
                 "SELECT EXISTS(SELECT 1 FROM pending_wakes w
                    JOIN conversations c ON c.id = w.sender_id
                    LEFT JOIN subagent_conversations sc ON sc.conversation_id = w.sender_id
-                  WHERE recipient_id = ?1 AND message_id = ?2 AND sender_id = ?3 AND report IN ('prepare', 'ready')
-                    AND c.archived_at IS NULL AND sc.round IS w.sender_round AND sc.ended_at IS NULL)",
-                params![wake.recipient.as_str(), wake.message.as_str(), wake.sender.as_str()], |row| row.get(0),
+                  WHERE {ADDRESSED} AND c.archived_at IS NULL AND sc.round IS w.sender_round AND sc.ended_at IS NULL)"),
+                address.key(), |row| row.get(0),
             )?)
+        }).await
+    }
+}
+
+impl ControlService {
+    /// A repeated request leaves the original notice alone.
+    pub async fn keep_wake(&self, wake: PendingWake) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection.execute(
+                "INSERT OR IGNORE INTO pending_wakes (recipient_id, message_id, sender_id, sender_node, recipient_node, wake_kind)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'conversation')",
+                params![wake.recipient.as_str(), wake.message.as_str(), wake.sender.as_str(), wake.sender_node.as_str(),
+                        wake.recipient_node.as_ref().map(NodeId::as_str)],
+            )?;
+            Ok(())
         }).await
     }
 
@@ -198,18 +193,14 @@ impl ControlService {
 
     /// The wakes of `user`'s conversations whose notice waits for delivery.
     pub async fn undelivered_wakes(&self, user: UserId) -> Result<Vec<PendingWake>, StorageError> {
-        self.notices(user, None).await
-    }
-
-    pub async fn notices(&self, user: UserId, kind: Option<WakeKind>) -> Result<Vec<PendingWake>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM pending_wakes
-                 WHERE notice IS NOT NULL AND (?2 IS NULL OR wake_kind = ?2)
+                 WHERE notice IS NOT NULL AND wake_kind = 'conversation'
                    AND sender_id IN (SELECT id FROM conversations WHERE user_id = ?1)
                  ORDER BY rowid"
             ))?;
-            let mut rows = statement.query(params![user.as_str(), kind.map(WakeKind::as_str)])?;
+            let mut rows = statement.query([user.as_str()])?;
             let mut wakes = Vec::new();
             while let Some(row) = rows.next()? {
                 wakes.push(wake(row)?);
@@ -229,7 +220,7 @@ impl ControlService {
     ) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "UPDATE pending_wakes SET notice = ?3 WHERE recipient_id = ?1 AND message_id = ?2",
+                "UPDATE pending_wakes SET notice = ?3 WHERE recipient_id = ?1 AND message_id = ?2 AND wake_kind = 'conversation'",
                 params![recipient.as_str(), message.as_str(), to_json(&notice)],
             )?;
             Ok(())
@@ -242,7 +233,7 @@ impl ControlService {
     pub async fn forget_wake(&self, recipient: ConversationId, message: BlockId) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "DELETE FROM pending_wakes WHERE recipient_id = ?1 AND message_id = ?2",
+                "DELETE FROM pending_wakes WHERE recipient_id = ?1 AND message_id = ?2 AND wake_kind = 'conversation'",
                 params![recipient.as_str(), message.as_str()],
             )?;
             Ok(())
@@ -265,21 +256,5 @@ fn wake(row: &Row<'_>) -> Result<PendingWake, StorageError> {
             .get::<_, Option<String>>("notice")?
             .map(|text| json(TABLE, "notice", &text))
             .transpose()?,
-        sender_round: row.get::<_, Option<i64>>("sender_round")?
-            .map(|r| decode(TABLE, "sender_round", u64::try_from(r))).transpose()?,
-        report: match row.get::<_, Option<String>>("report")?.as_deref() {
-            Some("prepare") => Some(Report::Prepare),
-            Some("ready") => Some(Report::Ready),
-            Some("unproven") => Some(Report::Unproven),
-            None => None,
-            Some(_) => return Err(StorageError::Corrupt {
-                table: TABLE, column: "report", reason: "unknown report phase".to_owned(),
-            }),
-        },
-        kind: WakeKind::parse(&row.get::<_, String>("wake_kind")?).ok_or_else(|| StorageError::Corrupt {
-            table: TABLE,
-            column: "wake_kind",
-            reason: "unknown wake kind".into(),
-        })?,
     })
 }

@@ -151,7 +151,7 @@ impl Shard {
         }
         self.subagents().forget(&id);
         for parent in released {
-            self.settle_parent_if_waiting(&parent);
+            self.delegation().settle_parent_if_waiting(&parent);
         }
         // Collect schedule ids of deleted subagents before forgetting them.
         let mut sub_schedules = Vec::new();

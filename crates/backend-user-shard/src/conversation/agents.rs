@@ -7,7 +7,7 @@
 //!
 //! - `jush agent spawn`, `send`, `list`, `show`, `abort`, and `cwd`;
 //! - UI stop-one / stop-all actions;
-//! - admission of dispatches, with round transitions in `delegation`;
+//! - target and profile resolution before `delegation` admits work;
 //! - live child tracking so parent conversations remain non-idle and
 //!   non-editable while their children work;
 //! - `ConversationMetadata.subagents` and `ConversationMetadata.subagent`
@@ -17,20 +17,20 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use jush_agent_server::SetupFor;
+use jush_agent_server::{Setup, SetupFor};
 use jush_agent_session::{Execution, TurnSource};
 use jush_agent_tools::{
-    AgentAborted, AgentCall, AgentCoordinator, AgentListRow, AgentRootSetup, AgentRound, AgentSent, AgentShown,
+    AgentCall, AgentCoordinator, AgentListRow, AgentRootSetup, AgentRound, AgentSent, AgentShown,
     AgentStarted, AgentToolSnapshot,
 };
 use jush_backend_database::StorageError;
-use jush_backend_database::delegation::{Caller, Dispatch, Opening, RoundId, Stop};
+use jush_backend_database::delegation::{Caller, Membership, Operation, Roster, RoundId};
 use jush_backend_database::conversation_index::{ConversationRecord, ExecutionTarget};
 use jush_backend_database::projects::{ProjectRecord, SetProjectPoolOutcome};
 use jush_backend_database::Selection;
 use jush_backend_database::subagent_conversations::ListedSubagent;
 use jush_backend_database::subagent_conversations::{
-    NewSubagentConversation, ReopenSubagent, SubagentConversationRecord, SubagentCreation,
+    NewSubagentConversation, SubagentConversationRecord,
     SubagentOutcome, SubagentSetupUpdate,
 };
 use jush_backend_database::tree;
@@ -41,9 +41,9 @@ use jush_conversation_lane_protocol::{JobModel, JobPhase};
 use jush_device_interface::{Device as _, FileKind};
 use jush_shared_gates::KeyedSerialGate;
 use jush_shared_types::{
-    Block, BlockId, BoardCellValue, ConversationBoard, ModelSelection, NodeId, QueuedMessage, Sender,
+    Block, BlockId, BoardCellValue, ConversationBoard, ModelSelection, NodeId, Sender,
     SenderConversation, SessionPhase, Timestamp, ToolCallStatus,
-    TurnId, UserContentBlock, WorkflowChoice, session_context_window,
+    TurnId, WorkflowChoice, session_context_window,
 };
 use jush_web_api_protocol::conversations::{
     SubagentConversationSummary, SubagentCostEntry, SubagentIdentity,
@@ -56,8 +56,20 @@ use jush_web_api_protocol::projects::{
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
+use super::delegation::Destination;
 use super::runs_on::runs_on;
 use crate::shard::Shard;
+
+fn setup_update(profile: Option<&str>, setup: &Setup) -> SubagentSetupUpdate {
+    SubagentSetupUpdate {
+        profile: profile.map(str::to_owned),
+        can_spawn: setup.child.can_spawn_subagents,
+        web_search: setup.child.web_search,
+        context_limit: setup.child.context_limit.map(u64::from),
+        instructions: setup.child.instructions.clone(),
+        model: Some(setup.child.model.clone()),
+    }
+}
 
 /// Maximum characters taken from the initial prompt when no `--description` is given.
 const DESCRIPTION_CHARS: usize = 80;
@@ -113,12 +125,10 @@ impl From<StorageError> for PoolSwitchError {
 /// Per-shard runtime state for subagent and project worker pool conversations.
 ///
 /// Durable ownership, status, and numbering live in `subagent_conversations`.
-/// Only projections and serialization live here. Delegation changes its
-/// own round state under the member gate; the database enforces quotas.
+/// This index also orders changes of the project pool. Delegation owns
+/// the member and command gates; the database enforces quotas.
 #[derive(Default)]
 pub(crate) struct SubagentRuntime {
-    pub(super) serial: KeyedSerialGate<ConversationId>,
-    pub(super) invocations: KeyedSerialGate<(String, String)>,
     /// Serializes project worker pool enable/switch/leave transitions per project.
     pool_switches: KeyedSerialGate<ProjectId>,
     /// Active `project_id -> pool_workflow_id` mirror hydrated on startup and
@@ -189,18 +199,15 @@ impl SubagentRuntime {
         );
     }
 
-    /// Replaces the entire active project pool map (used after project merges
-    /// or deletions to reconcile runtime tracking with SQLite).
-    pub(crate) fn replace_active_pool_projects(&self, map: HashMap<ProjectId, String>) {
-        *self.active_pool_projects.borrow_mut() = map;
-    }
-
-    /// Clears all live sets prior to rebuilding them from SQLite.
-    pub(crate) fn clear_live_sets(&self) {
+    /// Install a single committed view without awaiting between rows.
+    pub(super) fn replace_roster(&self, roster: Roster) -> Vec<SubagentConversationRecord> {
+        *self.active_pool_projects.borrow_mut() = roster.pools;
         self.live_pool_workers.borrow_mut().clear();
         self.live_by_root.borrow_mut().clear();
         self.current.borrow_mut().clear();
         self.waiting.borrow_mut().clear();
+        for member in &roster.live { self.remember_subagent(member) }
+        roster.live
     }
 
     /// Records parent/child relationships and live status for an authoritative
@@ -220,14 +227,7 @@ impl SubagentRuntime {
             if let Some(caller) = sub.caller.as_ref().and_then(Caller::id) {
                 self.waiting.borrow_mut().entry(caller).or_default().insert(sub.id());
             }
-            if self.is_active_pool_subagent(sub) {
-                self.remove_from_live_root(sub);
-                if let Some(pid) = &sub.project_id {
-                    self.live_pool_workers
-                        .borrow_mut()
-                        .insert(sub.conversation_id.clone(), pid.clone());
-                }
-            } else {
+            if !self.enter_pool(sub) {
                 self.live_pool_workers
                     .borrow_mut()
                     .remove(&sub.conversation_id);
@@ -242,6 +242,20 @@ impl SubagentRuntime {
         } else {
             self.mark_ended(sub);
         }
+    }
+
+    fn is_current(&self, sub: &SubagentConversationRecord) -> bool {
+        self.current.borrow().get(&sub.conversation_id) == Some(&sub.round)
+    }
+
+    /// A worker can finish or take a new assignment while a switch is
+    /// refreshing other workers. The list cannot start an assignment.
+    fn enter_pool(&self, sub: &SubagentConversationRecord) -> bool {
+        let Some(project) = &sub.project_id else { return false };
+        if !self.is_current(sub) || !self.is_active_pool_subagent(sub) { return false }
+        self.remove_from_live_root(sub);
+        self.live_pool_workers.borrow_mut().insert(sub.conversation_id.clone(), project.clone());
+        true
     }
 
     fn remove_from_live_root(&self, sub: &SubagentConversationRecord) {
@@ -417,10 +431,14 @@ impl ShardAgentCoordinator {
 }
 
 impl AgentCoordinator for ShardAgentCoordinator {
+    fn issued(&self, turn: &jush_agent_session::AssignmentPermit) -> bool {
+        self.shard.upgrade().is_some_and(|s| s.delegation.issued(turn))
+    }
+
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: TurnSource,
     ) -> LocalBoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.shard()?.admit_turn(conversation_of(root), turn, source).await })
+        Box::pin(async move { self.shard()?.delegation().admit_turn(conversation_of(root), turn, source).await })
     }
 
     fn root_setup<'a>(
@@ -446,7 +464,7 @@ impl AgentCoordinator for ShardAgentCoordinator {
             let shard = self.shard()?;
             let caller = conversation_of(caller);
             let owner = shard.clone();
-            shard.run_delegation(async move {
+            shard.delegation().run(async move {
                 owner.spawn_subagent(&caller, call, prompt, profile, description, cwd).await
             }).await
         })
@@ -464,7 +482,7 @@ impl AgentCoordinator for ShardAgentCoordinator {
             let shard = self.shard()?;
             let caller = conversation_of(caller);
             let owner = shard.clone();
-            shard.run_delegation(async move {
+            shard.delegation().run(async move {
                 owner.send_subagent(&caller, call, target, message, profile).await
             }).await
         })
@@ -496,14 +514,14 @@ impl AgentCoordinator for ShardAgentCoordinator {
         &'a self,
         caller: &'a NodeId,
         call: AgentCall,
-        targets: Vec<String>,
-    ) -> LocalBoxFuture<'a, Result<Vec<AgentAborted>, String>> {
+        target: String,
+    ) -> LocalBoxFuture<'a, Result<u64, String>> {
         Box::pin(async move {
             let shard = self.shard()?;
             let caller = conversation_of(caller);
             let owner = shard.clone();
-            shard.run_delegation(async move {
-                owner.abort_subagents_by_caller(&caller, call, targets).await
+            shard.delegation().run(async move {
+                owner.abort_subagent_by_caller(&caller, call, target).await
             }).await
         })
     }
@@ -600,14 +618,8 @@ impl Shard {
     /// shard startup so restart/cold-start checks stay accurate before any
     /// page opens a conversation.
     pub(super) async fn hydrate_subagent_runtime(&self) -> Result<Vec<SubagentConversationRecord>, StorageError> {
-        let control = &self.services().control;
-        let projects = control.projects(self.user().clone()).await?;
-        let live = control.live_subagents_for_user(self.user().clone()).await?;
-        for project in projects {
-            if !project.deleted && let Some(wf) = project.pool_workflow_id {
-                self.subagents().set_active_pool_project(project.id, Some(wf));
-            }
-        }
+        let roster = self.services().control.assignments().roster(self.user().clone()).await?;
+        let live = self.subagents().replace_roster(roster);
         let mut roots = HashSet::new();
         let mut pool_projects = HashSet::new();
         for sub in &live {
@@ -618,7 +630,6 @@ impl Shard {
             } else if let Some(root) = &sub.root_conversation_id {
                 roots.insert(root.clone());
             }
-            self.subagents().remember_subagent(sub);
         }
         for root in roots {
             self.mark(Part::Conversation(root.clone()));
@@ -845,10 +856,9 @@ impl Shard {
         description: Option<String>,
         cwd: Option<String>,
     ) -> Result<AgentStarted, String> {
-        let _call = self.subagents().invocations.acquire((call.job.clone(), call.invocation.clone())).await;
-        self.await_recovery(caller).await;
-        let (invocation, previous) = self.invocation(&call).await?;
-        if let Some(previous) = previous {
+        let delegation = self.delegation();
+        let command = delegation.command(caller, &call).await?;
+        if let Some(previous) = &command.previous {
             return Ok(AgentStarted { number: previous.number, conversation_id: previous.target.to_string() });
         }
         let control = &self.services().control;
@@ -875,7 +885,7 @@ impl Shard {
             .subagent_conversation(caller.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let from = self.dispatching(caller, caller_sub.as_ref(), call).await?;
+        let from = delegation.dispatching(caller, caller_sub.as_ref(), call).await?;
         let (
             root_id_opt,
             profile_owner,
@@ -994,10 +1004,9 @@ impl Shard {
             model: Some(setup.child.model.clone()),
             workflow: child_workflow,
             root_conversation_id: root_id_opt.clone(),
-            dispatch: Dispatch { caller: from, invocation: Some(invocation), prompt: queued_message(&prompt) },
+            dispatch: command.dispatch(from, Membership::of_pool(&pool_scope), prompt),
             project_id,
             workflow_id,
-            expected_pool_workflow: pool_scope.clone(),
             max_live,
             forked_from_number: None,
             profile: profile.clone(),
@@ -1006,37 +1015,7 @@ impl Shard {
             context_limit: setup.child.context_limit.map(u64::from),
             instructions: setup.child.instructions.clone(),
         };
-        let _child_turn = self.subagents().serial.acquire(child_id.clone()).await;
-        let sub = match control
-            .create_subagent_conversation(new)
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            SubagentCreation::Created(_conv, sub) => sub,
-            SubagentCreation::SpawnerEnded => {
-                return Err(
-                    "this subagent has already ended and cannot spawn children".to_owned(),
-                );
-            }
-            SubagentCreation::RootUnavailable => {
-                return Err("the parent conversation no longer exists".to_owned());
-            }
-            SubagentCreation::PoolChanged => {
-                return Err(
-                    "the project's worker pool workflow changed before the worker started".to_owned(),
-                );
-            }
-            SubagentCreation::LimitReached { limit, .. } => {
-                return Err(format!(
-                    "subagent limit ({limit}) reached; wait for a running subagent to finish or abort one first"
-                ));
-            }
-        };
-        self.subagents().remember_subagent(&sub);
-        self.start_assignment(&sub).await;
-        drop(_child_turn);
-
-        self.notify_subagent_parents(&sub);
+        let sub = delegation.spawn(new).await?;
         tracing::info!(
             event = "subagent.spawned",
             root = ?root_id_opt,
@@ -1062,13 +1041,12 @@ impl Shard {
         message: String,
         profile: Option<String>,
     ) -> Result<AgentSent, String> {
-        let _call = self.subagents().invocations.acquire((call.job.clone(), call.invocation.clone())).await;
-        self.await_recovery(caller).await;
-        let (invocation, previous) = self.invocation(&call).await?;
-        if let Some(previous) = &previous && previous.operation != "appending" {
+        let delegation = self.delegation();
+        let command = delegation.command(caller, &call).await?;
+        if let Some(previous) = &command.previous && previous.operation != Operation::Appending {
             return Ok(AgentSent {
                 number: previous.number,
-                reopened: previous.operation == "reopen",
+                reopened: previous.operation == Operation::Reopen,
                 stdout: format!("Message already sent to agent #{}.\n", previous.number),
             });
         }
@@ -1083,7 +1061,7 @@ impl Shard {
             .subagent_conversation(caller.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let from = self.dispatching(caller, caller_sub.as_ref(), call).await?;
+        let from = delegation.dispatching(caller, caller_sub.as_ref(), call).await?;
 
         let effective = self.effective_workflow_for_record(&caller_record).await?;
         let pool_scope = match &effective {
@@ -1117,15 +1095,9 @@ impl Shard {
             }
             let parent = sub.caller.as_ref()
                 .ok_or_else(|| "this assignment has no parent conversation".to_owned())?;
-            let parent_id = &parent.conversation;
-            self.await_recovery(parent_id).await;
-            let _turn = self.subagents().serial.acquire(parent_id.clone()).await;
-            let current = control.subagent_conversation(parent_id.clone()).await.map_err(|e| e.to_string())?;
-            if current.as_ref().map(|p| p.round) != parent.round || current.as_ref().is_some_and(|p| !p.is_running()) {
-                return Err("the assignment that asked for this work has ended".to_owned());
-            }
-            let parent_number = current.as_ref().map_or(0, |p| p.number);
-            let receipt = self.send_agent_message(parent_id, parent.round, parent_number, sender, &message, from, invocation).await?;
+            let append = delegation.parent(parent).await?;
+            let parent_number = append.number();
+            let receipt = append.send(&command, sender, &message, from).await?;
             let stdout = match receipt.held_by_failure {
                 Some(error) => format!(
                     "Message delivered to parent, but it did not wake because its last turn failed ({error}). The message waits there until the user resumes it or writes to it.\n"
@@ -1148,47 +1120,33 @@ impl Shard {
             return Err("cannot send a message to yourself".to_owned());
         }
 
-        self.await_recovery(&child_id).await;
-        let _turn = self.subagents().serial.acquire(child_id.clone()).await;
-        let current_sub = control
-            .subagent_conversation(child_id.clone())
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("subagent #{number} no longer exists"))?;
-
-        if current_sub.round != target_sub.round || current_sub.is_running() != target_sub.is_running()
-            || previous.is_some_and(|p| p.target != child_id || p.target_round != Some(current_sub.round) || !current_sub.is_running())
-        {
-            return Err(format!("agent {number}'s assignment changed before it could take the message; send again"));
-        }
-
-        if current_sub.is_running() {
-            if profile.is_some() {
-                return Err(format!(
-                    "subagent #{number} is currently running; wait for it to finish before switching its profile"
-                ));
-            }
-            // Agent 0 is its own parent to it: another conversation, such as a
-            // pool's peer or its parent's parent, says which it is.
-            if caller_sub.is_none() && current_sub.caller_id() != Some(caller) {
-                sender.conversation = Some(SenderConversation {
-                    id: root_of(caller),
-                    title: caller_record.title.clone(),
-                    wakes: false,
+        let scope = Membership::of_pool(&pool_scope);
+        let reopen = match delegation.destination(&command, &target_sub, caller, scope).await? {
+            Destination::Reopen(reopen) => reopen,
+            Destination::Append(append) => {
+                if profile.is_some() {
+                    return Err(format!(
+                        "subagent #{number} is currently running; wait for it to finish before switching its profile"
+                    ));
+                }
+                // Agent 0 is its own parent to it: another conversation, such as a
+                // pool's peer or its parent's parent, says which it is.
+                if caller_sub.is_none() && append.caller_id() != Some(caller) {
+                    sender.conversation = Some(SenderConversation {
+                        id: root_of(caller),
+                        title: caller_record.title.clone(),
+                        wakes: false,
+                    });
+                }
+                append.send(&command, sender, &message, from).await?;
+                return Ok(AgentSent {
+                    number,
+                    reopened: false,
+                    stdout: format!("Message sent to subagent #{number}.\n"),
                 });
             }
-            self.send_agent_message(&child_id, Some(current_sub.round), number, sender, &message, from, invocation).await?;
-            return Ok(AgentSent {
-                number,
-                reopened: false,
-                stdout: format!("Message sent to subagent #{number}.\n"),
-            });
-        }
-
-        if pool_scope.is_none() && current_sub.private_parent_id.as_ref() != Some(caller) {
-            return Err(format!("agent {number} has ended; only its parent can go on with it"));
-        }
-
+        };
+        let current_sub = reopen.previous();
         let root_id = if pool_scope.is_some() {
             caller.clone()
         } else {
@@ -1223,75 +1181,8 @@ impl Shard {
             .await?;
 
         let max_live = setup.limits.max_live.map(|limit| limit.get() as usize);
-        let expected_pool = match &pool_scope {
-            Some((pid, wf)) => Some((pid.clone(), Some(wf.clone()))),
-            None => current_sub.project_id.clone().map(|pid| (pid, None)),
-        };
-        if current_sub.outcome == Some(SubagentOutcome::Aborted) {
-            self.agent().finish_stop(&root_of(&child_id)).await.map_err(|error| error.to_string())?;
-        }
-        // An accepted direct action can be waiting at this same gate.
-        // Don't borrow it as the first turn of a delegated assignment.
-        if self.subagents().has_assignment(&child_id)
-            || self.agent().tree(&root_of(&child_id)).is_some_and(|tree| tree.root().session().status().turn_goes_on)
-        {
-            return Err(format!("agent {number}'s assignment changed before it could take the message; send again"));
-        }
-        let reopened = match control
-            .reopen_subagent_conversation(
-                current_sub.id(),
-                Opening::Dispatch {
-                    request: Dispatch { caller: from, invocation: Some(invocation), prompt: queued_message(&message) },
-                    max_live,
-                },
-                SubagentSetupUpdate {
-                    profile: requested_profile.map(str::to_owned),
-                    can_spawn: setup.child.can_spawn_subagents,
-                    web_search: setup.child.web_search,
-                    context_limit: setup.child.context_limit.map(u64::from),
-                    instructions: setup.child.instructions.clone(),
-                    model: Some(setup.child.model.clone()),
-                    expected_pool,
-                },
-            )
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            ReopenSubagent::Reopened(sub) => sub,
-            ReopenSubagent::CallerUnavailable => return Err("the calling assignment ended or changed".to_owned()),
-            ReopenSubagent::LimitReached { limit } => return Err(format!(
-                "subagent limit ({limit}) reached; wait for a running subagent to finish or abort one first"
-            )),
-            ReopenSubagent::NotEnded => {
-                return Err(format!("subagent #{number} is already running"));
-            }
-            ReopenSubagent::PoolChanged => {
-                return Err(
-                    "the project's worker pool workflow changed before the worker reopened".to_owned(),
-                );
-            }
-        };
-        self.subagents().set_profile_unavailable(&child_id, false);
-        self.subagents().remember_subagent(&reopened);
-        // Those of a stopped one wake it again.
-        self.schedules_changed(&child_id);
-
-        // Apply model/setup refresh if tree is already open, then send the message.
-        let child_root = root_of(&child_id);
-        if self.agent().tree(&child_root).is_some() {
-            if let Ok(Some(switch)) = self
-                .agent()
-                .prepare_switch(&child_root, setup.child.model.clone())
-                .await
-            {
-                self.agent().switch_model(&child_root, switch).await;
-            }
-            let _ = self.agent().adopt_tree_commands(&child_root).await;
-        }
-        self.start_assignment(&reopened).await;
-        drop(_turn);
-
-        self.notify_subagent_parents(&reopened);
+        let update = setup_update(requested_profile, &setup);
+        let reopened = reopen.dispatch(&command, from, message, max_live, update).await?;
         tracing::info!(
             event = "subagent.reopened",
             root = %root_id,
@@ -1587,28 +1478,23 @@ impl Shard {
         })
     }
 
-    /// Aborts one or more subagents requested via `jush agent abort`.
-    /// Outside pool mode, only the spawning session may abort its own running
-    /// children; inside project worker pool mode, any conversation or worker in
-    /// the project may abort any other running worker in the pool.
-    async fn abort_subagents_by_caller(
+    async fn abort_subagent_by_caller(
         &self,
         caller: &ConversationId,
         call: AgentCall,
-        targets: Vec<String>,
-    ) -> Result<Vec<AgentAborted>, String> {
-        let _call = self.subagents().invocations.acquire((call.job.clone(), call.invocation.clone())).await;
-        self.await_recovery(caller).await;
-        let (invocation, previous) = self.invocation(&call).await?;
-        if let Some(previous) = previous {
-            return Ok(vec![AgentAborted { number: previous.number, conversation_id: previous.target.to_string() }]);
+        target: String,
+    ) -> Result<u64, String> {
+        let delegation = self.delegation();
+        let command = delegation.command(caller, &call).await?;
+        if let Some(previous) = &command.previous {
+            return Ok(previous.number);
         }
         let control = &self.services().control;
         let caller_sub = control
             .subagent_conversation(caller.clone())
             .await
             .map_err(|error| error.to_string())?;
-        let from = self.dispatching(caller, caller_sub.as_ref(), call).await?;
+        let from = delegation.dispatching(caller, caller_sub.as_ref(), call).await?;
         let effective = self.effective_workflow(caller).await?;
         let pool_scope = match &effective {
             EffectiveWorkflow::ProjectPool {
@@ -1618,41 +1504,22 @@ impl Shard {
             } => Some((project_id.clone(), workflow_id.clone())),
             EffectiveWorkflow::Conversation(_) => None,
         };
-        let mut ids = Vec::with_capacity(targets.len());
-        for target in targets {
-            let (sub, _) = match self
-                .resolve_agent_target(caller, &caller_sub, &pool_scope, &target)
-                .await
-            {
-                Ok(found) => found,
-                Err(_) if pool_scope.is_none() => {
-                    return Err("not one of your running children".to_owned());
-                }
-                Err(err) => return Err(err),
-            };
-            if sub.conversation_id == *caller {
-                return Err("cannot abort yourself".to_owned());
-            }
-            if !sub.is_running() {
-                return Err(if pool_scope.is_some() {
-                    format!("worker #{} is not running", sub.number)
-                } else {
-                    "not one of your running children".to_owned()
-                });
-            }
-            if pool_scope.is_none() && sub.private_parent_id.as_ref() != Some(caller) {
-                return Err("not one of your running children".to_owned());
-            }
-            ids.push(sub.id());
+        let (sub, _) = match self.resolve_agent_target(caller, &caller_sub, &pool_scope, &target).await {
+            Ok(found) => found,
+            Err(_) if pool_scope.is_none() => return Err("not one of your running children".to_owned()),
+            Err(err) => return Err(err),
+        };
+        if sub.conversation_id == *caller {
+            return Err("cannot abort yourself".to_owned());
         }
-        let ended = control.stop_rounds(ids.clone(), Stop::Command { pool: pool_scope.is_some() }, Some((from, invocation))).await
-            .map_err(|e| e.to_string())?;
-        let aborted = ended.iter().map(|closed| &closed.member).filter(|member| ids.contains(&member.id())).map(|member| AgentAborted {
-            number: member.number,
-            conversation_id: member.conversation_id.to_string(),
-        }).collect();
-        self.apply_stops(ended).await;
-        Ok(aborted)
+        if !sub.is_running() && pool_scope.is_some() {
+            return Err(format!("worker #{} is not running", sub.number));
+        }
+        let scope = Membership::of_pool(&pool_scope);
+        if !sub.is_running() || !scope.may_direct(&sub, caller) {
+            return Err("not one of your running children".to_owned());
+        }
+        delegation.abort(&command, scope, from, sub.id()).await
     }
 
     /// Resolves a target string (`1`, `#1`, or a conversation id in pool mode)
@@ -1709,7 +1576,7 @@ impl Shard {
         let parents: HashSet<_> = live.iter().map(|sub| &sub.conversation_id).collect();
         let targets = live.into_iter().filter(|sub| sub.private_parent_id.as_ref().is_none_or(|id| !parents.contains(id)))
             .map(|sub| sub.id()).collect();
-        self.user_stop(targets).await;
+        self.delegation().user_stop(targets).await;
     }
 
     /// Stops one live subagent below `owner` (top-level conversation or middle
@@ -1724,7 +1591,7 @@ impl Shard {
         if let Some(row) = descendants.iter().find(|row| row.subagent.conversation_id == *subagent_id)
             && row.subagent.is_running() && round.is_none_or(|r| r == row.subagent.round)
         {
-            self.user_stop(vec![row.subagent.id()]).await;
+            self.delegation().user_stop(vec![row.subagent.id()]).await;
         }
     }
 
@@ -1949,69 +1816,22 @@ impl Shard {
                     SetupFor::Reopen,
                 )
                 .await;
-            match resolved {
-                Err(_) => {
-                    self.subagents()
-                        .set_profile_unavailable(&sub.conversation_id, true);
-                    let fallback_model = conv.model.clone().unwrap_or_else(|| parent.model.clone());
-                    parent_states.insert(
-                        sub.conversation_id.clone(),
-                        ParentState {
-                            model: fallback_model,
-                            context_limit: sub.context_limit.and_then(|v| u32::try_from(v).ok()),
-                            instructions: sub.instructions.clone(),
-                            web_search: sub.web_search,
-                        },
-                    );
-                    self.notify_subagent_parents(&sub);
-                }
-                Ok(setup) => {
-                    self.subagents()
-                        .set_profile_unavailable(&sub.conversation_id, false);
-                    let new_limit = setup.child.context_limit.map(u64::from);
-                    let changed = sub.can_spawn != setup.child.can_spawn_subagents
-                        || sub.web_search != setup.child.web_search
-                        || sub.context_limit != new_limit
-                        || sub.instructions != setup.child.instructions
-                        || conv.model.as_ref() != Some(&setup.child.model);
-                    if changed {
-                        let update = SubagentSetupUpdate {
-                            profile: sub.profile.clone(),
-                            can_spawn: setup.child.can_spawn_subagents,
-                            web_search: setup.child.web_search,
-                            context_limit: new_limit,
-                            instructions: setup.child.instructions.clone(),
-                            model: Some(setup.child.model.clone()),
-                            expected_pool: None,
-                        };
-                        let _ = control
-                            .update_subagent_setup(sub.conversation_id.clone(), update)
-                            .await;
-                        let child_root = root_of(&sub.conversation_id);
-                        if self.agent().tree(&child_root).is_some() {
-                            if conv.model.as_ref() != Some(&setup.child.model)
-                                && let Ok(Some(switch)) = self
-                                    .agent()
-                                    .prepare_switch(&child_root, setup.child.model.clone())
-                                    .await
-                            {
-                                self.agent().switch_model(&child_root, switch).await;
-                            }
-                            let _ = self.agent().adopt_tree_commands(&child_root).await;
-                        }
-                    }
-                    parent_states.insert(
-                        sub.conversation_id.clone(),
-                        ParentState {
-                            model: setup.child.model,
-                            context_limit: setup.child.context_limit,
-                            instructions: setup.child.instructions,
-                            web_search: setup.child.web_search,
-                        },
-                    );
-                    self.notify_subagent_parents(&sub);
-                }
-            }
+            self.apply_profile(&sub, conv.model.as_ref(), resolved.as_ref().ok()).await;
+            let state = match resolved {
+                Err(_) => ParentState {
+                    model: conv.model.unwrap_or_else(|| parent.model.clone()),
+                    context_limit: sub.context_limit.and_then(|v| u32::try_from(v).ok()),
+                    instructions: sub.instructions,
+                    web_search: sub.web_search,
+                },
+                Ok(setup) => ParentState {
+                    model: setup.child.model,
+                    context_limit: setup.child.context_limit,
+                    instructions: setup.child.instructions,
+                    web_search: setup.child.web_search,
+                },
+            };
+            parent_states.insert(sub.conversation_id, state);
         }
     }
 
@@ -2063,49 +1883,29 @@ impl Shard {
                 SetupFor::Reopen,
             )
             .await;
-        match resolved {
-            Err(_) => {
-                self.subagents()
-                    .set_profile_unavailable(&sub.conversation_id, true);
-                self.notify_subagent_parents(sub);
-            }
-            Ok(setup) => {
-                self.subagents()
-                    .set_profile_unavailable(&sub.conversation_id, false);
-                let new_limit = setup.child.context_limit.map(u64::from);
-                let changed = sub.can_spawn != setup.child.can_spawn_subagents
-                    || sub.web_search != setup.child.web_search
-                    || sub.context_limit != new_limit
-                    || sub.instructions != setup.child.instructions
-                    || conv.model.as_ref() != Some(&setup.child.model);
-                if changed {
-                    let update = SubagentSetupUpdate {
-                        profile: sub.profile.clone(),
-                        can_spawn: setup.child.can_spawn_subagents,
-                        web_search: setup.child.web_search,
-                        context_limit: new_limit,
-                        instructions: setup.child.instructions.clone(),
-                        model: Some(setup.child.model.clone()),
-                        expected_pool: None,
-                    };
-                    let _ = control
-                        .update_subagent_setup(sub.conversation_id.clone(), update)
-                        .await;
-                    let child_root = root_of(&sub.conversation_id);
-                    if self.agent().tree(&child_root).is_some() {
-                        if let Ok(Some(switch)) = self
-                            .agent()
-                            .prepare_switch(&child_root, setup.child.model.clone())
-                            .await
-                        {
-                            self.agent().switch_model(&child_root, switch).await;
-                        }
-                        let _ = self.agent().adopt_tree_commands(&child_root).await;
-                    }
-                    self.notify_subagent_parents(sub);
+        self.apply_profile(sub, conv.model.as_ref(), resolved.as_ref().ok()).await;
+    }
+
+    async fn apply_profile(
+        &self, sub: &SubagentConversationRecord, model: Option<&ModelSelection>, setup: Option<&Setup>,
+    ) {
+        if !self.subagents().is_current(sub) { return }
+        self.subagents().set_profile_unavailable(&sub.conversation_id, setup.is_none());
+        if let Some(setup) = setup {
+            let child = &setup.child;
+            let changed = sub.can_spawn != child.can_spawn_subagents || sub.web_search != child.web_search
+                || sub.context_limit != child.context_limit.map(u64::from) || sub.instructions != child.instructions
+                || model != Some(&child.model);
+            if changed {
+                let update = setup_update(sub.profile.as_deref(), setup);
+                if let Err(error) = self.delegation().refresh_setup(sub.id(), model, update).await {
+                    tracing::warn!(event = "subagent.profile_refresh_failed", subagent = %sub.conversation_id, %error);
                 }
+            } else if sub.root_conversation_id.is_none() {
+                return;
             }
         }
+        self.notify_subagent_parents(sub);
     }
 
     /// Builds lightweight cost entries and conversation ids for every subagent
@@ -2334,15 +2134,6 @@ impl Shard {
         })
     }
 
-    /// Ends the services the subagent `id`, which came to rest and ended, left
-    /// running. A turn that began as it ended reopens it and keeps its
-    /// commands.
-    pub(super) fn end_services_of(&self, id: &ConversationId) {
-        if let Some(tree) = self.agent().tree(&root_of(id)).filter(|tree| !tree.is_running()) {
-            tree.end_commands_with_work();
-        }
-    }
-
     /// Marks metadata and sidebar summary dirty for `sub`'s own conversation,
     /// its parent/root conversations, and (when in active pool mode) the
     /// project's pool list, summary, and peer metadata.
@@ -2416,36 +2207,8 @@ impl Shard {
     /// merges, device removals, or home resolution, aborting any running
     /// subagents that no longer match their merged project's active pool.
     pub(crate) async fn reconcile_project_pools_runtime(&self) {
-        let control = &self.services().control;
-        let Ok(projects) = control.projects(self.user().clone()).await else {
-            return;
-        };
-        let mut active: HashMap<ProjectId, String> = HashMap::new();
-        for proj in projects {
-            if let Some(wf) = proj.pool_workflow_id {
-                active.insert(proj.id, wf);
-            }
-        }
-        let Ok(live) = control.live_subagents_for_user(self.user().clone()).await else {
-            self.mark(Part::Projects);
-            self.mark(Part::ConversationOrder);
-            return;
-        };
-        self.subagents().replace_active_pool_projects(active.clone());
-        self.subagents().clear_live_sets();
-        let mut to_abort = Vec::new();
-        for sub in live {
-            if let Some(pid) = &sub.project_id
-                && let Some(pool_wf) = active.get(pid)
-                && sub.workflow_id.as_deref() != Some(pool_wf.as_str())
-            {
-                to_abort.push(sub.id());
-                continue;
-            }
-            self.subagents().remember_subagent(&sub);
-        }
-        if !to_abort.is_empty() && let Ok(ended) = control.stop_rounds(to_abort, Stop::Scope, None).await {
-            self.apply_stops(ended).await;
+        if let Err(error) = self.delegation().reconcile().await {
+            tracing::warn!(event = "delegation.reconcile_failed", %error);
         }
         self.mark(Part::Projects);
         self.mark(Part::ConversationOrder);
@@ -2753,7 +2516,7 @@ impl Shard {
         self.subagents()
             .set_active_pool_project(project_id.clone(), target_workflow_id.clone());
 
-        let mut unblocked_parents = self.apply_scope_change(change).await;
+        let mut unblocked_parents = self.delegation().apply_scope_change(change).await;
         if let Some(workflow) = &target_workflow_id {
             unblocked_parents.extend(self.subagents().roots_owed_by(project_id, workflow));
         }
@@ -2766,7 +2529,7 @@ impl Shard {
             && let Ok(live_workers) = control.running_subagents_for_project(project_id.clone()).await
         {
             for ListedSubagent { subagent: sub, .. } in live_workers {
-                if sub.workflow_id.as_deref() == Some(wf_id.as_str()) {
+                if sub.workflow_id.as_deref() == Some(wf_id.as_str()) && self.subagents().enter_pool(&sub) {
                     if let Some(root) = &sub.root_conversation_id {
                         unblocked_parents.insert(root.clone());
                     }
@@ -2780,13 +2543,12 @@ impl Shard {
                     {
                         unblocked_parents.insert(spawner.clone());
                     }
-                    self.subagents().remember_subagent(&sub);
                     let _ = self.agent().adopt_tree_commands(&root_of(&sub.conversation_id)).await;
                 }
             }
         }
         for parent in unblocked_parents {
-            self.settle_parent_if_waiting(&parent);
+            self.delegation().settle_parent_if_waiting(&parent);
         }
 
         // Refresh commands & metadata for every live conversation in the project
@@ -2886,9 +2648,7 @@ impl Shard {
         let targets = control.running_subagents_for_project(project_id.clone()).await?.into_iter()
             .filter(|row| row.subagent.workflow_id.as_ref() == Some(&wf_id))
             .map(|row| row.subagent.id()).collect();
-        let ended = control.stop_rounds(targets, Stop::Pool, None).await?;
-        let stopped = ended.len() as u32;
-        self.apply_stops(ended).await;
+        let stopped = self.delegation().stop(targets, Membership::Pool(project_id.clone(), wf_id)).await? as u32;
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);
         self.mark_project_pool_metadata(project_id).await;
@@ -2913,25 +2673,13 @@ impl Shard {
             return Err(PoolSwitchError::ProjectNotFound);
         };
         let Some((sub, _)) = control
-            .subagent_by_project_workflow_id(project_id.clone(), wf_id, worker_id.clone())
+            .subagent_by_project_workflow_id(project_id.clone(), wf_id.clone(), worker_id.clone())
             .await?
         else {
             return Err(PoolSwitchError::ProjectNotFound);
         };
         if sub.is_running() && round.is_none_or(|r| r == sub.round) {
-            self.apply_stops(control.stop_rounds(vec![sub.id()], Stop::Pool, None).await?).await;
-        }
-        Ok(())
-    }
-
-    /// Opens `child_id`'s tree if not live.
-    pub(super) async fn open_subagent(&self, child_id: &ConversationId) -> Result<(), String> {
-        if self.agent().tree(&root_of(child_id)).is_none() {
-            let _opening = self.tree_openers().token();
-            if self.is_closing() {
-                return Err("the backend is shutting down".to_owned());
-            }
-            self.restore_tree(child_id).await?;
+            self.delegation().stop(vec![sub.id()], Membership::Pool(project_id.clone(), wf_id)).await?;
         }
         Ok(())
     }
@@ -3109,17 +2857,6 @@ fn first_line_preview(prompt: &str) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or("Subagent");
     line.chars().take(DESCRIPTION_CHARS).collect()
-}
-
-fn queued_message(text: &str) -> QueuedMessage {
-    QueuedMessage {
-        comments: Vec::new(),
-        id: TurnId::dispatch(&uuid::Uuid::new_v4().to_string()),
-        content: vec![UserContentBlock::Text {
-            text: text.to_owned(),
-        }],
-        schedule: None,
-    }
 }
 
 fn fallback_job_model() -> JobModel {

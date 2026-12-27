@@ -9,8 +9,9 @@
 //! A backend that starts again reads them to take the commands up when their
 //! runners connect (`crates/runner-client/src/device_jobs.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use jush_agent_store::CommandScope;
 use jush_device_interface::{Seen, UnsentStart};
 use jush_shared_types::{CommandEnd, CommandId, NodeId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
@@ -18,9 +19,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 use super::StorageError;
-use super::columns::{decode, instant, json, to_json};
+use super::columns::{decode, instant, integer, json, to_json};
 use super::command_outputs::{self, CommandOutput};
 use super::control::ControlService;
+use super::delegation::RoundId;
 
 /// A command that runs, as its conversation records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +296,88 @@ pub struct RecordedJob {
     pub sent: bool,
 }
 
+/// A job in this assignment that might have lost its command record.
+pub struct IndexedJob {
+    pub job: String,
+    pub device: DeviceId,
+    pub command: Option<CommandId>,
+    pub sent: bool,
+}
+
+/// Read with the path. A watch from an older assignment must not make
+/// the checkpoint of the current one look busy.
+#[derive(Default)]
+pub struct RoundCommands {
+    previous: HashSet<String>,
+    pub busy: bool,
+    pub recorded: HashSet<String>,
+    pub finished: HashSet<CommandId>,
+}
+
+impl RoundCommands {
+    pub(crate) fn belongs(&self, command: &CommandId) -> bool {
+        !self.previous.contains(command.as_str())
+    }
+}
+
+pub fn round_commands(
+    db: &Connection, scope: &CommandScope, indexed: &[CommandId],
+) -> Result<RoundCommands, StorageError> {
+    let mut busy = false;
+    let mut recorded = HashSet::new();
+    let mut previous = HashSet::new();
+    let mut query = db.prepare_cached("SELECT job_id, service, command_id, started_at FROM running_commands")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let job: String = row.get(0)?;
+        let started = decode("running_commands", "started_at", Timestamp::from_millisecond(row.get(3)?))?;
+        if !scope.includes(&job, started) {
+            previous.insert(row.get::<_, String>(2)?);
+        } else {
+            recorded.insert(job);
+            busy |= !row.get::<_, bool>(1)?;
+        }
+    }
+    let mut finished = HashSet::new();
+    let mut output = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM command_outputs WHERE command_id = ?1)")?;
+    for id in indexed {
+        if output.query_row([id.as_str()], |row| row.get::<_, bool>(0))? {
+            finished.insert(id.clone());
+        }
+    }
+    Ok(RoundCommands { previous, busy, recorded, finished })
+}
+
 impl ControlService {
+    /// Read the index before the commands. A keeper writes in that order
+    /// on start, and removes the command before the index entry on exit.
+    pub async fn round_jobs(
+        &self, id: RoundId, since: Timestamp,
+    ) -> Result<(CommandScope, Vec<IndexedJob>), StorageError> {
+        self.call(move |db, _| {
+            let mut query = db.prepare_cached(
+                "SELECT job_id, device_id, command_id, sent, round IS ?2 FROM running_jobs WHERE conversation_id = ?1")?;
+            let mut rows = query.query(params![id.conversation.as_str(), integer(id.round)])?;
+            let mut scope = CommandScope { since, jobs: Default::default() };
+            let mut current = Vec::new();
+            while let Some(row) = rows.next()? {
+                let job = row.get::<_, String>(0)?;
+                let belongs = row.get(4)?;
+                scope.jobs.insert(job.clone(), belongs);
+                if belongs {
+                    current.push(IndexedJob {
+                        job,
+                        device: decode("running_jobs", "device_id", DeviceId::try_from(row.get::<_, String>(1)?))?,
+                        command: row.get::<_, Option<String>>(2)?
+                            .map(|id| decode("running_jobs", "command_id", CommandId::try_from(id))).transpose()?,
+                        sent: row.get(3)?,
+                    });
+                }
+            }
+            Ok((scope, current))
+        }).await
+    }
+
     /// Records that the job `job` of a command of `conversation` runs on
     /// `device`, before it starts, or, while it is not `sent`, that it waits
     /// to start there (`crates/backend-device-access/src/access.rs`).

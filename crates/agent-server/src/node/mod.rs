@@ -764,6 +764,12 @@ impl<H: DeviceResolver> NodeRuntime<H> {
 }
 
 impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
+    fn holds_assignment(&self, turn: &jush_agent_session::AssignmentPermit, path: Option<&GateLease>) -> bool {
+        self.node == self.root && turn.key() == &self.root
+            && path.is_none_or(|lease| self.lifecycle.issued(lease))
+            && self.server.upgrade().and_then(|s| s.coordinator()).is_some_and(|c| c.issued(turn))
+    }
+
     fn begin_turn(
         &self, turn: jush_shared_types::TurnId, source: jush_agent_session::TurnSource,
     ) -> LocalBoxFuture<'_, Result<bool, String>> {

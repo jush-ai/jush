@@ -29,7 +29,7 @@ use std::{
 };
 
 use jush_agent_session::{
-    AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch,
+    AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch, Notice,
     SessionEvent, Settle, Status, SteerError, Subscription,
 };
 use jush_agent_store::{AgentTreeStore, NodeRecord, StoreError};
@@ -107,7 +107,7 @@ pub enum Wake<'a> {
     /// subagent starts with: a running turn takes it at its next step.
     Message(QueuedMessage),
     /// An agent message, which the function makes for the root that takes it.
-    Notice(&'a dyn Fn(&NodeId) -> AgentMessage),
+    Notice(Notice<'a>, &'a dyn Fn(&NodeId) -> AgentMessage),
 }
 
 /// A conversation's live tree (its root session and any side questions).
@@ -956,9 +956,9 @@ impl<H: DeviceResolver> Tree<H> {
                 }),
                 Err(SteerError::Closed) => Err(OWNER_CLOSING.to_owned()),
             },
-            Wake::Notice(make) => {
+            Wake::Notice(notice, make) => {
                 let message = make(&root_id);
-                match session.accept_agent_message(message).await {
+                match session.accept_agent_message(notice, message).await {
                     Ok(AgentMessageDelivery::Woke) => Ok(WakeReceipt {
                         node: root_id,
                         held_by_failure: None,

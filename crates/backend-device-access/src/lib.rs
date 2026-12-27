@@ -6,6 +6,7 @@
 //! - Target resolution, and the transitions that end a target (switch, archive,
 //!   detach).
 //! - File transfers, uploads, remote files, user streams and the file watch.
+//! - Reconciliation of device jobs with a saved assignment (`round_jobs`).
 //! - The shell environments of the agent's nodes over the access.
 //! - The product's `jush device` and `jush attachment` groups.
 //!
@@ -88,6 +89,7 @@ pub mod lease;
 mod machine;
 pub mod plugin_files;
 pub mod remote_files;
+pub mod round_jobs;
 pub mod shells;
 pub mod stream;
 pub mod target;

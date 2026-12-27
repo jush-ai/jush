@@ -11,8 +11,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_backend_database::accounts::{PasswordHash, TokenHash};
 use jush_backend_database::control::ControlService;
-use jush_backend_database::delegation::{Caller, Closing, Dispatch, End, Opening};
-use jush_backend_database::conversation_index::ConversationStart;
+use jush_backend_database::delegation::{Caller, Closing, Dispatch, End, Invocation, Membership, Opening};
+use jush_backend_database::conversation_index::{ConversationStart, SwitchEnds, SwitchWrite};
 use jush_backend_database::conversations::{ConversationBlobs, ConversationStores};
 use jush_backend_database::legacy_subagents::{ExtractionSummary, extract_legacy_subagents};
 use jush_backend_database::providers::ResealSealed;
@@ -470,10 +470,11 @@ fn new_conv_id() -> ConversationId {
 
 fn dispatch(caller: ConversationId, round: Option<u64>, block: &str) -> Dispatch {
     Dispatch {
+        scope: Membership::Private,
+        invocation: Invocation { job: caller.to_string(), id: Uuid::new_v4().to_string() },
         caller: Caller { conversation: caller, round, origin: Some(BlockId::try_from(block).unwrap()) },
-        invocation: None,
         prompt: jush_shared_types::QueuedMessage {
-            id: jush_shared_types::TurnId::try_from(Uuid::new_v4().to_string()).unwrap(),
+            id: jush_shared_types::TurnId::dispatch(&Uuid::new_v4().to_string()),
             content: vec![jush_shared_types::UserContentBlock::Text { text: "Review the draft.".to_owned() }],
             comments: Vec::new(),
             schedule: None,
@@ -503,7 +504,6 @@ fn new_subagent_input(
         root_conversation_id: Some(root),
         project_id,
         workflow_id: None,
-        expected_pool_workflow: None,
         max_live: None,
         forked_from_number: None,
         profile: Some("review".to_owned()),
@@ -607,6 +607,12 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
             .await
             .unwrap();
 
+        let assignments = control.assignments();
+        let start_job = async |caller: &ConversationId| {
+            control.record_running_job(caller.to_string(), "1".try_into().unwrap(), device.id.clone(), caller.clone(), true)
+                .await.unwrap();
+        };
+        for caller in [&root_a, &root_b, &root_c, &root_d] { start_job(caller).await; }
         let unwrap_created = |res: jush_backend_database::subagent_conversations::SubagentCreation| match res {
             jush_backend_database::subagent_conversations::SubagentCreation::Created(_, rec) => rec,
             other => panic!("expected Created, got {other:?}"),
@@ -616,7 +622,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         let sub_b1 = new_conv_id();
         let sub_a2_grandchild = new_conv_id();
         let rec_a1 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_a1.clone(),
                     user.id.clone(),
@@ -631,7 +637,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                 .unwrap(),
         );
         let rec_b1 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_b1.clone(),
                     user.id.clone(),
@@ -645,8 +651,9 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                 .await
                 .unwrap(),
         );
+        start_job(&sub_a1).await;
         let rec_a2 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_a2_grandchild.clone(),
                     user.id.clone(),
@@ -666,7 +673,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         let sub_c1 = new_conv_id();
         let sub_d1 = new_conv_id();
         let rec_c1 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_c1.clone(),
                     user.id.clone(),
@@ -681,7 +688,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
                 .unwrap(),
         );
         let rec_d1 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_d1.clone(),
                     user.id.clone(),
@@ -699,9 +706,15 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         // Moving root_c (which already has #1) into project_id and spawning again
         // advances beyond both counters so no duplicate #1 can occur under root_c.
+        let old = control.conversation(root_c.clone()).await.unwrap().unwrap().target;
+        let from = control.execution_target(user.id.clone(), root_c.clone(), old.clone()).await.unwrap();
+        let switched = control.switch_conversation_target(
+            root_c.clone(), old, from, proj_target, SwitchEnds { departed: None, arriving: Some(device.id.clone()) },
+        ).await.unwrap();
+        assert!(matches!(switched, SwitchWrite::Switched { .. }));
         let sub_c2 = new_conv_id();
         let rec_c2 = unwrap_created(
-            control
+            assignments
                 .create_subagent_conversation(new_subagent_input(
                     sub_c2.clone(),
                     user.id.clone(),
@@ -751,7 +764,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         assert_eq!(control.subagent_depth(sub_a2_grandchild.clone()).await.unwrap(), 2);
 
         // Stop an assignment before the member is reused.
-        let ended = control
+        let ended = assignments
             .finish_rounds(vec![Closing { id: rec_a1.id(), end: End::Interrupted }])
             .await.unwrap().pop().unwrap().member;
         assert!(!ended.is_running());
@@ -759,7 +772,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         // Spawning from an already-ended subagent is rejected atomically.
         let late_grandchild = new_conv_id();
-        let late = control
+        let late = assignments
             .create_subagent_conversation(new_subagent_input(
                 late_grandchild,
                 user.id.clone(),
@@ -777,18 +790,20 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
             jush_backend_database::subagent_conversations::SubagentCreation::SpawnerEnded
         ));
 
-        let reopened = match control
+        let reopened = match assignments
             .reopen_subagent_conversation(
                 ended.id(),
-                Opening::Dispatch { request: dispatch(root_a.clone(), None, "blk-reopen-2"), max_live: None },
-                SubagentSetupUpdate {
-                    profile: Some("review".to_owned()),
-                    can_spawn: false,
-                    web_search: false,
-                    context_limit: Some(32_000),
-                    instructions: Some("Second pass.".to_owned()),
-                    model: None,
-                    expected_pool: None,
+                Opening::Dispatch {
+                    request: dispatch(root_a.clone(), None, "blk-reopen-2"),
+                    max_live: None,
+                    update: SubagentSetupUpdate {
+                        profile: Some("review".to_owned()),
+                        can_spawn: false,
+                        web_search: false,
+                        context_limit: Some(32_000),
+                        instructions: Some("Second pass.".to_owned()),
+                        model: None,
+                    },
                 },
             )
             .await
@@ -810,15 +825,20 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
         let abandoned = control.live_subagents_for_user(user.id.clone()).await.unwrap().into_iter()
             .filter(|m| !keep.contains(&m.conversation_id))
             .map(|m| Closing { id: m.id(), end: End::Interrupted }).collect();
-        let stale = control.finish_rounds(abandoned).await.unwrap();
+        let stale = assignments.finish_rounds(abandoned).await.unwrap();
         let stale_ids: HashSet<_> = stale.into_iter().map(|s| s.member.conversation_id).collect();
         assert!(stale_ids.contains(&sub_a1));
         assert!(stale_ids.contains(&sub_a2_grandchild));
         assert!(!stale_ids.contains(&sub_b1));
         let b1_after = control.subagent_conversation(sub_b1.clone()).await.unwrap().unwrap();
         assert!(b1_after.is_running());
-        let wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
-        assert!(wakes.iter().any(|w| w.recipient == sub_a1));
+        let handoffs = control.assignments().handoffs(user.id.clone()).await.unwrap();
+        let report = handoffs.iter().find(|h| h.child == sub_a1).unwrap();
+        assert!(assignments.pending_report(report).await.unwrap().is_some());
+
+        for caller in [&root_a, &root_b, &root_c, &root_d, &sub_a1] {
+            control.end_running_job(caller.to_string()).await.unwrap();
+        }
 
         // Moving root_b to another workspace takes its subagent along cleanly.
         let workspace_2 = control
@@ -1206,8 +1226,9 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         // Extracted children in a project preserve Selection::Project.
         assert!(matches!(subs_a[0].target, Selection::Project { .. }));
         // Running legacy child #2 receives a persisted completion wake.
-        let mig_wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
-        assert!(mig_wakes.iter().any(|w| w.recipient == subs_a[1].subagent.conversation_id));
+        let handoffs = control.assignments().handoffs(user.id.clone()).await.unwrap();
+        let report = handoffs.iter().find(|h| h.child == subs_a[1].subagent.conversation_id).unwrap();
+        assert!(control.assignments().pending_report(report).await.unwrap().is_some());
 
         // Child #1 DB contains promoted root node (number = 0), its block, blob, attachment, and command output.
         let child_a1_id = subs_a[0].subagent.conversation_id.clone();
@@ -1600,13 +1621,14 @@ fn legacy_subagents_preserve_running_children_on_graceful_shutdown() {
         assert_eq!(remapped_jobs.len(), 1);
         assert_eq!(remapped_jobs[0].conversation, active.conversation_id);
 
-        let wakes = control.undelivered_wakes(user.id.clone()).await.unwrap();
+        let handoffs = control.assignments().handoffs(user.id.clone()).await.unwrap();
         assert!(
-            !wakes.iter().any(|w| w.recipient == active.conversation_id),
+            !handoffs.iter().any(|h| h.child == active.conversation_id),
             "running child preserved for auto-resume must not get a premature Aborted wake"
         );
+        let report = handoffs.iter().find(|h| h.child == finished.conversation_id).unwrap();
         assert!(
-            wakes.iter().any(|w| w.recipient == finished.conversation_id),
+            control.assignments().pending_report(report).await.unwrap().is_some(),
             "closed-but-undelivered child should still get its completion wake"
         );
 

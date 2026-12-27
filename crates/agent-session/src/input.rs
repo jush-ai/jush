@@ -30,9 +30,81 @@
 
 use std::collections::HashMap;
 
-use jush_shared_types::{AgentMessage, BlockId, CommandReport, PendingSteer, Timestamp};
+use jush_shared_gates::GateLease;
+use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandReport, PendingSteer, Timestamp};
 
 use jush_agent_store::PendingAgentInput;
+
+use super::{AgentMessageError, AssignmentPermit};
+
+/// A caller must hold the receiving assignment's turn for an append or
+/// a report. A report also relies on the call site on the selected path.
+/// Neither hold travels into the queue.
+pub enum Notice<'a> {
+    Message,
+    Requested,
+    Append(&'a AssignmentPermit),
+    Report(&'a AssignmentPermit, &'a GateLease),
+}
+
+impl Notice<'_> {
+    pub(super) fn admit(
+        self, message: &AgentMessage,
+        held: impl FnOnce(&AssignmentPermit, Option<&GateLease>) -> bool,
+    ) -> Result<(), AgentMessageError> {
+        let check = |turn: &AssignmentPermit, path: Option<&GateLease>| {
+            if turn.key() == &message.recipient_id && held(turn, path) { Ok(()) }
+            else { Err(AgentMessageError::Recipient) }
+        };
+        let kind = match self {
+            Self::Message => NoticeKind::Message,
+            Self::Requested => NoticeKind::Requested,
+            Self::Append(turn) => { check(turn, None)?; NoticeKind::Append }
+            Self::Report(turn, path) => { check(turn, Some(path))?; NoticeKind::Report }
+        };
+        if kind != NoticeKind::decoded(message) {
+            return Err(AgentMessageError::Invalid("the notice would change meaning on restore".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+/// An automatic report or append belongs to work already admitted. Neither
+/// can open a new assignment, even after a restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoticeKind {
+    Message,
+    Requested,
+    Append,
+    Report,
+}
+
+impl NoticeKind {
+    /// Existing checkpoints encode the distinction in the message itself.
+    /// Check new admissions against the same encoding before saving them.
+    pub(super) fn decoded(message: &AgentMessage) -> Self {
+        match message.event {
+            AgentMessageEvent::Message {} if message.is_append() => Self::Append,
+            AgentMessageEvent::Completion { .. } => {
+                if message.sender.as_ref().is_some_and(|sender| sender.conversation.is_some()) {
+                    Self::Requested
+                } else {
+                    Self::Report
+                }
+            }
+            AgentMessageEvent::Message {} | AgentMessageEvent::Permission { .. } |
+            AgentMessageEvent::Moved { .. } | AgentMessageEvent::MoveFailed { .. } |
+            AgentMessageEvent::Plugin { .. } => Self::Message,
+        }
+    }
+
+    fn can_wake(self) -> bool {
+        match self {
+            Self::Message | Self::Requested => true,
+            Self::Append | Self::Report => false,
+        }
+    }
+}
 
 /// One input waiting for a boundary.
 #[derive(Debug, Clone, PartialEq)]
@@ -213,8 +285,13 @@ impl InputQueue {
             .collect()
     }
 
+    /// Any input that can wake the member suffices. A report at the front
+    /// of the queue doesn't change the meaning of a message behind it.
     pub(super) fn has_wake(&self) -> bool {
-        self.entries.iter().any(|entry| matches!(entry, Input::Agent(input) if input.message.can_reopen()))
+        self.entries.iter().any(|entry| match entry {
+            Input::Agent(input) => NoticeKind::decoded(&input.message).can_wake(),
+            Input::Steer(_) | Input::Report(..) => false,
+        })
     }
 
     pub(super) fn has_agent_input(&self) -> bool {

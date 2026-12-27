@@ -34,9 +34,9 @@
 //!   was deleted, once the deletion is done.
 //! - A sender archived or deleted wakes for nothing: its wake goes.
 
-use jush_agent_session::{AgentSession, EndedTurn, TurnOutcome};
+use jush_agent_session::{AgentSession, EndedTurn, Notice, TurnOutcome};
 use jush_backend_database::tree;
-use jush_backend_database::wakes::{PendingWake, WakeKind};
+use jush_backend_database::wakes::PendingWake;
 use jush_backend_device_access::root_of;
 use jush_shared_types::{
     AgentMessage, AgentMessageEvent, CompletionOutcome, NodeId, Sender, SenderConversation, Timestamp, done_id,
@@ -93,7 +93,7 @@ impl Shard {
 
     /// Delivers each notice of the user's wakes that is not delivered yet.
     pub(crate) async fn deliver_undelivered_wakes(&self) {
-        let wakes = match self.services().control.notices(self.user().clone(), Some(WakeKind::Conversation)).await {
+        let wakes = match self.services().control.undelivered_wakes(self.user().clone()).await {
             Ok(wakes) => wakes,
             Err(error) => {
                 tracing::warn!(event = "wake.read_failed", user = %self.user(), %error, "the wakes waiting for delivery were not read");
@@ -219,7 +219,7 @@ impl Shard {
         let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
         if waiting {
             let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-            if let Err(error) = self.wake_agent(&wake.sender, &wake.sender_node, &message).await {
+            if let Err(error) = self.wake_agent(&wake.sender, Notice::Requested, &message).await {
                 // The notice stays; the next try delivers it.
                 tracing::warn!(event = "wake.undelivered", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's notice was not delivered");
                 return;

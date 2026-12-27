@@ -126,7 +126,7 @@ impl Drop for Resuming<'_> {
             self.shard.agent().resuming_changed(&root_of(&self.conversation));
         }
         self.shard.mark(Part::Conversation(self.conversation.clone()));
-        self.shard.settle_rested_subagent(self.conversation.clone());
+        self.shard.delegation().recheck(self.conversation.clone());
     }
 }
 
@@ -223,7 +223,7 @@ impl Shard {
                 // An opening reads the conversation's workflow, for which it
                 // waits up to 5 s while the device is not back yet. Read here
                 // first, it is held by the time the conversation opens.
-                shard.await_recovery(&mark.conversation).await;
+                shard.delegation().await_recovery(&mark.conversation).await;
                 let kept = shard.keep_before_opening(&mark.conversation);
                 if on
                     && let Ok(WorkflowChoice::Workflow { worktree, .. }) = shard.workflow_choice(&mark.conversation).await
@@ -310,7 +310,7 @@ impl Shard {
         // `follow_turn_end` returned early while closing, before `mark_working_trees`
         // ran) was marked `root = 0`. Settle it now if it is at rest with no live
         // children or running commands.
-        self.settle_rested_subagent(conversation);
+        self.delegation().recheck(conversation);
         outcome
     }
 
@@ -343,7 +343,7 @@ impl Shard {
         );
         let Some(mut resuming) = resuming else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
-            self.settle_rested_subagent(conversation);
+            self.delegation().recheck(conversation);
             return "held";
         };
         let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
@@ -358,12 +358,12 @@ impl Shard {
             }
             Ok(false) => {
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "skipped", reason = "not_interrupted_or_not_ours", "a marked turn was not the conversation's to resume");
-                self.settle_rested_subagent(conversation);
+                self.delegation().recheck(conversation);
                 "skipped"
             }
             Err(why) => {
                 tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "a turn the shutdown interrupted was not resumed");
-                self.settle_rested_subagent(conversation);
+                self.delegation().recheck(conversation);
                 "failed"
             }
         }

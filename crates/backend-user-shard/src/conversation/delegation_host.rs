@@ -1,0 +1,238 @@
+//! The shard lends delegation the facts and effects it can request.
+//! Only a `Target` can change its session. The session, the server and the
+//! conversation stores stay on this side of the boundary.
+
+use std::rc::Rc;
+
+use jush_agent_server::{Tree, WakeReceipt};
+use jush_agent_session::{AgentSession, Notice, Settle};
+use jush_backend_database::StorageError;
+use jush_backend_database::delegation::{Assignments, Roster};
+use jush_backend_database::subagent_conversations::{SubagentConversationRecord as Member, SubagentOutcome};
+use jush_backend_database::tree::{self, Delivery};
+use jush_backend_database::wakes::Handoff;
+use jush_backend_device_access::root_of;
+use jush_backend_device_access::round_jobs::{Check, Evidence};
+use jush_shared_gates::GateLease;
+use jush_shared_types::{AgentMessage, BlockId, ModelSelection, QueuedMessage};
+use jush_web_api_protocol::ids::{ConversationId, UserId};
+use tokio::task::JoinHandle;
+
+use super::ShardDevices;
+use super::delegation::{Delegation, State, Target, text};
+use crate::shard::Shard;
+
+#[derive(Clone)]
+pub(super) struct Host(Rc<Shard>);
+
+impl Shard {
+    pub(crate) fn delegation(&self) -> Delegation {
+        Delegation::new(Host(self.this()))
+    }
+}
+
+impl Host {
+    pub(super) fn state(&self) -> &State { &self.0.delegation }
+    pub(super) fn control(&self) -> Assignments<'_> { self.0.services().control.assignments() }
+    pub(super) fn user(&self) -> &UserId { self.0.user() }
+    pub(super) fn stopping(&self) -> bool { self.0.is_closing() }
+    pub(super) async fn shutdown(&self) { self.0.closed().await }
+
+    pub(super) fn submit<T: 'static>(&self, work: impl Future<Output = T> + 'static) -> JoinHandle<T> {
+        self.0.tasks().spawn_local(work)
+    }
+
+    pub(super) async fn hydrate(&self) -> Result<Vec<Member>, StorageError> {
+        self.0.hydrate_subagent_runtime().await
+    }
+
+    pub(super) fn reconciled(&self, roster: Roster) {
+        self.0.subagents().replace_roster(roster);
+    }
+
+    pub(super) async fn evidence(&self, member: &Member, check: Check) -> Result<Evidence, StorageError> {
+        self.0.device_shard().round_evidence(member.id(), member.started_at, member.first_input.clone(), check).await
+    }
+
+    pub(super) async fn origin(&self, id: &ConversationId, job: String) -> Result<BlockId, String> {
+        let root = root_of(id);
+        let origin = self.0.services().conversations.read(id, move |db| tree::job_call(db, &root, &job))
+            .await.map_err(text)?.flatten().ok_or_else(|| "the original call cannot be identified".to_owned())?;
+        let tree = self.0.agent().tree(&root_of(id)).ok_or_else(|| "the calling session closed".to_owned())?;
+        if tree.root().session().position(&origin).await.map_err(text)?.is_none() {
+            return Err("the original call is no longer on this branch".to_owned());
+        }
+        Ok(origin)
+    }
+
+    pub(super) async fn delivery(
+        &self, id: &ConversationId, message: BlockId, report: Option<AgentMessage>,
+    ) -> Result<Delivery, String> {
+        let root = root_of(id);
+        Ok(self.0.services().conversations.read(id, move |db| tree::delivery(db, &root, &message, report.as_ref()))
+            .await.map_err(text)?.unwrap_or(Delivery::Absent))
+    }
+
+    pub(super) fn pooled(&self, member: &Member) -> bool {
+        self.0.subagents().is_active_pool_subagent(member)
+    }
+
+    pub(super) fn assigned(&self, id: &ConversationId) -> bool {
+        self.0.subagents().has_assignment(id)
+    }
+
+    pub(super) fn await_report(&self, report: &Handoff) -> bool {
+        self.0.subagents().await_report(report)
+    }
+
+    pub(super) fn release_report(&self, to: &ConversationId, message: &BlockId) -> bool {
+        self.0.subagents().release_report(to, message)
+    }
+
+    pub(super) fn superseded(&self, member: &Member) { self.0.subagents().remove_waits(member) }
+
+    pub(super) async fn ended(&self, member: &Member) {
+        if !self.0.subagents().mark_ended(member) { return }
+        let id = &member.conversation_id;
+        if let Some(tree) = self.0.agent().tree(&root_of(id)).filter(|tree| !tree.is_running()) {
+            tree.end_commands_with_work();
+        }
+        if member.outcome == Some(SubagentOutcome::Aborted) {
+            self.0.schedules_held(id).await;
+        }
+    }
+
+    pub(super) fn changed(&self, member: &Member) { self.0.notify_subagent_parents(member) }
+
+    pub(super) fn waiting(&self, parent: &ConversationId) -> bool {
+        self.0.subagents().has_live_children_sync(parent)
+    }
+
+    pub(super) fn rested(&self, id: &ConversationId) { self.0.follow_turn_end(id) }
+}
+
+impl Target {
+    fn tree(&self) -> Option<Rc<Tree<ShardDevices>>> {
+        self.host().0.agent().tree(self.turn().key())
+    }
+
+    pub(super) fn resuming(&self) -> bool { self.host().0.restart_resumes().contains(&self.id()) }
+    pub(super) fn running(&self) -> bool { self.tree().is_some_and(|tree| tree.is_running()) }
+    pub(super) fn turn_goes_on(&self) -> bool {
+        self.tree().is_some_and(|tree| tree.root().session().status().turn_goes_on)
+    }
+
+    pub(super) async fn flush(&self) -> Result<(), String> {
+        if let Some(tree) = self.tree() {
+            tree.root().session().flush().await.map_err(text)?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn abort(&self) {
+        self.host().0.agent().abort_root_completely(self.turn().key()).await;
+    }
+
+    pub(super) async fn finish_stop(&self) -> Result<(), String> {
+        self.host().0.agent().finish_stop(self.turn().key()).await.map_err(text)
+    }
+
+    pub(super) async fn adopt_commands(&self) -> Result<(), String> {
+        self.host().0.agent().adopt_tree_commands(self.turn().key()).await
+    }
+
+    pub(super) fn started(&self, member: &Member) {
+        let shard = &self.host().0;
+        shard.subagents().remember_subagent(member);
+        if member.round > 1 { shard.schedules_changed(&self.id()) }
+    }
+
+    pub(super) fn profile_resolved(&self) {
+        self.host().0.subagents().set_profile_unavailable(&self.id(), false);
+    }
+
+    pub(super) async fn refresh(&self, model: Option<ModelSelection>) {
+        let agent = self.host().0.agent();
+        let root = self.turn().key();
+        if agent.tree(root).is_none() { return }
+        if let Some(model) = model && let Ok(Some(switch)) = agent.prepare_switch(root, model).await {
+            agent.switch_model(root, switch).await;
+        }
+        let _ = self.adopt_commands().await;
+    }
+
+    pub(super) async fn carry(&self, from: &ConversationId, text: &str) -> Result<String, String> {
+        self.host().0.carry_attachments(from, &self.id(), text).await
+    }
+
+    pub(super) async fn open(&self) -> Result<(), String> {
+        self.host().0.open_for_input(&self.id()).await
+    }
+
+    pub(super) async fn append(&self, notice: AgentMessage, member: bool) -> Result<WakeReceipt, String> {
+        let shard = &self.host().0;
+        if member { shard.pass_failure(&self.id()) }
+        shard.wake_agent(&self.id(), Notice::Append(self.turn()), &|_| notice.clone()).await
+    }
+
+    pub(super) async fn submit_prompt(&self, round: u64, message: QueuedMessage) -> Result<(), String> {
+        self.open().await?;
+        let tree = self.tree().ok_or_else(|| "the agent closed".to_owned())?;
+        let session = tree.root().session();
+        if !self.host().control().member(self.id()).await.map_err(text)?
+            .is_some_and(|now| now.is_running() && now.round == round)
+        {
+            return Err("the assignment ended before it started".to_owned());
+        }
+        if !session.knows_turn(&message.id) {
+            drop(session.send_message(message).map_err(text)?);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recipient(&self) -> Result<Recipient<'_>, String> {
+        self.open().await?;
+        let tree = self.tree().ok_or_else(|| "the recipient closed".to_owned())?;
+        let path = tree.root().hold_path().ok_or_else(|| "the recipient is changing versions".to_owned())?;
+        Ok(Recipient { target: self, tree, path })
+    }
+}
+
+/// The selected path cannot change between checking the call and
+/// accepting the report. Only the saved-input wait can leave this scope.
+pub(super) struct Recipient<'a> {
+    target: &'a Target,
+    tree: Rc<Tree<ShardDevices>>,
+    path: GateLease,
+}
+
+impl Recipient<'_> {
+    pub(super) async fn contains(&self, site: &BlockId) -> Result<bool, String> {
+        Ok(self.tree.root().session().position(site).await.map_err(text)?.is_some())
+    }
+
+    pub(super) async fn release_failure(&self) {
+        self.target.host().0.settle_failure_hold(&self.target.id()).await;
+    }
+
+    pub(super) async fn accept(self, notice: AgentMessage) -> Result<Pending, String> {
+        self.tree.root().session().accept_agent_message(Notice::Report(self.target.turn(), &self.path), notice).await.map_err(text)?;
+        Ok(self.pending())
+    }
+
+    pub(super) fn pending(self) -> Pending { Pending(self.tree.root().session().clone()) }
+}
+
+pub(super) struct Pending(AgentSession);
+
+impl Pending {
+    pub(super) async fn saved(self, host: &Host) -> Result<bool, String> {
+        let mut status = self.0.status_watch();
+        tokio::select! {
+            _ = host.shutdown() => return Ok(false),
+            _ = status.wait_for(|s| !s.input || s.settle == Settle::Closed) => {}
+        }
+        self.0.flush().await.map_err(text)?;
+        Ok(true)
+    }
+}

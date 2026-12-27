@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use jush_agent_session::TurnSource;
 use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_database::subagent_conversations::SubagentOutcome;
 use jush_backend_device_access::root_of;
@@ -227,7 +228,7 @@ impl Shard {
             }
         }
         match self
-            .resume_unfinished_turn(conversation, |failed| &failed.id == error, None, jush_agent_session::TurnSource::Wake)
+            .resume_unfinished_turn(conversation, |failed| &failed.id == error, None, TurnSource::Wake)
             .await
         {
             Ok(true) => tracing::info!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "resumed", "a failed turn resumed at its retry time"),
@@ -255,7 +256,7 @@ impl Shard {
         conversation: &ConversationId,
         ended: impl Fn(&ErrorBlock) -> bool,
         reason: Option<&str>,
-        source: jush_agent_session::TurnSource,
+        source: TurnSource,
     ) -> Result<bool, String> {
         self.restore_tree(conversation).await?;
         let _files = self

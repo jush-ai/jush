@@ -544,13 +544,6 @@ pub struct AgentShown {
     pub failure: Option<String>,
 }
 
-/// One aborted agent returned by `jush agent abort`.
-#[derive(Debug, Clone)]
-pub struct AgentAborted {
-    pub number: u64,
-    pub conversation_id: String,
-}
-
 /// A single invocation of a delegation command, not the shell that ran it.
 #[derive(Debug, Clone)]
 pub struct AgentCall {
@@ -563,6 +556,9 @@ pub struct AgentCall {
 /// Unified subagent orchestration implemented once by the product shard for
 /// independent subagent conversations.
 pub trait AgentCoordinator {
+    /// Whether the coordinator issued this turn for assignment input.
+    fn issued(&self, turn: &jush_agent_session::AssignmentPermit) -> bool;
+
     /// Bind an accepted turn to the member's assignment before inference.
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: jush_agent_session::TurnSource,
@@ -610,13 +606,13 @@ pub trait AgentCoordinator {
         target: String,
     ) -> LocalBoxFuture<'a, Result<AgentShown, String>>;
 
-    /// Aborts one or more running subagents (`jush agent abort`).
+    /// Aborts one target of `jush agent abort` and returns its number.
     fn abort<'a>(
         &'a self,
         caller: &'a NodeId,
         call: AgentCall,
-        targets: Vec<String>,
-    ) -> LocalBoxFuture<'a, Result<Vec<AgentAborted>, String>>;
+        target: String,
+    ) -> LocalBoxFuture<'a, Result<u64, String>>;
 
     /// Reads or changes `caller`'s working directory (`jush agent cwd`).
     fn cwd<'a>(

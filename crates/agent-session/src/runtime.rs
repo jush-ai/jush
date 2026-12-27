@@ -63,8 +63,8 @@ impl SystemPrompt {
     }
 }
 
-/// Why the session is about to infer. Only an accepted action asks; a
-/// command finishing or a completion notice cannot start a new assignment.
+/// Why an accepted action asks to run. An append or automatic report
+/// continues an assignment but cannot start one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnSource {
     Dispatch,
@@ -74,6 +74,10 @@ pub enum TurnSource {
 }
 
 pub trait SessionRuntime {
+    /// Only the coordinator's turn, and for a report this node's path
+    /// lease, can authorize assignment input. A session copy has neither.
+    fn holds_assignment(&self, _turn: &super::AssignmentPermit, _path: Option<&GateLease>) -> bool { false }
+
     /// Enter the accepted turn before running it. True asks the session to
     /// save the opening input before the first inference.
     fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<bool, String>> {

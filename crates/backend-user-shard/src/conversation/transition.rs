@@ -557,7 +557,7 @@ impl Shard {
         // elsewhere) without waking archived conversations.
         self.subagents().set_active_pool_project(id.clone(), None);
         let worker_ids: Vec<_> = change.stopped.iter().map(|closed| closed.member.conversation_id.clone()).collect();
-        self.apply_scope_change(change).await;
+        self.delegation().apply_scope_change(change).await;
         for worker_id in worker_ids {
             if let Ok(Some(record)) = control.conversation(worker_id.clone()).await
                 && let Ok(devices) = device.release_devices(&record).await

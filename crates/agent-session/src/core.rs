@@ -50,7 +50,7 @@ use super::{
     cancel::{CancelReason, TurnCancel},
     compaction::{IDLE_COMPACTION_SHARE, IDLE_COMPACTION_WINDOW},
     editing::{EditCheck, EditError, EditInFlight, EditSubmission},
-    input::{Input, InputQueue, Opens, Take},
+    input::{Input, InputQueue, NoticeKind, Opens, Take},
     persist::PersistMarks,
     reports::Watched,
     runtime::{CallCommand, CommandLook, SessionRuntime},
@@ -449,14 +449,46 @@ pub(crate) fn interrupted_text(end: &CallEnd<'_>, command: Option<&CommandId>) -
     }
 }
 
+/// The queue stores the schedule mark or the dispatch's turn ID. Decode
+/// those at entry, never while deciding what an action is allowed to do.
+pub(super) enum Prompt {
+    User,
+    Dispatch,
+    Schedule(ScheduleMark),
+}
+
+impl Prompt {
+    fn decoded(turn: &TurnId, schedule: Option<ScheduleMark>) -> Self {
+        match schedule {
+            Some(mark) => Self::Schedule(mark),
+            None if turn.is_dispatch() => Self::Dispatch,
+            None => Self::User,
+        }
+    }
+
+    pub(super) fn source(&self) -> super::TurnSource {
+        match self {
+            Self::User => super::TurnSource::User,
+            Self::Dispatch => super::TurnSource::Dispatch,
+            Self::Schedule(_) => super::TurnSource::Wake,
+        }
+    }
+
+    pub(super) fn schedule(&self) -> Option<ScheduleMark> {
+        match self {
+            Self::Schedule(mark) => Some(mark.clone()),
+            Self::User | Self::Dispatch => None,
+        }
+    }
+}
+
 pub(super) enum ActionKind {
     /// A message: appends a `user` block and runs a turn.
     Send {
         content: Vec<UserContentBlock>,
         /// The comments sent with it, which its `user` block keeps.
         comments: Vec<MessageComment>,
-        /// The schedule's run that sent it, which its `user` block keeps.
-        schedule: Option<ScheduleMark>,
+        prompt: Prompt,
     },
     /// Input that arrived while nothing ran, command reports or agent
     /// messages: it opens a turn of its own, never shown in the queue.
@@ -1061,7 +1093,8 @@ impl SessionCore {
             queued_ahead = self.pending.len(),
             "a message was admitted"
         );
-        Ok(self.push_action(ActionKind::Send { content, comments, schedule }, id))
+        let prompt = Prompt::decoded(&id, schedule);
+        Ok(self.push_action(ActionKind::Send { content, comments, prompt }, id))
     }
 
     /// Admits a retry, a resume or a compaction pass.
@@ -1139,7 +1172,9 @@ impl SessionCore {
                 pending_ms,
                 "a steer no turn took opens the next turn"
             );
-            let kind = ActionKind::Send { content: steer.content, comments: steer.comments, schedule: steer.schedule };
+            let kind = ActionKind::Send {
+                content: steer.content, comments: steer.comments, prompt: Prompt::decoded(&turn, steer.schedule),
+            };
             self.start_action(kind, turn, None, pending_ms.unwrap_or(0));
             return;
         }
@@ -1167,11 +1202,11 @@ impl SessionCore {
         let cancel = TurnCancel::new();
         self.held = false;
         let unwritten = match &kind {
-            ActionKind::Send { content, comments, schedule } => Some(QueuedMessage {
+            ActionKind::Send { content, comments, prompt } => Some(QueuedMessage {
                 id: turn.clone(),
                 content: content.clone(),
                 comments: comments.clone(),
-                schedule: schedule.clone(),
+                schedule: prompt.schedule(),
             }),
             _ => None,
         };
@@ -1558,7 +1593,7 @@ impl SessionCore {
             && let Some(QueuedMessage { id, content, comments, schedule }) = run.unwritten.take()
         {
             self.pending.push_front(PendingAction {
-                kind: ActionKind::Send { content, comments, schedule },
+                kind: ActionKind::Send { content, comments, prompt: Prompt::decoded(&id, schedule) },
                 turn: id,
                 reply: None,
                 admitted_at: self.clock.now(),
@@ -1577,9 +1612,12 @@ impl SessionCore {
     /// checkpoint.
     fn queue_steers(&mut self, mut ahead: usize) {
         while let Some(steer) = self.inputs.take_first_steer() {
+            let turn = TurnId::try_from(steer.id.into_string()).expect("a block id is not empty");
             self.pending.insert(ahead, PendingAction {
-                kind: ActionKind::Send { content: steer.content, comments: steer.comments, schedule: steer.schedule },
-                turn: TurnId::try_from(steer.id.into_string()).expect("a block id is not empty"),
+                kind: ActionKind::Send {
+                    content: steer.content, comments: steer.comments, prompt: Prompt::decoded(&turn, steer.schedule),
+                },
+                turn,
                 reply: None,
                 admitted_at: self.clock.now(),
             });
@@ -1707,7 +1745,7 @@ impl SessionCore {
             match reason {
                 CancelReason::Stop => self.push_user(turn, content, comments, None, schedule),
                 CancelReason::Hold(_) => self.pending.push_front(PendingAction {
-                    kind: ActionKind::Send { content, comments, schedule },
+                    kind: ActionKind::Send { content, comments, prompt: Prompt::decoded(&turn, schedule) },
                     turn,
                     reply: None,
                     admitted_at: self.clock.now(),
@@ -1773,14 +1811,12 @@ impl SessionCore {
         // A dispatch belongs to the assignment, not to the user's draft.
         // Giving it back would also erase the receipt recovery looks for.
         // A call the model is writing shows as the answer before its block.
-        if !matches!(run.kind.as_ref(), ActionKind::Send { .. }) || run.turn.is_dispatch() || run.cancel.is_cancelled()
+        if !matches!(run.kind.as_ref(), ActionKind::Send { prompt: Prompt::User, .. }) || run.cancel.is_cancelled()
             || !self.inputs.pending_steers().is_empty() || !self.writing.is_empty()
         {
             return false;
         }
-        if let Some(message) = &run.unwritten {
-            return message.schedule.is_none();
-        }
+        if run.unwritten.is_some() { return true }
         let blocks = self.transcript.blocks();
         let Some(at) = blocks
             .iter()
@@ -2054,11 +2090,11 @@ impl SessionCore {
         self.pending
             .iter()
             .filter_map(|action| match &action.kind {
-                ActionKind::Send { content, comments, schedule } => Some(QueuedMessage {
+                ActionKind::Send { content, comments, prompt } => Some(QueuedMessage {
                     id: action.turn.clone(),
                     content: content.clone(),
                     comments: comments.clone(),
-                    schedule: schedule.clone(),
+                    schedule: prompt.schedule(),
                 }),
                 _ => None,
             })
@@ -2115,7 +2151,8 @@ impl SessionCore {
                 path = "starts_turn",
                 "a steer was admitted while nothing ran, and starts the turn"
             );
-            drop(self.push_action(ActionKind::Send { content, comments, schedule }, own_turn));
+            let prompt = Prompt::decoded(&own_turn, schedule);
+            drop(self.push_action(ActionKind::Send { content, comments, prompt }, own_turn));
             return Ok(());
         }
         // A steer no running turn will take, as one sent after a Stop, names
@@ -2351,10 +2388,10 @@ impl SessionCore {
                     // A completion describes its original delegation even
                     // when the sender has since taken another assignment.
                     let sender_below = input.message.sender.as_ref().is_some_and(|sender| {
-                        if matches!(input.message.event, jush_shared_types::AgentMessageEvent::Completion { .. }) {
-                            sender.conversation.is_none()
-                        } else {
-                            self.runtime.is_below(&sender.id)
+                        match NoticeKind::decoded(&input.message) {
+                            NoticeKind::Report => true,
+                            NoticeKind::Requested => false,
+                            NoticeKind::Append | NoticeKind::Message => self.runtime.is_below(&sender.id),
                         }
                     });
                     self.transcript

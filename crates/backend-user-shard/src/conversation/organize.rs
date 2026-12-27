@@ -29,11 +29,12 @@ use jush_backend_device_access::attachment_commands;
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::root_of;
 use jush_agent_server::{Wake, WakeReceipt};
+use jush_agent_session::Notice;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_backend_database::wakes::{PendingWake, WakeKind};
+use jush_backend_database::wakes::PendingWake;
 use jush_backend_database::workspaces::WorkspaceRecord;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchText};
@@ -239,23 +240,21 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
     let wakes = call.args.wake_when_done == Some(true);
     let sender = sender_of(&shard, &call, &sending, wakes, &port).await?;
     let name = Finished::name_of(&recipient.id, recipient.title.as_deref());
-    let root = root_of(&recipient.id);
     let control = &shard.services().control;
     // The main agent is agent 0.
     let asked = call.args.agent.filter(|number| *number != 0);
-    let (target_conv, to) = match asked {
-        None => (recipient.id.clone(), root.clone()),
+    let target_conv = match asked {
+        None => recipient.id.clone(),
         Some(number) => {
             let (sub, _) = control
                 .subagent_by_root_number(recipient.id.clone(), number)
                 .await
                 .map_err(failed)?
                 .ok_or_else(|| failed(format!("{name} has no agent {number}")))?;
-            let target_node = root_of(&sub.conversation_id);
-            (sub.conversation_id, target_node)
+            sub.conversation_id
         }
     };
-    let receipt = deliver(&shard, &sender, &target_conv, &to, content)
+    let receipt = deliver(&shard, &sender, &target_conv, content)
         .await
         .map_err(failed)?;
     let shown = match asked {
@@ -328,20 +327,7 @@ struct Sender {
 }
 
 impl Shard {
-    /// Wakes the agent `node` of the conversation with the message `message`
-    /// builds for the agent that takes it (`AgentServer::wake`): an agent's
-    /// message to another conversation, and the notice of its end
-    /// (`wakes.rs`).
-    ///
-    /// Opens the conversation's tree, as an open does, when the tree is
-    /// closed. Answers the agent that took it once the message is in its
-    /// checkpoint.
-    pub(crate) async fn wake_agent(
-        &self,
-        conversation: &ConversationId,
-        _node: &NodeId,
-        message: &dyn Fn(&NodeId) -> AgentMessage,
-    ) -> Result<WakeReceipt, String> {
+    pub(super) async fn open_for_input(&self, conversation: &ConversationId) -> Result<(), String> {
         let root = root_of(conversation);
         if self.agent().tree(&root).is_none() {
             // Counted before the open, so the close waits for it before the
@@ -352,8 +338,27 @@ impl Shard {
             }
             self.restore_tree(conversation).await?;
         }
+        Ok(())
+    }
+
+    /// Wakes the root of the conversation with the message `message`
+    /// builds for the agent that takes it (`AgentServer::wake`): an agent's
+    /// message to another conversation, and the notice of its end
+    /// (`wakes.rs`).
+    ///
+    /// Opens the conversation's tree, as an open does, when the tree is
+    /// closed. Answers the agent that took it once the message is in its
+    /// checkpoint.
+    pub(crate) async fn wake_agent(
+        &self,
+        conversation: &ConversationId,
+        notice: Notice<'_>,
+        message: &dyn Fn(&NodeId) -> AgentMessage,
+    ) -> Result<WakeReceipt, String> {
+        self.open_for_input(conversation).await?;
+        let root = root_of(conversation);
         let resuming = self.settle_failure_hold(conversation).await;
-        let mut receipt = self.agent().wake(&root, Wake::Notice(message)).await?;
+        let mut receipt = self.agent().wake(&root, Wake::Notice(notice, message)).await?;
         if resuming {
             receipt.held_by_failure = None;
         }
@@ -396,7 +401,7 @@ impl Shard {
     }
 }
 
-/// Wakes the agent `node` of the user's conversation `to` with `content`, an
+/// Wakes the root of the user's conversation `to` with `content`, an
 /// agent's message from `sender`, as `send` and `new` deliver one, keeps the
 /// wake it asks for with the agent that took it (`wakes.rs`), and answers
 /// that agent.
@@ -404,7 +409,7 @@ impl Shard {
 /// The wake is kept once the message is admitted, so a message the
 /// recipient holds on neither its path nor its queue was removed; the check
 /// after keeping it settles a rest that came first.
-async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &NodeId, content: &str) -> Result<WakeReceipt, String> {
+async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &str) -> Result<WakeReceipt, String> {
     let content = shard.carry_attachments(&sender.sending, to, content).await?;
     let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
     let timestamp = shard.services().clock.now();
@@ -417,7 +422,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
         event: AgentMessageEvent::Message {},
         origin: sender.origin.clone(),
     };
-    let receipt = shard.wake_agent(to, node, &message).await?;
+    let receipt = shard.wake_agent(to, Notice::Message, &message).await?;
     if sender.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes) {
         let wake = PendingWake {
             recipient: to.clone(),
@@ -426,9 +431,6 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
             sender: sender.sending.clone(),
             sender_node: sender.node.clone(),
             notice: None,
-            kind: WakeKind::Conversation,
-            sender_round: None,
-            report: None,
         };
         shard
             .services()
@@ -569,7 +571,7 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
     {
         tracing::warn!(event = "conversation.title_failed", conversation = %id, %error, "a started conversation was not titled");
     }
-    deliver(&shard, &sender, &record.id, &root_of(&record.id), &content)
+    deliver(&shard, &sender, &record.id, &content)
         .await
         .map_err(|reason| unsent("the brief was not delivered", reason))?;
     let shown = match title {

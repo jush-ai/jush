@@ -96,13 +96,10 @@ impl AgentMessage {
         BlockId::try_from(format!("{APPEND_PREFIX}{job}:{invocation}")).expect("an append ID is not empty")
     }
 
-    /// A message to an existing assignment can continue it, not start one.
-    pub fn can_reopen(&self) -> bool {
-        match self.event {
-            AgentMessageEvent::Message {} => !self.id.as_str().starts_with(APPEND_PREFIX),
-            AgentMessageEvent::Completion { .. } => self.sender.as_ref().is_some_and(|sender| sender.conversation.is_some()),
-            _ => true,
-        }
+    /// The checkpoint format identifies a message to an existing
+    /// assignment by the same prefix that `append_id` writes.
+    pub fn is_append(&self) -> bool {
+        matches!(self.event, AgentMessageEvent::Message {}) && self.id.as_str().starts_with(APPEND_PREFIX)
     }
 }
 

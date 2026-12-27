@@ -15,7 +15,7 @@
 //!   several passes.
 
 use jush_agent_session::{
-    TranscriptSnapshot, compaction_refusal, testing::COMPACTION_SUMMARY_INSTRUCTION,
+    Notice, TranscriptSnapshot, compaction_refusal, testing::COMPACTION_SUMMARY_INSTRUCTION,
 };
 use jush_agent_store::{
     media::{BlobStore, ModelView},
@@ -671,7 +671,7 @@ async fn a_compact_stopped_after_a_finished_turn_holds_neither_a_later_message_n
 
     // A message that comes after the stop wakes the session as usual.
     session
-        .accept_agent_message(agent_message("news"))
+        .accept_agent_message(Notice::Message, agent_message("news"))
         .await
         .unwrap();
     session.settled().await;
@@ -1743,7 +1743,7 @@ async fn a_message_that_came_during_the_compact_action_opens_the_next_turn() {
     let again = session.compact().unwrap();
     until(|| provider.requests().len() == 6).await;
     session
-        .accept_agent_message(agent_message("m1"))
+        .accept_agent_message(Notice::Message, agent_message("m1"))
         .await
         .unwrap();
     let _ = second_release.send(());
@@ -3578,7 +3578,7 @@ async fn a_pass_keeps_the_users_newest_words_within_their_budget_beside_its_summ
     steer.push(screenshot());
     session.steer(steer, BlockId::try_from("s1").unwrap()).unwrap();
     session
-        .accept_agent_message(agent_message("m1"))
+        .accept_agent_message(Notice::Message, agent_message("m1"))
         .await
         .unwrap();
     let _ = releases.borrow_mut().remove(0).send(());

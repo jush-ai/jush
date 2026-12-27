@@ -1506,39 +1506,12 @@ pub struct RoundState {
     pub facts: SummaryFacts,
     pub written: String,
     pub started: bool,
-    pub commands: bool,
-    pub recorded: std::collections::HashSet<String>,
-    pub finished: std::collections::HashSet<CommandId>,
 }
 
 pub fn round_state(
-    db: &Connection, node: &NodeId, input: Option<&TurnId>, scope: &jush_agent_store::CommandScope,
-    indexed: &[CommandId],
+    db: &Connection, node: &NodeId, input: Option<&TurnId>, started_at: Timestamp, commands: &running::RoundCommands,
 ) -> Result<RoundState, StorageError> {
-    let started_at = scope.since;
-    let mut commands = false;
-    let mut recorded = std::collections::HashSet::new();
-    let mut previous = std::collections::HashSet::new();
-    let mut query = db.prepare_cached("SELECT job_id, service, command_id, started_at FROM running_commands")?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        let job: String = row.get(0)?;
-        let started = decode("running_commands", "started_at", Timestamp::from_millisecond(row.get(3)?))?;
-        if !scope.includes(&job, started) {
-            previous.insert(row.get::<_, String>(2)?);
-        } else {
-            recorded.insert(job);
-            commands |= !row.get::<_, bool>(1)?;
-        }
-    }
-    let mut finished = std::collections::HashSet::new();
-    let mut output = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM command_outputs WHERE command_id = ?1)")?;
-    for id in indexed {
-        if output.query_row([id.as_str()], |row| row.get::<_, bool>(0))? {
-            finished.insert(id.clone());
-        }
-    }
-    let mut facts = summary_waiting_on(db, |command| !previous.contains(command.as_str()))?;
+    let mut facts = summary_waiting_on(db, |command| commands.belongs(command))?;
     let path = Path::read(db, node.as_str())?;
     let from = match input {
         Some(input) => match turn_position(db, node, input)? {
@@ -1580,7 +1553,7 @@ pub fn round_state(
         facts.last_turn = None;
         String::new()
     };
-    Ok(RoundState { facts, written, started, commands, recorded, finished })
+    Ok(RoundState { facts, written, started })
 }
 
 /// The old tree kept the end in the node's record, not necessarily in a

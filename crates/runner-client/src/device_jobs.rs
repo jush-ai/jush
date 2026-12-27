@@ -14,7 +14,7 @@
 //! the agent that ran it takes it up again.
 
 use std::{
-    cell::RefCell,
+    cell::{RefCell, RefMut},
     collections::{HashMap, HashSet},
     rc::Rc,
 };
@@ -104,6 +104,8 @@ pub(crate) struct JobEntry {
     /// A restarted backend knows it only from its records: it stays, ended
     /// or not, until the agent that ran it takes it up.
     parked: bool,
+    /// A parked job may have no saved command to hear of its end.
+    unclaimed_end: Option<Box<dyn FnOnce()>>,
     /// Whether an agent took it up and said whose it is; true for a job
     /// started here.
     claimed: watch::Sender<bool>,
@@ -298,6 +300,7 @@ impl DeviceJobs {
                 seen: [0; 2],
                 resyncing: None,
                 parked: false,
+                unclaimed_end: None,
                 claimed: watch::Sender::new(true),
                 sent_to: None,
                 start: None,
@@ -359,6 +362,7 @@ impl DeviceJobs {
             seen: [0; 2],
             resyncing: None,
             parked: false,
+            unclaimed_end: None,
             claimed: watch::Sender::new(false),
             sent_to: None,
             start: None,
@@ -367,6 +371,7 @@ impl DeviceJobs {
             device_id: None,
         });
         job.parked = false;
+        job.unclaimed_end = None;
         job.origin = entry.origin;
         // Its calls, which each run once the job is claimed, stop with the
         // command that took it up.
@@ -442,6 +447,16 @@ impl DeviceJobs {
         }
     }
 
+    /// The reconnect itself prompts a check. If the job is still running,
+    /// request another at its end unless a command takes it up first.
+    pub fn on_unclaimed_end(&self, id: &str, check: impl FnOnce() + 'static) {
+        if let Some(job) = self.0.borrow_mut().jobs.get_mut(id)
+            && job.parked && job.shared.ended().is_none()
+        {
+            job.unclaimed_end = Some(Box::new(check));
+        }
+    }
+
     /// A reconnect can establish an end even when no command survived
     /// to claim it. Absence, including a device still away, proves nothing.
     pub fn ended_unclaimed(&self, id: &str) -> bool {
@@ -505,7 +520,7 @@ impl DeviceJobs {
         };
         match &mut job.resyncing {
             Some(resync) => resync.end = Some(end),
-            None => settle(&mut table, id, end),
+            None => settle(table, id, end),
         }
         true
     }
@@ -739,7 +754,7 @@ impl DeviceJobs {
             }
         }
         if let Some(end) = resync.release(job) {
-            settle(&mut table, id, end);
+            settle(table, id, end);
         }
     }
 }
@@ -775,7 +790,7 @@ fn command_ended(id: &str, job: &JobEntry, end: &JobEnd) {
 /// The job `id` of `table` ended with `end`: its consumer learns the end,
 /// and it leaves the table, unless it is parked, when it waits there for
 /// the agent that takes it up.
-fn settle(table: &mut Table, id: &str, end: JobEnd) {
+fn settle(mut table: RefMut<'_, Table>, id: &str, end: JobEnd) {
     let Some(job) = table.jobs.get_mut(id) else {
         return;
     };
@@ -783,7 +798,10 @@ fn settle(table: &mut Table, id: &str, end: JobEnd) {
     command_ended(id, job, &end);
     job.shared.finish(end);
     if !job.parked {
-        forget(table, id);
+        forget(&mut table, id);
+    } else if let Some(check) = job.unclaimed_end.take() {
+        drop(table);
+        check();
     }
 }
 
@@ -829,6 +847,7 @@ impl JobEntry {
             seen: [0; 2],
             resyncing: None,
             parked: true,
+            unclaimed_end: None,
             claimed: watch::Sender::new(false),
             sent_to: None,
             start: None,

@@ -373,6 +373,16 @@ impl Shard {
         let Some((serving, reported)) = self.bind(&device.id, device.restricted, runner, hello) else {
             return;
         };
+        let jobs = self.devices().jobs(&device.id);
+        for job in recorded.iter().filter(|job| job.sent) {
+            let shard = Rc::downgrade(&self);
+            let conversation = job.conversation.clone();
+            jobs.on_unclaimed_end(&job.job, move || {
+                if let Some(shard) = shard.upgrade() {
+                    shard.delegation().recheck(conversation);
+                }
+            });
+        }
         self.take_up(recorded.into_iter().map(|recorded| recorded.conversation));
         if started_anew {
             let shard = self.clone();
@@ -847,7 +857,7 @@ impl Shard {
                     return;
                 }
                 match shard.restore_tree(&conversation).await {
-                    Ok(()) => shard.settle_rested_subagent(conversation),
+                    Ok(()) => shard.delegation().recheck(conversation),
                     Err(error) => tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored"),
                 }
             });

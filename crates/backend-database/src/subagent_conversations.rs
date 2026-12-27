@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json, workflow_columns};
 use super::control::ControlService;
-use super::delegation::{self, Caller, Dispatch, Opening, RoundId};
+use super::delegation::{self, Assignments, Caller, Dispatch, Opening, RoundId};
 use super::conversation_index::{ConversationRecord, TargetColumns, inherit_devices, target_row, title_row};
 use super::schedules::count_from_now_in;
 use super::selection::Selection;
@@ -150,7 +150,7 @@ fn listed_in(
     Ok(listed)
 }
 
-/// Outcome of [`ControlService::create_subagent_conversation`].
+/// Outcome of [`Assignments::create_subagent_conversation`].
 #[derive(Debug, Clone)]
 pub enum SubagentCreation {
     /// Both the conversation row and `subagent_conversations` row were created.
@@ -182,9 +182,6 @@ pub struct NewSubagentConversation {
     pub dispatch: Dispatch,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
-    /// When `Some((project_id, workflow_id))`, atomically verifies that the
-    /// project still runs that pool workflow before committing the spawn.
-    pub expected_pool_workflow: Option<(ProjectId, String)>,
     /// Optional global `max_live` cap checked atomically in the transaction.
     pub max_live: Option<usize>,
     pub forked_from_number: Option<u64>,
@@ -195,7 +192,7 @@ pub struct NewSubagentConversation {
     pub instructions: Option<String>,
 }
 
-/// Setup fields refreshed when a subagent is reopened or starts a turn.
+/// Settings selected by a new dispatch or a live profile refresh.
 #[derive(Debug, Clone)]
 pub struct SubagentSetupUpdate {
     pub profile: Option<String>,
@@ -204,14 +201,9 @@ pub struct SubagentSetupUpdate {
     pub context_limit: Option<u64>,
     pub instructions: Option<String>,
     pub model: Option<ModelSelection>,
-    /// When `Some((project_id, expected_pool_workflow))`, reopening fails with
-    /// `ReopenSubagent::PoolChanged` unless `project_id`'s active
-    /// `pool_workflow_id` matches `expected_pool_workflow` (and is not deleted
-    /// when `expected_pool_workflow` is `Some`).
-    pub expected_pool: Option<(ProjectId, Option<String>)>,
 }
 
-/// Outcome of `ControlService::reopen_subagent_conversation`.
+/// Outcome of `Assignments::reopen_subagent_conversation`.
 #[derive(Debug, Clone)]
 pub enum ReopenSubagent {
     Reopened(SubagentConversationRecord),
@@ -296,6 +288,20 @@ pub(crate) fn subagent_by_id_in(
         .query_row([id.as_str()], |row| Ok(subagent_row(row)))
         .optional()?
         .transpose()
+}
+
+pub(crate) fn live_in(connection: &Connection, user_id: &UserId) -> Result<Vec<SubagentConversationRecord>, StorageError> {
+    let mut stmt = connection.prepare(&format!(
+        "SELECT sc.* FROM {MEMBERS} sc
+         JOIN conversations c ON c.id = sc.conversation_id
+         WHERE c.user_id = ?1 AND sc.ended_at IS NULL"
+    ))?;
+    let mut rows = stmt.query([user_id.as_str()])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(subagent_row(row)?);
+    }
+    Ok(out)
 }
 
 /// Allocates the next 1-based agent number, advancing both the root
@@ -475,7 +481,7 @@ pub(crate) fn detach_project_in(
     Ok(())
 }
 
-impl ControlService {
+impl Assignments<'_> {
     /// Atomically creates a subagent conversation and its `subagent_conversations`
     /// metadata row in one transaction, verifying that the root conversation is
     /// active (present and unarchived) and that a subagent spawner has not ended.
@@ -483,42 +489,12 @@ impl ControlService {
         &self,
         mut new: NewSubagentConversation,
     ) -> Result<SubagentCreation, StorageError> {
-        self.call(move |connection, now| {
+        self.0.call(move |connection, now| {
             let tx = connection.transaction()?;
-            let in_pool = if let Some((ref pid, ref wf_id)) = new.expected_pool_workflow {
-                let row: Option<(Option<String>, Option<i64>)> = tx
-                    .query_row(
-                        "SELECT pool_workflow_id, deleted_at FROM projects WHERE id = ?1",
-                        [pid.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                match row {
-                    Some((Some(ref active_wf), None)) if active_wf == wf_id => true,
-                    _ => return Ok(SubagentCreation::PoolChanged),
-                }
-            } else {
-                // Guard conversation-mode spawns against racing with an Enable
-                // Pool transition on the same project.
-                if let Some(ref pid) = new.project_id {
-                    let active_pool: Option<String> = tx
-                        .query_row(
-                            "SELECT pool_workflow_id FROM projects WHERE id = ?1 AND deleted_at IS NULL",
-                            [pid.as_str()],
-                            |row| row.get(0),
-                        )
-                        .optional()?
-                        .flatten();
-                    if active_pool.is_some() {
-                        return Ok(SubagentCreation::PoolChanged);
-                    }
-                }
-                false
-            };
-
-            if !delegation::admits(&tx, &new.dispatch, &new.owner)? {
-                return Ok(SubagentCreation::SpawnerEnded);
+            if let Some(refusal) = delegation::admit_spawn(&tx, &new)? {
+                return Ok(refusal);
             }
+            let in_pool = matches!(new.dispatch.scope, delegation::Membership::Pool(..));
             if let Some((live, limit)) = delegation::at_limit(&tx, &new.owner, new.max_live)? {
                 return Ok(SubagentCreation::LimitReached { live, limit });
             }
@@ -643,7 +619,9 @@ impl ControlService {
         })
         .await
     }
+}
 
+impl ControlService {
     /// Reads the `subagent_conversations` record for `id`, if `id` is a subagent.
     pub async fn subagent_conversation(
         &self,
@@ -807,20 +785,7 @@ impl ControlService {
         &self,
         user_id: UserId,
     ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
-        self.call(move |connection, _| {
-            let mut stmt = connection.prepare(&format!(
-                "SELECT sc.* FROM {MEMBERS} sc
-                 JOIN conversations c ON c.id = sc.conversation_id
-                 WHERE c.user_id = ?1 AND sc.ended_at IS NULL"
-            ))?;
-            let mut rows = stmt.query([user_id.as_str()])?;
-            let mut out = Vec::new();
-            while let Some(row) = rows.next()? {
-                out.push(subagent_row(row)?);
-            }
-            Ok(out)
-        })
-        .await
+        self.call(move |connection, _| live_in(connection, &user_id)).await
     }
 
     /// Counts currently running subagent conversations owned by `user_id`.
@@ -1117,18 +1082,18 @@ impl ControlService {
         })
         .await
     }
+}
 
-    /// Reopens a finished subagent conversation for a new round (bumping `round`,
-    /// clearing `ended_at/outcome/error`, updating setup and model), checking
-    /// `update.expected_pool` inside the same transaction when supplied. The
-    /// schedules of one that was stopped count from now.
+impl Assignments<'_> {
+    /// Checks the observed round and the dispatch scope in the transaction
+    /// that starts the next round. Only a dispatch can replace settings:
+    /// a direct question or wake must not write back an earlier snapshot.
     pub async fn reopen_subagent_conversation(
         &self,
         observed: RoundId,
         opening: Opening,
-        update: SubagentSetupUpdate,
     ) -> Result<ReopenSubagent, StorageError> {
-        self.call(move |connection, now| {
+        self.0.call(move |connection, now| {
             let tx = connection.transaction()?;
             let id = observed.conversation;
             let Some(previous) = subagent_by_id_in(&tx, &id)? else {
@@ -1137,24 +1102,6 @@ impl ControlService {
             if previous.is_running() || previous.round != observed.round {
                 return Ok(ReopenSubagent::NotEnded);
             }
-            if let Some((ref pid, ref expected_wf)) = update.expected_pool {
-                let row: Option<(Option<String>, Option<i64>)> = tx
-                    .query_row(
-                        "SELECT pool_workflow_id, deleted_at FROM projects WHERE id = ?1",
-                        [pid.as_str()],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                let matches = match (expected_wf, row) {
-                    (Some(wf), Some((Some(ref active_wf), None))) => active_wf == wf,
-                    (None, Some((None, _))) | (None, Some((_, Some(_)))) | (None, None) => true,
-                    _ => false,
-                };
-                if !matches {
-                    return Ok(ReopenSubagent::PoolChanged);
-                }
-            }
-            let now_ms = now.as_millisecond();
             if let Some(refusal) = delegation::open_in(&tx, &previous, &opening)? {
                 return Ok(refusal);
             }
@@ -1163,36 +1110,16 @@ impl ControlService {
             }
             let changed = tx.execute(
                 "UPDATE subagent_conversations
-                 SET ended_at = NULL,
-                     outcome = NULL,
-                     error = NULL,
-                     round = round + 1,
-                     started_at = ?2,
-                     profile = ?3,
-                     can_spawn = ?4,
-                     web_search = ?5,
-                     context_limit = ?6,
-                     instructions = ?7
-                 WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
-                params![
-                    id.as_str(),
-                    now_ms,
-                    update.profile.as_deref(),
-                    i64::from(update.can_spawn),
-                    i64::from(update.web_search),
-                    update.context_limit.and_then(|n| i64::try_from(n).ok()),
-                    update.instructions.as_deref(),
-                ],
+                    SET ended_at = NULL, outcome = NULL, error = NULL, round = round + 1, started_at = ?2
+                  WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
+                params![id.as_str(), now.as_millisecond()],
             )?;
             if changed == 0 {
                 return Ok(ReopenSubagent::NotEnded);
             }
             delegation::release_chain(&tx, previous.id())?;
-            if let Some(model) = &update.model {
-                tx.execute(
-                    "UPDATE conversations SET model = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id.as_str(), to_json(model), now_ms],
-                )?;
+            if let Opening::Dispatch { update, .. } = opening {
+                update_setup_in(&tx, &id, update, now)?;
             }
             let Some(updated) = subagent_by_id_in(&tx, &id)? else {
                 return Ok(ReopenSubagent::NotEnded);
@@ -1203,44 +1130,43 @@ impl ControlService {
         .await
     }
 
-    /// Updates a subagent's live profile setup and model selection without
-    /// changing its running/ended state.
-    pub async fn update_subagent_setup(
-        &self,
-        id: ConversationId,
-        update: SubagentSetupUpdate,
-    ) -> Result<(), StorageError> {
-        self.call(move |connection, now| {
+    /// Profile resolution can outlast the assignment that requested it.
+    pub async fn refresh_setup(&self, observed: RoundId, update: SubagentSetupUpdate) -> Result<bool, StorageError> {
+        self.0.call(move |connection, now| {
             let tx = connection.transaction()?;
-            tx.execute(
-                "UPDATE subagent_conversations
-                 SET profile = ?2,
-                     can_spawn = ?3,
-                     web_search = ?4,
-                     context_limit = ?5,
-                     instructions = ?6
-                 WHERE conversation_id = ?1",
-                params![
-                    id.as_str(),
-                    update.profile.as_deref(),
-                    i64::from(update.can_spawn),
-                    i64::from(update.web_search),
-                    update.context_limit.and_then(|n| i64::try_from(n).ok()),
-                    update.instructions.as_deref(),
-                ],
-            )?;
-            if let Some(model) = &update.model {
-                tx.execute(
-                    "UPDATE conversations SET model = ?2, updated_at = ?3 WHERE id = ?1",
-                    params![id.as_str(), to_json(model), now.as_millisecond()],
-                )?;
+            let id = &observed.conversation;
+            if !subagent_by_id_in(&tx, id)?.is_some_and(|m| m.round == observed.round && m.is_running()) {
+                return Ok(false);
             }
+            update_setup_in(&tx, id, update, now)?;
             tx.commit()?;
-            Ok(())
-        })
-        .await
+            Ok(true)
+        }).await
     }
+}
 
+fn update_setup_in(
+    tx: &Transaction<'_>, id: &ConversationId, update: SubagentSetupUpdate, now: Timestamp,
+) -> Result<(), StorageError> {
+    tx.execute(
+        "UPDATE subagent_conversations
+            SET profile = ?2, can_spawn = ?3, web_search = ?4, context_limit = ?5, instructions = ?6
+          WHERE conversation_id = ?1",
+        params![
+            id.as_str(), update.profile, update.can_spawn, update.web_search,
+            update.context_limit.and_then(|n| i64::try_from(n).ok()), update.instructions,
+        ],
+    )?;
+    if let Some(model) = &update.model {
+        tx.execute(
+            "UPDATE conversations SET model = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), to_json(model), now.as_millisecond()],
+        )?;
+    }
+    Ok(())
+}
+
+impl ControlService {
     /// Lists all subagent conversation IDs directly or indirectly owned by
     /// `root_id` (used when deleting a non-pool conversation).
     pub async fn root_subagent_ids(&self, root_id: ConversationId) -> Result<Vec<ConversationId>, StorageError> {

@@ -109,6 +109,11 @@ impl<K: Eq + Hash + Clone> KeyedSerialGate<K> {
         })
     }
 
+    /// A permit for the same key on another gate doesn't hold this one.
+    pub fn issued(&self, permit: &KeyedPermit<K>) -> bool {
+        Arc::ptr_eq(&self.gates, &permit.gates)
+    }
+
     /// How many keys have a holder or a waiter.
     pub fn len(&self) -> usize {
         self.gates
@@ -135,6 +140,13 @@ pub struct KeyedPermit<K: Eq + Hash> {
     gates: Arc<Mutex<HashMap<K, Arc<Semaphore>>>>,
     key: K,
     permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<K: Eq + Hash> KeyedPermit<K> {
+    /// The key this permit holds, so a holder need not name it again.
+    pub fn key(&self) -> &K {
+        &self.key
+    }
 }
 
 impl<K: Eq + Hash> Drop for KeyedPermit<K> {

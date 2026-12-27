@@ -205,19 +205,12 @@ async fn execute(
     match kind {
         // The input is written before a recorded switch lands, so a switch
         // that fails or is stopped ends a turn that holds it.
-        ActionKind::Send { content, comments, schedule } => {
-            let source = if schedule.is_some() {
-                super::TurnSource::Wake
-            } else if s.read(SessionCore::turn).is_dispatch() {
-                super::TurnSource::Dispatch
-            } else {
-                super::TurnSource::User
-            };
-            let save = begin_turn(s, cancel, source).await?;
+        ActionKind::Send { content, comments, prompt } => {
+            let save = begin_turn(s, cancel, prompt.source()).await?;
             let preamble = cancel.guard(s.runtime.preamble()).await?;
             s.update(|core| {
                 let turn = core.turn();
-                core.push_user(turn, content.clone(), comments.clone(), preamble, schedule.clone());
+                core.push_user(turn, content.clone(), comments.clone(), preamble, prompt.schedule());
             });
             if save {
                 persist::save_input(s, cancel).await?;

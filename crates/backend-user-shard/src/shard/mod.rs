@@ -188,7 +188,7 @@ pub struct Shard {
     /// notifications, for the user's push notifications.
     pub(crate) notifications: Notifications,
     pub(crate) rest: crate::conversation::rest::Rest,
-    pub(crate) delegation: crate::conversation::delegation::Delegation,
+    pub(crate) delegation: crate::conversation::delegation::State,
     /// The messages ACP clients sent, whose turns' ends they show.
     pub(crate) shown_turns: crate::acp::ShownTurns,
     /// The videos' jobs borrowers of the user's lent entries asked for.
@@ -939,7 +939,11 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         });
                         // Hydrate live subagent runtime indices from SQLite on
                         // first open so restart/cold-start checks stay accurate.
-                        shard.tasks.spawn_local(shard.clone().recover_delegations());
+                        let owner = shard.clone();
+                        shard.tasks.spawn_local(async move {
+                            owner.delegation().recover().await;
+                            if !owner.is_closing() { owner.deliver_undelivered_wakes().await }
+                        });
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.
                         shard.tasks.spawn_local(shard.clone().follow_for_search());
