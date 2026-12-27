@@ -1,9 +1,10 @@
 # Checks each pull request and each push to main, the development trunk, on a
-# stock Linux runner (docs/delivery/testing.md). The jobs check:
+# stock Linux runner (docs/delivery/testing.md). The jobs run beside each other:
 #
-# - The workspace's one Cargo selection, checked and tested.
-# - The web app's type checks.
-# - The public registry check.
+# - The workspace's one Cargo selection, checked. This compiles what no test
+#   uses too, such as the command programs.
+# - The Rust tests.
+# - The web app's type checks and the public registry check.
 # - The commits, with gitleaks.
 name: CI
 
@@ -28,19 +29,40 @@ env:
 
 jobs:
   check:
-    name: Check and test
+    name: Check
     runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-cache
+        with:
+          key: ci
+      - run: cargo check --locked --workspace --all-targets
+
+  test:
+    name: Test
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust-cache
+        with:
+          key: ci
+      - run: cargo test --locked --workspace
+
+  # The job's id and its key are those of build.yml's job, so both share one
+  # cache entry: all the Rust either compiles is xtask with what `contracts`
+  # reads.
+  web:
+    name: Web types
+    runs-on: ubuntu-26.04
+    env:
+      JUSH_XTASK_FEATURES: contracts
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
       - uses: ./.github/actions/rust-cache
-        with:
-          key: ci
       - run: bun install --frozen-lockfile
-      - run: cargo check --locked --workspace --all-targets
-      - run: cargo test --locked --workspace
       - run: bun run typecheck:web
       - run: bun run check:registry
 

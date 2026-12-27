@@ -65,7 +65,7 @@ developer = [
   "dep:process-wrap",
 ]
 # Adds `xtask contracts`, which the jobs that build the web app and the site
-# run too.
+# and that check the web app's types run too.
 contracts = [
   "dep:jush-conversation-lane-protocol",
   "dep:jush-plugin-registry",

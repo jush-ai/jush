@@ -21,6 +21,17 @@
 #   that Cargo.lock already holds, is the same dependencies again. The entry
 #   holds the fingerprint of the dependencies it was saved for, and a job that
 #   restores an entry with its own fingerprint saves nothing.
+# - For the rest of the job, Cargo judges a source file by its checksum rather
+#   than its mtime, which a fresh checkout sets to the checkout's time: by
+#   mtime, every vendored crate restored from the cache compiled again. A
+#   developer's builds keep mtimes, so .cargo/config.toml does not say this.
+#
+#   A build script's `rerun-if-changed` files are still compared by time, so a
+#   vendored crate's build script watches no file of the repository: it names
+#   its inputs as compiled sources (`include_str!`, `include!`), or watches
+#   environment variables, as uucore and sed do. Restoring times from commits
+#   was rejected, since a change committed before the cached build would be
+#   missed.
 name: Rust cache
 description: Restores and saves the job's compiled Rust dependencies.
 inputs:
@@ -31,6 +42,15 @@ inputs:
 runs:
   using: composite
   steps:
+    # Before the restore, whose key holds the CARGO variables. The unstable flag
+    # only lets Cargo accept the setting, so both are needed.
+    - name: Judge sources by their checksums
+      shell: bash
+      run: |
+        {
+          echo CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
+          echo CARGO_BUILD_FINGERPRINT=content
+        } >> "$GITHUB_ENV"
     - uses: Swatinem/rust-cache@v2
       with:
         key: ${{ inputs.key }}-${{ hashFiles('.github/actions/native-tools/action.yml') }}
