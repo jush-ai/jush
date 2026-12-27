@@ -604,11 +604,14 @@ carries out the move to itself.
 
 1. It stops both services.
 2. It restores the databases from that release's snapshot, when the upgrade
-   took one: it renames each database the snapshot replaces into
+   took one: it moves each database the snapshot replaces into
    `snapshots/abandoned-<new version>/`, and puts a copy of the snapshot's
    in its place. The snapshot stays whole, so a return taken again
-   after an interrupted one puts back the same databases. A return to 0.1.65
-   or earlier copies every database both ways, as those releases did.
+   after an interrupted one puts back the same databases. The move is a
+   rename; when `snapshots/` is on another file system, it copies the
+   database there, and removes the original once the copy is on disk. A
+   return to 0.1.65 or earlier copies every database both ways, as those
+   releases did.
 3. It points `current` back and copies the old units.
 4. It starts both services.
 
