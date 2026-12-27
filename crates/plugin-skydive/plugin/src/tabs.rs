@@ -1,11 +1,8 @@
 //! The `skydive` kind's tabs on the backend: one for each window of a task on
 //! a device.
 //!
-//! - A connection that starts opens its task's window, unless the window is
-//!   open already; the window stays when the connection ends, with what was
-//!   written and the last picture.
-//! - Once the conversation stops running, the windows of the tasks that ended
-//!   close by themselves, one the user looks at once they looked away.
+//! - A task has a window while it works: a connection that starts opens one,
+//!   and its end closes it.
 //! - The work's tabs of the kind are the windows the device lists, as one
 //!   change (`PluginPort::mirror_tabs`). A window has a number of its own, so
 //!   a task that goes on after its window was closed opens a new one, and a
@@ -18,13 +15,13 @@
 //! One conversation's work runs one piece at a time.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use jush_command_package_skydive_protocol::skydive::{
-    CloseInput, ListInput, ListResult, SkydiveOperation, Task, TaskId, TidyInput, TidyResult,
+    CloseInput, ListInput, ListResult, SkydiveOperation, Task, TaskId,
 };
-use jush_plugin_interface::{CallKind, PluginError, PluginPort, Tidied};
+use jush_plugin_interface::{CallKind, PluginError, PluginPort};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::work::{CreateWorkTab, WorkTab};
 use serde_json::{Map, Value};
@@ -100,35 +97,6 @@ fn tab(on: &DeviceId, task: &Task) -> Option<CreateWorkTab> {
         data,
         index: None,
     })
-}
-
-/// Closes the windows of the tasks that ended, on each device the
-/// conversation has one on; those looked at and those of a task at work are
-/// left. The closed ones' tabs go once the device tells of it
-/// ([`Work::sync`]).
-pub async fn tidy(port: &PluginPort) -> Tidied {
-    let work = match port.work_tabs().await {
-        Ok(work) => work,
-        Err(error) => {
-            tracing::info!(event = "skydive_window.tidy_failed", %error, "the conversation's tabs were not read");
-            return Tidied::Whole;
-        }
-    };
-    let devices: BTreeSet<DeviceId> = work.tabs.into_iter().filter_map(|tab| tab.device).collect();
-    let mut tidied = Tidied::Whole;
-    for device in devices {
-        let port = port.on(device);
-        match page::ask::<TidyResult, _>(&port, SkydiveOperation::Tidy, TidyInput {}, CallKind::Looks).await {
-            Ok(TidyResult { left }) if left.is_empty() => {}
-            Ok(_) => tidied = Tidied::Left,
-            // A stopped or offline device's windows wait for the
-            // conversation's next stop.
-            Err(error) => {
-                tracing::info!(event = "skydive_window.tidy_failed", %error, "the ended tasks' windows stay");
-            }
-        }
-    }
-    tidied
 }
 
 /// Closes the window of the tab `tab`. One the device cannot close now stays

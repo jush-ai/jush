@@ -2,9 +2,9 @@
 //!
 //! The page sees the picture Skydive gets, where Skydive last acted, and the
 //! task's texts and state. While the stream is not looked at, the view sends
-//! nothing. The picture always comes as the stream's video, coded from the
-//! screen's last picture, whether a connection works on the task or its file
-//! was read, so every state shows it the same way.
+//! nothing. The picture comes as the stream's video, coded from the screen's
+//! last picture. The window closes as the task ends, so a view shows an ended
+//! one only until the page hears of that.
 //!
 //! The window takes no input: the screen has a window of its own.
 
@@ -97,11 +97,6 @@ impl Hub {
         }
     }
 
-    /// Whether a window shows `open` to someone now.
-    pub fn is_looked_at(&self, open: &Open) -> bool {
-        self.streams.lock().expect("the streams are intact").contains_key(&key(open))
-    }
-
     pub async fn close(&self) {
         self.streams.lock().expect("the streams are intact").clear();
         self.running.close();
@@ -157,14 +152,6 @@ struct TaskSource {
 
 fn size(picture: &Option<Arc<Picture>>) -> Option<Layout> {
     picture.as_ref().map(|picture| (picture.width, picture.height))
-}
-
-impl Drop for TaskSource {
-    fn drop(&mut self) {
-        // This was the window's hold on the picture.
-        self.picture = watch::channel(None).1;
-        self.open.rest();
-    }
 }
 
 impl Source for TaskSource {
@@ -296,7 +283,7 @@ pub async fn serve(tasks: Arc<Tasks>, hub: Arc<Hub>, context: InvocationContext)
 /// The view itself; `Err(None)` when it was cancelled, `Err(Some(_))` when
 /// the page broke the protocol.
 async fn view(
-    tasks: &Tasks,
+    tasks: &Arc<Tasks>,
     hub: &Hub,
     writer: &Writer<LiveModuleMessage>,
     context: InvocationContext,
@@ -352,7 +339,6 @@ async fn view(
                             say(writer, now).await;
                             let mark = *activity.borrow_and_update();
                             writer.control(&LiveModuleMessage::Activity { activity: mark }).await;
-                            open.show_picture().await;
                         }
                     }
                     LiveViewerMessage::Looked { looked: false } => {

@@ -47,8 +47,7 @@ const waiting = computed(() => {
   if (state.value.connection !== 'live') {
     return progress.value ? t('region.downloading') : t('region.connecting')
   }
-  // A task that stopped before its screen showed, or whose files are gone, has none.
-  return state.value.task?.state === 'working' || state.value.task?.picture ? t('region.screen') : null
+  return state.value.task?.state === 'working' ? t('region.screen') : null
 })
 const note = computed(() => {
   if (!state.value.picture) {
@@ -98,9 +97,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   observer?.disconnect()
   stopSizing?.()
+  // The canvas is the session's and stays here until another view takes it:
+  // the window still shows it while it closes.
   props.session.stream.showIn(self, false)
-  // The canvas is the session's, and outlives this view.
-  host.value?.replaceChildren()
 })
 </script>
 

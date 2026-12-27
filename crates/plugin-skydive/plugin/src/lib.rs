@@ -9,8 +9,8 @@
 //! - the package's notices for the agent, which wake it (`notices.rs`);
 //! - the `skydive` user stream of a task's window, and the methods behind the
 //!   window's controls;
-//! - the `skydive` kind's tabs on the backend, one for each task's window,
-//!   which close once the conversation stops running (`tabs.rs`).
+//! - the `skydive` kind's tabs on the backend, one for each task's window
+//!   (`tabs.rs`).
 //!
 //! It knows no browser and no simulator: a task names its screen by an
 //! address that only the package on the device reads.
@@ -23,14 +23,13 @@ pub mod reason;
 mod tabs;
 
 use std::rc::Rc;
-use std::time::Duration;
 
 use futures_util::future::LocalBoxFuture;
 use jush_command_declarations::NativeOperation;
 use jush_command_package_skydive_protocol::{PACKAGE, live, skydive::SkydiveMessage};
 use jush_plugin_interface::{
     CommandPlugin, Manifest, Placement, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request,
-    Stops, Stream,
+    Stream,
 };
 
 /// The name of a window's user stream.
@@ -51,7 +50,6 @@ impl Skydive {
         manifest.commands = commands().manifest_commands();
         manifest.streams = vec![live_stream()];
         manifest.page = Some(page::page());
-        manifest.running = true;
         Self { manifest }
     }
 }
@@ -72,7 +70,6 @@ impl PluginFactory for Skydive {
             commands: commands(),
             work: tabs::Work::default(),
             offers: offers::Offers::default(),
-            stops: Stops::default(),
         })
     }
 }
@@ -93,13 +90,11 @@ fn commands() -> CommandPlugin {
 }
 
 /// One user's skydive plugin: its commands are all native, so only its page
-/// calls, its kind's tabs, the package's messages and whether each
-/// conversation runs reach it.
+/// calls, its kind's tabs and the package's messages reach it.
 struct Instance {
     commands: CommandPlugin,
     work: tabs::Work,
     offers: offers::Offers,
-    stops: Stops,
 }
 
 impl Plugin for Instance {
@@ -130,18 +125,13 @@ impl Plugin for Instance {
                     answered.into_iter().chain(told).collect::<Result<Vec<()>, _>>()?;
                     Ok(Reply::Done)
                 }
-                // The user reads an ended task's words in the conversation,
-                // so its window goes at once.
-                Request::ConversationRunning { conversation, running, .. } => {
-                    self.stops.changed(&conversation, running, Duration::ZERO, async || tabs::tidy(&port).await).await;
-                    Ok(Reply::Done)
-                }
                 // The device's program ended, and its tasks' connections with
                 // it: the next one reads the tasks from their files.
                 Request::PackageLost { conversation, .. } => {
                     self.work.sync(&conversation, &port).await?;
                     Ok(Reply::Done)
                 }
+                Request::ConversationRunning { .. } => Err(PluginError::undeclared("running")),
                 Request::PageState { .. } => Err(PluginError::undeclared("page state")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),

@@ -7,14 +7,13 @@ use serde::Serialize;
 
 use jush_command_package_skydive_protocol::skydive::{
     Answer, AnswerResult, ListResult, NoticesResult, NotifiedResult, OfferResult, RunInput, SkydiveOperation, Speaker,
-    SurfaceResult, Task, TaskState, TidyResult,
+    SurfaceResult, Task, TaskState,
 };
 use jush_command_sdk::{InvocationContext, Output, ResidentError};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     error::SkydiveError,
-    live::Hub,
     surface::GUIDE,
     tasks::{Named, Open, Tasks},
     terms::Terms,
@@ -77,7 +76,6 @@ impl Call {
 
 pub async fn run(
     tasks: &Arc<Tasks>,
-    hub: &Hub,
     context: InvocationContext,
     operation: SkydiveOperation,
 ) -> Result<(), Failure> {
@@ -139,10 +137,6 @@ pub async fn run(
             open.close(close.window).await;
             let task = open.task().borrow().clone();
             call.result(&task, String::new()).await
-        }
-        SkydiveOperation::Tidy(_) => {
-            let left = tasks.tidy(&call.conversation, |open| hub.is_looked_at(open)).await;
-            call.result(&TidyResult { left }, String::new()).await
         }
         SkydiveOperation::Offer(offer) => {
             let offer = tasks.get(&call.conversation, &offer.id)?.offer();

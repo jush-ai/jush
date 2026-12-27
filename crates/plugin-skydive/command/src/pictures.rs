@@ -286,11 +286,3 @@ pub fn save(picture: &Picture, path: &Path) -> io::Result<()> {
         .map_err(io::Error::other)?;
     std::fs::rename(&partial, path)
 }
-
-/// The picture [`save`] wrote to `path`.
-pub fn load(path: &Path) -> io::Result<Picture> {
-    let image = image::load_from_memory_with_format(&std::fs::read(path)?, ImageFormat::Png).map_err(io::Error::other)?;
-    let rgba = image.into_rgba8();
-    let (width, height) = rgba.dimensions();
-    Ok(Picture { rgba: rgba.into_raw(), width, height })
-}

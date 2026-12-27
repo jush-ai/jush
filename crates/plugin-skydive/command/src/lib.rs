@@ -138,7 +138,7 @@ impl Handler for JushSkydive {
             let json = context.request.json == Some(true);
             let result = match Operation::parse(&context.request.operation, context.request.args.clone()) {
                 Ok(Operation::Live) => return live::serve(tasks, hub, context).await,
-                Ok(Operation::Skydive(operation)) => operations::run(&tasks, &hub, context, operation).await,
+                Ok(Operation::Skydive(operation)) => operations::run(&tasks, context, operation).await,
                 Err(OperationError::Unknown(operation)) => return Err(ResidentError::UnknownOperation(operation)),
                 Err(OperationError::Invalid(error)) => Err(SkydiveError::Usage(error.to_string()).into()),
             };

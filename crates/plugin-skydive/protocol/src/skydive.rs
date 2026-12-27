@@ -2,8 +2,8 @@
 //! operation's input and result, and their failures.
 //!
 //! Inputs are the flat argument objects a command's flags and positionals
-//! make; results are what `--json` prints. `tidy`, `offer`, `answer`,
-//! `notices` and `notified` are the plugin's own: no command names them.
+//! make; results are what `--json` prints. `offer`, `answer`, `notices` and
+//! `notified` are the plugin's own: no command names them.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,6 @@ operations! {
     "show" => Show(ShowInput) -> Task;
     "stop" => Stop(StopInput) -> Task;
     "close" => Close(CloseInput) -> Task;
-    "tidy" => Tidy(TidyInput) -> TidyResult;
     "offer" => Offer(OfferInput) -> OfferResult;
     "answer" => Answer(AnswerInput) -> AnswerResult;
     "notices" => Notices(NoticesInput) -> NoticesResult;
@@ -253,19 +252,6 @@ pub struct CloseInput {
     /// The window's number: a window that opened since stays.
     #[garde(skip)]
     pub window: u32,
-}
-
-/// `tidy`: closes the window of each task that does not work and that nobody
-/// looks at.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(deny_unknown_fields)]
-pub struct TidyInput {}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TidyResult {
-    /// The tasks whose window stays.
-    pub left: Vec<TaskId>,
 }
 
 /// `offer`: what a connecting task offers OpenAI.

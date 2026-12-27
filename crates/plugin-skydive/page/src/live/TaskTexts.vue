@@ -8,8 +8,8 @@ import { t } from '../locales/text'
 
 /**
  * What was written in a task, the newest in sight, and the field that tells
- * Skydive something. A task that stopped goes on with what it is told. Beside
- * the picture it has the tab's height; below it, a height of its own.
+ * Skydive something. Beside the picture it has the tab's height; below it, a
+ * height of its own.
  */
 const props = defineProps<{
   id: string
@@ -17,8 +17,7 @@ const props = defineProps<{
 }>()
 
 const { errors } = usePage()
-const task = computed(() => props.session.state.task)
-const lines = computed(() => task.value?.lines ?? [])
+const lines = computed(() => props.session.state.task?.lines ?? [])
 
 const TONES: Record<Speaker, string> = { agent: 'text-fg-subtle', user: 'text-fg-subtle', skydive: 'text-on-accent' }
 
@@ -56,11 +55,6 @@ async function send(): Promise<void> {
         <div v-for="(line, index) in lines" :key="index">
           <div class="text-detail" :class="TONES[line.by]">{{ t(`speakers.${line.by}`) }}</div>
           <div class="whitespace-pre-wrap break-words text-fg">{{ line.text }}</div>
-        </div>
-        <div v-if="task?.failure" role="alert">
-          <div class="text-detail text-on-danger">{{ t('state.failed') }}</div>
-          <!-- The device's words, which follow a colon where the agent reads them. -->
-          <div class="whitespace-pre-wrap break-words text-fg first-letter:uppercase">{{ task.failure }}</div>
         </div>
       </div>
     </ScrollArea>

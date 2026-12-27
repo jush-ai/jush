@@ -21,7 +21,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,8 @@ use crate::{
 
 /// The conversation's directory of its tasks' files, in its scratch directory.
 const DIRECTORY: &str = "skydive";
+/// How soon a notice the agent did not get is told again.
+const TELL_AGAIN: Duration = Duration::from_secs(60);
 /// Why a task that worked when this program ended has failed.
 const CUT_OFF: &str = "Jush restarted on this device while it worked";
 
@@ -160,8 +162,7 @@ pub struct Open {
     screen: Screen,
     pub terms: Terms,
     task: watch::Sender<Task>,
-    /// The screen's last picture: all the while the task works, and then for
-    /// as long as a window shows it.
+    /// The screen's last picture, until some time after the task ended.
     picture: Shown,
     activity: watch::Sender<LiveActivity>,
     memory: Mutex<Memory>,
@@ -183,12 +184,16 @@ pub struct Open {
 /// A task's connection, as those outside it reach it.
 #[derive(Default)]
 pub struct Connection {
+    /// The number of the window that shows it.
+    window: u32,
     line: Mutex<Line>,
     /// Wakes the session for what it is told.
     pub told: Notify,
     pub stop: CancellationToken,
     /// Who cancelled `stop`, or why it was cut off.
     stopped: OnceLock<Result<Speaker, &'static str>>,
+    /// Cancelled once the task no longer works on it.
+    over: CancellationToken,
 }
 
 #[derive(Default)]
@@ -223,6 +228,13 @@ impl Connection {
         let mut line = self.line();
         line.closing = true;
         line.offer = None;
+    }
+
+    /// Stops it, and waits until it is over.
+    async fn cut(&self, stopped: Result<Speaker, &'static str>) {
+        let _first = self.stopped.set(stopped);
+        self.stop.cancel();
+        self.over.cancelled().await;
     }
 }
 
@@ -363,17 +375,11 @@ impl Open {
         }
     }
 
-    /// Ends the task's connection, if it has one.
+    /// Stops the task, if it works.
     pub async fn stop(&self, by: Speaker) {
-        self.end_connection(Ok(by)).await;
-    }
-
-    async fn end_connection(&self, stopped: Result<Speaker, &'static str>) {
         if let Some(connection) = self.connection() {
-            let _first = connection.stopped.set(stopped);
-            connection.stop.cancel();
+            connection.cut(Ok(by)).await;
         }
-        self.ended().await;
     }
 
     /// What its connection offers OpenAI, until it is answered.
@@ -391,24 +397,13 @@ impl Open {
         }
     }
 
-    /// The user closed window `number`: the task stops. A window that opened
-    /// since stays.
+    /// The user closed window `number`: the connection it shows stops. One
+    /// that began since goes on, in its own window.
     pub async fn close(&self, number: u32) {
-        let closed = self.task.send_if_modified(|task| task.window.take_if(|window| *window == number).is_some());
-        if closed {
-            self.stop(Speaker::User).await;
-            self.save().await;
+        if let Some(connection) = self.connection().filter(|connection| connection.window == number) {
+            self.task.send_if_modified(|task| task.window.take_if(|window| *window == number).is_some());
+            connection.cut(Ok(Speaker::User)).await;
         }
-    }
-
-    /// Closes the window unless the task works; answers whether it did.
-    async fn put_away(&self) -> bool {
-        let closed =
-            self.task.send_if_modified(|task| task.state != TaskState::Working && task.window.take().is_some());
-        if closed {
-            self.save().await;
-        }
-        closed
     }
 
     fn picture_file(&self) -> PathBuf {
@@ -443,33 +438,11 @@ impl Open {
         }
     }
 
-    /// Shows the task's last picture to a window that opens on a task no
-    /// connection works on.
-    pub async fn show_picture(&self) {
-        if self.picture.borrow().is_some() || self.task.borrow().picture.is_none() {
-            return;
-        }
-        let file = self.picture_file();
-        match tokio::task::spawn_blocking(move || pictures::load(&file)).await.map_err(io::Error::other).flatten() {
-            Ok(picture) => {
-                self.picture.send_if_modified(|shown| {
-                    let absent = shown.is_none();
-                    if absent {
-                        *shown = Some(Arc::new(picture));
-                    }
-                    absent
-                });
-            }
-            // Its files were cleaned up.
-            Err(error) => {
-                tracing::info!(event = "skydive_task.no_picture", task = self.id.as_str(), %error, "a task's last picture is not there");
-            }
-        }
-    }
-
-    /// Lets the picture go when neither a connection nor a window needs it.
-    pub fn rest(&self) {
-        if self.connection().is_none() && self.picture.receiver_count() == 0 {
+    /// Lets the picture go, unless a connection works or starts.
+    fn rest(&self) {
+        if let Ok(_starting) = self.starting.try_lock()
+            && self.connection().is_none()
+        {
             self.picture.send_replace(None);
         }
     }
@@ -492,9 +465,14 @@ impl Open {
         }
     }
 
-    /// The task works from now, told `text`.
+    /// The task works from now, told `text`, and its window opens.
     fn begin(&self, by: Speaker, text: &str) -> Arc<Connection> {
-        let connection = Arc::new(Connection::default());
+        let window = {
+            let mut windows = self.windows.lock().expect("the count of windows is intact");
+            *windows += 1;
+            *windows
+        };
+        let connection = Arc::new(Connection { window, ..Connection::default() });
         {
             let mut unheard = self.unheard();
             unheard.push(text.to_owned());
@@ -512,11 +490,7 @@ impl Open {
             task.log = Some(self.log_file().to_string_lossy().into_owned());
             self.unfollowed().since = (by == Speaker::User).then_some(task.lines.len());
             task.lines.push(TaskLine { by, text: text.to_owned() });
-            if task.window.is_none() {
-                let mut windows = self.windows.lock().expect("the count of windows is intact");
-                *windows += 1;
-                task.window = Some(*windows);
-            }
+            task.window = Some(window);
         });
         *running = Some(connection.clone());
         drop(running);
@@ -524,25 +498,32 @@ impl Open {
         connection
     }
 
-    /// The connection ended, for this reason when it failed.
+    /// The connection ended, for this reason when it failed. The window closes
+    /// with it: what Skydive wrote is the agent's to read.
     async fn end(&self, connection: &Connection, result: Result<(), String>) {
         connection.end();
         self.save_picture().await;
-        *self.connection.lock().expect("the task's connection is intact") = None;
         self.activity.send_replace(LiveActivity { active: false, point: None });
         let stopped = result.and_then(|()| {
             connection.stopped.get().copied().unwrap_or(Ok(Speaker::Skydive)).map_err(str::to_owned)
         });
-        self.task.send_modify(|task| {
-            task.ended_at = Some(now());
-            task.stopped_by = stopped.as_ref().ok().copied();
-            task.failure = stopped.err();
-            task.state = if task.failure.is_some() { TaskState::Failed } else { TaskState::Stopped };
-            // In the lock: the next connection may begin once this shows.
-            self.unfollowed().ended(task);
-        });
+        {
+            // Held until the task shows that it ended, so it has a connection
+            // exactly while it works.
+            let mut running = self.connection.lock().expect("the task's connection is intact");
+            self.task.send_modify(|task| {
+                task.window = None;
+                task.ended_at = Some(now());
+                task.stopped_by = stopped.as_ref().ok().copied();
+                task.failure = stopped.err();
+                task.state = if task.failure.is_some() { TaskState::Failed } else { TaskState::Stopped };
+                // In the lock: the next connection may begin once this shows.
+                self.unfollowed().ended(task);
+            });
+            *running = None;
+        }
+        connection.over.cancel();
         self.save().await;
-        self.rest();
     }
 }
 
@@ -631,49 +612,42 @@ impl Tasks {
     }
 
     /// `conversation`'s tasks, by number.
-    pub fn of(&self, conversation: &str) -> Vec<Arc<Open>> {
+    pub fn of(self: &Arc<Self>, conversation: &str) -> Vec<Arc<Open>> {
         self.with(conversation, |tasks| tasks.values().cloned().collect())
     }
 
-    pub fn get(&self, conversation: &str, id: &TaskId) -> Result<Arc<Open>, SkydiveError> {
+    pub fn get(self: &Arc<Self>, conversation: &str, id: &TaskId) -> Result<Arc<Open>, SkydiveError> {
         self.with(conversation, |tasks| tasks.get(&id.number()).cloned())
             .ok_or_else(|| SkydiveError::NotFound(id.clone()))
     }
 
-    fn with<T>(&self, conversation: &str, look: impl FnOnce(&mut Opened) -> T) -> T {
+    fn with<T>(self: &Arc<Self>, conversation: &str, look: impl FnOnce(&mut Opened) -> T) -> T {
         let mut conversations = self.conversations.lock().expect("the registry is intact");
         let tasks = conversations.entry(conversation.to_owned()).or_insert_with(|| {
             let tasks = read(conversation, &self.directory(conversation));
-            // What the last program left untold, or left by ending.
-            if tasks.values().any(|open| open.is_notifying()) {
-                self.announcer.announce(conversation);
+            for open in tasks.values() {
+                self.running.spawn(self.clone().announce_end(open.clone()));
             }
             tasks
         });
         look(tasks)
     }
 
-    /// Closes the window of each of `conversation`'s tasks that does not work
-    /// and is not `looked` at, and answers the tasks whose window stays. What
-    /// the agent could not be told before is announced again.
-    pub async fn tidy(&self, conversation: &str, looked: impl Fn(&Open) -> bool + Send + Sync) -> Vec<TaskId> {
-        let mut left = Vec::new();
-        let mut changed = false;
-        for open in self.of(conversation) {
-            changed |= open.is_notifying();
-            if open.task.borrow().window.is_none() {
-                continue;
+    /// Announces that `open` ended, and again until the agent has its
+    /// notices.
+    async fn announce_end(self: Arc<Self>, open: Arc<Open>) {
+        let announcing = async {
+            loop {
+                self.announcer.announce(&open.conversation);
+                tokio::time::sleep(TELL_AGAIN).await;
+                // Not before: a window shows it until it closed.
+                open.rest();
+                if !open.is_notifying() {
+                    break;
+                }
             }
-            if !looked(&open) && open.put_away().await {
-                changed = true;
-            } else {
-                left.push(open.id.clone());
-            }
-        }
-        if changed {
-            self.announcer.announce(conversation);
-        }
-        left
+        };
+        open.released.run_until_cancelled(announcing).await;
     }
 
     /// Hands a new task to Skydive on the surface `named`, whose program gets
@@ -807,17 +781,16 @@ impl Tasks {
         let lines = open.task.borrow().lines.len();
         let tasks = self.clone();
         let open = open.clone();
-        self.announcer.announce(&open.conversation);
         self.running.spawn(async move {
+            // Saved first: a window's number, once told, is never used again.
             open.save().await;
+            tasks.announcer.announce(&open.conversation);
             let result = session::run(&tasks, &open, &connection, connected).await;
             if let Err(reason) = &result {
                 tracing::warn!(event = "skydive_task.failed", op = "session", task = open.id.as_str(), reason, "a task's connection failed");
             }
             open.end(&connection, result).await;
-            if open.is_notifying() {
-                tasks.announcer.announce(&open.conversation);
-            }
+            tasks.announce_end(open).await;
         });
         lines
     }
@@ -848,7 +821,9 @@ impl Tasks {
         let mut ending = JoinSet::new();
         for task in tasks {
             ending.spawn(async move {
-                task.end_connection(Err(CUT_OFF)).await;
+                if let Some(connection) = task.connection() {
+                    connection.cut(Err(CUT_OFF)).await;
+                }
                 task.let_go().await;
             });
         }
@@ -901,6 +876,7 @@ fn read(conversation: &str, directory: &Path) -> Opened {
                     record.task.ended_at = Some(now());
                     record.unfollowed.ended(&record.task);
                 }
+                record.task.window = None;
                 let number = record.task.id.number();
                 let screen = Screen::new(record.screen.clone());
                 tasks.insert(number, Arc::new(Open::new(conversation, directory.to_owned(), record, screen, Shown::new(None))));

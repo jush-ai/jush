@@ -3,7 +3,8 @@
  * (`crates/plugin-skydive/page/src/index.ts`).
  *
  * - The gallery's plugin, which opens a task's `skydive` tab as the task
- *   starts and stops a task whose tab is closed, as the backend's does.
+ *   starts, closes it as the task ends, and stops a task whose tab is closed,
+ *   as the product does.
  * - A live view per task, which draws the screen the task works on, a web page
  *   or a phone, fills its form in step by step as Skydive would, and speaks the
  *   `skydive` protocol.
@@ -55,6 +56,8 @@ const QUESTION = 'The delivery form is filled in, and the total is $24.00. Shall
 const PLACED = 'The order is placed. The page says “Order 4711 is on its way.”'
 /** How the device words a connection that broke. */
 const FAILURE = 'the connection to Skydive failed: the peer stopped answering'
+/** How the device words a task its restart cut off. */
+const CUT_OFF = 'Jush restarted on this device while it worked'
 
 /** A task the gallery's device has. */
 interface GalleryTask {
@@ -109,29 +112,32 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
     return [...tasks.values()].at(-1)
   }
 
-  /** `each`'s connection starts, and its window opens unless it is open. */
+  function tabId(task: Task): string {
+    return `skydive-${GALLERY_DEVICE}-${task.id}-${task.window}`
+  }
+
+  /** `each`'s connection starts, and its window opens. */
   function start(each: GalleryTask): void {
     each.task.state = 'working'
     each.task.startedAt = Date.now()
     delete each.task.endedAt
     delete each.task.failure
-    if (each.task.window === undefined) {
-      windows += 1
-      each.task.window = windows
-      work.apply({
-        type: 'create',
-        tab: {
-          id: `skydive-${GALLERY_DEVICE}-${each.task.id}-${windows}`,
-          kind: 'skydive',
-          device: GALLERY_DEVICE,
-          data: { task: each.task.id, surface: each.task.surface },
-        },
-      })
-    }
+    windows += 1
+    each.task.window = windows
+    work.apply({
+      type: 'create',
+      tab: {
+        id: tabId(each.task),
+        kind: 'skydive',
+        device: GALLERY_DEVICE,
+        data: { task: each.task.id, surface: each.task.surface },
+      },
+    })
     each.working = setTimeout(() => step(each), STEP_MS)
     changed(each)
   }
 
+  /** `each`'s connection ends, and its window closes unless its user closed it. */
   function end(each: GalleryTask, state: 'stopped' | 'failed'): void {
     if (each.working !== null) {
       clearTimeout(each.working)
@@ -141,6 +147,11 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
     each.task.endedAt = Date.now()
     each.activity = { ...each.activity, active: false }
     changed(each)
+    if (each.task.window !== undefined) {
+      const id = tabId(each.task)
+      delete each.task.window
+      work.apply({ type: 'remove', id })
+    }
   }
 
   /** Skydive enters the next field, or places the order; what it writes ends the connection. */
@@ -273,6 +284,16 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
       restartingUntil = performance.now() + RESTART_MS
       for (const view of [...views]) {
         view.dropped('the runner restarted')
+      }
+      // The tasks were cut off, which shows once the runner is back.
+      for (const each of tasks.values()) {
+        if (each.working !== null) {
+          clearTimeout(each.working)
+          each.working = setTimeout(() => {
+            each.task.failure = CUT_OFF
+            end(each, 'failed')
+          }, RESTART_MS)
+        }
       }
     },
   }
