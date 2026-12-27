@@ -63,6 +63,7 @@ pub(crate) fn run(
                 return;
             }
         };
+        yield ProviderEvent::Call(CallEvent::Sent(body.len() as u64));
         let mut send = http.post(shared.messages_url.clone()).for_conversation(conversation.as_deref());
         if let Some(key) = &shared.api_key {
             send = send.header("x-api-key", key.clone());

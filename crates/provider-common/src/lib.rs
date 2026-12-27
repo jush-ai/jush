@@ -62,6 +62,7 @@ pub mod openai_request;
 pub mod quota;
 pub mod realtime;
 pub mod release;
+pub mod responses_socket;
 mod secret;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -71,7 +72,8 @@ pub mod wire;
 
 pub use body::{FormBody, encode_body, json_body};
 pub use client::{
-    DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute, ProviderHttp, RequestBuilder, SendError,
+    Connection, DeviceAddress, DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute, Duplex, ProviderHttp,
+    RequestBuilder, SendError, Socket, SocketError,
 };
 pub use contract::{
     AccountSwitch, Ahead, AudioLimits, CallEvent, CallOutcome, CatalogError, ContextAuthor, EntriesOf, InferenceItem, InferenceRequest,

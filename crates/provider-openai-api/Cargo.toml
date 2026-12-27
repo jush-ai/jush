@@ -17,7 +17,10 @@ jush-provider-common = { path = "../provider-common" }
 async-stream = "0.3"
 bytes.workspace = true
 futures-util.workspace = true
+http.workspace = true
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true

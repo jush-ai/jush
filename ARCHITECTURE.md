@@ -411,6 +411,7 @@ web-api-protocol -> conversation-lane-protocol, command-protocol, shared-types, 
 shared-gates -> none
 shared-lanes -> none
 shared-local-socket -> command-sdk
+shared-tcp -> none
 shared-artifacts -> none
 shared-recording-protocol -> shared-types
 shared-openh264 -> shared-artifacts
@@ -418,7 +419,7 @@ shared-h264 -> shared-openh264
 shared-recording -> shared-h264, shared-openh264, shared-recording-protocol, shared-types
 shared-cli -> none
 shared-processes -> none
-provider-common -> shared-types, shared-gates, shared-artifacts
+provider-common -> shared-types, shared-gates, shared-artifacts, shared-tcp
 provider-anthropic-api -> shared-types, provider-common
 provider-openai-api -> shared-types, provider-common
 provider-google -> shared-types, provider-common
@@ -480,7 +481,7 @@ backend-http -> conversation-lane-protocol, agent-store, shared-artifacts, backe
 backend -> backend-accounts, backend-blobs, backend-cloud, backend-database, backend-device-access, backend-http, backend-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, plugin-registry, provider-anthropic-api, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-elevenlabs, provider-minimax, provider-google, provider-grok-build, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, provider-subscription-cli
 machine-manager -> shared-artifacts, shared-cli, shared-gates, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol
 server -> backend-database, machine-manager-protocol, runner-protocol, shared-artifacts, shared-cli, shared-processes, shared-types, supervisor-protocol, web-api-protocol
-runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol, shared-local-socket
+runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol, shared-local-socket, shared-tcp
 command-package-file -> shared-artifacts, command-protocol, command-sdk, shared-types, command-package-file-protocol, shared-gates, shared-cli
 command-package-fetch -> command-protocol, command-sdk, command-package-fetch-protocol, shared-cli, shared-types, shared-artifacts
 command-package-browser -> command-package-browser-chrome, command-package-browser-protocol, command-protocol, command-sdk, shared-cli, shared-openh264, shared-recording, shared-recording-protocol
