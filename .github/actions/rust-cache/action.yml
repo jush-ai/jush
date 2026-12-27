@@ -14,13 +14,13 @@
 #   and never replace.
 # - The repository's cache holds up to 50 GB, paid beyond the free 10 GB, so an
 #   entry of about 1 GB per job is saved only when the dependencies changed:
-#   Cargo.lock's packages from a registry or git, the vendored crates, the root
-#   Cargo.toml's profiles, patches and workspace dependencies, the toolchain and
-#   Cargo's configuration. rust-cache's own key covers every workspace crate's
-#   manifest, so an entry it considers new, after a crate gains a dependency
-#   that Cargo.lock already holds, is the same dependencies again. The entry
-#   holds the fingerprint of the dependencies it was saved for, and a job that
-#   restores an entry with its own fingerprint saves nothing.
+#   Cargo.lock's packages from a registry or git, the vendored crates, which of
+#   both each crate of the workspace asks for and with which features, the root
+#   Cargo.toml's profiles and patches, the toolchain and Cargo's configuration.
+#   rust-cache's own key covers every workspace crate's whole manifest, so an
+#   entry it considers new can be the same dependencies again. The entry holds
+#   the fingerprint of the dependencies it was saved for, and a job that restores
+#   an entry with its own fingerprint saves nothing.
 # - For the rest of the job, Cargo judges a source file by its checksum rather
 #   than its mtime, which a fresh checkout sets to the checkout's time: by
 #   mtime, every vendored crate restored from the cache compiled again. A
@@ -77,6 +77,11 @@ runs:
         # change to the dependencies. The vendored crates are path dependencies
         # that compile with them, so their sources count; so do the root
         # manifest's tables that change how a dependency compiles.
+        #
+        # What each crate asks for counts by crate: when one starts to use a
+        # dependency another has long used, the lock's packages stay the same,
+        # but the jobs that build it compile that dependency, and those whose
+        # features it turns on, at every build until an entry holds them.
         fingerprint=$(
           {
             awk '
@@ -85,7 +90,13 @@ runs:
               { block = block $0 "\n" }
               /^source = / { has_source = 1 }
               END { flush() }' Cargo.lock
-            awk '/^\[/ { in_table = ($0 ~ /^\[(profile|patch|workspace\.dependencies)[].]/) } in_table' Cargo.toml
+            cargo metadata --locked --no-deps --format-version 1 | jq --compact-output '
+              .workspace_root as $root | .packages[] | [.name, .features, [
+                .dependencies[]
+                | select(.path == null or (.path | startswith($root + "/vendor/")))
+                | del(.path)
+              ]]'
+            awk '/^\[/ { in_table = ($0 ~ /^\[(profile|patch)[].]/) } in_table' Cargo.toml
             git ls-files -s vendor
             cat rust-toolchain.toml
             [ ! -f .cargo/config.toml ] || cat .cargo/config.toml
