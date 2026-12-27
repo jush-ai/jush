@@ -6243,6 +6243,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "eventsource-stream",
+ "flate2",
  "futures-util",
  "http",
  "httpdate",
@@ -6268,6 +6269,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]

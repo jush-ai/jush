@@ -28,12 +28,14 @@ use crate::attachment_commands::{Numbering, Unnumbered, commit};
 impl dyn DeviceShard + '_ {
     /// The blocks the upload `reference` becomes in a message of the user's
     /// conversation `id` under `file_name`, numbered as the conversation's
-    /// next attachment, with the bytes of its medium, or why it cannot.
+    /// next attachment, with the bytes of its medium, or why it cannot. An image
+    /// may become WebP when `webp` says so.
     pub async fn resolve_upload(
         &self,
         id: &ConversationId,
         reference: &str,
         file_name: &str,
+        webp: bool,
     ) -> Result<(Vec<UserContentBlock>, HeldMedia), String> {
         let not_available = || Ok((vec![unavailable(reference)], HeldMedia::default()));
         let Ok(attachment) = AttachmentId::try_from(reference) else {
@@ -114,6 +116,6 @@ impl dyn DeviceShard + '_ {
             sha256: &record.sha256,
             content,
         };
-        upload_blocks(upload, &blobs).await.map_err(|error| error.to_string())
+        upload_blocks(upload, webp, &blobs).await.map_err(|error| error.to_string())
     }
 }

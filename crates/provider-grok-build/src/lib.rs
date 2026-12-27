@@ -252,6 +252,7 @@ impl ProviderRuntime for GrokRuntime {
         RequestLimits {
             messages: MediaKinds::IMAGES,
             tool_results: MediaKinds::IMAGES,
+            webp: true,
             ..RequestLimits::default()
         }
     }

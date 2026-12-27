@@ -22,6 +22,7 @@ use jush_provider_common::{
     RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, read_http_failure,
     audio::AudioMaker,
     files::Files,
+    form::BodyForm,
     images::ImageMaker,
     videos::VideoMaker,
 };
@@ -89,6 +90,7 @@ struct Shared {
     /// The media Google holds as files; none for a compatible endpoint, whose
     /// files, if it has any, may work otherwise.
     files: Option<Arc<Files>>,
+    form: BodyForm,
 }
 
 impl Shared {
@@ -122,6 +124,7 @@ impl GoogleProvider {
         Self {
             shared: Arc::new(Shared {
                 api_key: config.api_key.as_ref().map(Secret::header_value),
+                form: BodyForm::at(&base_url),
                 base_url,
                 clock,
                 models: config.models,
@@ -226,6 +229,7 @@ impl ProviderRuntime for GoogleRuntime {
             // `functionResponse` (`crates/provider-common/src/contract.rs`).
             messages: MediaKinds::ALL,
             tool_results: MediaKinds::ALL,
+            webp: self.shared.form.webp(),
             tool_result_bytes: None,
         }
     }

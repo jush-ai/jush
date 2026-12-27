@@ -29,6 +29,7 @@ use jush_provider_common::{
     AudioLimits, ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
     audio::AudioMaker,
     files::Files,
+    form::BodyForm,
     images::ImageMaker,
     media::MediaVendor,
     responses_socket::{KeptSocket, SocketPause},
@@ -133,6 +134,7 @@ struct Shared {
     /// The images the entry's vendor holds as files, where it has files that
     /// a request can name.
     files: Option<Arc<Files>>,
+    form: BodyForm,
     /// Whether the entry's requests are offered to a WebSocket.
     over_socket: bool,
     socket_pause: SocketPause,
@@ -184,6 +186,7 @@ impl OpenAiProvider {
                 models_url: config.lists_models.then(|| endpoint_url(&base, "/models")),
                 signature_tag,
                 label,
+                form: BodyForm::at(&endpoint_url(&base, path)),
                 url: endpoint_url(&base, path),
                 wire: config.wire,
                 models: config.models,
@@ -318,6 +321,7 @@ impl ProviderRuntime for OpenAiRuntime {
                 .then_some(AudioLimits::OPENAI_RESPONSES),
             messages: kinds,
             tool_results: kinds,
+            webp: self.shared.form.webp(),
             ..RequestLimits::OPENAI
         }
     }

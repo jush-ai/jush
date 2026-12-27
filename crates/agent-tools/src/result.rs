@@ -48,7 +48,7 @@ use jush_device_interface::{
     BinaryOutput, CommandMedium, CommandState, CommandStatus, Newest, OutputText,
     Piece, Seen, Streams, Unreachable, WholeOutput, WholeView,
 };
-use jush_provider_common::{AudioLimits, MediaBytes, RequestLimits, ResultPart, MediaKinds};
+use jush_provider_common::{AudioLimits, MediaBytes, RequestLimits, ResultPart};
 use jush_shared_types::{
     B64Bytes, CommandId, Model, ModelMediaKind, OutputChunk, OutputView, ShellToolView,
     ShellViewStatus, StreamView, ToolView, model_media_type_for,
@@ -746,7 +746,7 @@ async fn attached_media(
     let mut parts = Vec::new();
     let mut lines = Vec::new();
     for medium in media {
-        let (part, line) = viewed_medium(medium, model, limits.tool_results, &mut budget).await;
+        let (part, line) = viewed_medium(medium, model, limits, &mut budget).await;
         parts.extend(part);
         lines.extend(line);
     }
@@ -771,7 +771,7 @@ async fn attached_media(
 async fn viewed_medium(
     medium: &CommandMedium,
     model: &Model,
-    kinds: MediaKinds,
+    limits: RequestLimits,
     budget: &mut Budget,
 ) -> (Option<ResultPart>, Option<String>) {
     let number = medium.number;
@@ -803,7 +803,7 @@ async fn viewed_medium(
     let Some(entry) = entry else {
         return (None, not_attached(&format!("{media_type} is no medium a model reads")));
     };
-    if !kinds.reads(model, media_type) {
+    if !limits.tool_results.reads(model, media_type) {
         return (None, not_attached(&format!("the model does not read {media_type}")));
     }
     if let Some(reason) = budget.full() {
@@ -841,14 +841,14 @@ async fn viewed_medium(
             (Some(part), line(Viewing::Whole))
         }
         ModelMediaKind::Image => {
-            let fitted = match images::fit(data, media_type).await {
+            let fitted = match images::fit(data, media_type, limits.reads_webp(model)).await {
                 Ok(fitted) => fitted,
                 Err(unfit) => return (None, not_attached(&unfit.to_string())),
             };
             if let Err(reason) = budget.take(fitted.data.base64_len()) {
                 return (None, not_attached(&reason));
             }
-            let viewing = if fitted.reencoded {
+            let viewing = if fitted.change == images::Change::Fitted {
                 Viewing::Fitted(format!(
                     "{} of {} × {} px, fitted from {media_type} of {} × {} px",
                     fitted.media_type,

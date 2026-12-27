@@ -50,6 +50,7 @@ pub mod credentials;
 mod endpoint;
 mod failure;
 pub mod files;
+pub mod form;
 mod http_record;
 pub mod images;
 pub mod kept;

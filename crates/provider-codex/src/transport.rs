@@ -18,7 +18,8 @@
 use std::{cell::{Cell, RefCell}, rc::Rc, sync::Arc};
 
 use jush_provider_common::{
-    CallEvent, ErrorCode, ProviderEvent, ProviderFailure, SendError, Socket, SocketError,
+    CallEvent, ErrorCode, ProviderEvent, ProviderFailure, SendError, Socket, SocketError, encode_body,
+    form::coded,
     quota::Observation,
     responses_socket::{Answer, Encoded, Events, Unanswered, Wire},
     wire::{
@@ -30,7 +31,7 @@ use jush_shared_types::{Metered, QuotaWindow, Timestamp};
 use futures_util::StreamExt;
 use http::{
     HeaderMap, HeaderValue, StatusCode,
-    header::{ACCEPT, CONTENT_TYPE},
+    header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE},
 };
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -259,30 +260,50 @@ async fn sse(
     observed: &Reports,
 ) -> Result<Events, OpenError> {
     let shared = &observed.shared;
-    let requested_at = shared.clock.now();
-    let body = body.http();
-    observed.sent.set(observed.sent.get() + body.len() as u64);
-    let send = http
-        .post(shared.responses_url.clone())
-        .headers(headers.clone())
-        .body(body)
-        .send();
-    let response = match tokio::time::timeout(shared.header_timeout, send).await {
-        Err(_) => {
-            let message = format!(
-                "Codex SSE response headers timed out after {}ms",
-                shared.header_timeout.as_millis()
-            );
-            return Err(OpenError::Failed(ProviderFailure::no_answer(message)));
+    // The status the service refused the request's coding with.
+    let mut doubted: Option<StatusCode> = None;
+    let response = loop {
+        let whole = body.clone();
+        let whole = encode_body(LABEL, move || whole.http()).await.map_err(OpenError::Failed)?;
+        let coding = shared.form.coding().filter(|_| doubted.is_none());
+        let (bytes, coding) = coded(LABEL, whole, coding).await.map_err(OpenError::Failed)?;
+        observed.sent.set(observed.sent.get() + bytes.len() as u64);
+        let requested_at = shared.clock.now();
+        let mut post = http.post(shared.responses_url.clone()).headers(headers.clone()).body(bytes);
+        if let Some(coding) = coding {
+            post = post.header(CONTENT_ENCODING, coding.header());
         }
-        Ok(Err(error)) => return Err(OpenError::Failed(ProviderFailure::transport(LABEL, error))),
-        Ok(Ok(response)) => response,
+        let response = match tokio::time::timeout(shared.header_timeout, post.send()).await {
+            Err(_) => {
+                let message = format!(
+                    "Codex SSE response headers timed out after {}ms",
+                    shared.header_timeout.as_millis()
+                );
+                return Err(OpenError::Failed(ProviderFailure::no_answer(message)));
+            }
+            Ok(Err(error)) => return Err(OpenError::Failed(ProviderFailure::transport(LABEL, error))),
+            Ok(Ok(response)) => response,
+        };
+        let status = response.status();
+        observed.observe(Observation::Response {
+            status,
+            headers: response.headers(),
+            metered: Metered::Account,
+        }, requested_at);
+        if coding.is_some() && shared.form.may_be_why(status) {
+            doubted = Some(status);
+            continue;
+        }
+        if status.is_success() {
+            if coding.is_some() {
+                shared.form.read();
+            }
+            if let Some(status) = doubted {
+                shared.form.refused(status);
+            }
+        }
+        break response;
     };
-    observed.observe(Observation::Response {
-        status: response.status(),
-        headers: response.headers(),
-        metered: Metered::Account,
-    }, requested_at);
     if !response.status().is_success() {
         let status = response.status();
         let headers = response.headers().clone();

@@ -119,12 +119,14 @@ pub struct Upload<'a> {
 ///    bytes come with the blocks, for the session to hold.
 /// 2. The file's record, with its opening when it is text.
 ///
-/// An image enters fitted. One that fitting changed references the fitted
+/// An image enters fitted, as WebP only when `webp` says so
+/// (`crate::images`). One that fitting changed references the fitted
 /// image's blob, which is put into `blobs` first. Files larger than
 /// [`MODEL_MEDIA_MAX_BYTES`] and files no provider reads natively stay the
 /// record alone, which the model fetches with `jush attachment download`.
 pub async fn upload_blocks(
     upload: Upload<'_>,
+    webp: bool,
     blobs: &dyn BlobStore,
 ) -> Result<(Vec<UserContentBlock>, HeldMedia), StoreError> {
     let size_bytes = upload.content.size();
@@ -142,12 +144,12 @@ pub async fn upload_blocks(
         UploadContent::Whole(_) if size_bytes > MODEL_MEDIA_MAX_BYTES => None,
         UploadContent::Whole(bytes) => match sniff_media_type(bytes).and_then(model_media_type_for) {
             Some(media) if media.kind == ModelMediaKind::Image => {
-                match images::fit(bytes.clone(), media.media_type).await {
+                match images::fit(bytes.clone(), media.media_type, webp).await {
                     Ok(fitted) => {
-                        let blob = if fitted.reencoded {
-                            blobs.put(fitted.data.clone()).await?
-                        } else {
+                        let blob = if fitted.change == images::Change::None {
                             upload.sha256.clone()
+                        } else {
+                            blobs.put(fitted.data.clone()).await?
                         };
                         let size = pixel_size(fitted.data.clone().into_bytes(), fitted.media_type);
                         held.hold(blob.clone(), fitted.data);

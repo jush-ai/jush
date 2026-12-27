@@ -363,6 +363,12 @@ pub struct RequestLimits {
     pub messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
     pub tool_results: MediaKinds,
+    /// Whether the endpoint is known to read WebP, so that a picture enters the
+    /// transcript as one (`crates/agent-store/src/images.rs`). It never changes
+    /// its form afterwards: a vendor's prompt cache, and Anthropic's signatures
+    /// of thinking, hold only while it stays the same.
+    #[serde(default)]
+    pub webp: bool,
     /// The most bytes of text a tool result reaches the model with whole;
     /// the vendor shows only the start and the end of a longer one.
     pub tool_result_bytes: Option<usize>,
@@ -486,20 +492,21 @@ impl MediaKinds {
 
 impl RequestLimits {
     /// The OpenAI API's, which Codex's backend shares: a message carries
-    /// images and PDFs (`input_file`).
+    /// images and PDFs (`input_file`). A compatible endpoint may read no WebP.
     pub const OPENAI: Self = Self {
         body_bytes: Some(512_000_000),
         images: Some(1_500),
         audio: None,
         messages: MediaKinds::IMAGES_AND_DOCUMENTS,
         tool_results: MediaKinds::NONE,
+        webp: false,
         tool_result_bytes: None,
     };
 
     /// The Anthropic Messages API's for `model`, which Claude Code's CLI
     /// sends its history to: 32 MB, and 100 images when the model's context
     /// window is at most 200,000 tokens or unknown, 600 otherwise. A message
-    /// carries images and PDFs.
+    /// carries images and PDFs. A compatible endpoint may read no WebP.
     pub fn anthropic_messages(model: &Model) -> Self {
         let images = if model.context_window <= 200_000 {
             100
@@ -512,8 +519,15 @@ impl RequestLimits {
             audio: None,
             messages: MediaKinds::IMAGES_AND_DOCUMENTS,
             tool_results: MediaKinds::NONE,
+            webp: false,
             tool_result_bytes: None,
         }
+    }
+
+    /// Whether a picture may enter the transcript of `model` as WebP: its
+    /// endpoint and the model read it.
+    pub fn reads_webp(&self, model: &Model) -> bool {
+        self.webp && model_accepts_media_type(model, "image/webp")
     }
 }
 

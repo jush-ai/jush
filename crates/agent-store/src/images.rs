@@ -2,16 +2,18 @@
 //!
 //! Each is fitted once to what every provider accepts of one image, at most
 //! 2,000 px on each side and 5,000,000 bytes as base64, and kept light, since
-//! every request replays it. It never changes afterwards, so every request
-//! sends the same bytes. The original stays where it came from.
+//! every request replays it: a PNG becomes lossless WebP, for most screenshots a
+//! third to a half smaller, where the conversation's endpoint is known to read
+//! it (`crates/provider-common/src/form.rs`). It never changes afterwards, so
+//! every request sends the same bytes. The original stays where it came from.
 
 use std::io::Cursor;
 
 use jush_shared_types::{B64Bytes, PixelSize};
 use image::{
-    DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageReader, Limits, Rgba, RgbaImage,
+    ColorType, DynamicImage, ImageDecoder, ImageEncoder as _, ImageError, ImageFormat, ImageReader, Limits, Rgba, RgbaImage,
     metadata::Orientation,
-    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder},
     imageops::{self, FilterType},
 };
 
@@ -40,8 +42,18 @@ pub struct Fitted {
     pub came: (u32, u32),
     /// Its size in pixels as it entered.
     pub entered: (u32, u32),
-    /// Whether it entered re-encoded, as other bytes than it came with.
-    pub reencoded: bool,
+    pub change: Change,
+}
+
+/// What an image became as it entered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing: the bytes it came with.
+    None,
+    /// The same pixels in fewer bytes.
+    Packed,
+    /// Another picture: scaled, one frame of several, or with a loss.
+    Fitted,
 }
 
 /// Why an image cannot enter a transcript.
@@ -65,10 +77,11 @@ impl From<ImageError> for Unfit {
 }
 
 /// Fits `data`, an image of `media_type`, on the blocking pool: decoding and
-/// encoding would hold the shard's thread for as long as they take.
-pub async fn fit(data: B64Bytes, media_type: &str) -> Result<Fitted, Unfit> {
+/// encoding would hold the shard's thread for as long as they take. It becomes
+/// WebP only when `webp` says so.
+pub async fn fit(data: B64Bytes, media_type: &str, webp: bool) -> Result<Fitted, Unfit> {
     let media_type = media_type.to_owned();
-    match tokio::task::spawn_blocking(move || fit_now(&data, &media_type)).await {
+    match tokio::task::spawn_blocking(move || fit_now(&data, &media_type, webp)).await {
         Ok(fitted) => fitted,
         // A decoder that panicked on its input decoded nothing.
         Err(failed) => Err(Unfit::Undecodable(failed.to_string())),
@@ -77,58 +90,61 @@ pub async fn fit(data: B64Bytes, media_type: &str) -> Result<Fitted, Unfit> {
 
 /// Fits `data` to what the transcript keeps.
 ///
-/// - A PNG, JPEG or WebP within 2,000 px on each side and 500,000 bytes enters
-///   as it came, once it decodes.
-/// - Any other image is turned upright. One over 2,000 px on a side is scaled
-///   to fit 2,000 × 2,000 px and, like a GIF, encoded again, a JPEG as JPEG and
-///   anything else as PNG.
+/// - A PNG, JPEG or WebP within 2,000 px on each side enters as it came, once
+///   it decodes, but with `webp` a PNG as lossless WebP when that is smaller. A
+///   PNG that says it has to be turned stays the file that says so.
+/// - Any other image is turned upright, scaled to fit 2,000 × 2,000 px when it
+///   is over 2,000 px on a side, and encoded again: a JPEG as JPEG, anything
+///   else without a loss, as PNG, or with `webp` as WebP when that is smaller.
 /// - One still over 500,000 bytes enters as a JPEG of a lower quality, its
 ///   transparency flattened onto white, when that is smaller.
 /// - One over 3,750,000 bytes after that does not enter.
-fn fit_now(data: &B64Bytes, media_type: &str) -> Result<Fitted, Unfit> {
+fn fit_now(data: &B64Bytes, media_type: &str, webp: bool) -> Result<Fitted, Unfit> {
     let (format, mut decoder) = decoder(data, media_type)?;
     let orientation = decoder.orientation()?;
+    let profile = decoder.icc_profile();
     let came = decoder.dimensions();
     let mut image = DynamicImage::from_decoder(decoder)?;
-    let as_it_came =
-        format != ImageFormat::Gif && came.0.max(came.1) <= MAX_SIDE && data.len() <= LIGHT_BYTES;
-    if as_it_came {
-        return Ok(Fitted {
-            data: data.clone(),
+    // An encoded image carries no EXIF data, so its orientation is applied.
+    image.apply_orientation(orientation);
+    let within = came.0.max(came.1) <= MAX_SIDE;
+    let mut fitted = if within && format != ImageFormat::Gif {
+        let packs = webp && format == ImageFormat::Png && orientation == Orientation::NoTransforms;
+        let packed = match profile {
+            Ok(profile) if packs => lossless_webp(&image, profile).filter(|packed| packed.len() < data.len()),
+            _ => None,
+        };
+        let (data, format, change) = match packed {
+            Some(packed) => (B64Bytes::from(packed), ImageFormat::WebP, Change::Packed),
+            None => (data.clone(), format, Change::None),
+        };
+        Fitted {
+            data,
             media_type: format.to_mime_type(),
             came,
             entered: came,
-            reencoded: false,
-        });
-    }
-    // An encoded image carries no EXIF data, so its orientation is applied.
-    image.apply_orientation(orientation);
-    let scaled = image.width().max(image.height()) > MAX_SIDE;
-    if scaled {
-        image = image.resize(MAX_SIDE, MAX_SIDE, FilterType::Lanczos3);
-    }
-    // The image before the byte rule: encoded again when it was scaled or
-    // is a GIF, otherwise as it came.
-    let mut fitted = if scaled || format == ImageFormat::Gif {
+            change,
+        }
+    } else {
+        if !within {
+            image = image.resize(MAX_SIDE, MAX_SIDE, FilterType::Lanczos3);
+        }
         let (bytes, format) = if format == ImageFormat::Jpeg {
             (jpeg(&image, JPEG_QUALITY)?, ImageFormat::Jpeg)
         } else {
-            (png(&image)?, ImageFormat::Png)
+            let png = png(&image)?;
+            let packed = webp.then(|| lossless_webp(&image, None)).flatten();
+            match packed.filter(|packed| packed.len() < png.len()) {
+                Some(packed) => (packed, ImageFormat::WebP),
+                None => (png, ImageFormat::Png),
+            }
         };
         Fitted {
             data: B64Bytes::from(bytes),
             media_type: format.to_mime_type(),
             came,
             entered: (image.width(), image.height()),
-            reencoded: true,
-        }
-    } else {
-        Fitted {
-            data: data.clone(),
-            media_type: format.to_mime_type(),
-            came,
-            entered: came,
-            reencoded: false,
+            change: Change::Fitted,
         }
     };
     if fitted.data.len() > LIGHT_BYTES {
@@ -139,7 +155,7 @@ fn fit_now(data: &B64Bytes, media_type: &str) -> Result<Fitted, Unfit> {
                 media_type: ImageFormat::Jpeg.to_mime_type(),
                 came,
                 entered: (image.width(), image.height()),
-                reencoded: true,
+                change: Change::Fitted,
             };
         }
     }
@@ -208,4 +224,19 @@ fn png(image: &DynamicImage) -> Result<Vec<u8>, Unfit> {
     let mut bytes = Vec::new();
     image.write_with_encoder(PngEncoder::new(&mut bytes))?;
     Ok(bytes)
+}
+
+/// `image` as lossless WebP, with its color profile; none when it has more
+/// than eight bits a channel, which WebP does not hold.
+fn lossless_webp(image: &DynamicImage, profile: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if !matches!(image.color(), ColorType::L8 | ColorType::La8 | ColorType::Rgb8 | ColorType::Rgba8) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = WebPEncoder::new_lossless(&mut bytes);
+    if let Some(profile) = profile {
+        encoder.set_icc_profile(profile).ok()?;
+    }
+    image.write_with_encoder(encoder).ok()?;
+    Some(bytes)
 }

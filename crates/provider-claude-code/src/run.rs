@@ -201,6 +201,7 @@ impl ProviderRuntime for ClaudeCodeRuntime {
         // (`crates/provider-common/src/contract.rs`).
         RequestLimits {
             tool_results: MediaKinds::IMAGES,
+            webp: true,
             ..RequestLimits::anthropic_messages(model)
         }
     }
