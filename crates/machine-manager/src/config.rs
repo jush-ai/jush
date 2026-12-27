@@ -41,7 +41,7 @@ const RESOLVER_FILES: [&str; 2] = ["/run/systemd/resolve/resolv.conf", "/etc/res
 /// The Cloud machine manager: runs users' Cloud machines as gVisor
 /// sandboxes and serves the backend over a Unix socket.
 #[derive(Debug, clap::Parser)]
-#[command(name = "jush-machine-manager", version = jush_shared_artifacts::BUILD_VERSION)]
+#[command(name = "jush-machine-manager", version = jush_shared_artifacts::build_version())]
 struct Cli {
     /// Fence and save what a stopped manager left behind, then exit (the
     /// service's stop-post command).

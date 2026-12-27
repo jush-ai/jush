@@ -35,7 +35,7 @@ fn initialize(id: u64) -> Bytes {
                 "fs": { "readTextFile": false, "writeTextFile": false },
                 "terminal": false,
             },
-            "clientInfo": { "name": "jush", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "jush", "version": jush_shared_artifacts::build_version() },
         }),
     )
 }

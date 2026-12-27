@@ -428,5 +428,5 @@ fn initialized() -> InitializeResponse {
                 .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
                 .session_capabilities(SessionCapabilities::new().close(SessionCloseCapabilities::new())),
         )
-        .agent_info(Implementation::new("jush", env!("CARGO_PKG_VERSION")).title("Jush".to_owned()))
+        .agent_info(Implementation::new("jush", jush_shared_artifacts::build_version()).title("Jush".to_owned()))
 }

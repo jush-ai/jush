@@ -32,11 +32,15 @@ function webBuild(): Plugin {
 }
 
 /**
- * The Jush version the page shows at Settings › About: the build version,
- * which is the `Cargo.toml` version of this checkout and the one every program
- * of the checkout carries (`jush_shared_artifacts::BUILD_VERSION`).
+ * The Jush version the page shows at Settings › About: the build version, as
+ * the server's programs have it (`jush_shared_artifacts::build_version`): the
+ * one `JUSH_BUILD_VERSION` holds, else the `Cargo.toml` version of this
+ * checkout.
  */
 function buildVersion(): string {
+  const stamped = process.env.JUSH_BUILD_VERSION
+  if (stamped)
+    return stamped
   const manifest = readFileSync(resolve(import.meta.dirname, '../../Cargo.toml'), 'utf8')
   // The `version` line of the `[workspace.package]` table.
   const version = /^\[workspace\.package\]$[^[]*?^version = "([^"]+)"$/m.exec(manifest)?.[1]

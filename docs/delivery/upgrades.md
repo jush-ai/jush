@@ -86,9 +86,8 @@ A server runs one release at a time, and every part of Jush on it, and every
 device it serves, follows that release.
 
 Nothing negotiates versions. The backend, the machine manager, the web app,
-the runners and the command programs of a deployment are always built from one
-build version, so none of the wires between them needs to accept another
-version. The few things that do cross from one release to the next are listed
+the runners and the command programs of a deployment are always what one commit
+builds, so none of the wires between them needs to accept another version. The few things that do cross from one release to the next are listed
 in [What crosses releases](#what-crosses-releases), and each has a rule.
 
 Everything of Jush's on a server lies in one directory, `/opt/jush`, so an
@@ -162,8 +161,8 @@ The following table shows how each part reaches the new release, and when:
 | Cloud image | The manager imports the release's `image/` before the services stop ([Prepare](#prepare)) | During the upgrade |
 | A Cloud's runner and command programs | The manager mounts the configured image's `/opt/jush` into every Cloud at boot (`crates/machine-manager/src/sandbox/mod.rs`). A Cloud the upgrade kept running downloads the release's runner and replaces its own, and each program the first time it needs it (`crates/runner/src/update.rs`) | The Cloud's next wake, or at once for a Cloud the upgrade kept running |
 | A Cloud's system | Stays on the image it is pinned to. Cloud settings says when a newer one is available, and a reset moves to it (`packages/web-ui/src/cloud/CloudSettings.vue`) | When the user resets |
-| A paired device's runner | The runner updates itself when the backend names another runner release (`crates/runner/src/update.rs`) | Its next connection |
-| A paired device's command programs | The backend's catalog names the new packages, and the runner downloads each the first time it needs it (`crates/runner-command-packages/src/cache.rs`) | Each program's next use |
+| A paired device's runner | The runner updates itself when the backend names another runner release (`crates/runner/src/update.rs`). A server release that changed nothing in the runner names the one the device runs, which goes on | Its next connection |
+| A paired device's command programs | The backend's catalog names the new packages, and the runner downloads each that changed the first time it needs it (`crates/runner-command-packages/src/cache.rs`) | Each program's next use |
 | Control database | Migrated as the backend starts (`crates/backend-database/src/lib.rs`) | During the upgrade |
 | Conversation databases | Each migrated when its conversation is next opened | On use |
 | Machine manager state | Migrated as the manager starts, when a release changes its format (`crates/machine-manager/src/main.rs`) | During the upgrade |
@@ -465,8 +464,8 @@ For example, a batch of work is merged and the user wants to try it on their
 own server before it reaches Beta. The server moves to the next version,
 built on GitHub from the branch, as an upgrade moves it to a
 published release. Pages reload into the new web app, the user's paired
-devices replace their runners, and Clouds wake with the new programs, exactly
-as after an upgrade. Nothing is compiled on the developer's machine.
+devices replace their runners if the runner changed, and Clouds wake with the
+new programs, exactly as after an upgrade. Nothing is compiled on the developer's machine.
 
 Every commit of the branch has a version of its own: the series and the number
 of commits in its history, `0.2.4213` for a commit with 4,213 commits behind

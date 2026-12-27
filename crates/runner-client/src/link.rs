@@ -448,10 +448,10 @@ enum Liveness {
     Paused,
 }
 
-/// The id a prefetch of `release` waits for its answer under, apart from
-/// every request's own.
-fn prefetch_id(release: &str) -> String {
-    format!("prefetch:{release}")
+/// What the prefetch `id` waits for its answer under, apart from every
+/// request's own id.
+fn prefetch_id(id: &str) -> String {
+    format!("prefetch:{id}")
 }
 
 /// What a reply must be.
@@ -1128,8 +1128,8 @@ impl Link {
     /// Asks the runner to download runner release `release` ahead, whose
     /// executable for its target has `sha256` and `size`, and the programs
     /// of the release's `programs` (`crates/runner/src/update.rs`): done once
-    /// they are in place, or why the executable is not. The runner names its
-    /// answer by the release, which stands for the request's id.
+    /// they are in place, or why the executable is not. The digest of what is
+    /// asked for is the request's id, which the runner's answer names.
     pub async fn prefetch(
         &self,
         release: &str,
@@ -1137,10 +1137,13 @@ impl Link {
         size: u64,
         programs: Option<CommandCatalog>,
     ) -> Result<(), DeviceError> {
-        let answered = self.wait_for(prefetch_id(release), Expected::Prefetch)?;
         let packages = programs.as_ref().map(CommandCatalog::packages).unwrap_or_default();
+        let id = jush_command_protocol::canonical_digest(&(release, &packages))
+            .map_err(|error| DeviceError::failed(None, error.to_string()))?;
+        let answered = self.wait_for(prefetch_id(&id), Expected::Prefetch)?;
         self.0.state.borrow_mut().next_programs = programs;
         self.send(&Inbound::Prefetch {
+            id,
             release: release.to_owned(),
             sha256: sha256.to_owned(),
             size,
@@ -1640,11 +1643,11 @@ impl Link {
                     });
                 });
             }
-            Outbound::Prefetched { release } => {
-                self.answer(&prefetch_id(&release), Expected::Prefetch, Answer::Done);
+            Outbound::Prefetched { id } => {
+                self.answer(&prefetch_id(&id), Expected::Prefetch, Answer::Done);
             }
-            Outbound::PrefetchFailed { release, reason } => {
-                self.refuse(&prefetch_id(&release), DeviceError::failed(None, reason));
+            Outbound::PrefetchFailed { id, reason } => {
+                self.refuse(&prefetch_id(&id), DeviceError::failed(None, reason));
             }
             Outbound::SyncDone { id, error } => match error {
                 None => self.answer(&id, Expected::Sync, Answer::Done),
@@ -2487,7 +2490,13 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.link.0.state.borrow_mut().waiting.remove(&self.id);
+        // The same request asked again, as a prefetch is, took this one's
+        // place under its id, and still waits for the answer to both.
+        self.receiver.close();
+        let waiting = &mut self.link.0.state.borrow_mut().waiting;
+        if waiting.get(&self.id).is_some_and(|waiting| waiting.answer.is_closed()) {
+            waiting.remove(&self.id);
+        }
     }
 }
 

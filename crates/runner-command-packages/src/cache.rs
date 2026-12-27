@@ -443,7 +443,10 @@ impl ArtifactCache {
         cancel: &CancellationToken,
     ) -> Result<PathBuf, RuntimeError> {
         let path = self.place(wanted, resolver, progress, cancel).await?;
+        self.record(wanted, &path).await?;
         self.installed.lock().expect("the digests installed are intact").insert(wanted.key());
+        // The release it was put here ahead of can run in this same runner.
+        self.ahead.lock().expect("the digests put here ahead are intact").remove(&wanted.key());
         self.remove_older(wanted).await;
         self.publish_contents().await;
         Ok(path)
@@ -459,6 +462,11 @@ impl ArtifactCache {
         cancel: &CancellationToken,
     ) -> Result<PathBuf, RuntimeError> {
         let path = self.place(wanted, resolver, &|_| {}, cancel).await?;
+        // What the running release has too keeps that release's version.
+        let running = self.installed.lock().expect("the digests installed are intact").contains(&wanted.key());
+        if !running {
+            self.record(wanted, &path).await?;
+        }
         self.ahead.lock().expect("the digests put here ahead are intact").insert(wanted.key());
         self.publish_contents().await;
         Ok(path)
@@ -498,7 +506,7 @@ impl ArtifactCache {
         self.publish_contents().await;
     }
 
-    /// Puts `wanted` in the cache and records it, without removing anything.
+    /// Puts `wanted` in the cache, without recording it or removing anything.
     async fn place(
         self: &Arc<Self>,
         wanted: &Wanted<'_>,
@@ -516,7 +524,6 @@ impl ArtifactCache {
                     .await?
             }
         };
-        self.record(wanted, &path).await?;
         Ok(path)
     }
 
@@ -765,18 +772,35 @@ impl ArtifactCache {
         self.installs.lock().expect("the installs in flight are intact")
     }
 
-    /// Records `wanted`, installed at `path`, in its line, unless the cache
-    /// records it already.
+    /// What the cache records of the entry `key`, if it does.
+    async fn recorded(&self, key: &str) -> Result<Option<LineRecord>, RuntimeError> {
+        match tokio::fs::read(self.line_record(key)).await {
+            // A record that does not decode is written anew.
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Records `wanted`, installed at `path`, in its line. The same artifact
+    /// under another version, as of a program a new release did not change,
+    /// takes that version and keeps when it was installed.
     async fn record(&self, wanted: &Wanted<'_>, path: &Path) -> Result<(), RuntimeError> {
         let file = self.line_record(&wanted.key());
-        if tokio::fs::try_exists(&file).await? {
+        let earlier = self.recorded(&wanted.key()).await?;
+        if earlier.as_ref().is_some_and(|earlier| earlier.version == wanted.version) {
             return Ok(());
         }
-        let installed_at = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
+        let installed_at = earlier.map_or_else(
+            || {
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    })
+            },
+            |earlier| earlier.installed_at,
+        );
         let record = LineRecord {
             package: wanted.package.to_owned(),
             name: wanted.name.to_owned(),
@@ -852,6 +876,9 @@ impl ArtifactCache {
             Ok(()) => tokio::fs::remove_file(self.line_record(key)).await,
             Err(error) => Err(error),
         };
+        if removed.is_ok() {
+            self.installed.lock().expect("the digests installed are intact").remove(key);
+        }
         if let Err(error) = removed {
             tracing::info!(
                 event = "artifact_cache.kept",

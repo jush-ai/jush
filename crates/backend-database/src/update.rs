@@ -230,7 +230,7 @@ impl Update {
         match (&state.phase, report) {
             (Phase::Restarting(record), _) => updating(record.clone(), record_steps),
             (_, UpdateReport::Ready | UpdateReport::Restarting) => UpdateState::None {
-                version: jush_shared_artifacts::BUILD_VERSION.to_owned(),
+                version: jush_shared_artifacts::build_version().to_owned(),
                 updated: state.updated.as_ref().map(|record| record.restart.clone()),
             },
             (_, UpdateReport::Starting) => match &state.record {
@@ -246,7 +246,7 @@ impl Update {
                     steps
                 }),
                 None => UpdateState::None {
-                    version: jush_shared_artifacts::BUILD_VERSION.to_owned(),
+                    version: jush_shared_artifacts::build_version().to_owned(),
                     updated: None,
                 },
             },
@@ -255,7 +255,7 @@ impl Update {
                 let record = state
                     .record
                     .clone()
-                    .unwrap_or_else(|| UpdateRecord::new("", jush_shared_artifacts::BUILD_VERSION));
+                    .unwrap_or_else(|| UpdateRecord::new("", jush_shared_artifacts::build_version()));
                 let only_own = state.record.is_none();
                 let began = state.began.map_or_else(now, |began| ago(began.elapsed()));
                 updating(record, |record| {
@@ -361,7 +361,7 @@ fn updated(state: &State) -> Option<UpdateRecord> {
         (Some(record), _) => record.clone(),
         // A start that only migrates moves to its own version.
         (None, Some(_)) => {
-            let mut record = UpdateRecord::new("", jush_shared_artifacts::BUILD_VERSION);
+            let mut record = UpdateRecord::new("", jush_shared_artifacts::build_version());
             record
                 .restart
                 .retain(|step| matches!(step.kind, RestartStepKind::UpdateControl | RestartStepKind::UpdateConversations));

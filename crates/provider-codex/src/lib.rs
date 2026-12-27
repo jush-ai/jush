@@ -170,7 +170,7 @@ impl CodexProvider {
     ) -> Self {
         let user_agent = format!(
             "jush-codex-provider/{} ({}; {})",
-            jush_shared_artifacts::BUILD_VERSION,
+            jush_shared_artifacts::build_version(),
             std::env::consts::OS,
             std::env::consts::ARCH
         );

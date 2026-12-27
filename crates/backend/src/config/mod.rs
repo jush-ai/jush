@@ -139,7 +139,7 @@ impl std::str::FromStr for ClaudeCodeEntrypoint {
 #[derive(clap::Parser)]
 #[command(
     name = "jush-backend",
-    version = jush_shared_artifacts::BUILD_VERSION,
+    version = jush_shared_artifacts::build_version(),
     about = "The Jush product server"
 )]
 pub struct Config {

@@ -60,6 +60,7 @@ fn main() -> std::process::ExitCode {
     // A panic leaves its report on standard error
     // (`crates/xtask/src/native/build.rs`).
     jush_shared_cli::install_panic_hook();
+    jush_shared_artifacts::stamp!();
     use jush_shared_types::{LogOrigin, log_layer::LineLayer};
     use tracing_subscriber::{
         filter::{LevelFilter, Targets},

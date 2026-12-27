@@ -150,7 +150,7 @@ pub fn run(options: Options) -> Result<(), Error> {
             output: &output,
             caches: &options.caches,
             versioning: Versioning::Development,
-            version: jush_shared_artifacts::BUILD_VERSION,
+            version: jush_shared_artifacts::build_version(),
         };
         package(&spec, &cancel).await
     })??;
@@ -472,7 +472,7 @@ pub async fn development_package(
             cancel,
         )
         .await?;
-    let version = built.version(Versioning::Development, jush_shared_artifacts::BUILD_VERSION)?;
+    let version = built.version(Versioning::Development, jush_shared_artifacts::build_version())?;
     command_package(output, id, &version, operations, built, cancel).await?;
     Ok(())
 }
