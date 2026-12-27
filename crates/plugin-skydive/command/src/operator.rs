@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use jush_live_view_protocol::{
-    KeyAction, PointerAction, PointerButton, TEXT_CHARS, ViewerInput, surface::OperatorMessage,
+    KeyAction, Platform, PointerAction, PointerButton, TEXT_CHARS, ViewerInput, surface::OperatorMessage,
 };
 
 use crate::service::{Command, KeyName};
@@ -28,12 +28,17 @@ struct Key {
 
 /// The modifier keys by Skydive's names, each with its bit, as CDP numbers
 /// them.
-const MODIFIERS: [(&str, u8, &str, &str, u8); 4] = [
+const MODIFIERS: [(&str, u8, &str, &str, u8); 6] = [
     ("option", 1, "Alt", "AltLeft", 18),
+    ("alt", 1, "Alt", "AltLeft", 18),
     ("ctrl", 2, "Control", "ControlLeft", 17),
     ("cmd", 4, "Meta", "MetaLeft", 91),
+    ("win", 4, "Meta", "MetaLeft", 91),
     ("shift", 8, "Shift", "ShiftLeft", 16),
 ];
+/// The names of modifier keys that a keyboard of the other platform has.
+const MAC_ONLY: [&str; 2] = ["option", "cmd"];
+const WINDOWS_ONLY: [&str; 2] = ["alt", "win"];
 const SHIFT: u8 = 8;
 /// Control and Command, with which a key types nothing.
 const SHORTCUT: u8 = 2 | 4;
@@ -165,6 +170,8 @@ fn middle(screen: (f64, f64)) -> (f64, f64) {
 /// The mouse and the keyboard as Skydive left them, in the screen's
 /// coordinates.
 pub struct Operator {
+    /// The platform whose keyboard it is, as the session names it.
+    platform: Platform,
     at: (f64, f64),
     /// The buttons held, as a page's pointer event counts them.
     buttons: u8,
@@ -175,8 +182,8 @@ pub struct Operator {
 
 impl Operator {
     /// One on a screen of the size `screen` that did nothing yet.
-    pub fn new(screen: (f64, f64)) -> Self {
-        Self { at: middle(screen), buttons: 0, held: Vec::new(), clicked: None }
+    pub fn new(screen: (f64, f64), platform: Platform) -> Self {
+        Self { platform, at: middle(screen), buttons: 0, held: Vec::new(), clicked: None }
     }
 
     /// The screen has the size `screen` now, where its pointer's place shows
@@ -200,9 +207,10 @@ impl Operator {
 
     /// The modifier keys it holds, by Skydive's names.
     pub fn held_modifiers(&self) -> Vec<&'static str> {
+        let others = if self.platform == Platform::Windows { MAC_ONLY } else { WINDOWS_ONLY };
         MODIFIERS
             .iter()
-            .filter(|(_, _, _, code, _)| self.held.iter().any(|key| key.code == *code))
+            .filter(|(name, _, _, code, _)| !others.contains(name) && self.held.iter().any(|key| key.code == *code))
             .map(|(name, ..)| *name)
             .collect()
     }
@@ -286,7 +294,9 @@ impl Operator {
                 delta_y: (-dy * down).clamp(-10_000.0, 10_000.0),
                 modifiers: self.modifiers(),
             }],
-            Command::Sleep { .. } | Command::Ink { .. } | Command::Stop {} | Command::Unknown => return None,
+            Command::Sleep { .. } | Command::Ink { .. } | Command::Label { .. } | Command::Stop {} | Command::Unknown => {
+                return None;
+            }
         };
         Some(inputs.into_iter().map(|input| OperatorMessage::Input { input }).collect())
     }

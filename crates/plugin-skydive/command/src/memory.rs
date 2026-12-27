@@ -76,8 +76,8 @@ impl Memory {
         self.tasks.values().any(|task| task["submission_id"].as_str() == Some(submission))
     }
 
-    /// Adds the memory to the `session` of the next connection.
-    pub fn offer(&mut self, session: &mut Value) {
+    /// The memory as part of the next connection's session.
+    pub fn offer(&mut self) -> Value {
         self.number += 1;
         if !self.is_empty() {
             // A new history starts from what this one holds. The service can
@@ -86,14 +86,14 @@ impl Memory {
             self.id = Uuid::new_v4().to_string();
             self.finish();
         }
-        session["history"] = json!({
+        let history = json!({
             "id": self.id,
             "number": self.number,
             "resume": false,
             "retention_days": 30,
             "remaining_items": MAX_ITEMS.saturating_sub(self.items.len()),
         });
-        session["state_snapshot"] = json!({
+        let mut snapshot = json!({
             "version": 1,
             "revision": self.revision,
             "next_task_id": self.next_task_id,
@@ -102,8 +102,9 @@ impl Memory {
             "items": [],
         });
         if let Some(id) = &self.last_update_id {
-            session["state_snapshot"]["last_update_id"] = json!(id);
+            snapshot["last_update_id"] = json!(id);
         }
+        json!({"history": history, "state_snapshot": snapshot})
     }
 
     /// Takes the service's `update`, and answers it: without the answer the

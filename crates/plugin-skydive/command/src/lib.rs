@@ -16,9 +16,10 @@
 //!
 //! - A task (`tasks.rs`) is a text, a surface and what Skydive remembers. It
 //!   lives in the conversation's scratch directory.
-//! - A connection (`session.rs`) works on it until Skydive stops. It sends
-//!   the screen's pictures (`pictures.rs`) and gives the screen what Skydive
-//!   does (`operator.rs`).
+//! - A connection (`session.rs`) works on it until Skydive stops, on the
+//!   agent's terms (`terms.rs`). It sends the screen's pictures
+//!   (`pictures.rs`) and gives the screen what Skydive does (`operator.rs`).
+//! - The task's log (`log.rs`) holds every message either side sent.
 //! - A surface (`surface.rs`) is a screen another program offers, over a local
 //!   socket or, one this program starts (`program.rs`), over its stdin and
 //!   stdout. This program knows none by its kind.
@@ -31,6 +32,7 @@
 
 mod error;
 mod live;
+mod log;
 mod memory;
 mod operations;
 mod operator;
@@ -41,6 +43,7 @@ mod service;
 mod session;
 mod surface;
 mod tasks;
+mod terms;
 mod text;
 
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};

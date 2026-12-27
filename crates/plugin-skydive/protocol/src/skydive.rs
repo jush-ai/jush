@@ -92,6 +92,12 @@ pub struct Task {
     #[schemars(with = "String")]
     #[garde(skip)]
     pub picture: Option<String>,
+    /// The file of every message Jush and the service sent each other, one
+    /// JSON object a line; none for a task from before there was one.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(skip)]
+    pub log: Option<String>,
     /// The number of its window, counted from 1 each time one opens; none
     /// once it closed.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
@@ -164,6 +170,26 @@ pub struct RunInput {
     #[schemars(with = "String")]
     #[garde(inner(length(chars, min = 1)))]
     pub via: Option<String>,
+    /// What Skydive reads beside the task, word for word, all the while: what the screen is, what its keys and gestures do, how to report, when to stop. Jush adds nothing to it, and without it Skydive has the task alone
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(inner(length(chars, min = 1)))]
+    pub context: Option<String>,
+    /// How much Skydive thinks: none, xlow, low, medium, high, xhigh, 2xhigh, 3xhigh or max; without it the service's own choice, xhigh. Less is quicker, and gives up sooner
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(inner(length(chars, min = 1)))]
+    pub effort: Option<String>,
+    /// Anything else of the session OpenAI's service takes: a JSON object laid over what Jush sends, whose null leaves a field out, such as '{"computer":{"platform":"windows"}}'
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(inner(length(chars, min = 1)))]
+    pub session: Option<String>,
+    /// End the task as failed once Skydive neither acted nor wrote for this many seconds; without it nothing ends it but Skydive, you or the user
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u32")]
+    #[garde(inner(range(min = 1)))]
+    pub idle: Option<u32>,
 }
 
 /// `surface`: how to make a surface.

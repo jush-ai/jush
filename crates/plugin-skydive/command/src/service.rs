@@ -1,6 +1,7 @@
 //! What Skydive's service says and is told over a session's channel, as far as
 //! a task needs it. The service has no public interface: an event or a command
-//! this does not know is passed over, never refused.
+//! this does not know is passed over, never refused, and stands in the task's
+//! log.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -153,11 +154,17 @@ pub enum Command {
         #[serde(default)]
         ms: Option<u64>,
     },
-    /// Writes or draws: `text1` is the tool it writes to the agent with.
+    /// Writes with the tool `text1`, or draws, where the session names drawing.
     #[serde(rename = "computer.ink")]
     Ink {
         #[serde(default)]
         tool: String,
+        #[serde(default)]
+        text: String,
+    },
+    /// Writes on the picture, as it does where the session names no drawing.
+    #[serde(rename = "computer.label")]
+    Label {
         #[serde(default)]
         text: String,
     },

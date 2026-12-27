@@ -19,7 +19,13 @@ pub fn lasted(task: &Task) -> String {
 pub fn started(task: &Task, again: bool) -> String {
     let id = task.id.as_str();
     let surface = &task.surface;
-    if again { format!("{id} goes on, on {surface}.\n") } else { format!("{id} started on {surface}.\n") }
+    let started =
+        if again { format!("{id} goes on, on {surface}.\n") } else { format!("{id} started on {surface}.\n") };
+    started + &log(task)
+}
+
+fn log(task: &Task) -> String {
+    task.log.as_ref().map(|path| format!("All it is sent and says, as JSON lines: {path}\n")).unwrap_or_default()
 }
 
 /// One text of a task, as its reader, the agent, knows who wrote it.
@@ -97,6 +103,7 @@ pub fn shown(task: &Task) -> String {
     text.push('\n');
     text.extend(task.lines.iter().map(line));
     text.push_str(&picture(task));
+    text.push_str(&log(task));
     text
 }
 

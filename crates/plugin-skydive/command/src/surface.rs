@@ -63,11 +63,14 @@ pub struct Surface {
 impl Surface {
     /// Operates the surface at the other end of `stream`, whose pictures go to
     /// `pictures`.
-    pub async fn connect(stream: Stream, pictures: mpsc::Sender<Coded>, cancel: &CancellationToken) -> io::Result<Self> {
+    pub async fn connect(
+        stream: Stream,
+        platform: Platform,
+        pictures: mpsc::Sender<Coded>,
+        cancel: &CancellationToken,
+    ) -> io::Result<Self> {
         let (reader, mut writer) = tokio::io::split(stream);
-        // Skydive presses a Mac's shortcuts, as its service has no other
-        // platform.
-        writer.write_all(&frames::control(&OperatorMessage::Hello { platform: Platform::Mac })).await?;
+        writer.write_all(&frames::control(&OperatorMessage::Hello { platform })).await?;
         let mut messages = Messages { reader, frames: FrameSplitter::default() };
         let greeted = tokio::select! {
             () = cancel.cancelled() => return Err(io::ErrorKind::Interrupted.into()),

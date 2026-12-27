@@ -38,7 +38,7 @@ use jush_command_package_skydive_protocol::skydive::{
 use jush_command_protocol::ResidentSequence;
 use jush_command_sdk::{Announcer, Messages, Numbers};
 use jush_live_view_coding::Picture;
-use jush_live_view_protocol::LiveActivity;
+use jush_live_view_protocol::{LiveActivity, Platform};
 use jush_shared_openh264::Codec;
 
 use crate::{
@@ -48,6 +48,7 @@ use crate::{
     program::Program,
     session,
     surface::Surface,
+    terms::Terms,
     text,
 };
 
@@ -66,6 +67,9 @@ struct Record {
     #[serde(alias = "address")]
     #[garde(skip)]
     screen: Named,
+    #[serde(default)]
+    #[garde(skip)]
+    terms: Terms,
     /// How many windows it had.
     #[garde(skip)]
     windows: u32,
@@ -154,6 +158,7 @@ pub struct Open {
     pub id: TaskId,
     directory: PathBuf,
     screen: Screen,
+    pub terms: Terms,
     task: watch::Sender<Task>,
     /// The screen's last picture: all the while the task works, and then for
     /// as long as a window shows it.
@@ -234,6 +239,7 @@ impl Open {
             id: record.task.id.clone(),
             directory,
             screen,
+            terms: record.terms,
             task: watch::Sender::new(record.task),
             picture,
             activity: watch::Sender::new(LiveActivity { active: false, point: None }),
@@ -409,6 +415,10 @@ impl Open {
         self.directory.join(format!("{}.png", self.id.as_str()))
     }
 
+    pub fn log_file(&self) -> PathBuf {
+        self.directory.join(format!("{}.jsonl", self.id.as_str()))
+    }
+
     /// Writes the screen as it is to the task's picture file, which the task
     /// then names.
     pub async fn save_picture(&self) {
@@ -470,6 +480,7 @@ impl Open {
         let record = Record {
             task: self.task.borrow().clone(),
             screen: self.screen.named.clone(),
+            terms: self.terms.clone(),
             windows: *self.windows.lock().expect("the count of windows is intact"),
             memory: self.memory().clone(),
             unheard: self.unheard().clone(),
@@ -498,6 +509,7 @@ impl Open {
             task.ended_at = None;
             task.stopped_by = None;
             task.failure = None;
+            task.log = Some(self.log_file().to_string_lossy().into_owned());
             self.unfollowed().since = (by == Speaker::User).then_some(task.lines.len());
             task.lines.push(TaskLine { by, text: text.to_owned() });
             if task.window.is_none() {
@@ -665,19 +677,21 @@ impl Tasks {
     }
 
     /// Hands a new task to Skydive on the surface `named`, whose program gets
-    /// the environment `env`; answers it and how many lines it starts with.
+    /// the environment `env`, on `terms`; answers it and how many lines it
+    /// starts with.
     pub async fn run(
         self: &Arc<Self>,
         conversation: &str,
         text: &str,
         named: Named,
+        terms: Terms,
         env: BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Open>, usize), SkydiveError> {
         let picture = Shown::new(None);
         let screen = Screen::new(named.clone());
         screen.set_env(Some(env));
-        let connected = self.connect(&screen, &picture, cancel).await?;
+        let connected = self.connect(&screen, terms.platform(), &picture, cancel).await?;
         let numbers = self
             .numbers
             .get()
@@ -697,11 +711,13 @@ impl Tasks {
             stopped_by: None,
             failure: None,
             picture: None,
+            log: None,
             window: None,
         };
         let record = Record {
             task,
             screen: named,
+            terms,
             windows: 0,
             memory: Memory::default(),
             unheard: Vec::new(),
@@ -739,7 +755,7 @@ impl Tasks {
                 continue;
             }
             open.screen.set_env(env);
-            let connected = self.connect(&open.screen, &open.picture, cancel).await?;
+            let connected = self.connect(&open.screen, open.terms.platform(), &open.picture, cancel).await?;
             // Nothing would end a connection of a task its conversation let go.
             if open.released.is_cancelled() {
                 return Err(SkydiveError::NotFound(open.id.clone()));
@@ -748,8 +764,15 @@ impl Tasks {
         }
     }
 
-    /// Takes the surface `screen`, which shows at `picture`.
-    async fn connect(&self, screen: &Screen, picture: &Shown, cancel: &CancellationToken) -> Result<Connected, SkydiveError> {
+    /// Takes the surface `screen`, which shows at `picture`, with the keys of
+    /// `platform`.
+    async fn connect(
+        &self,
+        screen: &Screen,
+        platform: Platform,
+        picture: &Shown,
+        cancel: &CancellationToken,
+    ) -> Result<Connected, SkydiveError> {
         let load = cancel
             .run_until_cancelled(self.codec.library())
             .await
@@ -765,7 +788,7 @@ impl Tasks {
                 (None, Named::Address(address)) => jush_shared_local_socket::connect(address, cancel).await?,
                 (None, Named::Program { .. }) => unreachable!("a named program is there"),
             };
-            Surface::connect(stream, seen, cancel).await
+            Surface::connect(stream, platform, seen, cancel).await
         };
         let surface = connect.await.map_err(|error| {
             if cancel.is_cancelled() {

@@ -17,6 +17,7 @@ use crate::{
     live::Hub,
     surface::GUIDE,
     tasks::{Named, Open, Tasks},
+    terms::Terms,
     text,
 };
 
@@ -90,14 +91,15 @@ pub async fn run(
     };
     match operation {
         SkydiveOperation::Run(run) => {
-            let RunInput { task, surface, via } = run;
+            let RunInput { task, surface, via, context, effort, session, idle } = run;
             let screen = match (surface, via) {
                 (Some(address), None) => Named::Address(address),
                 (None, Some(command)) => Named::Program { command, cwd: request.cwd.into() },
                 (Some(_), Some(_)) => return Err(SkydiveError::Usage("--surface and --via each name the screen: give one".into()).into()),
                 (None, None) => return Err(SkydiveError::Usage("give the screen: --surface <address>, or --via <command> for a program of yours".into()).into()),
             };
-            let (open, lines) = tasks.run(&call.conversation, &task, screen, request.env, &call.cancel).await?;
+            let terms = Terms::new(session, context, effort, idle)?;
+            let (open, lines) = tasks.run(&call.conversation, &task, screen, terms, request.env, &call.cancel).await?;
             follow(&call, &open, lines, false).await
         }
         SkydiveOperation::Send(send) => {

@@ -7,6 +7,8 @@ Hand it to Skydive in one of two ways:
   jush skydive run --surface <address> "<task>"
       Connects to a program that runs already and listens at the absolute path of a Unix socket, or at a named pipe \\.\pipe\jush-<name> on Windows. Each task, and each send to a stopped one, is a new connection.
 
+Skydive knows of the screen what it sees. The service takes every screen for a Mac's, or a Windows computer's (--session), and what its instructions say of keys and apps may not hold on yours: say in --context what the screen is and what clicks, scrolling and keys do on it.
+
 Both ways carry frames: a 4-byte big-endian length of what follows it, 1 byte for the kind, and the payload, at most 16 MiB together.
 
   kind 1  a message, one JSON object, both ways
@@ -15,8 +17,8 @@ Both ways carry frames: a 4-byte big-endian length of what follows it, 1 byte fo
 
 You receive:
 
-  {"type":"hello","platform":"mac"}
-      First on each connection. Answer with screen within 10 seconds and a picture within 10 more, also when you did before.
+  {"type":"hello","platform":"mac"|"windows"}
+      First on each connection: whose keyboard Skydive has. Answer with screen within 10 seconds and a picture within 10 more, also when you did before.
   {"type":"input","input":{...}}
       One of these. x and y are in the size you gave; modifiers adds 1 Alt, 2 Control, 4 Meta, 8 Shift.
       {"type":"pointer","action":"move"|"down"|"up","x":0,"y":0,"button":"none"|"left"|"middle"|"right","buttons":0,"clickCount":1,"modifiers":0}
@@ -24,7 +26,7 @@ You receive:
       {"type":"wheel","x":0,"y":0,"deltaX":0,"deltaY":120,"modifiers":0}
           In your pixels; a positive deltaY scrolls down.
       {"type":"key","action":"down"|"up","key":"Enter","code":"Enter","keyCode":13,"modifiers":0,"repeat":false,"location":0,"text":"a","altGraph":false}
-          key and code as a web page's keyboard events name them. text is what the key types, absent for one that types nothing. Shortcuts are a Mac's: Meta+C copies.
+          key and code as a web page's keyboard events name them. text is what the key types, absent for one that types nothing. Shortcuts are those of hello's platform: on a Mac Meta+C copies.
       {"type":"text","text":"Alex"}
           Text to type as it is.
   {"type":"release"}
