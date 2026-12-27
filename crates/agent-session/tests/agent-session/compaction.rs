@@ -3029,6 +3029,7 @@ fn taking(images: Option<u32>, body_bytes: Option<u64>) -> RequestLimits {
         audio: None,
         messages: jush_provider_common::MediaKinds::ALL,
         tool_results: jush_provider_common::MediaKinds::ALL,
+        webp: false,
         tool_result_bytes: None,
     }
 }

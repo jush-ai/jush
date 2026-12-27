@@ -93,6 +93,7 @@ impl ProviderRuntime for AgyRuntime {
         RequestLimits {
             messages: MediaKinds::IMAGES,
             tool_results: MediaKinds::IMAGES,
+            webp: true,
             tool_result_bytes: Some(10_240),
             ..RequestLimits::default()
         }

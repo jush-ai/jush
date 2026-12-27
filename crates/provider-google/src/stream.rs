@@ -42,6 +42,7 @@ pub(crate) fn run(
             http: &http,
             clock: &*shared.clock,
             files: shared.files.as_ref(),
+            form: &shared.form,
             sent: &sent,
         };
         let encode = move |request: &InferenceRequest, files: &Named| request::encode(request, form, files).into();

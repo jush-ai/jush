@@ -993,6 +993,12 @@ impl AgentSession {
         self.shared.read(|core| core.request_limits())
     }
 
+    /// Whether a picture may enter the transcript as WebP, for the model
+    /// current now.
+    pub fn reads_webp(&self) -> bool {
+        self.shared.read(|core| core.request_limits().reads_webp(&core.model.model))
+    }
+
     /// The transcript's version, without copying its blocks.
     pub fn transcript_version(&self) -> Version {
         self.shared.read(|core| core.transcript.version())

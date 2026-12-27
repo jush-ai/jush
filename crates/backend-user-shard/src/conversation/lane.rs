@@ -1518,11 +1518,13 @@ impl ContentResolver for ConversationFiles {
             if !uploads.is_empty() {
                 // One at a time, so the numbers follow the content's order.
                 let device_shard = shard.device_shard();
+                let tree = shard.agent().tree(&root_of(&self.conversation));
+                let webp = tree.is_some_and(|tree| tree.root().session().reads_webp());
                 let mut writes = Vec::with_capacity(uploads.len());
                 for (reference, file_name) in uploads {
                     writes.push(
                         device_shard
-                            .resolve_upload(&self.conversation, reference, file_name)
+                            .resolve_upload(&self.conversation, reference, file_name, webp)
                             .await
                             .map_err(refused)?,
                     );

@@ -62,6 +62,7 @@ pub(crate) fn run(
             // count as different content. One that changed its form would have
             // every later request refused.
             files: None,
+            form: &shared.form,
             sent: &sent,
         };
         let encode = move |request: &InferenceRequest, _: &Named| {

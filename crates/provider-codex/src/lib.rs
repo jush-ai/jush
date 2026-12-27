@@ -36,6 +36,7 @@ use jush_provider_common::{
     CatalogError, InferenceRequest, Provider, ProviderRun, ProviderRuntime,
     AudioLimits, RequestLimits, Searches, MediaKinds, RuntimeEnv, RuntimeError,
     credentials::{Accounts, CredentialPool, SubscriptionAccounts},
+    form::BodyForm,
     images::ImageMaker,
     quota::{ProviderQuota, QuotaSnapshotStore},
     realtime::RealtimeMaker,
@@ -131,6 +132,7 @@ pub struct CodexProvider {
 /// What the provider and all its runtimes share.
 struct Shared {
     responses_url: Url,
+    form: BodyForm,
     searches: Searches,
     /// The catalog's address, without the client version.
     models_url: Url,
@@ -197,6 +199,7 @@ impl CodexProvider {
         let responses_url = codex_url(&config.backend_url, "/responses");
         Self {
             shared: Arc::new(Shared {
+                form: BodyForm::at(&responses_url),
                 responses_url,
                 searches: config.searches,
                 models_url: codex_url(&config.backend_url, "/models"),
@@ -352,6 +355,7 @@ impl ProviderRuntime for CodexRuntime {
             audio: Some(AudioLimits::OPENAI_RESPONSES),
             messages: MediaKinds::IMAGES_AND_AUDIO,
             tool_results: MediaKinds::IMAGES_AND_AUDIO,
+            webp: self.shared.form.webp(),
             ..RequestLimits::OPENAI
         }
     }

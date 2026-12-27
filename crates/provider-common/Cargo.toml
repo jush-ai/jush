@@ -25,6 +25,7 @@ async-stream = "0.3"
 base64.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 eventsource-stream = "0.2"
+flate2 = "1"
 futures-util.workspace = true
 http.workspace = true
 httpdate = "1"
@@ -46,3 +47,4 @@ tokio-util.workspace = true
 tower-service = "0.3"
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }

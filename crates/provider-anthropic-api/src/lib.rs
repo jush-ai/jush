@@ -11,6 +11,7 @@ use std::sync::Arc;
 use jush_provider_common::{
     InferenceRequest, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
     ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
+    form::BodyForm,
 };
 use jush_shared_types::{
     AuthState, CacheTtl, Clock, Model, ProviderErrorDiagnostics, ProviderFailureFacts,
@@ -76,6 +77,7 @@ struct Shared {
     messages_url: Url,
     models: ModelWires,
     cache_ttl: Option<CacheTtl>,
+    form: BodyForm,
     clock: Arc<dyn Clock>,
 }
 
@@ -88,6 +90,7 @@ impl AnthropicProvider {
             shared: Arc::new(Shared {
                 api_key: config.api_key.as_ref().map(Secret::header_value),
                 models_url: config.lists_models.then(|| endpoint_url(&base, "/models")),
+                form: BodyForm::at(&base),
                 messages_url: endpoint_url(&base, "/messages"),
                 models: config.models,
                 cache_ttl: config.cache_ttl,
@@ -164,6 +167,7 @@ impl ProviderRuntime for AnthropicRuntime {
         // (`crates/provider-common/src/contract.rs`).
         RequestLimits {
             tool_results: MediaKinds::IMAGES_AND_DOCUMENTS,
+            webp: self.shared.form.webp(),
             ..RequestLimits::anthropic_messages(model)
         }
     }

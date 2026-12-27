@@ -128,6 +128,7 @@ pub(crate) fn run(
                 http: &http,
                 clock: &*shared.clock,
                 files: shared.files.as_ref(),
+                form: &shared.form,
                 sent: &sent,
             };
             let sending = sending.send(request, encode, |body| {
