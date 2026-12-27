@@ -609,7 +609,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         let assignments = control.assignments();
         let start_job = async |caller: &ConversationId| {
-            control.record_running_job(caller.to_string(), "1".try_into().unwrap(), device.id.clone(), caller.clone(), true)
+            control.record_running_job(caller.to_string(), "1".try_into().unwrap(), device.id.clone(), caller.clone(), jush_device_interface::JobDispatch::Sent)
                 .await.unwrap();
         };
         for caller in [&root_a, &root_b, &root_c, &root_d] { start_job(caller).await; }
@@ -1534,7 +1534,7 @@ fn legacy_subagents_preserve_running_children_on_graceful_shutdown() {
             .unwrap();
         // Record a running job belonging to the parent that actually ran under the legacy child.
         control
-            .record_running_job("job-child-1".to_owned(), "7".try_into().unwrap(), device.id.clone(), parent.clone(), true)
+            .record_running_job("job-child-1".to_owned(), "7".try_into().unwrap(), device.id.clone(), parent.clone(), jush_device_interface::JobDispatch::Sent)
             .await
             .unwrap();
 

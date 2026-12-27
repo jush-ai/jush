@@ -2702,7 +2702,7 @@ onBeforeUnmount(() => {
               </Button>
             </GallerySpecimen>
             <GallerySpecimen
-              variant="shell · returned, its command still runs · exits 1"
+              variant="shell · interrupted call · command exits 1"
               wide
             >
               <ToolShellBlock

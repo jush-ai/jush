@@ -12,7 +12,7 @@ use jush_backend_database::subagent_conversations::{SubagentConversationRecord a
 use jush_backend_database::tree::{self, Delivery};
 use jush_backend_database::wakes::Handoff;
 use jush_backend_device_access::root_of;
-use jush_backend_device_access::round_jobs::{Check, Evidence};
+use jush_backend_device_access::job_evidence::Evidence;
 use jush_shared_gates::GateLease;
 use jush_shared_types::{AgentMessage, BlockId, ModelSelection, QueuedMessage};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
@@ -50,8 +50,8 @@ impl Host {
         self.0.subagents().replace_roster(roster);
     }
 
-    pub(super) async fn evidence(&self, member: &Member, check: Check) -> Result<Evidence, StorageError> {
-        self.0.device_shard().round_evidence(member.id(), member.started_at, member.first_input.clone(), check).await
+    pub(super) async fn evidence(&self, member: &Member) -> Result<Evidence, StorageError> {
+        self.0.device_shard().round_evidence(member.id(), member.started_at, member.first_input.clone()).await
     }
 
     pub(super) async fn origin(&self, id: &ConversationId, job: String) -> Result<BlockId, String> {

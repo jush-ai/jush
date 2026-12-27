@@ -142,8 +142,11 @@ pub(crate) fn conversation_parts(
                 let root = root.clone();
                 let shard = shard.clone();
                 Rc::new(move |node: &NodeId, change: Option<TranscriptChange>| {
-                    if let (Some(change), Some(shard)) = (change, shard.upgrade()) {
-                        shard.follow_save(conversation.clone(), change);
+                    if let Some(shard) = shard.upgrade() {
+                        shard.conversations().checkpoint_changed(&conversation);
+                        if let Some(change) = change {
+                            shard.follow_save(conversation.clone(), change);
+                        }
                     }
                     if *node == root {
                         marks.mark(Part::Conversation(conversation.clone()));

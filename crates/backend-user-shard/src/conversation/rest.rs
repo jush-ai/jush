@@ -6,7 +6,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Display;
-use std::time::Duration;
 
 use jush_backend_database::tree::{self, EndedTurn, Terminal};
 use jush_backend_device_access::root_of;
@@ -89,22 +88,12 @@ impl Shard {
         }).await??
     }
 
-    /// Only for the idempotent step that failed. Do not interrupt a save
-    /// in flight. A minute bounds the delay after a long storage outage.
     pub(crate) async fn retry_handoff<T, E: Display, F: Future<Output = Result<T, E>>>(
-        &self, operation: &'static str, id: &impl Display, mut attempt: impl FnMut() -> F,
+        &self, operation: &'static str, id: &impl Display, attempt: impl FnMut() -> F,
     ) -> Option<T> {
-        let mut delay = Duration::from_secs(1);
-        while !self.is_closing() {
-            match attempt().await {
-                Ok(value) => return Some(value),
-                Err(error) => tracing::warn!(event = "rest.check_failed", operation, %id, %error),
-            }
-            tokio::select! {
-                _ = self.closed() => break,
-                _ = tokio::time::sleep(delay) => delay = (delay * 2).min(Duration::from_secs(60)),
-            }
-        }
-        None
+        if self.is_closing() { return None }
+        jush_agent_store::retry_handoff(self.closed(), attempt, |error| {
+            tracing::warn!(event = "rest.check_failed", operation, %id, %error);
+        }).await
     }
 }

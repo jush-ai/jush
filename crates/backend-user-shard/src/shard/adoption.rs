@@ -16,6 +16,7 @@ use axum::extract::ws::Message;
 use jush_backend_database::StorageError;
 use jush_backend_database::accounts::TokenHash;
 use jush_backend_database::control::ControlService;
+use jush_backend_database::running::RecordedJob;
 use jush_backend_device_access::DeviceShard;
 use jush_backend_database::devices::{
     DeviceChange, DeviceRecord, DeviceRemoval, FirstHome, ReplaceDeviceRefusal,
@@ -43,6 +44,10 @@ use tokio_util::task::AbortOnDropHandle;
 
 use super::{Shard, Shards};
 use super::policy::ShardPolicy;
+
+/// One opener per conversation. Repeated hellos during an outage add
+/// only jobs the next pass must check, not another retry task.
+pub(super) type JobOpenings = RefCell<HashMap<ConversationId, HashMap<String, RecordedJob>>>;
 
 /// Why a connection that did not answer its ping ended when a new one of
 /// its device arrived.
@@ -365,7 +370,7 @@ impl Shard {
             // agent sends it once it takes it up.
             recorded: recorded
                 .iter()
-                .filter(|recorded| recorded.sent)
+                .filter(|recorded| recorded.dispatch.sent())
                 .map(|recorded| recorded.job.clone())
                 .collect(),
         };
@@ -374,16 +379,18 @@ impl Shard {
             return;
         };
         let jobs = self.devices().jobs(&device.id);
-        for job in recorded.iter().filter(|job| job.sent) {
-            let shard = Rc::downgrade(&self);
-            let conversation = job.conversation.clone();
-            jobs.on_unclaimed_end(&job.job, move || {
-                if let Some(shard) = shard.upgrade() {
-                    shard.delegation().recheck(conversation);
-                }
-            });
+        for job in recorded {
+            if job.dispatch.sent() {
+                let shard = Rc::downgrade(&self);
+                let unclaimed = job.clone();
+                jobs.on_unclaimed_end(&job.job, move || {
+                    if let Some(shard) = shard.upgrade() {
+                        shard.take_up(unclaimed.conversation.clone(), Some(unclaimed));
+                    }
+                });
+            }
+            self.take_up(job.conversation.clone(), Some(job));
         }
-        self.take_up(recorded.into_iter().map(|recorded| recorded.conversation));
         if started_anew {
             let shard = self.clone();
             let device = device.id.clone();
@@ -513,7 +520,9 @@ impl Shard {
                 .await
             {
                 Ok(cleared) => {
-                    self.take_up(cleared.running.into_iter());
+                    for conversation in cleared.running {
+                        self.take_up(conversation, None);
+                    }
                     for conversation in cleared.conversations {
                         self.mark(Part::Conversation(conversation));
                     }
@@ -830,38 +839,43 @@ impl Shard {
     /// says they were lost, to the upgrade when the release changed
     /// (`crates/runner-client/src/device_jobs.rs`).
     pub async fn take_up_stopped_cloud(self: Rc<Self>, device: DeviceId) {
-        match self.services().control.running_jobs(device.clone()).await {
-            Ok(recorded) => self.take_up(recorded.into_iter().map(|recorded| recorded.conversation)),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device, what = "stopped_cloud_jobs", error = &error as &dyn std::error::Error, "the stopped Cloud's running jobs could not be read");
-            }
+        let jobs = self.retry_handoff("read stopped Cloud jobs", &device, || {
+            self.services().control.running_jobs(device.clone())
+        }).await;
+        for job in jobs.into_iter().flatten() {
+            self.take_up(job.conversation.clone(), Some(job));
         }
     }
 
-    /// Restores the tree of each of `conversations`, whose commands ran on a
-    /// device whose runner just connected, as an `open` does.
-    ///
-    /// The agent that ran each command takes it up again and hears of its end
-    /// (`crates/agent-session/src/reports.rs`). A tree that is live already is
-    /// left as it is.
-    fn take_up(self: &Rc<Self>, conversations: impl Iterator<Item = ConversationId>) {
-        let conversations: std::collections::BTreeSet<ConversationId> = conversations.collect();
-        for conversation in conversations {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let opening = self.tree_openers().token();
-            let shard = self.clone();
-            self.tasks().spawn_local(async move {
-                let _opening = opening;
-                if shard.is_closing() {
-                    return;
+    /// The tree takes up its own commands. Only the entries seen at
+    /// hello need reconciliation. Revocation already removed its entries.
+    fn take_up(self: &Rc<Self>, conversation: ConversationId, job: Option<RecordedJob>) {
+        if self.is_closing() { return }
+        let mut openings = self.job_openings.borrow_mut();
+        let opening = openings.contains_key(&conversation);
+        let pending = openings.entry(conversation.clone()).or_default();
+        if let Some(job) = job { pending.insert(job.job.clone(), job); }
+        if opening { return }
+        let shard = self.clone();
+        let opening = self.tree_openers().token();
+        self.tasks().spawn_local(async move {
+            let _opening = opening;
+            while !shard.is_closing() {
+                let jobs: Vec<_> = shard.job_openings.borrow_mut().get_mut(&conversation)
+                    .expect("the opener owns the entry").drain().map(|(_, job)| job).collect();
+                if let Err(error) = shard.restore_for_work(&conversation, "open job owner").await {
+                    tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error);
                 }
-                match shard.restore_tree(&conversation).await {
-                    Ok(()) => shard.delegation().recheck(conversation),
-                    Err(error) => tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored"),
+                if !jobs.is_empty() {
+                    shard.retry_handoff("check job records", &conversation, || {
+                        shard.device_shard().reconcile_jobs(&conversation, &jobs)
+                    }).await;
                 }
-            });
-        }
+                shard.delegation().recheck(conversation.clone());
+                if shard.job_openings.borrow()[&conversation].is_empty() { break }
+            }
+            shard.job_openings.borrow_mut().remove(&conversation);
+        });
     }
 
     /// Shows `device` as updating: its runner was just sent to the backend's
@@ -1056,7 +1070,9 @@ impl Shard {
         self.devices().revoke(&device, projects);
         // The commands recorded on it that the backend no longer holds, as
         // after a restart, are taken up to be lost with it.
-        self.take_up(removal.running.iter().cloned());
+        for conversation in &removal.running {
+            self.take_up(conversation.clone(), None);
+        }
         // The forwards it was an end of went with it.
         self.forwards_changed().await;
         Ok(removal)

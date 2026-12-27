@@ -22,6 +22,7 @@ use jush_backend_database::deletions::Deleted;
 use jush_backend_device_access::access::Leaving;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
+use jush_device_interface::CommandWait;
 use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
 
 use crate::shard::{Shard, Shards};
@@ -102,7 +103,7 @@ impl Shard {
         // The root stops first so it cannot spawn any further children while
         // deletion proceeds, and its commands end so its file gate comes free.
         let mut stopped = match self.agent().tree(&root) {
-            Some(tree) => Some(tree.interrupt("the conversation is being deleted").await),
+            Some(tree) => Some(tree.interrupt("the conversation is being deleted", CommandWait::Device).await),
             None => None,
         };
         let _transfers = slot.transfers.close().await;
@@ -113,7 +114,7 @@ impl Shard {
         if stopped.is_none()
             && let Some(tree) = self.agent().tree(&root)
         {
-            stopped = Some(tree.interrupt("the conversation is being deleted").await);
+            stopped = Some(tree.interrupt("the conversation is being deleted", CommandWait::Device).await);
         }
         // Its schedules go with its records; the shard forgets them after.
         let schedules = self.conversation_schedule_ids(&record.id).await;
@@ -136,7 +137,7 @@ impl Shard {
             }
         }
         let lifecycle = self.lifecycle().acquire().await;
-        let Some(Deleted { id, subagents: deleted_subagents, released, wakes }) = services
+        let Some(Deleted { id, subagents: deleted_subagents, released, wakes, jobs }) = services
             .control
             .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned())
             .await?
@@ -181,7 +182,7 @@ impl Shard {
         for (sub_id, sub_devices) in &deleted_subagents {
             let sub_root = root_of(sub_id);
             let sub_stopped = match self.agent().tree(&sub_root) {
-                Some(tree) => Some(tree.interrupt("the parent conversation was deleted").await),
+                Some(tree) => Some(tree.interrupt("the parent conversation was deleted", CommandWait::Device).await),
                 None => None,
             };
             let sub_slot = self.conversations().slot(sub_id);
@@ -202,6 +203,9 @@ impl Shard {
                     "a deleted parent's subagent deletion stays pending until the next start"
                 );
             }
+        }
+        for (device, job) in jobs {
+            self.devices().jobs(&device).discard_unclaimed(&job);
         }
         // The conversation is gone for every request already, so a failure
         // of what is left refuses nothing: the deletion stays pending.
@@ -233,6 +237,7 @@ impl Shard {
             .map_err(|error| DeletionError::Plugin(error.to_string()))?;
         let services = self.services();
         services.conversations.remove(id).await?;
+        self.conversations().checkpoint_changed(id);
         Ok(services.control.finish_deletion(id.clone()).await?)
     }
 }

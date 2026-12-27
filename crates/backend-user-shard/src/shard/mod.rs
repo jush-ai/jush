@@ -197,6 +197,7 @@ pub struct Shard {
     media_jobs: media_jobs::MediaJobs,
     /// Pending auto-revocation timers for offline ephemeral paired devices.
     ephemeral_expiry: adoption::EphemeralExpiry,
+    job_openings: adoption::JobOpenings,
     /// Per-device lifecycle serialization across runner reconnect, in-place
     /// replacement, revocation, and ephemeral auto-revocation.
     device_gates: KeyedSerialGate<DeviceId>,
@@ -300,6 +301,7 @@ impl Shard {
             lent_jobs: lent_media::LentJobs::default(),
             media_jobs: media_jobs::MediaJobs::default(),
             ephemeral_expiry: adoption::EphemeralExpiry::default(),
+            job_openings: adoption::JobOpenings::default(),
             device_gates: KeyedSerialGate::new(),
         }
     }
@@ -497,6 +499,7 @@ impl Shard {
         let _transfers_closed = closed("the transfers ended", self.conversations.end_transfers()).await;
         closed("the working trees were marked", self.mark_working_trees()).await;
         closed("the agents were disposed", self.agent.shutdown()).await;
+        self.conversations.finish_checkpoints();
         closed("the Cloud closed", self.cloud_shard().close_cloud()).await;
         closed("the devices were shut down", self.devices.shut_down(&self.services.control)).await;
         self.tasks.close();

@@ -318,10 +318,6 @@ CREATE TABLE running_commands (
   -- The turn whose shell call started it; null for a command recorded
   -- before records kept it.
   turn_id     TEXT,
-  -- What it starts once its device is back, while its start waits for it and
-  -- was never sent; null once sent. running_commands.unsent: unsent start
-  -- format 1.
-  unsent      TEXT,
   script      TEXT NOT NULL DEFAULT '',
   service     INTEGER NOT NULL DEFAULT 0 CHECK (service IN (0, 1))
 ) STRICT;

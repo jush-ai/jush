@@ -2,6 +2,7 @@
 import CommandEndTag from './CommandEndTag.vue'
 import CommandTimeTag from './CommandTimeTag.vue'
 import RunEndTag from './RunEndTag.vue'
+import { storedShellView } from '../block-helpers'
 import type { ToolCallBlock } from '../block-types'
 import { useShellRow } from '../shell-row'
 
@@ -20,6 +21,6 @@ const { endMark } = useShellRow(() => props.block)
 
 <template>
   <CommandEndTag v-if="endMark" :mark="endMark" />
-  <RunEndTag v-else-if="block.status === 'error'" kind="failed" />
+  <RunEndTag v-else-if="block.status === 'error' && !storedShellView(block)" kind="failed" />
   <CommandTimeTag v-else :calls="[block]" />
 </template>

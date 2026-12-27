@@ -63,6 +63,21 @@ pub struct Deleted {
     pub subagents: Vec<(ConversationId, Vec<DeviceId>)>,
     pub released: HashSet<ConversationId>,
     pub wakes: Vec<super::wakes::PendingWake>,
+    pub jobs: Vec<(DeviceId, String)>,
+}
+
+/// The cascade removes the index. The device may still be keeping the
+/// output for a command that could not write its result.
+fn deleting_jobs(
+    db: &rusqlite::Connection, conversation: &ConversationId, jobs: &mut Vec<(DeviceId, String)>,
+) -> Result<(), StorageError> {
+    let mut query = db.prepare_cached("SELECT device_id, job_id FROM running_jobs WHERE conversation_id = ?1")?;
+    let mut rows = query.query([conversation.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let device = decode("running_jobs", "device_id", DeviceId::try_from(row.get::<_, String>(0)?))?;
+        jobs.push((device, row.get(1)?));
+    }
+    Ok(())
 }
 
 impl ControlService {
@@ -107,6 +122,7 @@ impl ControlService {
                 ids
             };
 
+            let mut jobs = Vec::new();
             let mut released = HashSet::new();
             let mut deleted_subagents = Vec::with_capacity(subagent_ids.len());
             for sub_id in subagent_ids {
@@ -141,6 +157,7 @@ impl ControlService {
                     "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                     [canonical.as_str()],
                 )?;
+                deleting_jobs(&transaction, &canonical, &mut jobs)?;
                 super::delegation::deleting(&transaction, &canonical, &mut released)?;
                 transaction.execute("DELETE FROM conversations WHERE id = ?1", [canonical.as_str()])?;
                 transaction.execute(
@@ -154,6 +171,7 @@ impl ControlService {
                 "DELETE FROM conversation_devices WHERE conversation_id = ?1",
                 [root_id.as_str()],
             )?;
+            deleting_jobs(&transaction, &root_id, &mut jobs)?;
             super::delegation::deleting(&transaction, &root_id, &mut released)?;
             // A notice can finish saving or reach its sender while the
             // root stops. Only the requests this delete removes count.
@@ -168,7 +186,7 @@ impl ControlService {
             for (id, _) in &deleted_subagents {
                 released.remove(id);
             }
-            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released, wakes }))
+            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released, wakes, jobs }))
         })
         .await
     }

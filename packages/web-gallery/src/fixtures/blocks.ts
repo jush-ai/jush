@@ -322,14 +322,11 @@ export const returnedShellTool = toolCall({
   }),
 })
 
-/**
- * Another call that returned while its command runs on; its command, which
- * the gallery runs beside the Running jobs, exits 1.
- */
+/** An interrupted call: only the device's later exit 1 marks its command failed. */
 export const returnedFailingShellTool = toolCall({
   id: 'tool-shell-returned-failing',
   toolName: 'shell',
-  status: 'completed',
+  status: 'error',
   input: JSON.stringify({ script: 'bun run typecheck --watch', description: 'Watch the type check' }),
   view: shellView({
     commandId: '13',

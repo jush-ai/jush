@@ -630,14 +630,13 @@ impl<H: DeviceResolver> Tree<H> {
         })
         .await?;
         let session = assembled.node.session().clone();
-        if let Some(setup) = &root_setup {
-            // Said before anything reports the end of one of them.
-            let running = store.running_commands(root).await.map_err(AssembleError::from)?.into_iter();
+        if let Some(setup) = &root_setup && let Some(continuation) = &assembled.continuation {
+            let running = continuation.running.iter();
             session.end_with_work(match &setup.round {
                 AgentRound::Running(scope) => running.filter(|command| !scope.includes(&command.job, command.started))
-                    .map(|command| command.command).collect(),
-                AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command)
-                    .chain(session.watched_commands()).collect(),
+                    .map(|command| command.command.clone()).chain(scope.previous().cloned()).collect(),
+                AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command.clone())
+                    .chain(session.pending_commands()).collect(),
             });
         }
         if assembled.continuation.is_some() {
@@ -902,7 +901,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// ended subagent's does: none is waited for, and no end wakes the root.
     pub fn end_commands_with_work(&self) {
         let session = self.root.session();
-        session.end_with_work(self.live.running().chain(session.watched_commands()).collect());
+        session.end_with_work(self.live.running().chain(session.pending_commands()).collect());
         self.root.end_commands();
     }
 
@@ -1007,11 +1006,11 @@ impl<H: DeviceResolver> Tree<H> {
     /// `hold` names the transition, as the stopped calls' results say it
     /// (`crates/agent-session/src/core.rs`), such as "the Cloud is being
     /// reset".
-    pub async fn interrupt(self: &Rc<Self>, hold: &str) -> Reservation {
+    pub async fn interrupt(self: &Rc<Self>, hold: &str, until: jush_device_interface::CommandWait) -> Reservation {
         let stop = async {
             self.root.session().stop_running(hold).await;
-            self.interrupt_sides(hold).await;
-            self.root.end_shells().await;
+            self.interrupt_sides(hold, until).await;
+            self.root.end_shells(until).await;
         };
         // The reservation is polled first: it takes the free permits before
         // the stopped action gives its lease back, so no waiting action

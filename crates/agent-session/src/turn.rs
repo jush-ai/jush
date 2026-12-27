@@ -1025,6 +1025,7 @@ async fn run_tools(
                 .iter()
                 .zip(&handles)
                 .map(|(call, handle)| ToolInvocation {
+                    block: call.id.clone(),
                     tool_use_id: call.tool_use_id.clone(),
                     tool_name: call.tool_name.clone(),
                     turn: turn.clone(),
@@ -1054,14 +1055,16 @@ async fn run_tools(
                     }
                     Ok(None) => break Ok(()),
                     Err(stopped) => {
-                        // The backend's shutdown leaves the calls' commands
-                        // running, which the calls see as they are dropped
-                        // (`crates/agent-session/src/core.rs`).
+                        // Drop the calls first so Stop cancels their commands
+                        // now, not after registration. Shutdown leaves them
+                        // running. Both need their numbers for the call results.
                         if cancel.reason() == Some(CancelReason::Shutdown) {
                             for handle in &handles {
                                 handle.keep_running();
                             }
                         }
+                        drop(returned);
+                        futures_util::future::join_all(handles.iter().map(CallCommand::registered)).await;
                         break Err(stopped);
                     }
                 }
@@ -1210,18 +1213,18 @@ async fn record_result(
         }
         view => view,
     };
+    // A checkpoint must see either the executing call or its watch.
     s.update(|core| {
         core.media.absorb(held);
+        if let Some(ToolEffect::Running { command, service }) = &outcome.effect {
+            core.watch_command(command.clone(), *service);
+        }
         core.complete_tool_call(&call.tool_use_id, output, outcome.is_error, view);
     });
+    if let Some(ToolEffect::Running { command, .. }) = outcome.effect {
+        reports::start_watch(s, &command);
+    }
     if ran {
         relist_later_calls(s, &call.tool_use_id).await;
-    }
-    match outcome.effect {
-        Some(ToolEffect::Running { command, service }) => {
-            s.update(|core| core.watch_command(command.clone(), service));
-            reports::start_watch(s, &command);
-        }
-        None => {}
     }
 }

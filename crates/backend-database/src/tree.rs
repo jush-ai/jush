@@ -35,7 +35,8 @@ use jush_conversation_lane_protocol::{BlockVersions, PAGE_BLOCKS, PageAt, TurnSp
 use jush_web_api_protocol::conversations::{CompactionSummary, EndedCommand, TranscriptQuery};
 use jush_shared_types::{
     AgentMessage, Block, BlockId, CommandEnd, CommandId, CompletionId, INSTRUCTIONS_SOURCE, InstructionEntry,
-    ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, Timestamp, ToolCallBlock, TurnId, is_blank,
+    ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, ShellToolView, ShellViewStatus, Timestamp,
+    ToolCallBlock, ToolCallStatus, ToolView, TurnId, is_blank,
 };
 use futures_util::future::LocalBoxFuture;
 use jush_web_api_protocol::ids::{ConversationId, ShareToken};
@@ -709,7 +710,6 @@ impl AgentTreeStore for SqliteTreeStore {
                     script: row.script,
                     service: row.service,
                     started: row.started,
-                    unsent: row.unsent,
                 })
                 .collect())
         })
@@ -1232,10 +1232,26 @@ fn checkpoint(connection: &Connection, node: &NodeId) -> Result<Option<Checkpoin
     let path = Path::read(connection, node.as_str())?;
     let start = last_of(connection, node, &path, Kind::WindowStart, path.len())?.unwrap_or(0);
     let window = count(start)..path.len();
+    let mut transcript = path_blocks(connection, node, &path, window.clone())?;
+    // An older start named only the provider's call ID. A model can
+    // reuse one, so never take a command another block already names.
+    for block in &mut transcript {
+        let Block::ToolCall(call) = block else { continue };
+        if call.status != ToolCallStatus::Executing || call.view.is_some() { continue }
+        let unbound = connection.prepare_cached(
+            "SELECT command_id FROM running_commands WHERE node_id = ?1 AND tool_use_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM blocks WHERE command = running_commands.command_id)
+             ORDER BY started_at DESC LIMIT 1",
+        )?.query_row(params![node.as_str(), call.tool_use_id], |row| row.get::<_, String>(0)).optional()?;
+        if let Some(command) = unbound {
+            let command = decode("running_commands", "command_id", CommandId::try_from(command))?;
+            call.view = Some(ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running)));
+        }
+    }
     Ok(Some(Checkpoint {
         state: json("nodes", "state", &state)?,
         start,
-        transcript: path_blocks(connection, node, &path, window.clone())?,
+        transcript,
         versions: path_versions(connection, &path, window)?,
     }))
 }
@@ -1608,7 +1624,7 @@ pub struct RoundState {
 }
 
 pub fn round_state(
-    db: &Connection, node: &NodeId, input: Option<&TurnId>, started_at: Timestamp, commands: &running::RoundCommands,
+    db: &Connection, node: &NodeId, input: Option<&TurnId>, started_at: Timestamp, commands: &running::CommandEvidence,
 ) -> Result<RoundState, StorageError> {
     let mut facts = summary_waiting_on(db, |command| commands.belongs(command))?;
     let path = Path::read(db, node.as_str())?;
@@ -2224,7 +2240,7 @@ fn summary_waiting_on(
     let (last, last_turn) = path_end(connection, &id, 0..i64::MAX, state.phase)?;
     let has_pending_work = !state.queue.is_empty()
         || !state.agent_inputs.is_empty()
-        || !state.reports.is_empty()
+        || state.reports.iter().any(|report| waits(&report.command_id))
         || state
             .watches
             .iter()

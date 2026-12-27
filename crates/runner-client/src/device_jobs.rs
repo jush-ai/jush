@@ -11,7 +11,9 @@
 //!   device.
 //!
 //! A job a restarted backend knows only from its records is parked here until
-//! the agent that ran it takes it up again.
+//! the agent that ran it takes it up again. An exit ends the job's live
+//! authority, not its ownership of the output: until the consumer releases
+//! it, another connection can still report the same exit.
 
 use std::{
     cell::{RefCell, RefMut},
@@ -29,7 +31,7 @@ use jush_shared_gates::GateLease;
 
 use crate::{
     WeakLink,
-    link::{JobEnd, JobMedium, JobOrigin, JobOutput, Link, Shared},
+    link::{JobEnd, JobMedium, JobOrigin, JobOutput, Link, Shared, process_end},
     manifest::CommandSelection,
 };
 
@@ -55,8 +57,9 @@ struct Table {
     /// The origins of the jobs that ended while the runner keeps their
     /// execution context for what they left running, until it says the
     /// context ended: what that work runs of the job's declared commands is
-    /// still the job's own.
-    contexts: HashMap<String, Rc<JobOrigin>>,
+    /// still the job's own. An exit can precede the claim that supplies
+    /// the origin. Only the runner can keep that place open for it.
+    contexts: HashMap<String, Option<Rc<JobOrigin>>>,
     /// The instance and the release of the device's runner that last said
     /// hello since the backend started.
     runner: Option<(u64, String)>,
@@ -84,7 +87,7 @@ pub(crate) struct JobEntry {
     /// rpc calls at once, the token each handler watches being its child.
     pub(crate) stop: CancellationToken,
     /// Holds the device's admission while the job runs.
-    pub(crate) _lease: Option<GateLease>,
+    lease: Option<GateLease>,
     /// The connection it runs on now; none while it waits for the next.
     attached: Option<WeakLink>,
     /// Since when it has waited for a connection, as far as the backend
@@ -101,9 +104,8 @@ pub(crate) struct JobEntry {
     /// While its kept output is read after a new connection, what arrives
     /// meanwhile, which follows what the read delivers.
     resyncing: Option<Resync>,
-    /// A restarted backend knows it only from its records: it stays, ended
-    /// or not, until the agent that ran it takes it up.
-    parked: bool,
+    /// What the runner confirmed before the consumer could take the end.
+    pending_end: Option<PendingEnd>,
     /// A parked job may have no saved command to hear of its end.
     unclaimed_end: Option<Box<dyn FnOnce()>>,
     /// Whether an agent took it up and said whose it is; true for a job
@@ -124,6 +126,29 @@ pub(crate) struct JobEntry {
     device_id: Option<String>,
 }
 
+/// A hello lacks the changes and media that follow it. Prefer the full
+/// exit, but never turn a reported status back into a loss of the job.
+enum PendingEnd {
+    Listed(wire::KeptEnd, wire::OutputLengths),
+    /// The exit arrived while a read of earlier output was in flight.
+    Received(JobEnd),
+}
+
+impl PendingEnd {
+    fn into_end(self) -> JobEnd {
+        match self {
+            Self::Received(end) => end,
+            Self::Listed(status, output) => JobEnd {
+                status: process_end(status.exit_code, status.signal, None),
+                output: Some(output),
+                files: Vec::new(),
+                path_changes: Vec::new(),
+                files_truncated: true,
+            },
+        }
+    }
+}
+
 /// What arrives of a job while its kept output is read again after a new
 /// connection, which waits for the read to follow it: from a connection
 /// lost before the read answered, until the next one's read. It holds what a
@@ -136,8 +161,6 @@ struct Resync {
     first: Vec<JobOutput>,
     /// Each stream's newest bytes beyond them.
     newest: [Newest; 2],
-    /// The job's end, which comes last.
-    end: Option<JobEnd>,
 }
 
 impl Resync {
@@ -161,8 +184,8 @@ impl Resync {
         }
     }
 
-    /// Delivers what it holds to `job`, and answers the end it held.
-    fn release(self, job: &mut JobEntry) -> Option<JobEnd> {
+    /// Delivers what it holds to `job` before the consumer sees the exit.
+    fn release(self, job: &mut JobEntry) {
         for chunk in self.first {
             job.deliver(chunk);
         }
@@ -178,7 +201,6 @@ impl Resync {
                 });
             }
         }
-        self.end
     }
 }
 
@@ -270,45 +292,19 @@ pub(crate) struct Adoption {
     /// Jobs the same runner never received, whose starts go again over the
     /// new connection, with the commands each needs.
     pub(crate) resend: Vec<(String, Inbound, Option<CommandSelection>)>,
-    /// How many jobs the runner does not list, which ended as lost.
+    /// How many claimed jobs this hello ended as lost. Only a claim
+    /// distinguishes a missing job from a saved result awaiting cleanup.
     pub(crate) lost: usize,
 }
 
 impl DeviceJobs {
     /// Registers a job about to start on `link`.
-    pub(crate) fn start(&self, id: String, entry: NewJob, link: &Link) -> Claimed {
-        let (attachments, attached) = watch::channel(0);
-        let claimed = Claimed {
-            shared: entry.shared.clone(),
-            media: entry.media.clone(),
-            attachments: attached,
-        };
-        self.0.borrow_mut().jobs.insert(
-            id,
-            JobEntry {
-                shared: entry.shared,
-                media: entry.media,
-                origin: entry.origin,
-                commands: entry.commands,
-                cancel: CancellationToken::new(),
-                stop: entry.stop,
-                _lease: entry.lease,
-                attached: Some(link.downgrade()),
-                away_since: None,
-                attachments,
-                head: [0; 2],
-                seen: [0; 2],
-                resyncing: None,
-                parked: false,
-                unclaimed_end: None,
-                claimed: watch::Sender::new(true),
-                sent_to: None,
-                start: None,
-                resending: false,
-                began: Instant::now(),
-                device_id: Some(link.device().to_owned()),
-            },
-        );
+    pub(crate) fn start(&self, id: String, owner: JobOwner, link: &Link) -> Claimed {
+        let mut job = JobEntry::parked();
+        job.attached = Some(link.downgrade());
+        job.device_id = Some(link.device().to_owned());
+        let claimed = job.claim(owner);
+        self.0.borrow_mut().jobs.insert(id, job);
         claimed
     }
 
@@ -345,51 +341,30 @@ impl DeviceJobs {
     /// Takes up the job `id`, which the backend recorded as running: the
     /// job a new connection's hello parked, or one that waits for the
     /// device's runner, which its next hello settles.
-    pub(crate) fn claim(&self, id: &str, entry: NewJob) -> Claimed {
+    pub(crate) fn claim(&self, id: &str, owner: JobOwner, connected: bool) -> Claimed {
         let mut table = self.0.borrow_mut();
-        let job = table.jobs.entry(id.to_owned()).or_insert_with(|| JobEntry {
-            shared: entry.shared.clone(),
-            media: entry.media.clone(),
-            origin: None,
-            commands: None,
-            cancel: CancellationToken::new(),
-            stop: entry.stop.clone(),
-            _lease: None,
-            attached: None,
-            away_since: Some(Instant::now()),
-            attachments: watch::Sender::new(0),
-            head: [0; 2],
-            seen: [0; 2],
-            resyncing: None,
-            parked: false,
-            unclaimed_end: None,
-            claimed: watch::Sender::new(false),
-            sent_to: None,
-            start: None,
-            resending: false,
-            began: Instant::now(),
-            device_id: None,
+        let job = table.jobs.entry(id.to_owned()).or_insert_with(|| {
+            let job = JobEntry::parked();
+            // A live link already accounted for every job in its hello.
+            // A missing job must not await a second hello.
+            if connected {
+                job.shared.finish(JobEnd::lost("the device no longer holds this job"));
+            }
+            job
         });
-        job.parked = false;
-        job.unclaimed_end = None;
-        job.origin = entry.origin;
-        // Its calls, which each run once the job is claimed, stop with the
-        // command that took it up.
-        job.stop = entry.stop;
-        job.claimed.send_replace(true);
-        job.commands = entry.commands;
-        job._lease = entry.lease;
-        let claimed = Claimed {
-            shared: job.shared.clone(),
-            media: job.media.clone(),
-            attachments: job.attachments.subscribe(),
-        };
-        // A parked job that ended is its consumer's now.
-        if job.shared.ended().is_some() {
-            forget(&mut table, id);
-        }
-        if let Some(reason) = table.gone.clone()
-            && let Some(job) = table.jobs.remove(id)
+        let claimed = job.claim(owner);
+        if !job.receiving() {
+            if let Some(end) = job.shared.ended() && matches!(end.status, ProcessEnd::Lost(_)) {
+                command_ended(id, job, &end);
+            }
+            let origin = job.end_authority();
+            // The runner can end a context while the owner is opening.
+            // Filling the place is valid; recreating it is not.
+            if let Some(context) = table.contexts.get_mut(id) {
+                *context = origin;
+            }
+        } else if let Some(reason) = table.gone.clone()
+            && let Some(mut job) = table.jobs.remove(id)
         {
             job.lose(id, &reason);
         }
@@ -399,7 +374,7 @@ impl DeviceJobs {
     /// The origin of the job `id`, which ended while its runner keeps its
     /// execution context for what it left running.
     pub(crate) fn detached(&self, id: &str) -> Option<Rc<JobOrigin>> {
-        self.0.borrow().contexts.get(id).cloned()
+        self.0.borrow().contexts.get(id)?.clone()
     }
 
     /// Whether the device is currently marked restricted.
@@ -433,16 +408,15 @@ impl DeviceJobs {
     /// end waits for the next consumer that takes it up.
     pub(crate) fn park(&self, id: &str) {
         if let Some(job) = self.0.borrow_mut().jobs.get_mut(id) {
-            job.parked = true;
+            job.claimed.send_replace(false);
         }
     }
 
-    /// Ends the job `id` as lost for `reason`, and forgets it: its runner is
-    /// away, and the backend does not wait for it. The runner stops the job
-    /// when it is back and lists it, since nothing the backend knows names it.
+    /// The consumer can't wait for a runner that may never return. Keep
+    /// its decision until release: while a save retries, the index alone
+    /// would let a returning runner carry on with a withdrawn job.
     pub(crate) fn abandon(&self, id: &str, reason: &str) {
-        let job = self.0.borrow_mut().jobs.remove(id);
-        if let Some(job) = job {
+        if let Some(job) = self.0.borrow_mut().jobs.get_mut(id) {
             job.lose(id, reason);
         }
     }
@@ -451,7 +425,7 @@ impl DeviceJobs {
     /// request another at its end unless a command takes it up first.
     pub fn on_unclaimed_end(&self, id: &str, check: impl FnOnce() + 'static) {
         if let Some(job) = self.0.borrow_mut().jobs.get_mut(id)
-            && job.parked && job.shared.ended().is_none()
+            && !job.is_claimed() && !job.shared.is_ended()
         {
             job.unclaimed_end = Some(Box::new(check));
         }
@@ -460,34 +434,55 @@ impl DeviceJobs {
     /// A reconnect can establish an end even when no command survived
     /// to claim it. Absence, including a device still away, proves nothing.
     pub fn ended_unclaimed(&self, id: &str) -> bool {
-        self.0.borrow().jobs.get(id).is_some_and(|job| job.parked && job.shared.ended().is_some())
+        self.0.borrow().jobs.get(id).is_some_and(|job| !job.is_claimed() && job.shared.is_ended())
     }
 
-    /// Only after the index has committed its removal. A concurrent claim
-    /// transfers responsibility to the command instead.
-    pub fn forget_unclaimed_end(&self, id: &str) {
-        if self.ended_unclaimed(id) { self.forget(id); }
+    /// Only after a saved result or a committed deletion. A concurrent
+    /// claim transfers responsibility to the command instead.
+    pub fn discard_unclaimed(&self, id: &str) {
+        if self.0.borrow().jobs.get(id).is_some_and(|job| !job.is_claimed()) {
+            self.release(id);
+        }
     }
 
-    /// Forgets the job `id`, whose start failed.
+    /// Release only on a connection that still holds the job's end.
+    pub(crate) fn release(&self, id: &str) {
+        let mut table = self.0.borrow_mut();
+        let Some(job) = table.jobs.remove(id) else { return };
+        if !job.is_claimed() && table.contexts.get(id).is_some_and(Option::is_none) {
+            table.contexts.remove(id);
+        }
+        drop(table);
+        if let Some(link) = job.attached.and_then(|link| link.upgrade()) {
+            if job.shared.is_ended() {
+                link.post(&Inbound::JobRelease { job_id: id.to_owned() });
+            } else {
+                link.stop_unknown(id.to_owned());
+            }
+        }
+    }
+
+    /// A failed start never reached the runner.
     pub(crate) fn forget(&self, id: &str) {
         self.0.borrow_mut().jobs.remove(id);
     }
 
-    /// Runs `f` on the job `id` while the device knows it.
+    /// Runs `f` on a live job. An exit awaiting collection authorizes
+    /// neither a new RPC nor a change to its already delivered output.
     pub(crate) fn with<T>(&self, id: &str, f: impl FnOnce(&mut JobEntry) -> T) -> Option<T> {
-        self.0.borrow_mut().jobs.get_mut(id).map(f)
+        self.0.borrow_mut().jobs.get_mut(id).filter(|job| !job.has_exit()).map(f)
     }
 
-    /// How long the job `id`, which runs, has waited for a connection; none
-    /// while a connection serves it, and for a job that ended or that the
-    /// device does not know.
+    /// A listed exit still expects output and media before the full exit.
+    pub(crate) fn receiving<T>(&self, id: &str, f: impl FnOnce(&mut JobEntry) -> T) -> Option<T> {
+        self.0.borrow_mut().jobs.get_mut(id).filter(|job| job.receiving()).map(f)
+    }
+
+    /// Withdrawal can also end a wait for the rest of a confirmed exit.
     pub(crate) fn away(&self, id: &str) -> Option<std::time::Duration> {
-        self.with(id, |job| {
-            let since = job.away_since.filter(|_| job.shared.ended().is_none())?;
-            Some(since.elapsed())
-        })
-        .flatten()
+        let table = self.0.borrow();
+        let job = table.jobs.get(id).filter(|job| !job.shared.is_ended())?;
+        Some(job.away_since?.elapsed())
     }
 
     /// The jobs running on `link`.
@@ -496,31 +491,38 @@ impl DeviceJobs {
             .borrow()
             .jobs
             .values()
-            .filter(|job| job.attached.as_ref().is_some_and(|attached| attached.is(link)))
+            .filter(|job| !job.has_exit() && job.attached.as_ref().is_some_and(|attached| attached.is(link)))
             .count()
     }
 
     /// Delivers one message of the job's output, unless the job is
     /// unknown; while its kept output is read again, it waits for the read.
     pub(crate) fn output(&self, id: &str, chunk: JobOutput) {
-        self.with(id, |job| match &mut job.resyncing {
+        self.receiving(id, |job| match &mut job.resyncing {
             Some(resync) => resync.hold(chunk),
             None => job.deliver(chunk),
         });
     }
 
     /// The job `id` ended with `end`: its consumer learns the end, after
-    /// the output a read of its kept output in progress delivers, and it
-    /// leaves the table then, unless it is parked, when it waits there for
-    /// the agent that takes it up. False when the device does not know it.
-    pub(crate) fn exited(&self, id: &str, end: JobEnd) -> bool {
+    /// the output a read of its kept output in progress delivers. False
+    /// when the device does not know it.
+    pub(crate) fn exited(&self, link: &Link, id: &str, end: JobEnd) -> bool {
         let mut table = self.0.borrow_mut();
-        let Some(job) = table.jobs.get_mut(id) else {
-            return false;
-        };
-        match &mut job.resyncing {
-            Some(resync) => resync.end = Some(end),
-            None => settle(table, id, end),
+        let Table { jobs, contexts, restricted, .. } = &mut *table;
+        let Some(job) = jobs.get_mut(id) else { return false };
+        if !job.receiving() {
+            job.attached = Some(link.downgrade());
+            return true;
+        }
+        let origin = job.end_authority();
+        if !*restricted && (origin.is_some() || !job.is_claimed()) {
+            contexts.insert(id.to_owned(), origin);
+        }
+        if job.resyncing.is_some() {
+            job.pending_end = Some(PendingEnd::Received(end));
+        } else {
+            settle(table, id, end);
         }
         true
     }
@@ -535,7 +537,7 @@ impl DeviceJobs {
             if job.attached.as_ref().is_some_and(|attached| attached.is(link)) {
                 job.attached = None;
                 job.away_since = Some(Instant::now());
-                if job.shared.ended().is_none() {
+                if !job.shared.is_ended() {
                     tracing::info!(
                         event = "command.state_changed",
                         job_id = id.as_str(),
@@ -551,16 +553,15 @@ impl DeviceJobs {
         }
     }
 
-    /// Ends every job as lost for `reason`, as when the device goes, after
-    /// the output that waited for a read of its kept output; an end that
-    /// waited too gives way to the loss, since its output cannot be read.
+    /// Ends every job still running as lost. An exit waiting behind an
+    /// output read stays an exit, even if some output is now missing.
     pub fn lose_all(&self, reason: &str) {
         let jobs: Vec<(String, JobEntry)> = {
             let mut table = self.0.borrow_mut();
             table.contexts.clear();
             table.jobs.drain().collect()
         };
-        for (id, job) in jobs {
+        for (id, mut job) in jobs {
             job.lose(&id, reason);
         }
     }
@@ -628,12 +629,26 @@ impl DeviceJobs {
                 .jobs
                 .entry(kept.job_id.clone())
                 .or_insert_with(JobEntry::parked);
+            if job.shared.is_ended() {
+                if kept.ended.is_some() {
+                    job.attached = Some(link.downgrade());
+                } else {
+                    // Withdrawn while away. A release can't stop a live script.
+                    job.attached = None;
+                    adoption.stop.push(kept.job_id.clone());
+                }
+                continue;
+            }
+            if let Some(end) = &kept.ended && job.pending_end.is_none() {
+                job.pending_end = Some(PendingEnd::Listed(end.clone(), kept.output));
+                job.lease = None;
+            }
             if job.attached.is_none() {
                 tracing::info!(
                     event = "command.state_changed",
                     job_id = kept.job_id.as_str(),
                     device_id = link.device(),
-                    from = if job.parked { "parked" } else { "away" },
+                    from = if job.is_claimed() { "away" } else { "parked" },
                     to = if kept.ended.is_none() { "running" } else { "ended" },
                     cause = "runner_listed",
                     ms_in_from = job.away_since.map(|since| since.elapsed().as_millis() as u64),
@@ -663,13 +678,18 @@ impl DeviceJobs {
                 adoption.resync.push((kept.job_id.clone(), kept.output));
             }
         }
-        // A parked job that ended waits for its agent whatever the runner
-        // lists.
+        // A missing indexed job can also be an already saved command
+        // whose index cleanup failed. Only its owner can report a loss.
+        for id in hello.recorded {
+            table.jobs.entry(id).or_insert_with(JobEntry::parked);
+        }
+        // A confirmed exit stays true while its consumer saves it, even
+        // if a new runner has lost the directory.
         let unlisted: Vec<String> = table
             .jobs
             .iter()
             .filter(|(id, job)| {
-                !listed.contains(id.as_str()) && !(job.parked && job.shared.ended().is_some())
+                !listed.contains(id.as_str()) && !job.shared.is_ended()
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -683,6 +703,7 @@ impl DeviceJobs {
             // went. Re-project the command selection if the device became
             // restricted before the runner received the original start.
             if job.sent_to == Some(hello.instance)
+                && !job.stop.is_cancelled()
                 && let Some(mut start) = job.start.take()
             {
                 let commands = if restricted {
@@ -706,22 +727,10 @@ impl DeviceJobs {
                 adoption.resend.push((id, start, commands));
                 continue;
             }
-            if let Some(job) = table.jobs.remove(&id) {
+            if job.is_claimed() && !job.has_exit() {
                 adoption.lost += 1;
-                job.lose(&id, lost);
             }
-        }
-        // A recorded job the runner does not list was lost; its agent
-        // learns it when it takes the job up.
-        for id in hello.recorded {
-            if !listed.contains(id.as_str()) && !table.jobs.contains_key(&id) {
-                let job = JobEntry::parked();
-                adoption.lost += 1;
-                let end = JobEnd::lost(lost);
-                command_ended(&id, &job, &end);
-                job.shared.finish(end);
-                table.jobs.insert(id, job);
-            }
+            job.lose(&id, lost);
         }
         adoption
     }
@@ -753,8 +762,10 @@ impl DeviceJobs {
                 job.deliver(chunk);
             }
         }
-        if let Some(end) = resync.release(job) {
-            settle(table, id, end);
+        resync.release(job);
+        if matches!(job.pending_end, Some(PendingEnd::Received(_))) {
+            let end = job.pending_end.take().expect("the read held the exit");
+            settle(table, id, end.into_end());
         }
     }
 }
@@ -787,41 +798,19 @@ fn command_ended(id: &str, job: &JobEntry, end: &JobEnd) {
     );
 }
 
-/// The job `id` of `table` ended with `end`: its consumer learns the end,
-/// and it leaves the table, unless it is parked, when it waits there for
-/// the agent that takes it up.
+/// Report the end once. The consumer releases the directory after saving.
 fn settle(mut table: RefMut<'_, Table>, id: &str, end: JobEnd) {
-    let Some(job) = table.jobs.get_mut(id) else {
-        return;
-    };
-    job.cancel.cancel();
+    let Some(job) = table.jobs.get_mut(id) else { return };
     command_ended(id, job, &end);
     job.shared.finish(end);
-    if !job.parked {
-        forget(&mut table, id);
-    } else if let Some(check) = job.unclaimed_end.take() {
+    if let Some(check) = job.unclaimed_end.take() {
         drop(table);
         check();
     }
 }
 
-/// Removes the job `id` from the table. A job with declared commands has an
-/// execution context, which the runner may keep beyond the job's end, so its
-/// origin stays until the runner says the context ended.
-fn forget(table: &mut Table, id: &str) {
-    if let Some(job) = table.jobs.remove(id)
-        && !table.restricted
-        && job.commands.is_some()
-        && let Some(origin) = job.origin
-    {
-        table.contexts.insert(id.to_owned(), origin);
-    }
-}
-
-/// What a job starts with, or is taken up with.
-pub(crate) struct NewJob {
-    pub(crate) shared: Rc<Shared<JobEnd, JobOutput>>,
-    pub(crate) media: Rc<RefCell<Vec<JobMedium>>>,
+/// What the agent supplies on a first start or when reclaiming a job.
+pub(crate) struct JobOwner {
     pub(crate) origin: Option<Rc<JobOrigin>>,
     pub(crate) commands: Option<CommandSelection>,
     pub(crate) lease: Option<GateLease>,
@@ -839,14 +828,14 @@ impl JobEntry {
             commands: None,
             cancel: CancellationToken::new(),
             stop: CancellationToken::new(),
-            _lease: None,
+            lease: None,
             attached: None,
             away_since: None,
             attachments: watch::Sender::new(0),
             head: [0; 2],
             seen: [0; 2],
             resyncing: None,
-            parked: true,
+            pending_end: None,
             unclaimed_end: None,
             claimed: watch::Sender::new(false),
             sent_to: None,
@@ -857,16 +846,53 @@ impl JobEntry {
         }
     }
 
+    fn is_claimed(&self) -> bool {
+        *self.claimed.borrow()
+    }
+
+    fn claim(&mut self, owner: JobOwner) -> Claimed {
+        self.origin = owner.origin;
+        self.stop = owner.stop;
+        self.commands = owner.commands;
+        if !self.has_exit() { self.lease = owner.lease; }
+        self.unclaimed_end = None;
+        if self.attached.is_none() && self.away_since.is_none() {
+            self.away_since = Some(Instant::now());
+        }
+        self.claimed.send_replace(true);
+        Claimed {
+            shared: self.shared.clone(),
+            media: self.media.clone(),
+            attachments: self.attachments.subscribe(),
+        }
+    }
+
+    /// Output can still be catching up after a definitive exit.
+    fn has_exit(&self) -> bool {
+        self.shared.is_ended() || self.pending_end.is_some()
+    }
+
+    fn receiving(&self) -> bool {
+        !self.shared.is_ended() && !matches!(self.pending_end, Some(PendingEnd::Received(_)))
+    }
+
+    fn end_authority(&mut self) -> Option<Rc<JobOrigin>> {
+        self.cancel.cancel();
+        self.lease = None;
+        self.start = None;
+        self.commands.take().and_then(|_| self.origin.clone())
+    }
+
     /// Ends the job as lost for `reason`, after the output that waited for
     /// a read of its kept output.
-    fn lose(mut self, id: &str, reason: &str) {
-        if let Some(resync) = self.resyncing.take() {
-            // The loss replaces the end that waited.
-            let _end = resync.release(&mut self);
+    fn lose(&mut self, id: &str, reason: &str) {
+        if self.shared.is_ended() { return }
+        if let Some(read) = self.resyncing.take() { read.release(self); }
+        self.end_authority();
+        let end = self.pending_end.take().map_or_else(|| JobEnd::lost(reason), PendingEnd::into_end);
+        if self.is_claimed() || !matches!(end.status, ProcessEnd::Lost(_)) {
+            command_ended(id, self, &end);
         }
-        self.cancel.cancel();
-        let end = JobEnd::lost(reason);
-        command_ended(id, &self, &end);
         self.shared.finish(end);
     }
 

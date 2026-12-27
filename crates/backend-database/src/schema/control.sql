@@ -644,17 +644,17 @@ CREATE INDEX conversations_of_workspace ON conversations (workspace_id);
 
 -- Each job of a command that runs, with its device, whose runner's hello
 -- names the job, and its conversation, whose tree takes the command up
--- again (`storage.md` § Command outputs). Written before the job starts and
--- deleted with the command's end; written before then too while the job's
--- start waits for its device, with sent 0, until it is sent.
+-- again. Only a waiting job has permission to start. Consume it before
+-- sending anything to the runner. Remove the row after saving the result.
 CREATE TABLE running_jobs (
   job_id          TEXT PRIMARY KEY,
   device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1)),
   round INTEGER CHECK (round >= 1),
   delegation TEXT NOT NULL DEFAULT 'current' CHECK (delegation IN ('current', 'expired', 'unproven')),
-  command_id TEXT
+  command_id TEXT,
+  -- running_jobs.dispatch: job dispatch format 1
+  dispatch TEXT NOT NULL DEFAULT '{"kind":"sent"}'
 ) STRICT;
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
 CREATE INDEX running_jobs_of_round ON running_jobs (conversation_id, round);

@@ -146,7 +146,7 @@ impl CloudShard for Shard {
         Box::pin(async move {
             let tree = match self.agent.tree(&root_of(conversation)) {
                 Some(tree) => Some(
-                    tokio::time::timeout(hold, tree.interrupt("the Cloud is being reset"))
+                    tokio::time::timeout(hold, tree.interrupt("the Cloud is being reset", jush_device_interface::CommandWait::Saved))
                         .await
                         .ok()?,
                 ),

@@ -24,10 +24,11 @@ use jush_backend_blobs::blobs::UserBlobs;
 use jush_backend_database::command_outputs::{CommandOutput, OutputRow};
 use jush_backend_database::control::ControlService;
 use jush_backend_database::conversations::ConversationDb;
+use jush_agent_store::retry_handoff;
 use jush_backend_database::StorageError;
 use jush_backend_database::running::{self, RunningCommand};
 use jush_runner_client::{
-    CommandCatalog, CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, JobWaiting, KeptStart, RemoteDevice,
+    CommandCatalog, CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, RemoteDevice,
     RemoteShellEnvironment, Withdrawal, edited_file, encode_output,
 };
 use jush_backend_runners::command_context::command_context;
@@ -36,9 +37,9 @@ use jush_backend_runners::device_key::device_of;
 use jush_backend_runners::router::CommandRegistration;
 use jush_command_protocol::{AGENT_ENV, CommandCaller, EDIT_FILE_BYTES};
 use jush_device_interface::{
-    CommandSet,
+    CommandSet, CommandWait,
     CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
-    PageView, Seen, ShellEnvironment, ShellError, TakenUp, Unreachable, UnsentStart, WholeOutput,
+    JobDispatch, PageView, Seen, ShellEnvironment, ShellError, TakenUp, Unreachable, WholeOutput,
 };
 use jush_runner_protocol::wire::JobFileChange;
 use jush_shared_types::{
@@ -48,7 +49,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use crate::access::{DeviceWait, DeviceAccessError, JobAgent, Refusal, ShowWait, Waits};
+use crate::access::{DeviceWait, DeviceAccessError, HeldJob, JobAgent, Refusal, Waits};
 use crate::attachment_commands::{Numbering, Unnumbered, commit};
 use crate::{DeviceShard, conversation_of};
 
@@ -134,15 +135,15 @@ impl dyn DeviceShard + '_ {
         Ok(Rc::new(self.devices().adopting_device(&device, id, path, admission)))
     }
 
-    /// Runs `job`, a shell job of the conversation's agent started on the
-    /// device `key` names, inside the conversation's device access.
+    /// Hold device access through execution and the reads it needs at exit,
+    /// not through retries of a database write after the device is done.
     ///
     /// The job holds what the device needs until it ended, and it is refused
     /// once `key` is not the key the conversation reaches that device by, as
     /// after a target switch. While the conversation's primary device is a
     /// paired device without a live runner, the job waits for it as `wait` says
     /// (`crates/backend-device-access/src/access.rs`).
-    pub async fn run_job(
+    async fn admit_job(
         &self,
         id: &ConversationId,
         key: &DeviceKey,
@@ -150,8 +151,7 @@ impl dyn DeviceShard + '_ {
         wait: DeviceWait<'_>,
         agent: JobAgent,
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'_, ()>,
-    ) -> Result<(), DeviceError> {
+    ) -> Result<HeldJob, DeviceError> {
         let device = device_of(key)
             .and_then(|device| DeviceId::try_from(device).ok())
             .ok_or_else(|| {
@@ -171,7 +171,7 @@ impl dyn DeviceShard + '_ {
         }
         // The admission is the job's until it ends, unless a move away from
         // its offline device leaves the job to that device's runner.
-        let _held = self
+        let held = self
             .conversations()
             .slot(id)
             .hold_job(device.clone(), agent, Some(admitted), withdrawal.clone());
@@ -179,8 +179,7 @@ impl dyn DeviceShard + '_ {
         // it starts.
         self.reaches(id, &device, &withdrawal).await?;
         self.check_installed(&device);
-        job.await;
-        Ok(())
+        Ok(held)
     }
 
     /// Registers a job taken up again after a restart, which runs on the
@@ -405,35 +404,20 @@ impl DeviceAccess for JobAccess {
         })
     }
 
-    fn run_job<'a>(
+    fn admit_job<'a>(
         &'a self,
         device: &'a DeviceKey,
-        cancel: CancellationToken,
-        waiting: JobWaiting<'a>,
+        cancel: &'a CancellationToken,
+        shown: &'a dyn Fn(Option<String>),
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'a, ()>,
-    ) -> LocalBoxFuture<'a, Result<(), DeviceError>> {
+    ) -> LocalBoxFuture<'a, Result<Box<dyn std::any::Any>, DeviceError>> {
         Box::pin(async move {
-            let shard = self
-                .shard
-                .upgrade()
+            let shard = self.shard.upgrade()
                 .ok_or_else(|| DeviceError::offline("the backend is shutting down"))?;
-            let shown = Shown(waiting);
-            let wait = DeviceWait {
-                shown: &shown,
-                follows: self.agent.follows(),
-            };
-            shard.run_job(&self.conversation, device, &cancel, wait, self.agent.clone(), withdrawal, job).await
+            let wait = DeviceWait { shown, follows: self.agent.follows() };
+            let held = shard.admit_job(&self.conversation, device, cancel, wait, self.agent.clone(), withdrawal).await?;
+            Ok(Box::new(held) as Box<dyn std::any::Any>)
         })
-    }
-}
-
-/// How a job's environment shows it waiting for its device.
-struct Shown<'a>(JobWaiting<'a>);
-
-impl ShowWait for Shown<'_> {
-    fn shown(&self, device: Option<String>) -> LocalBoxFuture<'_, ()> {
-        (self.0.shown)(device)
     }
 }
 
@@ -460,45 +444,35 @@ struct Keeper {
 }
 
 impl Keeper {
-    /// Records `command`, which runs as the job `job`, and while `unsent` waits
-    /// to start.
-    ///
-    /// It records the job first, by its device, so a runner's hello finds its
-    /// conversation, then the command in the conversation's database
-    /// (`crates/backend-database/src/command_outputs.rs`). A command recorded
-    /// as waiting is recorded again as sent once its job starts.
-    async fn record(&self, command: &CommandId, job: &str, start: &KeptStart, unsent: Option<&UnsentStart>) {
-        let indexed = self
-            .control
-            .record_running_job(job.to_owned(), command.clone(), self.device.clone(), self.conversation.clone(), unsent.is_none())
-            .await;
-        if let Err(error) = indexed {
-            // The command runs all the same; a backend that starts again
-            // does not take it up.
-            tracing::warn!(event = "job.record_failed", conversation = %self.conversation, %command, kind = "job", error = &error as &dyn std::error::Error, "a running job was not recorded");
-            return;
-        }
+    /// Both halves of registration precede admission. A failed second
+    /// write leaves no runnable command, even if cleanup also fails.
+    async fn record(&self, command: &CommandId, job: &str, request: &ExecRequest) -> Result<(), StorageError> {
+        let shard = self.shard.upgrade().ok_or(StorageError::Closed)?;
+        let slot = shard.conversations().slot(&self.conversation);
+        let _registration = slot.registering.acquire().await;
+        let waiting = JobDispatch::Waiting { cwd: request.cwd.clone(), viewable: request.viewable.clone() };
+        self.control.record_running_job(
+            job.to_owned(), command.clone(), self.device.clone(), self.conversation.clone(), waiting,
+        ).await?;
         let running = RunningCommand {
             command: command.clone(),
             node: self.node.clone(),
             device: self.device.clone(),
             job: job.to_owned(),
-            tool_use_id: start.caller.tool_use_id.clone(),
-            turn: start.caller.turn.clone(),
-            title: start.title.clone(),
-            script: start.script.clone(),
-            service: start.service,
+            tool_use_id: request.caller.tool_use_id.clone(),
+            turn: request.caller.turn.clone(),
+            title: request.title.clone(),
+            script: request.script.clone(),
+            service: request.service,
             started: self.clock.now(),
             places: Default::default(),
-            unsent: unsent.cloned(),
         };
-        let recorded = self
-            .db
-            .call(move |connection| running::record(connection, &running))
-            .await;
-        if let Err(error) = recorded {
-            tracing::warn!(event = "job.record_failed", conversation = %self.conversation, %command, kind = "command", error = &error as &dyn std::error::Error, "a running command was not recorded");
+        let block = request.block.clone().expect("only a new shell call registers with the conversation");
+        if let Err(error) = self.db.call(move |db| running::record(db, &running, &block)).await {
+            shard.retire_job(&self.conversation, &self.device, job.to_owned(), None);
+            return Err(error);
         }
+        Ok(())
     }
 
     /// Stores `output` as a blob, in the kept output's records.
@@ -607,21 +581,45 @@ async fn read_copies(
 }
 
 impl CommandKeeper for Keeper {
-    /// Records the job in the control database first, by its device, so a
-    /// runner's hello finds its conversation, then the command in the
-    /// conversation's (`crates/backend-database/src/command_outputs.rs`).
-    fn started<'a>(&'a self, command: &'a CommandId, job: &'a str, start: &'a KeptStart) -> LocalBoxFuture<'a, ()> {
-        Box::pin(self.record(command, job, start, None))
+    fn register<'a>(
+        &'a self, command: &'a CommandId, job: &'a str, request: &'a ExecRequest,
+    ) -> LocalBoxFuture<'a, Result<(), DeviceError>> {
+        Box::pin(async move {
+            self.record(command, job, request).await.map_err(|error| {
+                tracing::warn!(event = "job.record_failed", conversation = %self.conversation, %command, %job, %error);
+                DeviceError::failed(None, "Could not save the command. It did not run.")
+            })
+        })
     }
 
-    fn waiting<'a>(
-        &'a self,
-        command: &'a CommandId,
-        job: &'a str,
-        start: &'a KeptStart,
-        unsent: &'a UnsentStart,
-    ) -> LocalBoxFuture<'a, ()> {
-        Box::pin(self.record(command, job, start, Some(unsent)))
+    fn dispatch<'a>(&'a self, job: &'a str) -> LocalBoxFuture<'a, Result<bool, DeviceError>> {
+        Box::pin(async move {
+            self.control.dispatch_job(job.to_owned()).await.map_err(|error| {
+                tracing::warn!(event = "job.dispatch_failed", conversation = %self.conversation, %job, %error);
+                DeviceError::failed(None, "Could not save the command's start. It did not run.")
+            })
+        })
+    }
+
+    fn recover<'a>(&'a self, command: &'a CommandId, job: &'a str) -> LocalBoxFuture<'a, Option<JobDispatch>> {
+        Box::pin(async move {
+            let shard = self.shard.upgrade()?;
+            let saved = retry_handoff(shard.closed(), || {
+                self.control.job_dispatch(job.to_owned(), command.clone(), self.device.clone(), self.conversation.clone())
+            }, |error| tracing::warn!(event = "job.dispatch_read_failed", %command, %job, %error)).await?;
+            // A removed device can lose its index before the command is
+            // taken up. Absence never grants permission to send a start.
+            Some(saved.unwrap_or(JobDispatch::Sent))
+        })
+    }
+
+    fn stop<'a>(&'a self, job: &'a str) -> LocalBoxFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(shard) = self.shard.upgrade() else { return false };
+            retry_handoff(shard.closed(), || self.control.stop_job(job.to_owned()), |error| {
+                tracing::warn!(event = "job.stop_record_failed", %job, %error);
+            }).await.is_some()
+        })
     }
 
     fn retain<'a>(
@@ -729,8 +727,10 @@ impl CommandKeeper for Keeper {
         end: CommandEnd,
         output: &'a WholeOutput,
         media: &'a [CommandMedium],
-    ) -> LocalBoxFuture<'a, ()> {
+        detached: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, bool> {
         Box::pin(async move {
+            let Some(shard) = self.shard.upgrade() else { return false };
             let ended = self.clock.now();
             let stored = match self.put(output).await {
                 Ok(blob) => OutputRow::Stored {
@@ -751,25 +751,29 @@ impl CommandKeeper for Keeper {
                 output: stored,
                 media: media.to_vec(),
             };
-            let recorded = self
-                .db
-                .call(move |connection| running::end(connection, row))
-                .await;
-            match recorded {
-                Ok(Some(job)) => {
-                    if let Err(error) = self.control.end_running_job(job).await {
-                        // The saved result identifies the stale index entry
-                        // when the assignment next checks for outstanding work.
-                        tracing::warn!(event = "job_record.remove_failed", conversation = %self.conversation, %command, error = &error as &dyn std::error::Error, "a running job's record was not removed");
-                    }
+            let closed = async {
+                tokio::select! {
+                    () = shard.closed() => {}
+                    () = detached.cancelled() => {}
                 }
-                Ok(None) => {}
-                // The command ends all the same; `jush shell output` then
-                // finds no record of it.
-                Err(error) => {
-                    tracing::warn!(event = "command_output.record_failed", conversation = %self.conversation, %command, error = &error as &dyn std::error::Error, "a command's output was not recorded");
+            };
+            let saved = retry_handoff(closed, || async {
+                let output = row.clone();
+                let saved = self.db.call(move |db| running::end(db, output)).await;
+                // A long outage can outlast the blob collector's grace.
+                // There is no row to keep these bytes alive yet.
+                if saved.is_err() && let OutputRow::Stored { blob, .. } = &row.output {
+                    self.blobs.keep(blob).await;
                 }
+                saved
+            }, |error| {
+                tracing::warn!(event = "command_output.record_failed", conversation = %self.conversation, %command, %error);
+            }).await;
+            let Some(job) = saved else { return false };
+            if let Some(job) = job {
+                shard.retire_job(&self.conversation, &self.device, job, Some(command.clone()));
             }
+            true
         })
     }
 }
@@ -851,8 +855,8 @@ impl ShellEnvironment for Registered {
         self.environment.detach_all()
     }
 
-    fn dispose_all(&self) -> LocalBoxFuture<'_, ()> {
-        self.environment.dispose_all()
+    fn stop_jobs(&self, until: CommandWait) -> LocalBoxFuture<'_, ()> {
+        self.environment.stop_jobs(until)
     }
 
     fn owns_command(&self, command: &CommandId) -> bool {

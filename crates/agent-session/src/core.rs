@@ -445,7 +445,7 @@ pub(crate) fn interrupted_text(end: &CallEnd<'_>, command: Option<&CommandId>) -
         return format!("{reason}.");
     };
     match end {
-        CallEnd::Stopped | CallEnd::Held(_) => format!("{reason}; command {command} was stopped."),
+        CallEnd::Stopped | CallEnd::Held(_) => format!("{reason}. A stop was requested for command {command}."),
         CallEnd::Shutdown => format!(
             "{reason} while this call watched command {command}, which keeps running and wakes you when it ends."
         ),
@@ -1945,22 +1945,16 @@ impl SessionCore {
                 let budget = TextBudget::of(&self.request_limits());
                 let others = budget.measure(&text) + "\noutput:\n".len();
                 let look = self.runtime.look(&started.command, budget.less(others));
-                let mut view = match look {
+                // The call ended, not necessarily its command. A device can
+                // still report that the command exited before the stop.
+                ToolView::Shell(match look {
                     Some(CommandLook { output, view }) => {
                         text.push('\n');
                         text.push_str(&labelled_output(&output));
                         view
                     }
                     None => ShellToolView::named(started.command.clone(), ShellViewStatus::Running),
-                };
-                // A Stop or a hold stops the command with the call, whose
-                // end may not have arrived yet.
-                if matches!(end, CallEnd::Stopped | CallEnd::Held(_))
-                    && view.status == ShellViewStatus::Running
-                {
-                    view.status = ShellViewStatus::Aborted;
-                }
-                ToolView::Shell(view)
+                })
             });
             if let (CallEnd::Shutdown, Some(started)) = (end, started) {
                 self.watched.add(started.command, Watch::started(started.service));
@@ -1990,6 +1984,9 @@ impl SessionCore {
             return;
         }
         self.disposing = true;
+        // A closing session can't admit reports. Keep the watches in its
+        // final checkpoint instead of consuming an end it would drop.
+        self.watched.stop_watching();
         for action in &mut self.pending {
             action.end(ActionEnd::Detached);
         }
@@ -2375,8 +2372,8 @@ impl SessionCore {
     /// order.
     ///
     /// The command reports among it are one `wakeup` block, one paragraph each,
-    /// where the first of them arrived. Agent messages and schedule inputs
-    /// must be saved before the request that reads them.
+    /// where the first of them arrived. Save inputs from other work before
+    /// the request that reads them.
     pub(super) fn write_inputs(&mut self, take: Take, boundary: &'static str) -> bool {
         let turn = self.turn();
         self.write_inputs_into(turn, take, boundary)
@@ -2407,6 +2404,7 @@ impl SessionCore {
                 }
                 Input::Report(..) if reports.is_empty() => {}
                 Input::Report(..) => {
+                    save = true;
                     let reports = mem::take(&mut reports);
                     self.push_reports(turn.clone(), WakeupPlacement::Steer, reports, boundary);
                 }
@@ -2453,21 +2451,18 @@ impl SessionCore {
     /// Writes what a continuation opens with: the command reports as one
     /// `wakeup` block that opens the turn, or else the waiting agent messages.
     ///
-    /// False when nothing waits any more, and the continuation ends without a
-    /// turn.
-    pub(super) fn open_continuation(&mut self) -> Option<bool> {
+    /// False when nothing waits anymore. Otherwise the input must be
+    /// saved before the first request, just as when it joins a turn.
+    pub(super) fn open_continuation(&mut self) -> bool {
         self.drop_seen_ends();
         let reports = self.inputs.take_reports();
         if !reports.is_empty() {
             let turn = self.turn();
             self.push_reports(turn, WakeupPlacement::NewTurn, reports, "continuation");
             self.commit();
-            return Some(false);
+            return true;
         }
-        if self.inputs.has_agent_input() {
-            return Some(self.write_inputs(Take::Everything, "continuation"));
-        }
-        None
+        self.inputs.has_agent_input() && self.write_inputs(Take::Everything, "continuation")
     }
 
     /// The input a continuation would take. Reports belong to work already

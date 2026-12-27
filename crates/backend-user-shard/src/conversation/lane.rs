@@ -509,9 +509,11 @@ impl Shard {
     }
 
     /// Retry only the open, releasing the file and settings gates between
-    /// attempts. The schedule's message has not been sent yet.
-    pub(crate) async fn restore_for_run(&self, conversation: &ConversationId) -> Result<(), String> {
-        self.retry_handoff("open schedule target", conversation, || async {
+    /// attempts. Never retry the action that needed the tree.
+    pub(crate) async fn restore_for_work(
+        &self, conversation: &ConversationId, operation: &'static str,
+    ) -> Result<(), String> {
+        self.retry_handoff(operation, conversation, || async {
             match self.open_tree(conversation).await {
                 Err(error @ OpenFailure::Database(_))
                 | Err(error @ OpenFailure::Agent(RestoreError::Read(StoreError::Failed(_))

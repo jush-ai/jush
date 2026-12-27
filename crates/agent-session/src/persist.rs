@@ -18,7 +18,7 @@
 //! - before tools are dispatched;
 //! - after a `context` block;
 //! - when an action ends;
-//! - when an agent message is admitted or written;
+//! - when an agent message is admitted or written, or a command report is written;
 //! - on a history rewrite or an edit commit;
 //! - on dispose.
 //!
@@ -89,16 +89,12 @@ pub(crate) async fn flush(s: &SessionShared) -> Result<(), StoreError> {
 
 /// Only retry the input save, never a request or a tool. Failing the action
 /// here would leave a received message after the last answer without any
-/// action to process it. Never cancel an in-flight save; Stop can interrupt
-/// the wait between attempts. Cap the delay to recover within a minute.
+/// action to process it. Stop can interrupt the wait between attempts.
 pub(super) async fn save_input(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
-    let mut delay = Duration::from_secs(1);
-    while let Err(error) = flush(s).await {
+    jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), || flush(s), |error| {
         tracing::warn!(event = "input.save_failed", %error, "the turn waits for its input to be saved");
-        s.emit(SessionEvent::Error { report: error.into() });
-        cancel.guard(tokio::time::sleep(delay)).await?;
-        delay = (delay * 2).min(Duration::from_secs(60));
-    }
+        s.emit(SessionEvent::Error { report: error.clone().into() });
+    }).await;
     cancel.check()
 }
 

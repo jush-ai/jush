@@ -973,7 +973,7 @@ fn copy_node_to_new_db(
         if preserve_running {
             let mut stmt = tx.prepare(
                 "SELECT command_id, device_id, job_id, tool_use_id, started_at, places, title,
-                        turn_id, unsent, script, service
+                        turn_id, script, service
                  FROM src.running_commands
                  WHERE node_id = ?1",
             )?;
@@ -988,9 +988,8 @@ fn copy_node_to_new_db(
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1004,7 +1003,6 @@ fn copy_node_to_new_db(
                 places,
                 title,
                 turn_id,
-                unsent,
                 script,
                 service,
             ) in rows
@@ -1014,8 +1012,8 @@ fn copy_node_to_new_db(
                 tx.execute(
                     "INSERT OR IGNORE INTO main.running_commands (
                         command_id, node_id, device_id, job_id, tool_use_id, started_at, places,
-                        title, turn_id, unsent, script, service
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        title, turn_id, script, service
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         command_id,
                         child_conv_id.as_str(),
@@ -1026,7 +1024,6 @@ fn copy_node_to_new_db(
                         remapped_places,
                         title,
                         turn_id,
-                        unsent,
                         script,
                         service,
                     ],

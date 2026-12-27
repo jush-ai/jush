@@ -21,7 +21,7 @@ use jush_backend_database::delegation::{Closed, Closing, End, Invocation, Member
 use jush_backend_database::subagent_conversations::{SubagentConversationRecord as Member, SubagentOutcome};
 use jush_backend_database::tree::{RoundState, Terminal};
 use jush_backend_device_access::{conversation_of, root_of};
-use jush_backend_device_access::round_jobs::{Check, Evidence};
+use jush_backend_device_access::job_evidence::Evidence;
 use jush_shared_gates::KeyedSerialGate;
 use jush_shared_types::NodeId;
 use jush_web_api_protocol::ids::ConversationId;
@@ -217,7 +217,7 @@ impl Delegation {
         if target.resuming() || target.running() { return Ok(()) }
         let Some(member) = control.ready_to_finish(id.clone()).await.map_err(text)? else { return Ok(()) };
         target.flush().await?;
-        let Evidence { saved: state, jobs_settled } = self.host.evidence(&member, Check::Live).await.map_err(text)?;
+        let Evidence { saved: state, jobs_settled } = self.host.evidence(&member).await.map_err(text)?;
         if self.host.stopping() || target.running() { return Ok(()) }
         if state.as_ref().is_some_and(|state| state.facts.has_pending_work) {
             target.open().await?;

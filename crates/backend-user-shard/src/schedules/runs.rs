@@ -373,7 +373,7 @@ impl Shard {
         let conversation = schedule.conversation.clone();
         let turn = run.turn.as_ref().expect("a running schedule has an input");
         self.mark(Part::Conversation(conversation.clone()));
-        self.restore_for_run(&conversation).await?;
+        self.restore_for_work(&conversation, "open schedule target").await?;
         let root = root_of(&conversation);
         let prompt = message::prompt_of(schedule, run.task.as_deref());
         let extra = match payload {
@@ -553,7 +553,7 @@ impl Shard {
         for conversation in conversations {
             let shard = self.this();
             self.tasks().spawn_local(async move {
-                if let Err(error) = shard.restore_for_run(&conversation).await {
+                if let Err(error) = shard.restore_for_work(&conversation, "open schedule target").await {
                     tracing::warn!(event = "schedule_run.conversation_open_failed", %conversation, %error, "a run's conversation did not open");
                     return;
                 }

@@ -126,7 +126,7 @@ impl Watched {
     }
 
     /// Whether `command` ends with the node's work.
-    fn is_ending(&self, command: &CommandId) -> bool {
+    pub(super) fn is_ending(&self, command: &CommandId) -> bool {
         self.ending.contains(command)
     }
 
@@ -190,7 +190,7 @@ impl Watched {
 /// Starts the task that watches `command`, which the session watches, and gives
 /// it to the session.
 pub(super) fn start_watch(s: &Rc<SessionShared>, command: &CommandId) {
-    let Some(watch) = s.read(|core| core.watched.get(command)) else {
+    let Some(watch) = s.read(|core| core.watched.get(command).filter(|_| !core.disposing)) else {
         return;
     };
     let silence = s.config.silence;
@@ -231,13 +231,16 @@ async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: 
         loop {
             let silent = next_silence(&*runtime, &command, silence);
             tokio::select! {
+                biased;
                 () = &mut ended => {
                     over = true;
                     break;
                 }
                 () = silent => {}
             }
-            if report(&session, &command).await {
+            // A failed take-up may still be retrying. Without a live
+            // command a silence timer cannot tell us that it ended.
+            if runtime.quiet(&command).is_some() && report(&session, &command).await {
                 if let Some(s) = session.upgrade() {
                     s.update(|core| core.watched.silenced(&command));
                 }

@@ -31,6 +31,9 @@ use crate::IdSource;
 /// A tool call the provider requested that has no result yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCall {
+    pub id: BlockId,
+    /// Registration can outlive the call even if the command already ended.
+    pub command: Option<jush_shared_types::CommandId>,
     pub tool_use_id: String,
     pub tool_name: String,
     /// The call's input as the JSON text the provider supplied.
@@ -920,6 +923,11 @@ impl TranscriptLog {
             .filter_map(|block| match block {
                 Block::ToolCall(call) if call.status == ToolCallStatus::Executing => {
                     Some(PendingCall {
+                        id: call.id.clone(),
+                        command: match &call.view {
+                            Some(ToolView::Shell(view)) => Some(view.command_id.clone()),
+                            _ => None,
+                        },
                         tool_use_id: call.tool_use_id.clone(),
                         tool_name: call.tool_name.clone(),
                         input: call.input.clone(),

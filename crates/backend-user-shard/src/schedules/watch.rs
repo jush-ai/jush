@@ -117,6 +117,7 @@ async fn run_command(
     options.commands = Some(commands);
     let environment = RemoteShellEnvironment::new(options);
     let request = ExecRequest {
+        block: None,
         script,
         cwd,
         caller: JobCaller {
@@ -182,7 +183,7 @@ async fn run_command(
     // A command over its time, or of a dropped check, is stopped, and every
     // one let go of.
     cancel.cancel();
-    environment.dispose_all().await;
+    environment.stop_jobs(jush_device_interface::CommandWait::Saved).await;
     checked
 }
 

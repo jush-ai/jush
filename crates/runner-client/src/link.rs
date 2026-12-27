@@ -330,6 +330,10 @@ impl Eq for Link {}
 pub struct WeakLink(Weak<Inner>);
 
 impl WeakLink {
+    pub(crate) fn upgrade(&self) -> Option<Link> {
+        self.0.upgrade().map(Link)
+    }
+
     /// Whether `link` is the connection this names.
     pub fn is(&self, link: &Link) -> bool {
         Weak::ptr_eq(&self.0, &Rc::downgrade(&link.0))
@@ -643,6 +647,10 @@ impl<E: Clone, C> Shared<E, C> {
             .map(|(_, hint)| hint.clone())
     }
 
+    pub(crate) fn is_ended(&self) -> bool {
+        self.state.borrow().end.is_some()
+    }
+
     pub(crate) fn ended(&self) -> Option<E> {
         self.state.borrow().end.clone()
     }
@@ -863,7 +871,7 @@ impl Link {
 
     /// Stops a job the backend has no command for, as a stop does: `TERM`,
     /// then `KILL` after five seconds; its exit releases its directory.
-    fn stop_unknown(&self, job: String) {
+    pub(crate) fn stop_unknown(&self, job: String) {
         self.post(&Inbound::JobKill {
             job_id: job.clone(),
             signal: Some(wire::Signal::Terminate),
@@ -1625,7 +1633,7 @@ impl Link {
                 };
                 // A runner announces a job's media again on each new
                 // connection; the backend keeps each number once.
-                self.0.device_jobs.with(&job_id, |job| {
+                self.0.device_jobs.receiving(&job_id, |job| {
                     let mut media = job.media.borrow_mut();
                     if media.iter().any(|medium| medium.number == number) {
                         return;
@@ -1896,11 +1904,10 @@ impl Link {
                     files,
                     path_changes,
                     files_truncated,
-                        };
-                // The exit of a job the backend has no command for, or one
-                // it heard already over a connection that ended, releases
-                // the job's directory.
-                if !self.0.device_jobs.exited(&job_id, end) {
+                };
+                // A repeated exit may still be waiting for a save. Only
+                // an unknown job can be released here.
+                if !self.0.device_jobs.exited(self, &job_id, end) {
                     self.post(&Inbound::JobRelease { job_id });
                 }
             }

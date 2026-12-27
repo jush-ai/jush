@@ -16,10 +16,11 @@ use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
+    BlockId, CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
     ShellToolView, ToolView, TurnId,
 };
-use futures_util::{future::LocalBoxFuture, stream::LocalBoxStream};
+use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
+use jush_device_interface::ShellError;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -367,6 +368,8 @@ pub struct NewContext {
 /// One call of a tool.
 #[derive(Debug, Clone)]
 pub struct ToolInvocation {
+    /// The executing block saved before dispatch, unique across requests.
+    pub block: BlockId,
     /// The provider's id of the call, which the pages' view of a command
     /// the call starts names.
     pub tool_use_id: String,
@@ -399,9 +402,11 @@ pub struct ToolInvocation {
 #[derive(Debug, Clone, Default)]
 pub struct CallCommand(Rc<CallCommandState>);
 
+type Registration = Shared<LocalBoxFuture<'static, Result<StartedCommand, ShellError>>>;
+
 #[derive(Debug, Default)]
 struct CallCommandState {
-    started: RefCell<Option<StartedCommand>>,
+    registration: RefCell<Option<Registration>>,
     keep: Cell<bool>,
 }
 
@@ -424,14 +429,19 @@ pub struct CommandLook {
 }
 
 impl CallCommand {
-    /// The call started `started`.
-    pub fn started(&self, started: StartedCommand) {
-        self.0.started.replace(Some(started));
+    /// A stop or shutdown can interrupt the call before it hears its
+    /// command number. Share the registration, never the execution.
+    pub async fn register(
+        &self, start: impl Future<Output = Result<StartedCommand, ShellError>> + 'static,
+    ) -> Result<CommandId, ShellError> {
+        let registration = start.boxed_local().shared();
+        self.0.registration.replace(Some(registration.clone()));
+        Ok(registration.await?.command)
     }
 
     /// The command the call started, once it did.
     pub fn command(&self) -> Option<StartedCommand> {
-        self.0.started.borrow().clone()
+        self.0.registration.borrow().as_ref()?.peek()?.as_ref().ok().cloned()
     }
 
     /// Whether the call ends with the backend's shutdown, which leaves its
@@ -442,6 +452,13 @@ impl CallCommand {
 
     pub(crate) fn keep_running(&self) {
         self.0.keep.set(true);
+    }
+
+    pub(crate) async fn registered(&self) {
+        let registration = self.0.registration.borrow().clone();
+        if let Some(registration) = registration {
+            let _ = registration.await;
+        }
     }
 }
 

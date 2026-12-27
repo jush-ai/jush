@@ -192,6 +192,9 @@ pub struct Continuation {
     pub interrupted: bool,
     /// The messages queued in the checkpoint, in order.
     pub queued: Vec<QueuedMessage>,
+    /// The same commands that matched the interrupted calls. The node
+    /// takes them up before the session starts watching them.
+    pub running: Vec<RunningCommand>,
 }
 
 /// A change of the model selection, with the runtime it needs when its
@@ -761,16 +764,14 @@ impl AgentSession {
     /// A session from its checkpoint.
     ///
     /// A tool call still marked executing completes as interrupted and never
-    /// runs again. `running` is the node's commands that the conversation
-    /// records as running. When it holds one of the call's commands, the call
-    /// names that command, which then reports to the node as one a call left
-    /// running does.
+    /// runs again. A command the call registered reports to the node even
+    /// if it has already left `running`, the commands still to take up.
     ///
     /// The restored session:
     ///
     /// - is idle;
-    /// - watches again the commands its calls left running;
-    /// - hands back its queue and whether a turn was interrupted.
+    /// - watches its commands again at [`Self::wake`];
+    /// - hands back its commands, queue and whether a turn was interrupted.
     ///
     /// Waiting input arrives only once the restored hold is in place, before
     /// any watch starts:
@@ -789,7 +790,7 @@ impl AgentSession {
         id: NodeId,
         runtime: Box<dyn ProviderRuntime>,
         deps: SessionDeps,
-        running: &[RunningCommand],
+        running: Vec<RunningCommand>,
     ) -> Result<(Self, Continuation), RestoreError> {
         let Checkpoint {
             state,
@@ -825,24 +826,18 @@ impl AgentSession {
             watched.add(watch.command_id.clone(), watch.watch);
         }
         for call in transcript.pending_tool_calls() {
-            let started = running
-                .iter()
-                .find(|running| running.tool_use_id == call.tool_use_id);
-            let command = started.map(|running| running.command.clone());
-            core::log_interrupted(&deps.runtime.log_span(), &id, None, &call, &core::CallEnd::Crashed, command.as_ref());
-            let text = core::interrupted_text(&core::CallEnd::Crashed, command.as_ref());
-            // The call keeps naming the command it started, which runs as
-            // far as the conversation knows, so that its later report and
-            // notice find their call.
-            let view = command
-                .clone()
-                .map(|command| ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running)));
-            if let Some(started) = started
-                && watched.get(&started.command).is_none()
-            {
-                // It wakes the node as its call asked, which its record kept.
-                watched.add(started.command.clone(), Watch::started(started.service));
-            }
+            let command = call.command.as_ref();
+            core::log_interrupted(&deps.runtime.log_span(), &id, None, &call, &core::CallEnd::Crashed, command);
+            let text = core::interrupted_text(&core::CallEnd::Crashed, command);
+            let view = call.command.map(|command| {
+                if watched.get(&command).is_none() {
+                    // A lost service opens no turn, even when its result
+                    // replaced the running command before the crash.
+                    let service = jush_shared_types::ShellCommand::starts_service(&call.input);
+                    watched.add(command.clone(), Watch::started(service));
+                }
+                ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running))
+            });
             transcript.complete_tool_call(
                 &call.tool_use_id,
                 vec![ToolResultContentBlock::Text { text }],
@@ -870,10 +865,7 @@ impl AgentSession {
             clock: deps.clock.clone(),
             runtime: deps.runtime.clone(),
         };
-        let continuation = Continuation {
-            interrupted,
-            queued: state.queue,
-        };
+        let continuation = Continuation { interrupted, queued: state.queue, running };
         let user_recovers = deps.runtime.user_recovers_turns();
         let session = Self::start(SessionCore::new(parts), deps);
         // The rows the store holds are current; the completed calls mark
@@ -888,10 +880,6 @@ impl AgentSession {
             }
             core.commit();
         });
-        let commands = session.shared.read(|core| core.watched.commands());
-        for command in &commands {
-            reports::start_watch(&session.shared, command);
-        }
         Ok((session, continuation))
     }
 
@@ -1500,9 +1488,13 @@ impl AgentSession {
         fork_seed(&*self.shared.store, start, &window, state, end).await
     }
 
-    /// Opens a continuation for input that waits, when nothing runs: the
-    /// node's policy calls it once a restored session may act.
+    /// Resumes the watches and opens a continuation for waiting input.
+    /// Only after the node took up the commands and said which ones end
+    /// with earlier work: a watch must not race to adopt the same job.
     pub fn wake(&self) {
+        for command in self.shared.read(|core| core.watched.commands()) {
+            reports::start_watch(&self.shared, &command);
+        }
         self.shared.update(SessionCore::wake);
     }
 
@@ -1519,7 +1511,10 @@ impl AgentSession {
     /// running, end with it: their ends wait for the node's next turn and open
     /// none (`crates/agent-session/src/reports.rs`).
     pub fn end_with_work(&self, commands: Vec<jush_shared_types::CommandId>) {
-        self.shared.update(|core| core.watched.end_with_work(commands));
+        self.shared.update(|core| {
+            core.watched.end_with_work(commands);
+            core.inputs.end_with_work(|command| core.watched.is_ending(command));
+        });
     }
 
     /// The commands that end with work of the node that has ended.
@@ -1527,9 +1522,13 @@ impl AgentSession {
         self.shared.read(|core| core.watched.ending())
     }
 
-    /// The commands whose end is not reported yet, services included.
-    pub fn watched_commands(&self) -> Vec<jush_shared_types::CommandId> {
-        self.shared.read(|core| core.watched.commands())
+    /// Commands the session still watches or whose report can wake it.
+    pub fn pending_commands(&self) -> Vec<jush_shared_types::CommandId> {
+        self.shared.read(|core| {
+            let mut commands = core.watched.commands();
+            commands.extend(core.inputs.report_commands().cloned());
+            commands
+        })
     }
 
     /// Says that the failure of the failed turn whose record is `failure` has
@@ -1686,12 +1685,7 @@ impl AgentSession {
             self.shared.persister.borrow_mut().take();
             persist::write_if_dirty(&self.shared).await
         };
-        // The commands' watches end with the session; the final checkpoint
-        // keeps the commands.
-        let runtimes = self.shared.update(|core| {
-            core.watched.stop_watching();
-            core.take_runtimes()
-        });
+        let runtimes = self.shared.update(SessionCore::take_runtimes);
         for mut runtime in runtimes {
             runtime.close().await;
         }

@@ -42,9 +42,9 @@ pub use builders::{Call, GroupBuilder, LeafBuilder, TypedRpc};
 pub use commands::{CommandSet, JUSH_ROOT, Declared, RegisterError};
 pub use jush_command_declarations::{CapabilityIndex, IndexGroup};
 pub use environment::{
-    BinaryOutput, CommandState, CommandStatus, DEFAULT_BINARY_LIMIT_BYTES,
-    DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, ExecRequest, JobCaller, Newest, Numbers, PageFeed,
-    ShellEnvironment, ShellError, TakenUp, Unreachable, UnsentStart, WholeView,
+    BinaryOutput, CommandState, CommandStatus, CommandWait, DEFAULT_BINARY_LIMIT_BYTES,
+    DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, ExecRequest, JobCaller, JobDispatch, Newest, Numbers, PageFeed,
+    ShellEnvironment, ShellError, TakenUp, Unreachable, WholeView,
 };
 pub use device::{
     ByteRange, ByteStream, CpOptions, Descriptor, DirEntry, FileContents, FileKind, FileStat, Device, DeviceError,

@@ -223,11 +223,9 @@ async fn execute(
                 // What woke it was taken by an earlier action.
                 return Ok(());
             };
-            let save = begin_turn(s, cancel, source).await?;
-            let Some(agent_message) = s.update(SessionCore::open_continuation) else { return Ok(()) };
-            if save || agent_message {
-                persist::save_input(s, cancel).await?;
-            }
+            begin_turn(s, cancel, source).await?;
+            if !s.update(SessionCore::open_continuation) { return Ok(()) }
+            persist::save_input(s, cancel).await?;
             turn::apply_switch(s, cancel).await?;
             compaction::preflight(s, cancel).await?;
             turn::run(s, cancel).await

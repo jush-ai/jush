@@ -249,6 +249,10 @@ impl CommandRecord {
         matches!(self.phase, Phase::Waiting { .. })
     }
 
+    pub fn is_stopping(&self) -> bool {
+        matches!(self.phase, Phase::Stopping)
+    }
+
     pub fn is_running(&self) -> bool {
         matches!(self.phase, Phase::Running | Phase::Waiting { .. } | Phase::Stopping)
     }

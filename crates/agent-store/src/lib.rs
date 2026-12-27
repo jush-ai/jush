@@ -60,13 +60,34 @@ use std::{
 };
 
 use jush_conversation_lane_protocol::{JobModel, JobPhase, Subagent, TurnSpeed, Versions};
-use jush_device_interface::{CommandMedium, Seen, UnsentStart, WholeOutput};
+use jush_device_interface::{CommandMedium, Seen, WholeOutput};
 use jush_shared_types::{
     AgentAccount, AgentMessage, AgentMessageEvent, Block, BlockId, CommandEnd, CommandId, CommandReport, CompletionId, ModelSelection, NodeId,
     OperationId, QueuedMessage, Sequence, SessionPhase, Timestamp, TurnId, UserContentBlock,
 };
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
+
+/// Retry only an idempotent handoff, never the action that produced it.
+/// Don't interrupt a write in flight. A minute bounds the delay after a
+/// long storage outage. The owner decides what to retry and when to quit.
+pub async fn retry_handoff<T, E, F: Future<Output = Result<T, E>>>(
+    closed: impl Future<Output = ()>, mut attempt: impl FnMut() -> F, failed: impl Fn(&E),
+) -> Option<T> {
+    use std::time::Duration;
+    tokio::pin!(closed);
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match attempt().await {
+            Ok(value) => return Some(value),
+            Err(error) => failed(&error),
+        }
+        tokio::select! {
+            _ = &mut closed => return None,
+            _ = tokio::time::sleep(delay) => delay = (delay * 2).min(Duration::from_secs(60)),
+        }
+    }
+}
 
 /// One node's checkpoint: what its session saves and restores from, and the
 /// blob namespace its media live in.
@@ -324,12 +345,18 @@ pub trait AgentTreeStore {
 #[derive(Debug, Clone)]
 pub struct CommandScope {
     pub since: Timestamp,
-    pub jobs: BTreeMap<String, bool>,
+    pub jobs: BTreeMap<String, (bool, Option<CommandId>)>,
 }
 
 impl CommandScope {
     pub fn includes(&self, job: &str, started: Timestamp) -> bool {
-        self.jobs.get(job).copied().unwrap_or(started >= self.since)
+        self.jobs.get(job).map_or(started >= self.since, |(included, _)| *included)
+    }
+
+    /// A result can replace its running command before the watch that
+    /// needs it is saved. The index still knows the assignment then.
+    pub fn previous(&self) -> impl Iterator<Item = &CommandId> {
+        self.jobs.values().filter_map(|(included, command)| command.as_ref().filter(|_| !included))
     }
 }
 
@@ -359,9 +386,6 @@ pub struct RunningCommand {
     pub service: bool,
     pub started: Timestamp,
     pub place: Seen,
-    /// What it starts once its device is back, while its start waits for it
-    /// and was never sent (`crates/backend-device-access/src/access.rs`).
-    pub unsent: Option<UnsentStart>,
 }
 
 /// What a conversation holds of an ended command: the title of the call

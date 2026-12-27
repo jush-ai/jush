@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use jush_backend_database::delegation::{Closing, End, RoundId};
-use jush_backend_device_access::round_jobs::{Check, Evidence};
+use jush_backend_device_access::job_evidence::Evidence;
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use tokio::sync::Notify;
 
@@ -123,9 +123,9 @@ impl Delegation {
                 tracing::warn!(event = "delegation.unproven", %id, round = member.round,
                     "the previous format cannot prove the caller; no automatic report");
             }
-            // Even a retained assignment can have an unsent job with no
-            // saved command. Only recovery can rule out a start in flight.
-            let Evidence { saved: state, jobs_settled } = match self.host.evidence(member, Check::Recovery).await {
+            // Even a retained assignment can have an index entry left
+            // behind by an interrupted registration or cleanup.
+            let Evidence { saved: state, jobs_settled } = match self.host.evidence(member).await {
                 Ok(state) => state,
                 Err(error) => {
                     tracing::warn!(event = "delegation.read_failed", %id, %error);

@@ -62,7 +62,7 @@
 //! later.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
 
@@ -82,7 +82,6 @@ use jush_shared_gates::{ActivityGate, GateLease, Purpose, SerialGate};
 use jush_shared_types::NodeId;
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::error::ErrorCode;
-use futures_util::future::LocalBoxFuture;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use futures_util::future::join_all;
 use tokio::sync::Notify;
@@ -97,6 +96,8 @@ use crate::transfer::{OpenTransfer, TransferSet, TransfersClosed};
 #[derive(Default)]
 pub struct Conversations {
     slots: RefCell<HashMap<ConversationId, Rc<ConversationSlot>>>,
+    /// The shard stops taking work before the sessions save for the last time.
+    pub(crate) checkpoints_finished: CancellationToken,
     /// Orders the sends of each list of messages saved for later, by the
     /// list's key: a conversation's own, or a project's, which all its
     /// conversations show. One is read, handed to the session and taken off
@@ -127,6 +128,13 @@ pub struct ConversationSlot {
     /// one at a time, so a call that names a device another call is bringing
     /// in finds it attached rather than attaching it a second time.
     pub bringing: SerialGate,
+    /// A reconnect must not discard an index entry between the two
+    /// writes that register a job. No device or command wait holds this.
+    pub(crate) registering: SerialGate,
+    /// One cleanup per job, even if another hello lists it. Checkpoints
+    /// wake these waiters; the database, not the notification, decides.
+    pub(crate) retiring: RefCell<HashSet<String>>,
+    pub(crate) checkpoint: Notify,
     /// Its running shell jobs, each with its device, the admission it holds
     /// when it holds one, and the request that stops it when that device is
     /// detached.
@@ -386,6 +394,20 @@ impl Conversations {
         self.saved_lists.borrow_mut().entry(key.to_owned()).or_default().clone()
     }
 
+    /// No more saves can accept a command's result. Check once more and
+    /// leave anything still pending for the next backend.
+    pub fn finish_checkpoints(&self) {
+        self.checkpoints_finished.cancel();
+    }
+
+    /// A node saved, closed, or went away. A saved command's watch may
+    /// no longer need its recovery index.
+    pub fn checkpoint_changed(&self, id: &ConversationId) {
+        if let Some(slot) = self.slots.borrow().get(id) {
+            slot.checkpoint.notify_waiters();
+        }
+    }
+
     pub fn slot(&self, id: &ConversationId) -> Rc<ConversationSlot> {
         self.slots
             .borrow_mut()
@@ -397,6 +419,9 @@ impl Conversations {
                     transfers: TransferSet::new(),
                     settings: SerialGate::new(),
                     bringing: SerialGate::new(),
+                    registering: SerialGate::new(),
+                    retiring: RefCell::default(),
+                    checkpoint: Notify::new(),
                     jobs: RefCell::default(),
                     jobs_ended: Notify::new(),
                     waiting: RefCell::default(),
@@ -607,21 +632,14 @@ pub struct Waits<'a> {
 
 /// How an agent's job waits while the conversation's primary device is a
 /// paired device without a live runner (§ device operations): what shows the
-/// job waiting for the device it names, or no longer waiting with `None`,
-/// which the wait awaits before it goes on.
+/// job waiting for the device it names, or no longer waiting with `None`.
 #[derive(Clone, Copy)]
 pub struct DeviceWait<'a> {
-    pub shown: &'a dyn ShowWait,
+    pub shown: &'a dyn Fn(Option<String>),
     /// Whether the job's agent works where the conversation does, the root
     /// or a side question: a move away from the device fails its wait, and
     /// a subagent's waits on.
     pub follows: bool,
-}
-
-/// Shows a job waiting for the device `device` names, or no longer waiting
-/// with `None`.
-pub trait ShowWait {
-    fn shown(&self, device: Option<String>) -> LocalBoxFuture<'_, ()>;
 }
 
 impl<'a> Waits<'a> {
@@ -880,7 +898,7 @@ impl dyn DeviceShard + '_ {
             if away && selected.primary && let Some(wait) = waits.device {
                 drop(files);
                 let held = waiting.get_or_insert_with(|| slot.wait_for_device(selected.device.id.clone(), wait.follows));
-                wait.shown.shown(Some(selected.device.name.clone())).await;
+                (wait.shown)(Some(selected.device.name.clone()));
                 let woke = waits
                     .wait(async {
                         tokio::select! {
@@ -889,7 +907,7 @@ impl dyn DeviceShard + '_ {
                         }
                     })
                     .await;
-                wait.shown.shown(None).await;
+                (wait.shown)(None);
                 if let Some(reason) = woke? {
                     return Err(DeviceError::new(DeviceErrorKind::Unavailable, reason).into());
                 }

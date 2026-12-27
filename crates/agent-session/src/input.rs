@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use jush_shared_gates::GateLease;
-use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandReport, PendingSteer, Timestamp};
+use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandId, CommandReport, PendingSteer, Timestamp};
 
 use jush_agent_store::PendingAgentInput;
 
@@ -303,9 +303,14 @@ impl InputQueue {
     /// Whether a command report waits that opens a turn of its own: one
     /// that waits for the next turn is no work of the node's.
     pub(super) fn has_report(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Report(_, Opens::Turn)))
+        self.report_commands().next().is_some()
+    }
+
+    pub(super) fn report_commands(&self) -> impl Iterator<Item = &CommandId> {
+        self.entries.iter().filter_map(|input| match input {
+            Input::Report(report, Opens::Turn) => Some(&report.command_id),
+            _ => None,
+        })
     }
 
     /// Whether any input waits under `id`.
@@ -327,6 +332,16 @@ impl InputQueue {
             .partition(|input| take.takes(input));
         self.entries = kept;
         taken
+    }
+
+    /// The work can end between admission of a report and the boundary
+    /// that writes it. Such a report must not wake the next assignment.
+    pub(super) fn end_with_work(&mut self, ending: impl Fn(&CommandId) -> bool) {
+        for input in &mut self.entries {
+            if let Input::Report(report, opens) = input && ending(&report.command_id) {
+                *opens = Opens::Nothing;
+            }
+        }
     }
 
     /// Withdraws the waiting command reports `keep` does not keep, as a
