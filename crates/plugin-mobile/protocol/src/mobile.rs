@@ -523,6 +523,7 @@ operations! {
     "pair" => Pair(PairInput) -> PairResult;
     "connect" => Connect(ConnectInput) -> ConnectedPhone;
     "disconnect" => Disconnect(DisconnectInput) -> DisconnectResult;
+    "scan" => Scan(ScanInput) -> ScanResult;
 }
 
 /// What every input says of the device it acts on.
@@ -688,6 +689,47 @@ impl DeviceInput for DisconnectInput {
 pub struct DisconnectResult {
     /// The phone's adb serial.
     pub phone: String,
+}
+
+/// `scan`: waits for the phone that read the QR code the settings show, and
+/// pairs with it. The user's page alone runs it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ScanInput {
+    /// The name in the QR code, which the phone announces itself by.
+    #[garde(custom(scanned_word))]
+    pub name: String,
+    /// The password in the QR code.
+    #[garde(custom(scanned_word))]
+    pub password: String,
+}
+
+impl DeviceInput for ScanInput {
+    fn device(&self) -> Option<&DeviceId> {
+        None
+    }
+}
+
+/// What a wait for a scan brought.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanResult {
+    /// Whether a phone read the code and was paired; false while none did, so
+    /// the page asks again.
+    pub paired: bool,
+    /// The phone, as `pair` answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "ConnectedPhone")]
+    pub phone: Option<ConnectedPhone>,
+}
+
+/// A garde rule: the value is letters, digits and hyphens, which adb's requests
+/// and the QR code carry as they are.
+fn scanned_word(value: &str, _: &()) -> garde::Result {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return Ok(());
+    }
+    Err(garde::Error::new("is not letters, digits and hyphens"))
 }
 
 /// A garde rule: the value is a host, with a port or without one, as adb's

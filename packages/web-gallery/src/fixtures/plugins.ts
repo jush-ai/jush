@@ -13,6 +13,7 @@ import {
   type DeviceScope,
   type IntentService,
   type PageHost,
+  type PluginCallOptions,
   type StateFeed,
   type PageDevice,
   type DrawnSourceBlock,
@@ -37,8 +38,11 @@ import {
   type WebState,
 } from '@jush-ai/plugin-web'
 import {
+  connectPhoneSchema,
   disconnectPhoneSchema,
+  pairPhoneSchema,
   phonesOnSchema,
+  scanPhoneSchema,
   setHumanInputSchema,
   type MobileSettings,
   type PhoneLink,
@@ -61,7 +65,7 @@ export interface GalleryPlugin {
   features?: Record<string, boolean>
   /** Follows the plugin's state of a conversation, as the product follows it by revision. */
   followState?(conversation: string): StateFeed
-  call(method: string, params: object, conversation: DeviceScope | null): Promise<unknown>
+  call(method: string, params: object, conversation: DeviceScope | null, options?: PluginCallOptions): Promise<unknown>
   /**
    * The plugin on another of the conversation's devices, whose calls,
    * streams and packages are that device's; this one stands for the
@@ -158,7 +162,7 @@ export function galleryPageHost(plugins: Record<string, GalleryPlugin>, shell: G
       }
       return follow(conversation)
     },
-    call: async (plugin, method, params, conversation) => at(fixture(plugin), conversation).call(method, params, conversation),
+    call: async (plugin, method, params, conversation, options) => at(fixture(plugin), conversation).call(method, params, conversation, options),
     stream: (name, on) => {
       for (const [id, plugin] of Object.entries(plugins)) {
         const stream = at(plugin, on).streams?.[name]
@@ -462,13 +466,23 @@ function galleryPhones(): Map<string, readonly Simulator[]> {
  * The simulators plugin over the settings `state`: human input turns on or
  * off after a beat, and a phone disconnects from its device after one. Reading
  * the phones of the devices of `failing` fails the first time.
+ *
+ * A phone reads each QR code five seconds after it shows. The PC's network
+ * carries no discovery, so a phone paired with it is yet to be connected by its
+ * address. The pairing code 000000 has expired, and nothing answers at a port 9.
  */
 export function simulatorsPlugin(state: MobileSettings, { failing = [] }: { failing?: readonly string[] } = {}): GalleryPlugin {
   const phones = galleryPhones()
   const fails = new Set(failing)
+  /** The phone at `address`, now on the list of the device `on`. */
+  function connected(on: string, address: string): object {
+    const about = { name: 'Pixel 10', os: 'Android 16' }
+    phones.set(on, [...(phones.get(on) ?? []).filter((each) => each.nativeId !== address), phone(address, { network: true }, about)])
+    return { nativeId: address, model: about.name, ...about }
+  }
   return {
     state: () => ({ ...state }),
-    call: async (method, params) => {
+    call: async (method, params, _conversation, options) => {
       switch (method) {
         case 'set_human_input': {
           const { enabled } = setHumanInputSchema.parse(params)
@@ -483,6 +497,28 @@ export function simulatorsPlugin(state: MobileSettings, { failing = [] }: { fail
             throw new PluginCallError('device_offline', 'the device is offline', { type: 'status', status: '409 Conflict' })
           }
           return { phones: phones.get(on) ?? [] }
+        }
+        case 'scan_phone': {
+          const { on } = scanPhoneSchema.parse(params)
+          await beat(5000)
+          options?.signal?.throwIfAborted()
+          return on === 'studio' ? { paired: true } : { paired: true, phone: connected(on, '192.0.2.13:41235') }
+        }
+        case 'pair_phone': {
+          const { on, code } = pairPhoneSchema.parse(params)
+          await beat(1200)
+          if (code === '000000') {
+            throw new PluginCallError('pairing_failed', 'adb did not pair', { type: 'status', status: '409 Conflict' })
+          }
+          return on === 'studio' ? {} : { phone: connected(on, '192.0.2.13:41235') }
+        }
+        case 'connect_phone': {
+          const { on, address } = connectPhoneSchema.parse(params)
+          await beat(1200)
+          if (address.endsWith(':9')) {
+            throw new PluginCallError('phone_unreachable', 'nothing answered', { type: 'status', status: '409 Conflict' })
+          }
+          return connected(on, address)
         }
         case 'disconnect_phone': {
           const { on, phone: serial } = disconnectPhoneSchema.parse(params)

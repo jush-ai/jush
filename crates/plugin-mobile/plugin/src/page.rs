@@ -14,12 +14,12 @@
 use jush_command_declarations::NativeOperation;
 use jush_command_package_mobile_protocol::PACKAGE;
 use jush_command_package_mobile_protocol::mobile::{
-    AppearanceChoice, AppearanceInput, AppearanceResult, CloseInput, CloseResult, DeviceId,
-    DeviceKind, DisconnectInput, DisconnectResult, FailureDocument, FoldInput, FoldResult, Key, KeyInput, KeyResult,
+    AppearanceChoice, AppearanceInput, AppearanceResult, CloseInput, CloseResult, ConnectInput, ConnectedPhone,
+    DeviceId, DeviceKind, DisconnectInput, DisconnectResult, FailureDocument, FoldInput, FoldResult, Key, KeyInput, KeyResult,
     ListInput, ListResult, MobileErrorCode,
-    MobileOperation, OpenInput, OpenResult, PREFIX, RecordAction, RecordInput, RecordResult, RecordTarget,
+    MobileOperation, OpenInput, OpenResult, PREFIX, PairInput, PairResult, RecordAction, RecordInput, RecordResult, RecordTarget,
     RotateInput, RotateResult,
-    Rotation, ScreenshotInput, ScreenshotResult, Simulator,
+    Rotation, ScanInput, ScanResult, ScreenshotInput, ScreenshotResult, Simulator,
 };
 use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope, State};
 use jush_web_api_protocol::error::ErrorCode;
@@ -69,6 +69,33 @@ pub struct PhonesOn {
 #[serde(deny_unknown_fields)]
 pub struct Phones {
     pub phones: Vec<Simulator>,
+}
+
+/// `scan_phone { on, name, password }`: waits a while for the phone that read
+/// the QR code the page made of the two.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPhone {
+    pub on: ids::DeviceId,
+    pub name: String,
+    pub password: String,
+}
+
+/// `pair_phone { on, address, code }`: pairs with the phone that shows the code.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairPhone {
+    pub on: ids::DeviceId,
+    pub address: String,
+    pub code: String,
+}
+
+/// `connect_phone { on, address }`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectPhone {
+    pub on: ids::DeviceId,
+    pub address: String,
 }
 
 /// `disconnect_phone { on, phone }`.
@@ -182,6 +209,9 @@ pub(crate) fn page() -> Page {
         .user_state(State::new::<MobileSettings>())
         .method(Method::new::<SetHumanInput, ()>("set_human_input", Scope::User))
         .method(Method::new::<PhonesOn, Phones>("phones", Scope::User).calls(operation("list")))
+        .method(Method::new::<ScanPhone, ScanResult>("scan_phone", Scope::User).calls(operation("scan")))
+        .method(Method::new::<PairPhone, PairResult>("pair_phone", Scope::User).calls(operation("pair")))
+        .method(Method::new::<ConnectPhone, ConnectedPhone>("connect_phone", Scope::User).calls(operation("connect")))
         .method(
             Method::new::<DisconnectPhone, DisconnectResult>("disconnect_phone", Scope::User)
                 .calls(operation("disconnect")),
@@ -251,6 +281,18 @@ pub(crate) async fn user_call(
                 .await
                 .map_err(refused)?;
             to_value(Phones { phones: listed.devices.into_iter().filter(|each| each.kind == DeviceKind::Phone).collect() })
+        }
+        "scan_phone" => {
+            let ScanPhone { on, name, password } = decode(params)?;
+            to_value(operate::<ScanResult, _>(&port.on(on), MobileOperation::Scan, ScanInput { name, password }).await?)
+        }
+        "pair_phone" => {
+            let PairPhone { on, address, code } = decode(params)?;
+            to_value(operate::<PairResult, _>(&port.on(on), MobileOperation::Pair, PairInput { address, code }).await?)
+        }
+        "connect_phone" => {
+            let ConnectPhone { on, address } = decode(params)?;
+            to_value(operate::<ConnectedPhone, _>(&port.on(on), MobileOperation::Connect, ConnectInput { address }).await?)
         }
         "disconnect_phone" => {
             let DisconnectPhone { on, phone } = decode(params)?;

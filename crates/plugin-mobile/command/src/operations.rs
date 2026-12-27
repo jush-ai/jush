@@ -193,6 +193,15 @@ pub async fn run(
                 let text = format!("Disconnected {}.\n", input.phone);
                 Outcome::result(DisconnectResult { phone: input.phone }, text)
             }
+            (MobileOperation::Scan(input), _) => {
+                let phones = devices.phones()?;
+                let scanned = tokio::select! {
+                    scanned = phones.scan(&input.name, &input.password) => scanned?,
+                    () = call.cancel.cancelled() => return Err(MobileError::Cancelled),
+                };
+                // Its caller is the page, which reads the result alone.
+                Outcome::result(scanned, String::new())
+            }
             (MobileOperation::Close(input), _) => {
                 // What a phone's screens are when they close, which says
                 // whose they were.
@@ -675,7 +684,8 @@ fn queue_of(operation: &MobileOperation) -> Queue {
         | MobileOperation::Surface(_)
         | MobileOperation::Pair(_)
         | MobileOperation::Connect(_)
-        | MobileOperation::Disconnect(_) => Queue::Free,
+        | MobileOperation::Disconnect(_)
+        | MobileOperation::Scan(_) => Queue::Free,
     }
 }
 

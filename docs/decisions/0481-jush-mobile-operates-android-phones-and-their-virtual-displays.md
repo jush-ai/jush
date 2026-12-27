@@ -52,8 +52,8 @@ authorization on the phone is the permission.
 
 A phone is connected to one of the user's devices, whose network it is on, and
 every command on it runs there. Its adb traffic never leaves that network. The
-user asks for it in a conversation, and the agent does it with the address and
-the code their phone shows:
+user connects it in Settings, or gives the agent the address and the code their
+phone shows:
 
 ```text
 You    Connect my phone to rack-01: 192.0.2.10:37123, code 482915.
@@ -71,10 +71,7 @@ Settings › Simulators lists the phones that each online device's adb knows, wi
 what is wrong with one it cannot use:
 
 ```text
-Simulators
-To connect an Android phone, ask the agent in a conversation.
-
-Phones on rack-01
+Phones on rack-01                               [Connect a Phone…]
   +----------------------------------------------------------------+
   | Pixel 9                                            [Disconnect] |
   | Android 16 · 192.0.2.10:5555                                    |
@@ -82,6 +79,23 @@ Phones on rack-01
   | Android · Allow debugging on the phone                          |
   +----------------------------------------------------------------+
 ```
+
+**Connect a Phone…** opens a dialog with three ways:
+
+```text
+Connect a Phone to rack-01
+[ QR Code | Pairing Code | Address ]
+
+  ▄▄▄▄▄▄▄   On the phone, open Wireless debugging and tap
+  █ QR  █   Pair device with QR code.
+  ▀▀▀▀▀▀▀   Waiting for the phone…                  [Cancel]
+```
+
+- **QR Code** is made by the page, and `scan` waits until the phone that read it
+  announces itself.
+- **Pairing Code** takes the address and the six digits, as `pair` does.
+- **Address** is for a phone that is paired already, or listens on port 5555. The
+  dialog turns to it by itself after a pairing that adb does not discover.
 
 adb owns the pairings and the list; Jush stores neither. A phone on a cable has
 no Disconnect, since unplugging it does that. What is open on a phone closes
@@ -129,9 +143,11 @@ Android (driver) ── AVDs    emulator gRPC + u2.jar
   `OpenInput`, `display` in `OpenResult`, and in each listed device its
   `kind`, a simulator, a phone or a virtual display, with the `defaultName` of
   a display opened without a name.
-- `mobile.pair`, `mobile.connect` and `mobile.disconnect` speak the adb
-  server's own protocol. A listed phone's `link` says whether it is on the
-  network and what keeps adb from using it.
+- `mobile.pair`, `mobile.connect`, `mobile.disconnect` and `mobile.scan`, which
+  only the dialog calls, speak the adb server's own protocol. One `scan` waits
+  45 seconds at most, and the dialog asks again while it is open. A listed
+  phone's `link` says whether it is on the network and what keeps adb from
+  using it.
 - Settings are of no conversation, so a page method of the user's may call an
   operation on one of the user's paired devices: `PortMessage::PackageCall`
   without a conversation takes the device it names, and the command context's
@@ -186,9 +202,8 @@ screen.
   shell's path, waits minutes at a wrong address, and exits with 0 when it did
   not connect. Jush keeps no list of phones of its own, so adb stays its one
   owner.
-- A card in the conversation, or a dialog in the settings, with a QR code the
-  phone scans: it saves typing an address and a code once for each phone, for a
-  second way to do what the agent does when asked.
+- A card in the conversation, by which the agent asks for a phone: the dialog
+  does the same without a new kind of request, its notifications and its state.
 - A port forward from the Cloud to a phone behind another device: wireless
   debugging changes its port, each phone needs a forward of its own, and the
   video would cross the forward uncompressed by anything that knows it.

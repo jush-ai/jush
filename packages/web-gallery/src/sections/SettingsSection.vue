@@ -779,7 +779,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Simulators"
-        note="The simulators plugin’s page over a plugin of its own. Human input starts off, as a new user finds it, and turns on or off after a beat, its switch working until then. The agent has no command for it. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
+        note="The simulators plugin’s page over a plugin of its own. Human input starts off, as a new user finds it, and turns on or off after a beat, its switch working until then. The agent has no command for it. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. Connect a Phone… opens the dialog: a phone reads each QR code after five seconds; studio-pc doesn’t find the phone it paired, so the dialog asks for its address; the pairing code 000000 is refused, and nothing answers at port 9. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
       >
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">

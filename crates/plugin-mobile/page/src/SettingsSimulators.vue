@@ -16,8 +16,7 @@ import { t } from './locales/text'
 /**
  * Settings › Simulators: whether the agent's input goes in as a person gives
  * it, and the phones each connected device of the user's reaches, a group for
- * each device. A phone is added in a conversation, where the agent takes its
- * address and code, so the page only shows the phones and disconnects them.
+ * each device, whose Connect a Phone… opens the dialog that adds one.
  */
 defineProps<{
   humanInput: boolean
@@ -27,6 +26,8 @@ defineProps<{
   operation?: PageContext['operation']
   /** Turns human input on or off; the switch works until it settles. */
   onSetHumanInput?: Action<[enabled: boolean]>
+  /** Opens the dialog that connects a phone to a device. */
+  onConnect?: (device: string) => void
   /** Disconnects the phone of an adb serial from a device; the button works until it settles. */
   onDisconnect?: Action<[device: string, phone: string]>
   /** Reads a device's phones again. */
@@ -43,7 +44,7 @@ function detail(phone: Simulator): string {
 </script>
 
 <template>
-  <SettingsPage :title="t('window.name')" :description="t('settings.description')">
+  <SettingsPage :title="t('window.name')">
     <SettingsGroup>
       <SettingsRow :label="t('settings.humanInput')" :description="t('settings.humanInputDescription')">
         <Switch
@@ -56,6 +57,9 @@ function detail(phone: Simulator): string {
       </SettingsRow>
     </SettingsGroup>
     <SettingsGroup v-for="device in devices" :key="device.id" :title="t('settings.phonesOn', { device: device.name })">
+      <template #actions>
+        <Button size="sm" @click="onConnect?.(device.id)">{{ t('settings.connectPhone') }}</Button>
+      </template>
       <RegionStatus v-if="device.phones === 'loading'" class="min-h-24" status="loading" :label="t('settings.loadingPhones')" />
       <RegionStatus
         v-else-if="device.phones === 'failed'"

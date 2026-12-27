@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use jush_command_package_mobile_protocol::mobile::ConnectedPhone;
+use jush_command_package_mobile_protocol::mobile::{ConnectedPhone, ScanResult};
 
 use super::{
     adb::{Adb, Attached},
@@ -18,6 +18,11 @@ use super::{
 };
 use crate::error::MobileError;
 
+/// How long one `scan` waits before it answers that no phone came yet: less
+/// than the minute after which a proxy ends a request that is silent.
+const SCANNING: Duration = Duration::from_secs(45);
+/// The service a phone announces while it can be paired.
+const PAIRING: &str = "_adb-tls-pairing._tcp";
 /// How often adb is asked again while a phone comes.
 const LOOK_AGAIN: Duration = Duration::from_millis(500);
 /// How long adb takes at most to discover and connect a phone it was just
@@ -36,6 +41,22 @@ impl Phones {
         let adb = self.server().await?;
         let guid = pair(&adb, address, code).await?;
         self.discovered(&adb, &guid).await
+    }
+
+    /// Waits for the phone that read the QR code of `name` and `password`, which
+    /// then announces itself by the name, and pairs with it.
+    pub async fn scan(&self, name: &str, password: &str) -> Result<ScanResult, MobileError> {
+        let adb = self.server().await?;
+        let until = Instant::now() + SCANNING;
+        while Instant::now() < until {
+            let services = adb.ask("host:mdns:services").await.map_err(MobileError::Driver)?;
+            if let Some(address) = announced(&services, name) {
+                let guid = pair(&adb, address, password).await?;
+                return Ok(ScanResult { paired: true, phone: self.discovered(&adb, &guid).await? });
+            }
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+        Ok(ScanResult { paired: false, phone: None })
     }
 
     /// Connects the phone at `address`, its port 5555 without one.
@@ -107,6 +128,16 @@ impl Phones {
 /// service it announces.
 pub fn over_network(phone: &Attached) -> bool {
     phone.serial.contains(':') || phone.serial.ends_with("._tcp")
+}
+
+/// Where the phone that announces itself as `name` can be paired, among the
+/// services adb discovered: a line each of name, service and address.
+fn announced<'a>(services: &'a str, name: &str) -> Option<&'a str> {
+    services.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let (instance, service, address) = (parts.next()?, parts.next()?, parts.next()?);
+        (instance == name && service.trim_end_matches('.') == PAIRING).then_some(address)
+    })
 }
 
 /// What adb says to `request`, which reaches for a phone at `address`.

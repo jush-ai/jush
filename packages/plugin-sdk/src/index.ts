@@ -280,6 +280,8 @@ export { default as SettingsRow } from '@jush-ai/web-ui/settings/SettingsRow.vue
 export { default as Slider } from '@jush-ai/web-ui/ui/Slider.vue'
 export { default as StatusDot } from '@jush-ai/web-ui/ui/StatusDot.vue'
 export { default as Switch } from '@jush-ai/web-ui/ui/Switch.vue'
+export { default as Segmented } from '@jush-ai/web-ui/ui/Segmented.vue'
+export { default as QrCode } from '@jush-ai/web-ui/ui/QrCode.vue'
 export { default as TextInput } from '@jush-ai/web-ui/ui/TextInput.vue'
 export { default as Toolbar } from '@jush-ai/web-ui/ui/Toolbar.vue'
 export type { ToolbarAction } from '@jush-ai/web-ui/ui/Toolbar.vue'

@@ -6,7 +6,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { CircleCheck } from '@lucide/vue'
 import { useCopy } from '../composables/useCopy'
 import CopyLabel from '../ui/CopyLabel.vue'
-import QRCode from 'qrcode'
+import QrCode from '../ui/QrCode.vue'
 import type { OverlayStore } from '../overlay/overlayStore'
 import Button from '../ui/Button.vue'
 import { timeLeft } from '@jush-ai/utils'
@@ -63,7 +63,7 @@ const CLOSE_AFTER_MS = 1600
 type Step =
   | { kind: 'starting' }
   | { kind: 'verify' }
-  | { kind: 'code'; code: HandoffCodeView; svg: string }
+  | { kind: 'code'; code: HandoffCodeView }
   | ({ kind: 'failed' } & ShownError)
 
 const step = ref<Step>({ kind: 'starting' })
@@ -93,20 +93,13 @@ async function start(): Promise<void> {
     return
   }
   switch (started.kind) {
-    case 'code': {
-      // The modules stay dark on light whatever the theme: a camera reads
-      // an inverted code poorly.
-      const svg = await QRCode.toString(started.code.url, { type: 'svg', margin: 0, errorCorrectionLevel: 'M' })
-      if (mine !== attempt) {
-        return
-      }
+    case 'code':
       now.value = Date.now()
-      step.value = { kind: 'code', code: started.code, svg }
+      step.value = { kind: 'code', code: started.code }
       ticking ??= setInterval(() => {
         now.value = Date.now()
       }, 1000)
       break
-    }
     case 'verify':
       verification.reset()
       step.value = { kind: 'verify' }
@@ -192,15 +185,12 @@ watch(handedOffTo, (name) => {
       <template v-else-if="step.kind === 'code'">
         <slot name="code-lead" />
         <div class="flex flex-col items-center gap-3 pb-1">
-          <!-- The QR library's own SVG of the code: paths only, never the URL's text. -->
-          <div
+          <QrCode
             v-if="handedOffTo === null"
-            class="flex size-48 items-center justify-center rounded-xl bg-white p-3 [&>svg]:size-full"
+            :text="step.code.url"
             :class="{ 'opacity-15': left === null }"
-            role="img"
             :aria-label="t('handoff.qr')"
             :data-url="step.code.url"
-            v-html="step.svg"
           />
           <div v-else class="flex size-48 flex-col items-center justify-center gap-3 text-center" role="status">
             <CircleCheck :size="40" class="text-on-success" />
