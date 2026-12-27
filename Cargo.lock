@@ -6231,7 +6231,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
 ]
@@ -6247,10 +6246,12 @@ dependencies = [
  "futures-util",
  "http",
  "httpdate",
+ "hyper-util",
  "indexmap 2.14.2",
  "jiff",
  "jush-shared-artifacts",
  "jush-shared-gates",
+ "jush-shared-tcp",
  "jush-shared-types",
  "regex",
  "reqwest",
@@ -6262,7 +6263,9 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
+ "tower-service",
  "tracing",
  "uuid",
 ]
@@ -6337,12 +6340,15 @@ dependencies = [
  "async-stream",
  "bytes",
  "futures-util",
+ "http",
  "jush-provider-common",
  "jush-shared-types",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -6448,6 +6454,7 @@ dependencies = [
  "jush-shared-cli",
  "jush-shared-local-socket",
  "jush-shared-recording-protocol",
+ "jush-shared-tcp",
  "jush-shared-types",
  "libc",
  "objc2-core-foundation",
@@ -6864,6 +6871,16 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+]
+
+[[package]]
+name = "jush-shared-tcp"
+version = "0.1.65"
+dependencies = [
+ "http",
+ "hyper-util",
+ "tokio",
+ "tower-service",
 ]
 
 [[package]]

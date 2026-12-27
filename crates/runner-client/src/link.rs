@@ -470,6 +470,7 @@ pub(crate) enum Expected {
     JobMediaRead,
     DirectOffer,
     Http,
+    Connect,
 }
 
 pub(crate) enum Answer {
@@ -1382,6 +1383,27 @@ impl Link {
         }
     }
 
+    /// Asks the runner to connect from its device to `host` at `port` over
+    /// TCP, and waits until it did; the connection then takes what `input`
+    /// carries and gives `output` what it reads.
+    pub async fn connect(
+        &self,
+        host: String,
+        port: u16,
+        input: wire::PipeRef,
+        output: wire::PipeRef,
+    ) -> Result<(), DeviceError> {
+        self.call(Expected::Connect, |id| Inbound::Connect {
+            id,
+            host,
+            port,
+            input,
+            output,
+        })
+        .await
+        .map(drop)
+    }
+
     /// Tells the page of peer `peer` what the runner said of it; a page
     /// that went has nobody to tell.
     fn tell_peer(&self, peer: &str, event: PeerEvent) {
@@ -1521,6 +1543,7 @@ impl Link {
             Expected::JobMediaRead => "job_media_read",
             Expected::DirectOffer => "direct_offer",
             Expected::Http => "http",
+            Expected::Connect => "connect",
         };
         let kind = match expected {
             Expected::Fs(_) => "fs",
@@ -1716,7 +1739,10 @@ impl Link {
             Outbound::HttpAnswered { id, status, headers } => {
                 self.answer(&id, Expected::Http, Answer::Http(HttpHead { status, headers }));
             }
-            Outbound::HttpFailed { id, message } => self.refuse(&id, DeviceError::failed(None, message)),
+            Outbound::HttpFailed { id, message } | Outbound::ConnectFailed { id, message } => {
+                self.refuse(&id, DeviceError::failed(None, message));
+            }
+            Outbound::Connected { id } => self.answer(&id, Expected::Connect, Answer::Done),
             Outbound::Usage { usage } => {
                 self.0.usage.send_replace(Some(usage));
             }

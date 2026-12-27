@@ -64,10 +64,10 @@ struct Table {
     /// gone: a job taken up afterwards is lost at once, since no runner
     /// will list it.
     gone: Option<String>,
-    /// Whether the device is restricted: jobs receive native-only manifests,
-    /// backend RPCs are unconditionally refused, and ended jobs never retain
-    /// detached RPC contexts.
-    restricted: bool,
+    /// Cancelled while the device is restricted: jobs receive native-only
+    /// manifests, backend RPCs are unconditionally refused, and ended jobs
+    /// never retain detached RPC contexts.
+    full_access: CancellationToken,
 }
 
 /// One job of the device.
@@ -399,16 +399,24 @@ impl DeviceJobs {
 
     /// Whether the device is currently marked restricted.
     pub fn is_restricted(&self) -> bool {
-        self.0.borrow().restricted
+        self.0.borrow().full_access.is_cancelled()
+    }
+
+    /// Cancelled once the device becomes restricted, or at once when it is:
+    /// what the backend does from it for the user ends then.
+    pub fn full_access(&self) -> CancellationToken {
+        self.0.borrow().full_access.clone()
     }
 
     /// Updates the device's live restricted flag. Transitioning to restricted
     /// immediately clears any detached job execution contexts.
     pub fn set_restricted(&self, restricted: bool) {
         let mut table = self.0.borrow_mut();
-        table.restricted = restricted;
         if restricted {
+            table.full_access.cancel();
             table.contexts.clear();
+        } else if table.full_access.is_cancelled() {
+            table.full_access = CancellationToken::new();
         }
     }
 
@@ -646,7 +654,7 @@ impl DeviceJobs {
             })
             .map(|(id, _)| id.clone())
             .collect();
-        let restricted = table.restricted;
+        let restricted = table.full_access.is_cancelled();
         for id in unlisted {
             let Some(job) = table.jobs.get_mut(&id) else {
                 continue;
@@ -780,7 +788,7 @@ fn settle(table: &mut Table, id: &str, end: JobEnd) {
 /// origin stays until the runner says the context ended.
 fn forget(table: &mut Table, id: &str) {
     if let Some(job) = table.jobs.remove(id)
-        && !table.restricted
+        && !table.full_access.is_cancelled()
         && job.commands.is_some()
         && let Some(origin) = job.origin
     {

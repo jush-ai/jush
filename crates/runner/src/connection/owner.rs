@@ -1072,9 +1072,9 @@ impl Owner<'_> {
                     let _ = pairing.handle(message);
                 }
             }
-            Inbound::HttpRequest { .. } => {
+            Inbound::HttpRequest { .. } | Inbound::Connect { .. } => {
                 if let Some(requests) = &mut self.device_requests {
-                    // It is a device request.
+                    // Each of these is a device request's message.
                     let _ = requests.handle(message);
                 }
             }

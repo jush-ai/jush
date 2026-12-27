@@ -39,6 +39,7 @@ use jush_provider_common::{
     images::ImageMaker,
     quota::{ProviderQuota, QuotaSnapshotStore},
     realtime::RealtimeMaker,
+    responses_socket::SocketPause,
 };
 use jush_shared_types::{
     AuthState, Clock, Model, ModelWire, ProviderErrorDiagnostics, ProviderFailureFacts,
@@ -131,7 +132,6 @@ pub struct CodexProvider {
 struct Shared {
     responses_url: Url,
     searches: Searches,
-    websocket_url: Url,
     /// The catalog's address, without the client version.
     models_url: Url,
     image_generations_url: Url,
@@ -143,9 +143,9 @@ struct Shared {
     header_timeout: Duration,
     connect_timeout: Duration,
     stream_idle_timeout: Option<Duration>,
-    /// Until when the provider's requests go over server-sent events at
-    /// once, set when a WebSocket could not connect at all.
-    websocket_unreachable_until: Mutex<Option<Timestamp>>,
+    /// Whether the provider's requests go over server-sent events at once,
+    /// since a WebSocket could not connect at all or kept cutting answers off.
+    socket_pause: SocketPause,
     user_agent: HeaderValue,
     auth: Arc<CodexAuth>,
     quota: ProviderQuota,
@@ -197,7 +197,6 @@ impl CodexProvider {
         let responses_url = codex_url(&config.backend_url, "/responses");
         Self {
             shared: Arc::new(Shared {
-                websocket_url: websocket_url(&responses_url),
                 responses_url,
                 searches: config.searches,
                 models_url: codex_url(&config.backend_url, "/models"),
@@ -209,7 +208,7 @@ impl CodexProvider {
                 header_timeout: config.header_timeout,
                 connect_timeout: config.connect_timeout,
                 stream_idle_timeout: config.stream_idle_timeout,
-                websocket_unreachable_until: Mutex::new(None),
+                socket_pause: SocketPause::default(),
                 user_agent,
                 auth,
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),
@@ -234,17 +233,6 @@ fn codex_url(backend: &Url, path: &str) -> Url {
         jush_provider_common::endpoint_url(backend, "/codex")
     };
     jush_provider_common::endpoint_url(&codex, path)
-}
-
-/// The WebSocket address of a Responses URL: `wss` for `https`, `ws` for
-/// `http`.
-fn websocket_url(responses: &Url) -> Url {
-    let mut url = responses.clone();
-    let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
-    // http and https URLs take either WebSocket scheme.
-    url.set_scheme(scheme)
-        .expect("a WebSocket scheme is valid for an HTTP URL");
-    url
 }
 
 impl Provider for CodexProvider {

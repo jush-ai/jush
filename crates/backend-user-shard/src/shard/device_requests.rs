@@ -1,11 +1,13 @@
-//! The requests the backend makes for the user from one of the user's
-//! devices: a provider entry's that connects through it
+//! The requests and connections the backend makes for the user from one of the
+//! user's devices: a provider entry's that connects through it
 //! (`crates/provider-common/src/client.rs`).
 //!
 //! Each request goes to the device's runner, which makes it to its URL as any
 //! program on the device does (`crates/runner/src/device_requests.rs`), and its
-//! body travels as pipes each way. The runner reaches what the device reaches:
-//! the device is its owner's, who runs any command on it already.
+//! body travels as pipes each way. A connection, such as a WebSocket's, is
+//! made by the runner too and is two pipes, whose bytes the device carries
+//! unread. The runner reaches what the device reaches: the device is its
+//! owner's, who runs any command on it already.
 //!
 //! # Who a device serves
 //!
@@ -22,38 +24,43 @@
 //!   at once with that headline, not the unreachable endpoint's, since the
 //!   user's next step is to bring the device online. It is retried as an
 //!   unreachable endpoint is.
-//! - A request whose caller stops waiting ends on the device too.
+//! - A request whose caller stops waiting ends on the device too, and so does
+//!   a connection its caller drops.
 
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
-use jush_device_interface::DeviceErrorKind;
-use jush_provider_common::{DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute};
+use jush_device_interface::{DeviceError, DeviceErrorKind};
+use jush_provider_common::{Connection, DeviceAddress, DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute};
 use jush_provider_registry::entry::ProviderEntry;
-use jush_runner_client::HttpRequest;
+use jush_runner_client::{HttpRequest, Link, PipeReader, PipeWriter};
 use jush_runner_protocol::device_requests::HttpHeader;
 use jush_shared_types::OfflineDevice;
 use jush_web_api_protocol::ids::{DeviceId, UserId};
 use futures_util::StreamExt as _;
 use futures_util::future::BoxFuture;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf};
 use tokio_util::sync::CancellationToken;
 
 use super::{Shard, Shards};
 
+/// How many bytes of a connection wait each way for their taker: one frame
+/// of its pipe (`crates/runner-protocol/src/wire/pipe_frames.rs`).
+const CONNECTION_BUFFER: usize = jush_runner_protocol::wire::PIPE_DATA_BYTES;
+
 impl Shard {
-    /// A request the backend makes for the user from `request`'s device, one
-    /// of the user's devices, through its runner.
-    async fn device_request(&self, request: DeviceRequest, cancel: CancellationToken) -> Result<DeviceAnswer, DeviceRefusal> {
+    /// The user's device `id`, by its name, and its runner's connection.
+    async fn requested_device(&self, id: &str) -> Result<(DeviceId, String, Link), DeviceRefusal> {
         let devices = self
             .device_records()
             .await
             .map_err(|error| DeviceRefusal::Failed(error.to_string()))?;
         let device = devices
             .into_iter()
-            .find(|device| device.id.as_str() == request.device)
+            .find(|device| device.id.as_str() == id)
             .ok_or(DeviceRefusal::Removed)?;
         if device.restricted {
             return Err(DeviceRefusal::Failed(format!(
@@ -65,6 +72,13 @@ impl Shard {
         let Some(link) = self.devices().link(&device.id) else {
             return Err(DeviceRefusal::Offline { device: device.name });
         };
+        Ok((device.id, device.name, link))
+    }
+
+    /// A request the backend makes for the user from `request`'s device, one
+    /// of the user's devices, through its runner.
+    async fn device_request(&self, request: DeviceRequest, cancel: CancellationToken) -> Result<DeviceAnswer, DeviceRefusal> {
+        let (id, name, link) = self.requested_device(&request.device).await?;
         let mut headers = Vec::new();
         for (name, value) in &request.headers {
             let Ok(value) = value.to_str() else {
@@ -76,10 +90,10 @@ impl Shard {
             });
         }
         let body = match request.body.filter(|body| !body.is_empty()) {
-            Some(body) => Some(self.send_body(&device.id, body).map_err(|error| DeviceRefusal::Failed(error.to_string()))?),
+            Some(body) => Some(self.send_body(&id, body).map_err(|error| DeviceRefusal::Failed(error.to_string()))?),
             None => None,
         };
-        let answer = self.pipes().from_device(device.id.as_str());
+        let answer = self.pipes().from_device(id.as_str());
         let reader = match answer.reader() {
             // A caller that stops reading, a turn stopped or a test ended,
             // fails the pipe, which tells the runner to abandon the request.
@@ -105,10 +119,7 @@ impl Shard {
             Ok(head) => head,
             Err(error) => {
                 reader.fail(&error.message);
-                return Err(match error.kind {
-                    DeviceErrorKind::Offline => DeviceRefusal::Offline { device: device.name },
-                    _ => DeviceRefusal::Failed(error.message),
-                });
+                return Err(refusal(error, name));
             }
         };
         let Ok(status) = StatusCode::from_u16(head.status) else {
@@ -136,6 +147,40 @@ impl Shard {
         })
     }
 
+    /// A connection the backend makes for the user from `to`'s device to its
+    /// host and port, carried by a task of the shard's until either side
+    /// closes it or the device becomes restricted.
+    async fn device_connection(&self, to: DeviceAddress, cancel: CancellationToken) -> Result<Connection, DeviceRefusal> {
+        let (id, name, link) = self.requested_device(&to.device).await?;
+        let failed = |error: jush_runner_client::PipeError| DeviceRefusal::Failed(error.to_string());
+        let input = self.pipes().to_device(id.as_str());
+        let writer = input.writer().map_err(failed)?;
+        let output = self.pipes().from_device(id.as_str());
+        let reader = output.reader().map_err(failed)?.failing_when_dropped("the connection was closed");
+        // Pipes whose connection was not made fail as they are dropped here.
+        tokio::select! {
+            () = cancel.cancelled() => {
+                return Err(DeviceRefusal::Failed("The connection was cancelled".into()));
+            }
+            connected = link.connect(to.host, to.port, input.wire_ref(), output.wire_ref()) => {
+                connected.map_err(|error| refusal(error, name))?;
+            }
+        }
+        let (near, far) = tokio::io::duplex(CONNECTION_BUFFER);
+        let full_access = self.devices().jobs(&id).full_access();
+        self.tasks.spawn_local(async move {
+            let (from_caller, to_caller) = tokio::io::split(far);
+            // A caller that drops its side ends both ways: a WebSocket never
+            // closes one alone.
+            tokio::select! {
+                () = send_on(from_caller, writer) => {}
+                () = hand_back(reader, to_caller) => {}
+                () = full_access.cancelled() => {}
+            }
+        });
+        Ok(Box::new(near))
+    }
+
     /// A pipe that carries `body` to `device`'s runner, written by a task
     /// of the shard's that ends with the pipe.
     fn send_body(
@@ -153,6 +198,43 @@ impl Shard {
         });
         Ok(pipe.wire_ref())
     }
+}
+
+/// Why the runner of the device the user calls `name` did not do as asked.
+fn refusal(error: DeviceError, name: String) -> DeviceRefusal {
+    match error.kind {
+        DeviceErrorKind::Offline => DeviceRefusal::Offline { device: name },
+        _ => DeviceRefusal::Failed(error.message),
+    }
+}
+
+/// Writes what the caller sends into the pipe to the device, until the
+/// caller closes its side or the pipe is over.
+async fn send_on(mut caller: ReadHalf<DuplexStream>, mut pipe: PipeWriter) {
+    let mut buffer = BytesMut::with_capacity(CONNECTION_BUFFER);
+    loop {
+        buffer.reserve(CONNECTION_BUFFER);
+        match caller.read_buf(&mut buffer).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if pipe.write(buffer.split().freeze()).await.is_err() {
+            return;
+        }
+    }
+    pipe.end();
+}
+
+/// Hands the caller what the device read, until the address closed the
+/// connection or the caller took no more. A pipe that failed ends as a
+/// connection that broke off: the caller reads an end it did not expect.
+async fn hand_back(mut pipe: PipeReader, mut caller: WriteHalf<DuplexStream>) {
+    while let Some(Ok(bytes)) = pipe.next().await {
+        if caller.write_all(&bytes).await.is_err() {
+            return;
+        }
+    }
+    let _ = caller.shutdown().await;
 }
 
 /// The device `entry` connects through, which a failure of its request
@@ -203,6 +285,21 @@ impl DeviceRoute for DeviceRequests {
             shards
                 .of(&owner)
                 .call(move |shard, cancel| async move { shard.device_request(request, cancel).await })
+                .await
+                .unwrap_or_else(|error| Err(DeviceRefusal::Failed(error.to_string())))
+        })
+    }
+
+    fn connect(&self, owner: &str, to: DeviceAddress) -> BoxFuture<'static, Result<Connection, DeviceRefusal>> {
+        let shards = self.shards.clone();
+        let owner = UserId::try_from(owner.to_owned());
+        Box::pin(async move {
+            let Ok(owner) = owner else {
+                return Err(DeviceRefusal::Removed);
+            };
+            shards
+                .of(&owner)
+                .call(move |shard, cancel| async move { shard.device_connection(to, cancel).await })
                 .await
                 .unwrap_or_else(|error| Err(DeviceRefusal::Failed(error.to_string())))
         })

@@ -63,6 +63,7 @@ members = [
   "crates/shared-gates",
   "crates/shared-lanes",
   "crates/shared-local-socket",
+  "crates/shared-tcp",
   "crates/runner-client",
   "crates/machine-manager",
   "crates/machine-manager-protocol",

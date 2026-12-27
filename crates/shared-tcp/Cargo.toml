@@ -1,0 +1,18 @@
+[package]
+name = "jush-shared-tcp"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+http.workspace = true
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+tokio.workspace = true
+tower-service = "0.3"

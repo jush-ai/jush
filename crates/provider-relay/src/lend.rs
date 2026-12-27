@@ -16,9 +16,15 @@ use tokio_util::sync::CancellationToken;
 use crate::delta::Inbox;
 use crate::wire::{ClientMessage, ServerMessage};
 
-/// Whether `event` crosses: none of the account's or its quota's does.
+/// Whether `event` crosses: none of the account's or its quota's does, nor
+/// what the lender's own request weighed.
 fn lent(event: &ProviderEvent) -> bool {
-    !matches!(event, ProviderEvent::Account(_) | ProviderEvent::AccountSwitch(_) | ProviderEvent::Call(CallEvent::Observed(_)))
+    !matches!(
+        event,
+        ProviderEvent::Account(_)
+            | ProviderEvent::AccountSwitch(_)
+            | ProviderEvent::Call(CallEvent::Observed(_) | CallEvent::Sent(_))
+    )
 }
 
 /// Whether the lender lends a run, as its own settings say.

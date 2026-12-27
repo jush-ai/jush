@@ -418,7 +418,7 @@ struct Accepting {
 }
 
 /// Counts a connection open on one path until dropped.
-struct Counted {
+pub(crate) struct Counted {
     counted: mpsc::UnboundedSender<Event>,
     forward: String,
     direct: bool,
@@ -567,7 +567,7 @@ impl Accepting {
 /// own direction, as TCP's half-close does; a failure of either, or `ended`,
 /// ends both at once. Each pipe's end is reported as every pipe's is. A
 /// Listen On's `counted` follows the path its output's bytes go.
-async fn relay(
+pub(crate) async fn relay(
     tcp: TcpStream,
     input: PipeRef,
     output: PipeRef,

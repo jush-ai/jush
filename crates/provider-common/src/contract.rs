@@ -1003,6 +1003,11 @@ pub enum CallEvent {
     Started,
     /// The call that started last ended.
     Ended(VendorCall),
+    /// How many bytes of a request's body left for the vendor, for the call
+    /// open now: its whole context, or only what is new. A provider whose
+    /// requests a CLI makes does not know. It never crosses a relay.
+    #[serde(skip)]
+    Sent(u64),
     /// The windows of the account's quota the vendor reported with the call
     /// open now.
     ///

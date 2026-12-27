@@ -72,6 +72,7 @@ pub(crate) fn run(
                     return;
                 }
             };
+            yield ProviderEvent::Call(CallEvent::Sent(body.len() as u64));
             let requested_at = shared.clock.now();
             let send = http
                 .post(shared.responses_url.clone())

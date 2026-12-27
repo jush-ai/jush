@@ -19,7 +19,7 @@ use http::StatusCode;
 use serde::Deserialize;
 
 use crate::{
-    CodexConfig, LABEL, SIGNATURE_TAG, Shared, TransportMode,
+    CodexConfig, LABEL, SIGNATURE_TAG, Shared,
     failure::{read_codex_failure, with_usage_limit},
     request,
     session::Session,
@@ -45,10 +45,9 @@ pub(crate) fn run(
         let thread_id = request.session_id.clone();
         let request_id = request.request_id.clone();
         let model = request.model_id.clone();
-        let websocket = shared.transport != TransportMode::Sse;
         let session = matches!(request.prompt_cache, PromptCache::Session { .. });
         let searches = shared.searches.with_web(request.web_search);
-        let body = encode_body(LABEL, move || request::encode(&request, websocket, searches));
+        let body = encode_body(LABEL, move || request::encode(&request, searches));
         let body = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
@@ -99,6 +98,9 @@ pub(crate) fn run(
                 () = cancel.cancelled() => return,
                 opened = transport::open(&http, &state, scope, &headers, &body, &cancel, &reports) => opened,
             };
+            if let Some(event) = reports.take_sent() {
+                yield event;
+            }
             if let Some(event) = reports.take() {
                 yield event;
             }
@@ -107,7 +109,7 @@ pub(crate) fn run(
                 // The refused attempt is a call of its own, and the next one
                 // starts.
                 Err(OpenError::Refused(refusal)) if refusal.status == StatusCode::UNAUTHORIZED && refused_token.is_none() => {
-                    state.drop_websocket("auth_expired");
+                    state.socket.drop_socket("auth_expired");
                     refused_token = Some(credentials.access_token);
                     yield VendorCall::refused(Some(ErrorCode::AuthExpired));
                     yield ProviderEvent::Call(CallEvent::Started);
