@@ -178,6 +178,8 @@ pub enum Outcome {
     Stale,
     /// Not done: this side has no such command.
     Unsupported,
+    /// Not done: the screen refused it.
+    Refused,
 }
 
 /// The most results the service takes in one event: it refuses an event with
@@ -192,6 +194,7 @@ pub fn results(results: &[(String, Outcome)], held_modifiers: &[&str]) -> Value 
             Outcome::Done(at) => json!({"command_id": id, "status": "succeeded", "timestamp": at}),
             Outcome::Stale => json!({"command_id": id, "status": "skipped", "code": "stale_context"}),
             Outcome::Unsupported => json!({"command_id": id, "status": "failed", "code": "invalid_command"}),
+            Outcome::Refused => json!({"command_id": id, "status": "failed", "code": "execution_failed"}),
         })
         .collect();
     json!({

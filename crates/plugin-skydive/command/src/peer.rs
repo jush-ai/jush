@@ -44,6 +44,8 @@ const AUDIO_SAMPLES: u64 = 960;
 const SILENCE: [u8; 3] = [0xf8, 0xff, 0xfe];
 /// How long a TCP address of the service may take to answer.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// The most bytes the channel holds, and so the most of one message.
+const MESSAGE_BYTES: usize = 128 * 1024;
 /// The most bytes of one datagram.
 const DATAGRAM_BYTES: usize = 65_536;
 /// Packets that wait for a TCP connection to take them: past it the newest is
@@ -63,6 +65,8 @@ pub enum PeerError {
     Answer(String),
     #[error("the connection was lost")]
     Lost,
+    #[error("a message of {0} bytes is more than the connection takes, {MESSAGE_BYTES}")]
+    Long(usize),
 }
 
 /// What the peer hears.
@@ -123,7 +127,8 @@ impl Peer {
         let udp = bind().await.map_err(PeerError::Network)?;
         let local = udp.local_addr().map_err(PeerError::Network)?;
         let started = Instant::now();
-        let mut builder = Rtc::builder().clear_codecs().enable_opus(true, false);
+        let mut builder =
+            Rtc::builder().clear_codecs().enable_opus(true, false).set_sctp_max_buffered_amount(MESSAGE_BYTES);
         builder.codec_config().add_h264(102.into(), None, true, VIDEO_PROFILE);
         let mut rtc = builder.build(started);
         rtc.add_local_candidate(Candidate::host(local, Protocol::Udp).map_err(RtcError::from)?);
@@ -265,6 +270,9 @@ impl Peer {
     fn flush(&mut self) -> Result<(), PeerError> {
         let mut wrote = false;
         while let Some((binary, message)) = self.unsent.front() {
+            if message.len() > MESSAGE_BYTES {
+                return Err(PeerError::Long(message.len()));
+            }
             let Some(mut channel) = self.rtc.channel(self.channel) else { break };
             if !channel.write(*binary, message)? {
                 break;

@@ -37,8 +37,12 @@ garde.workspace = true
 fast_image_resize = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+# A screen's program, started in a process group of its own, and its command's
+# words.
+process-wrap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shlex = "2"
 # WebRTC, sans IO: ICE, DTLS, SRTP and SCTP. Its aws-lc-rs crypto is the one
 # provider the workspace builds.
 str0m = { version = "0.26.0", default-features = false, features = ["aws-lc-rs"] }

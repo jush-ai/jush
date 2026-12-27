@@ -9,8 +9,8 @@ pub enum SkydiveError {
     Usage(String),
     #[error("{0} is not a task of this conversation on this device, or its files were cleaned up; jush skydive list shows what is")]
     NotFound(TaskId),
-    #[error("no screen answers at {address}: {reason}")]
-    SurfaceGone { address: String, reason: String },
+    #[error("no screen answers at {screen}: {reason}")]
+    SurfaceGone { screen: String, reason: String },
     /// A task's connection failed, for this reason, after so long.
     #[error("{id} failed after {after}: {reason}")]
     Failed { id: TaskId, after: String, reason: String },

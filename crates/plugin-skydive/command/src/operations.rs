@@ -6,8 +6,8 @@ use bytes::Bytes;
 use serde::Serialize;
 
 use jush_command_package_skydive_protocol::skydive::{
-    Answer, AnswerResult, ListResult, NoticesResult, NotifiedResult, OfferResult, SkydiveOperation, Speaker, Task,
-    TaskState, TidyResult,
+    Answer, AnswerResult, ListResult, NoticesResult, NotifiedResult, OfferResult, RunInput, SkydiveOperation, Speaker,
+    SurfaceResult, Task, TaskState, TidyResult,
 };
 use jush_command_sdk::{InvocationContext, Output, ResidentError};
 use tokio_util::sync::CancellationToken;
@@ -15,7 +15,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     error::SkydiveError,
     live::Hub,
-    tasks::{Open, Tasks},
+    surface::GUIDE,
+    tasks::{Named, Open, Tasks},
     text,
 };
 
@@ -89,18 +90,29 @@ pub async fn run(
     };
     match operation {
         SkydiveOperation::Run(run) => {
-            let (open, lines) = tasks.run(&call.conversation, &run.task, &run.surface, &call.cancel).await?;
+            let RunInput { task, surface, via } = run;
+            let screen = match (surface, via) {
+                (Some(address), None) => Named::Address(address),
+                (None, Some(command)) => Named::Program { command, cwd: request.cwd.into() },
+                (Some(_), Some(_)) => return Err(SkydiveError::Usage("--surface and --via each name the screen: give one".into()).into()),
+                (None, None) => return Err(SkydiveError::Usage("give the screen: --surface <address>, or --via <command> for a program of yours".into()).into()),
+            };
+            let (open, lines) = tasks.run(&call.conversation, &task, screen, request.env, &call.cancel).await?;
             follow(&call, &open, lines, false).await
         }
         SkydiveOperation::Send(send) => {
             let open = tasks.get(&call.conversation, &send.id)?;
-            let started = tasks.send(&open, call.by(), &send.text, &call.cancel).await?;
+            let env = call.agent.then_some(request.env);
+            let started = tasks.send(&open, call.by(), &send.text, env, &call.cancel).await?;
             // The user reads on in the window.
             if let Some(lines) = started.filter(|_| call.agent) {
                 return follow(&call, &open, lines, true).await;
             }
             let task = open.task().borrow().clone();
             call.result(&task, text::told(&task, !open.is_unfollowed())).await
+        }
+        SkydiveOperation::Surface(_) => {
+            call.result(&SurfaceResult { guide: GUIDE.to_owned() }, GUIDE.to_owned()).await
         }
         SkydiveOperation::List(_) => {
             let tasks: Vec<Task> = tasks.of(&call.conversation).iter().map(|open| open.task().borrow().clone()).collect();

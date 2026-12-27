@@ -135,6 +135,7 @@ macro_rules! operations {
 operations! {
     "run" => Run(RunInput) -> Task;
     "send" => Send(SendInput) -> Task;
+    "surface" => Surface(SurfaceInput) -> SurfaceResult;
     "list" => List(ListInput) -> ListResult;
     "show" => Show(ShowInput) -> Task;
     "stop" => Stop(StopInput) -> Task;
@@ -153,9 +154,27 @@ pub struct RunInput {
     /// What to do on the screen, in words, and what to report back
     #[garde(length(chars, min = 1))]
     pub task: String,
-    /// The screen's address, such as jush browser surface t1 or jush mobile surface m1 prints
-    #[garde(length(chars, min = 1))]
-    pub surface: String,
+    /// The address of a screen: what jush browser surface t1 or jush mobile surface m1 prints, or the socket of a program of yours
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(inner(length(chars, min = 1)))]
+    pub surface: Option<String>,
+    /// In place of --surface, the command of a program of yours that is a screen over its stdin and stdout, such as "python3 screen.py"; jush skydive surface shows how to write one
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(inner(length(chars, min = 1)))]
+    pub via: Option<String>,
+}
+
+/// `surface`: how to make a surface.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceInput {}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceResult {
+    pub guide: String,
 }
 
 /// `send`: tells a task something.

@@ -25,7 +25,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::{
+    sync::{Notify, oneshot, watch},
+    task::JoinSet,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
@@ -42,6 +45,7 @@ use crate::{
     error::SkydiveError,
     memory::Memory,
     pictures::{self, Pictures},
+    program::Program,
     session,
     surface::Surface,
     text,
@@ -58,9 +62,10 @@ const CUT_OFF: &str = "Jush restarted on this device while it worked";
 struct Record {
     #[garde(dive)]
     task: Task,
-    /// Its surface's address.
-    #[garde(length(min = 1))]
-    address: String,
+    /// Its surface; its address alone before a program could be one.
+    #[serde(alias = "address")]
+    #[garde(skip)]
+    screen: Named,
     /// How many windows it had.
     #[garde(skip)]
     windows: u32,
@@ -70,6 +75,40 @@ struct Record {
     unheard: Vec<String>,
     #[garde(skip)]
     unfollowed: Unfollowed,
+}
+
+/// The surface a task works on, as the agent named it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Named {
+    /// One that listens at this address.
+    Address(String),
+    /// The program to start, and the directory it runs in.
+    Program { command: String, cwd: PathBuf },
+}
+
+/// A task's surface, for each of its connections to take.
+struct Screen {
+    named: Named,
+    /// The program that is the surface; none for an address.
+    program: Option<Program>,
+}
+
+impl Screen {
+    fn new(named: Named) -> Self {
+        let program = match &named {
+            Named::Address(_) => None,
+            Named::Program { command, cwd } => Some(Program::new(command.clone(), cwd.clone())),
+        };
+        Self { named, program }
+    }
+
+    /// Its program gets the environment of the agent's command.
+    fn set_env(&self, env: Option<BTreeMap<String, String>>) {
+        if let (Some(program), Some(env)) = (&self.program, env) {
+            program.set_env(env);
+        }
+    }
 }
 
 /// The connections of a task the user began, which no command of the agent
@@ -114,7 +153,7 @@ pub struct Open {
     pub conversation: String,
     pub id: TaskId,
     directory: PathBuf,
-    address: String,
+    screen: Screen,
     task: watch::Sender<Task>,
     /// The screen's last picture: all the while the task works, and then for
     /// as long as a window shows it.
@@ -189,12 +228,12 @@ pub fn now() -> u64 {
 }
 
 impl Open {
-    fn new(conversation: &str, directory: PathBuf, record: Record, picture: Shown) -> Self {
+    fn new(conversation: &str, directory: PathBuf, record: Record, screen: Screen, picture: Shown) -> Self {
         Self {
             conversation: conversation.to_owned(),
             id: record.task.id.clone(),
             directory,
-            address: record.address,
+            screen,
             task: watch::Sender::new(record.task),
             picture,
             activity: watch::Sender::new(LiveActivity { active: false, point: None }),
@@ -309,6 +348,15 @@ impl Open {
         let _task = task.wait_for(|task| task.state != TaskState::Working).await;
     }
 
+    /// Its conversation let the task go, and with it its screen's program,
+    /// which is gone once this answers.
+    async fn let_go(&self) {
+        self.released.cancel();
+        if let Some(program) = &self.screen.program {
+            program.end().await;
+        }
+    }
+
     /// Ends the task's connection, if it has one.
     pub async fn stop(&self, by: Speaker) {
         self.end_connection(Ok(by)).await;
@@ -421,7 +469,7 @@ impl Open {
         let _turn = self.saving.lock().await;
         let record = Record {
             task: self.task.borrow().clone(),
-            address: self.address.clone(),
+            screen: self.screen.named.clone(),
             windows: *self.windows.lock().expect("the count of windows is intact"),
             memory: self.memory().clone(),
             unheard: self.unheard().clone(),
@@ -552,7 +600,9 @@ impl Tasks {
     }
 
     /// The conversations that have a task at work, which this program waits
-    /// for before it makes room for a newer one.
+    /// for before it makes room for a newer one. A stopped task's screen's
+    /// program does not hold it: the newer one starts its own when the task
+    /// goes on, and two would work on one screen.
     pub fn working(&self) -> Vec<String> {
         let conversations = self.conversations.lock().expect("the registry is intact");
         let mut names: Vec<String> = conversations
@@ -614,17 +664,20 @@ impl Tasks {
         left
     }
 
-    /// Hands a new task to Skydive on the surface at `address`; answers it
-    /// and how many lines it starts with.
+    /// Hands a new task to Skydive on the surface `named`, whose program gets
+    /// the environment `env`; answers it and how many lines it starts with.
     pub async fn run(
         self: &Arc<Self>,
         conversation: &str,
         text: &str,
-        address: &str,
+        named: Named,
+        env: BTreeMap<String, String>,
         cancel: &CancellationToken,
     ) -> Result<(Arc<Open>, usize), SkydiveError> {
         let picture = Shown::new(None);
-        let connected = self.connect(address, &picture, cancel).await?;
+        let screen = Screen::new(named.clone());
+        screen.set_env(Some(env));
+        let connected = self.connect(&screen, &picture, cancel).await?;
         let numbers = self
             .numbers
             .get()
@@ -648,25 +701,28 @@ impl Tasks {
         };
         let record = Record {
             task,
-            address: address.to_owned(),
+            screen: named,
             windows: 0,
             memory: Memory::default(),
             unheard: Vec::new(),
             unfollowed: Unfollowed::default(),
         };
-        let open = Arc::new(Open::new(conversation, self.directory(conversation), record, picture));
+        let open = Arc::new(Open::new(conversation, self.directory(conversation), record, screen, picture));
         self.with(conversation, |tasks| tasks.insert(number, open.clone()));
         let lines = self.start(&open, connected, Speaker::Agent, text);
         Ok((open, lines))
     }
 
     /// Tells `open` something: a connection that works on it hears it, and
-    /// else one starts, which answers how many lines the task has then.
+    /// else one starts, which answers how many lines the task has then. A
+    /// screen's program that has to start gets the environment `env`, or the
+    /// one it had.
     pub async fn send(
         self: &Arc<Self>,
         open: &Arc<Open>,
         by: Speaker,
         text: &str,
+        env: Option<BTreeMap<String, String>>,
         cancel: &CancellationToken,
     ) -> Result<Option<usize>, SkydiveError> {
         loop {
@@ -682,7 +738,8 @@ impl Tasks {
             if open.connection().is_some() {
                 continue;
             }
-            let connected = self.connect(&open.address, &open.picture, cancel).await?;
+            open.screen.set_env(env);
+            let connected = self.connect(&open.screen, &open.picture, cancel).await?;
             // Nothing would end a connection of a task its conversation let go.
             if open.released.is_cancelled() {
                 return Err(SkydiveError::NotFound(open.id.clone()));
@@ -691,8 +748,8 @@ impl Tasks {
         }
     }
 
-    /// Takes the surface at `address`, which shows at `picture`.
-    async fn connect(&self, address: &str, picture: &Shown, cancel: &CancellationToken) -> Result<Connected, SkydiveError> {
+    /// Takes the surface `screen`, which shows at `picture`.
+    async fn connect(&self, screen: &Screen, picture: &Shown, cancel: &CancellationToken) -> Result<Connected, SkydiveError> {
         let load = cancel
             .run_until_cancelled(self.codec.library())
             .await
@@ -702,16 +759,27 @@ impl Tasks {
         // connection left.
         let shown = picture.subscribe();
         let (seen, pictures) = pictures::start(load, picture.clone());
-        let surface = Surface::connect(address, seen, cancel).await.map_err(|error| {
+        let connect = async {
+            let stream = match (&screen.program, &screen.named) {
+                (Some(program), _) => program.connect(&self.running).await?,
+                (None, Named::Address(address)) => jush_shared_local_socket::connect(address, cancel).await?,
+                (None, Named::Program { .. }) => unreachable!("a named program is there"),
+            };
+            Surface::connect(stream, seen, cancel).await
+        };
+        let surface = connect.await.map_err(|error| {
             if cancel.is_cancelled() {
                 return SkydiveError::Cancelled;
             }
-            SkydiveError::SurfaceGone { address: address.to_owned(), reason: error.to_string() }
+            let (Named::Address(name) | Named::Program { command: name, .. }) = &screen.named;
+            SkydiveError::SurfaceGone { screen: name.clone(), reason: error.to_string() }
         })?;
         Ok(Connected { surface, pictures, shown })
     }
 
     fn start(self: &Arc<Self>, open: &Arc<Open>, connected: Connected, by: Speaker, text: &str) -> usize {
+        // A program that started again may show another screen.
+        open.task.send_modify(|task| task.surface.clone_from(&connected.surface.name));
         let connection = open.begin(by, text);
         let lines = open.task.borrow().lines.len();
         let tasks = self.clone();
@@ -745,7 +813,7 @@ impl Tasks {
         let tasks = self.conversations.lock().expect("the registry is intact").remove(conversation);
         for task in tasks.into_iter().flat_map(Opened::into_values) {
             task.stop(Speaker::Agent).await;
-            task.released.cancel();
+            task.let_go().await;
         }
     }
 
@@ -753,10 +821,15 @@ impl Tasks {
     pub async fn close_all(&self) {
         let tasks: Vec<Arc<Open>> =
             self.conversations.lock().expect("the registry is intact").values().flat_map(Opened::values).cloned().collect();
+        // Together: this program has little time to end.
+        let mut ending = JoinSet::new();
         for task in tasks {
-            task.end_connection(Err(CUT_OFF)).await;
-            task.released.cancel();
+            ending.spawn(async move {
+                task.end_connection(Err(CUT_OFF)).await;
+                task.let_go().await;
+            });
         }
+        ending.join_all().await;
         self.stopping.cancel();
         self.running.close();
         self.running.wait().await;
@@ -806,7 +879,8 @@ fn read(conversation: &str, directory: &Path) -> Opened {
                     record.unfollowed.ended(&record.task);
                 }
                 let number = record.task.id.number();
-                tasks.insert(number, Arc::new(Open::new(conversation, directory.to_owned(), record, Shown::new(None))));
+                let screen = Screen::new(record.screen.clone());
+                tasks.insert(number, Arc::new(Open::new(conversation, directory.to_owned(), record, screen, Shown::new(None))));
             }
             Err(error) => failed(&path, &error),
         }

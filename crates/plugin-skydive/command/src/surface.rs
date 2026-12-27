@@ -1,7 +1,12 @@
 //! The operator's end of a surface
 //! (`crates/live-view-protocol/src/surface.rs`): the screen a task works on.
 
-use std::{io, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 use jush_live_view_protocol::{
     CONTROL_FRAME, Frame, FrameSplitter, Platform,
@@ -17,9 +22,18 @@ use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::{peer::ntp_ms, pictures::Coded};
 
+/// How to make a surface, as `jush skydive surface` prints it: the protocol of
+/// `crates/live-view-protocol/src/surface.rs` in the words of whoever writes a
+/// program for it, and a whole one.
+pub const GUIDE: &str = concat!(include_str!("surface.md"), include_str!("surface.py"));
+
 /// How long a surface may take to say what it is: it answers at once, and a
 /// program that is no surface never does.
 const GREETING: Duration = Duration::from_secs(10);
+
+/// The last mark given. A program outlasts its connections, so an answer to an
+/// earlier one may come late: it is of a lower mark, and answers no later one.
+static MARKS: AtomicU32 = AtomicU32::new(0);
 
 /// A surface this program operates; dropping it leaves.
 pub struct Surface {
@@ -28,10 +42,13 @@ pub struct Surface {
     /// pictures' time; 0 for the size it had first.
     size: watch::Receiver<((f64, f64), u64)>,
     input: mpsc::UnboundedSender<OperatorMessage>,
-    /// The mark behind the last input it was given; 0 before the first.
+    /// The mark behind the last input it was given; 0 before the first. No two
+    /// are the same, whichever surface they are for ([`MARKS`]).
     marked: u32,
-    /// The last mark whose input it took.
+    /// The last mark whose input it took or refused.
     taken: watch::Receiver<u32>,
+    /// The marks whose input it refused, and why.
+    refused: watch::Receiver<BTreeMap<u32, String>>,
     /// The last mark whose input its pictures show, and since when, in their
     /// time.
     reached: watch::Receiver<(u32, u64)>,
@@ -44,9 +61,9 @@ pub struct Surface {
 }
 
 impl Surface {
-    /// Operates the surface at `address`, whose pictures go to `pictures`.
-    pub async fn connect(address: &str, pictures: mpsc::Sender<Coded>, cancel: &CancellationToken) -> io::Result<Self> {
-        let stream = jush_shared_local_socket::connect(address, cancel).await?;
+    /// Operates the surface at the other end of `stream`, whose pictures go to
+    /// `pictures`.
+    pub async fn connect(stream: Stream, pictures: mpsc::Sender<Coded>, cancel: &CancellationToken) -> io::Result<Self> {
         let (reader, mut writer) = tokio::io::split(stream);
         // Skydive presses a Mac's shortcuts, as its service has no other
         // platform.
@@ -60,18 +77,19 @@ impl Surface {
             Ok(message) => match message? {
                 Some(Said::Message(SurfaceMessage::Screen { name, width, height })) => (name, width, height),
                 Some(Said::Message(SurfaceMessage::Gone { reason })) => return Err(io::Error::other(reason)),
-                Some(_) => return Err(refused("a surface says its size first")),
+                Some(_) => return Err(refused(format!("it answered hello with something else than its screen; {SEE}"))),
                 None => return Err(io::ErrorKind::UnexpectedEof.into()),
             },
-            Err(_) => return Err(refused("it does not speak a surface's protocol")),
+            Err(_) => return Err(refused(format!("it did not answer hello with its screen in {} seconds; {SEE}", GREETING.as_secs()))),
         };
         let (sized, size) = watch::channel(((f64::from(width), f64::from(height)), 0));
         let (ended, gone) = watch::channel(None);
         let (took, taken) = watch::channel(0);
+        let (refuses, refused) = watch::channel(BTreeMap::new());
         let (marks, reached) = watch::channel((0, 0));
         let (input, inputs) = mpsc::unbounded_channel();
         let reading = tokio::spawn(async move {
-            let reason = read(messages, &pictures, &sized, &took, &marks).await;
+            let reason = read(messages, &pictures, &sized, &took, &refuses, &marks).await;
             ended.send_replace(Some(reason));
         });
         Ok(Self {
@@ -80,6 +98,7 @@ impl Surface {
             input,
             marked: 0,
             taken,
+            refused,
             reached,
             gone,
             _reading: AbortOnDropHandle::new(reading),
@@ -100,16 +119,20 @@ impl Surface {
     /// [took](Self::took) it; a surface that is gone says so by
     /// [`Surface::gone`].
     pub fn give(&mut self, input: Vec<OperatorMessage>) -> u32 {
-        self.marked = self.marked.wrapping_add(1);
+        self.marked = MARKS.fetch_add(1, Ordering::Relaxed) + 1;
         for message in input.into_iter().chain([OperatorMessage::Mark { mark: self.marked }]) {
             let _gone = self.input.send(message);
         }
         self.marked
     }
 
-    /// Whether it took the input before `mark`.
-    pub fn took(&self, mark: u32) -> bool {
-        *self.taken.borrow() >= mark
+    /// Whether it took the input before `mark`; the reason when it refused it,
+    /// and none while it does neither.
+    pub fn took(&self, mark: u32) -> Option<Result<(), String>> {
+        if *self.taken.borrow() < mark {
+            return None;
+        }
+        Some(self.refused.borrow().get(&mark).map_or(Ok(()), |reason| Err(reason.clone())))
     }
 
     /// Since when its pictures show the last of the input it was given, in
@@ -142,6 +165,7 @@ impl Surface {
 }
 
 const LOST: &str = "its program ended";
+const SEE: &str = "jush skydive surface shows what a screen says";
 
 /// Hands on the pictures until the surface ends, and answers why it did.
 async fn read(
@@ -149,6 +173,7 @@ async fn read(
     pictures: &mpsc::Sender<Coded>,
     size: &watch::Sender<((f64, f64), u64)>,
     taken: &watch::Sender<u32>,
+    refused: &watch::Sender<BTreeMap<u32, String>>,
     reached: &watch::Sender<(u32, u64)>,
 ) -> String {
     loop {
@@ -171,16 +196,40 @@ async fn read(
                 });
             }
             Ok(Some(Said::Message(SurfaceMessage::Taken { mark }))) => {
-                taken.send_replace(mark);
+                took(taken, mark);
+            }
+            Ok(Some(Said::Message(SurfaceMessage::Refused { mark, reason }))) => {
+                // First, so that who sees the mark answered sees how.
+                refused.send_modify(|refused| {
+                    refused.insert(mark, reason);
+                });
+                took(taken, mark);
             }
             Ok(Some(Said::Message(SurfaceMessage::Reached { mark }))) => {
-                reached.send_replace((mark, ntp_ms()));
+                let at = ntp_ms();
+                reached.send_if_modified(|reached| {
+                    let newer = mark > reached.0;
+                    if newer {
+                        *reached = (mark, at);
+                    }
+                    newer
+                });
             }
             Ok(Some(Said::Message(SurfaceMessage::Gone { reason }))) => return reason,
             Ok(None) => return LOST.to_owned(),
             Err(error) => return error.to_string(),
         }
     }
+}
+
+/// A mark was answered, and with it every one before; one of an earlier
+/// connection may be answered late.
+fn took(taken: &watch::Sender<u32>, mark: u32) {
+    taken.send_if_modified(|taken| {
+        let newer = mark > *taken;
+        *taken = mark.max(*taken);
+        newer
+    });
 }
 
 async fn write(mut writer: WriteHalf<Stream>, mut inputs: mpsc::UnboundedReceiver<OperatorMessage>) {

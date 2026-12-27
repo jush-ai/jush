@@ -189,6 +189,15 @@ struct Planned {
     picture: Option<u64>,
 }
 
+/// A command whose input the screen was given.
+struct Giving {
+    /// The input's mark.
+    mark: u32,
+    id: String,
+    /// Where the pointer was before it.
+    from: (f64, f64),
+}
+
 struct Session<'a> {
     open: &'a Open,
     connection: &'a Connection,
@@ -200,10 +209,10 @@ struct Session<'a> {
     operator: Operator,
     phase: Phase,
     planned: VecDeque<Planned>,
-    /// The command whose input the screen has not taken yet, and the input's
-    /// mark. The next waits for it: a command given to a slow screen can't be
-    /// taken back, and is not done before.
-    giving: Option<(u32, String)>,
+    /// The command whose input the screen has not taken yet. The next waits
+    /// for it: a command given to a slow screen can't be taken back, and is
+    /// not done before.
+    giving: Option<Giving>,
     /// Every command that came, as the service may name one twice.
     known: HashSet<String>,
     /// The rest under way, and the command that asked for it.
@@ -291,9 +300,12 @@ impl Session<'_> {
     /// Asks the service to close the session.
     fn close(&mut self) {
         self.connection.end();
-        // What the screen was given, it takes.
-        if let Some((_, id)) = self.giving.take() {
-            self.done(id);
+        // What the screen was given and did not refuse yet, it takes.
+        if let Some(Giving { mark, id, .. }) = self.giving.take() {
+            match self.surface.took(mark) {
+                Some(Err(_)) => self.results.push((id, Outcome::Refused)),
+                _ => self.done(id),
+            }
         }
         self.skip();
         self.report();
@@ -320,6 +332,9 @@ impl Session<'_> {
         if picture.size != self.size {
             self.size = picture.size;
             self.operator.resized(self.surface.size());
+            if let Some(giving) = &mut self.giving {
+                giving.from = self.operator.at();
+            }
             if let (Phase::Working { .. }, (width, height)) = (self.phase, self.size) {
                 self.say(&format!("The screen is now {width}x{height}: click coordinates are in 0..{width}, 0..{height}."));
             }
@@ -482,8 +497,12 @@ impl Session<'_> {
         if !matches!(self.phase, Phase::Working { .. }) || self.connection.stop.is_cancelled() {
             return;
         }
-        if let Some((_, id)) = self.giving.take_if(|(mark, _)| self.surface.took(*mark)) {
-            self.done(id);
+        if let Some(giving) = self.giving.take() {
+            match self.surface.took(giving.mark) {
+                Some(Ok(())) => self.done(giving.id),
+                Some(Err(reason)) => self.refused(giving, &reason),
+                None => self.giving = Some(giving),
+            }
         }
         self.tell();
         self.run_planned();
@@ -550,10 +569,13 @@ impl Session<'_> {
                     }
                     self.done(id);
                 }
-                Some(command) => match self.input(&command) {
-                    Some(mark) => self.giving = Some((mark, id)),
-                    None => self.results.push((id, Outcome::Unsupported)),
-                },
+                Some(command) => {
+                    let from = self.operator.at();
+                    match self.input(&command) {
+                        Some(mark) => self.giving = Some(Giving { mark, id, from }),
+                        None => self.results.push((id, Outcome::Unsupported)),
+                    }
+                }
                 None => self.results.push((id, Outcome::Unsupported)),
             }
         }
@@ -561,6 +583,19 @@ impl Session<'_> {
 
     fn done(&mut self, id: String) {
         self.results.push((id, Outcome::Done(self.peer.clock_us())));
+    }
+
+    /// The screen did not do the command it was given, for `reason`: what
+    /// Skydive planned behind it counted on it, so it plans anew.
+    fn refused(&mut self, refused: Giving, reason: &str) {
+        self.results.push((refused.id, Outcome::Refused));
+        self.skip();
+        // It may have been the release of what the screen still holds.
+        let released = self.operator.refused(refused.from);
+        self.surface.give(released);
+        // Before the reason, which says what the result is about.
+        self.report();
+        self.say(reason);
     }
 
     /// Gives the screen the input of `command`, and answers its mark; none for

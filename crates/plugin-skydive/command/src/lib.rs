@@ -19,8 +19,9 @@
 //! - A connection (`session.rs`) works on it until Skydive stops. It sends
 //!   the screen's pictures (`pictures.rs`) and gives the screen what Skydive
 //!   does (`operator.rs`).
-//! - A surface (`surface.rs`) is a screen another program offers over a local
-//!   socket. This program knows none by its kind.
+//! - A surface (`surface.rs`) is a screen another program offers, over a local
+//!   socket or, one this program starts (`program.rs`), over its stdin and
+//!   stdout. This program knows none by its kind.
 //! - The backend holds the subscription's sign-in, so the offer of a
 //!   connection goes through the plugin; the pictures go to OpenAI from here.
 //! - The user's window (`live.rs`) shows the picture Skydive gets.
@@ -35,6 +36,7 @@ mod operations;
 mod operator;
 mod peer;
 mod pictures;
+mod program;
 mod service;
 mod session;
 mod surface;

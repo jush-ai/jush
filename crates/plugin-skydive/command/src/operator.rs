@@ -185,6 +185,14 @@ impl Operator {
         self.at = middle(screen);
     }
 
+    /// The screen refused the last command, before which the pointer was at
+    /// `from`: lets go everything held, whatever that command held or let go.
+    pub fn refused(&mut self, from: (f64, f64)) -> Vec<OperatorMessage> {
+        self.at = from;
+        self.clicked = None;
+        self.release()
+    }
+
     /// Where its pointer is.
     pub fn at(&self) -> (f64, f64) {
         self.at

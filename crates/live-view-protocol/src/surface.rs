@@ -1,5 +1,6 @@
 //! A surface: a screen that a program on the device offers another to operate,
-//! such as a browser's tab, over a private local socket.
+//! such as a browser's tab, over a private local socket or its own stdin and
+//! stdout.
 //!
 //! ```text
 //! surface  -- control: SurfaceMessage --------->  operator
@@ -8,13 +9,15 @@
 //! ```
 //!
 //! The bytes are the live view's frames ([`FrameSplitter`](crate::FrameSplitter)),
-//! and the input is a viewer's. The pictures are whole: the socket is the
+//! and the input is a viewer's. The pictures are whole: the way is the
 //! device's own, so nothing is cut into chunks, acknowledged or paced as on
 //! the way to a page. An operator that reads slowly holds the surface's
 //! writes, and the surface then sends fewer pictures.
 //!
 //! Neither side knows what the other is. Any program that speaks this protocol
-//! is a surface, one without an encoder by sending JPEGs.
+//! is a surface, one without an encoder by sending JPEGs. Agents write such
+//! programs from `crates/plugin-skydive/command/src/surface.md`, which says in
+//! their words what these types say and changes with them.
 //!
 //! What an operator does shows in the pictures only once the screen took it,
 //! which a busy screen may do late, and pictures from before may still be on
@@ -59,6 +62,15 @@ pub enum SurfaceMessage {
         #[garde(skip)]
         mark: u32,
     },
+    /// In place of [`Taken`](Self::Taken): the screen did not do the input
+    /// between this mark and the one before, for this reason, which the
+    /// operator reads, and goes on. A release is never refused.
+    Refused {
+        #[garde(skip)]
+        mark: u32,
+        #[garde(length(chars, min = 1))]
+        reason: String,
+    },
     /// The picture before this message and all after it show what the input
     /// before this mark did. It answers every earlier mark too.
     Reached {
@@ -90,7 +102,8 @@ pub enum OperatorMessage {
     /// Release every key, button and finger the operator holds.
     Release {},
     /// Say [`SurfaceMessage::Taken`] once the screen took all input before
-    /// this, and [`SurfaceMessage::Reached`] once a picture shows what it did.
+    /// this, or [`SurfaceMessage::Refused`], and [`SurfaceMessage::Reached`]
+    /// once a picture shows what it did.
     Mark {
         #[garde(skip)]
         mark: u32,
