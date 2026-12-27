@@ -43,6 +43,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Encoded 
         tool_media: ToolMedia::Inline,
         searches: Some(searches),
         reasoning_updates: Some(wire_effort),
+        files: None,
     };
     // The system prompt goes at the start of `input` as a developer message
     // rather than in the top-level `instructions` field, matching the Codex

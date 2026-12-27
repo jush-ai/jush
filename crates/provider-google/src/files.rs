@@ -9,16 +9,21 @@
 //! 3. `GET …/files/<id>` is read until the file is `ACTIVE`: Google
 //!    processes a video before a request may name it.
 //!
-//! Google deletes a file 48 hours after its upload.
+//! Google deletes a file 48 hours after its upload. The videos a request edits
+//! go up here, and copies of the media of a conversation
+//! (`crates/provider-common/src/files.rs`).
 
 use std::time::Duration;
 
 use bytes::Bytes;
 use jush_provider_common::{
+    MediaBytes, ProviderHttp,
+    files::{Upload, UploadedFile},
     json_body,
     media::{Ask, Holding, MediaFailure, unreadable},
 };
 use jush_shared_types::VendorTrace;
+use futures_util::future::BoxFuture;
 use reqwest::Url;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -60,7 +65,7 @@ impl GeminiKey {
         &self,
         http: &jush_provider_common::ProviderHttp,
         bytes: Bytes,
-        media_type: &'static str,
+        media_type: &str,
     ) -> Result<String, MediaFailure> {
         let start = self.upload_url();
         let mut headers = self.headers();
@@ -121,5 +126,29 @@ impl GeminiKey {
         let path = format!("/upload{}/files", self.base().path().trim_end_matches('/'));
         url.set_path(&path);
         url
+    }
+}
+
+/// How long Google keeps a file.
+const LIVES: Duration = Duration::from_secs(48 * 60 * 60);
+
+/// The copies a conversation's requests name.
+impl Upload for GeminiKey {
+    /// Every medium a request may carry inline.
+    fn takes(&self, _: &str) -> bool {
+        true
+    }
+
+    fn processes(&self, media_type: &str) -> bool {
+        media_type.starts_with("video/")
+    }
+
+    fn upload<'a>(&'a self, http: &'a ProviderHttp, medium: &'a MediaBytes) -> BoxFuture<'a, Result<UploadedFile, String>> {
+        Box::pin(async move {
+            let bytes = medium.data.clone().into_bytes();
+            let address = Self::upload(self, http, bytes, &medium.media_type).await;
+            let id = address.map_err(|failure| format!("{failure:?}"))?;
+            Ok(UploadedFile { id, lives: LIVES })
+        })
     }
 }

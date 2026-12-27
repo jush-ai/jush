@@ -49,6 +49,7 @@ mod contract;
 pub mod credentials;
 mod endpoint;
 mod failure;
+pub mod files;
 mod http_record;
 pub mod images;
 pub mod kept;
@@ -64,6 +65,7 @@ pub mod realtime;
 pub mod release;
 pub mod responses_socket;
 mod secret;
+mod sending;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod thinking;
@@ -87,4 +89,5 @@ pub use failure::{EarlyEnd, ErrorCode, FailureReader, ProviderFailure, request_i
 pub use http_record::{HttpFailureRecord, http_failure, read_http_failure, refusal_words, retry_at};
 pub use model_words::{is_snapshot, model_words};
 pub use secret::{Secret, SecretError};
+pub use sending::Sending;
 pub use model_wires::ModelWires;

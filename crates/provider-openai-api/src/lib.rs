@@ -12,6 +12,7 @@
 //! - an OpenAI vendor entry's key makes speech.
 
 mod audio;
+mod files;
 mod images;
 mod models;
 mod request;
@@ -27,6 +28,7 @@ use jush_provider_common::{
     InferenceRequest, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
     AudioLimits, ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
     audio::AudioMaker,
+    files::Files,
     images::ImageMaker,
     media::MediaVendor,
     responses_socket::{KeptSocket, SocketPause},
@@ -41,6 +43,8 @@ use futures_util::{
     future::{BoxFuture, LocalBoxFuture},
 };
 use reqwest::{Url, header::HeaderValue};
+
+use files::FilesApi;
 
 /// The vendor of an entry that names none, a compatible API, as the
 /// prefix of its reasoning items names it.
@@ -126,6 +130,9 @@ struct Shared {
     wire: WireApi,
     models: ModelWires,
     cache_ttl: Option<CacheTtl>,
+    /// The images the entry's vendor holds as files, where it has files that
+    /// a request can name.
+    files: Option<Arc<Files>>,
     /// Whether the entry's requests are offered to a WebSocket.
     over_socket: bool,
     socket_pause: SocketPause,
@@ -166,9 +173,14 @@ impl OpenAiProvider {
             None => format!("{COMPATIBLE}:{}:", config.entry_id),
         });
         let label = Arc::from(config.label.as_str());
+        let authorization = config.api_key.as_ref().map(Secret::bearer);
+        let files = authorization
+            .clone()
+            .and_then(|authorization| FilesApi::at(&base, authorization))
+            .map(|api| Files::new(api, clock.clone()));
         Self {
             shared: Arc::new(Shared {
-                authorization: config.api_key.as_ref().map(Secret::bearer),
+                authorization,
                 models_url: config.lists_models.then(|| endpoint_url(&base, "/models")),
                 signature_tag,
                 label,
@@ -176,10 +188,12 @@ impl OpenAiProvider {
                 wire: config.wire,
                 models: config.models,
                 cache_ttl: config.cache_ttl,
-                // Only the Responses API has one. xAI's forgets each response
-                // it gives with `store: false`, whatever its documentation
-                // says, so a request on it could never go on.
-                over_socket: config.wire == WireApi::Responses && vendor != Some("xai"),
+                // Only the Responses API has one, and not at a vendor whose
+                // files the entry names: Ark has none, and xAI's forgets each
+                // response it gives with `store: false`, whatever its
+                // documentation says, so a request on it could never go on.
+                over_socket: config.wire == WireApi::Responses && files.is_none(),
+                files,
                 socket_pause: SocketPause::default(),
                 clock,
             }),

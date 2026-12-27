@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::{
     InferenceItem, InferenceRequest, MediaBytes, Medium, ResultPart, Searches, ToolDefinition, UserPart,
+    files::Named,
     wire::responses::{ReasoningItem, split_tool_use_id},
 };
 
@@ -170,7 +171,7 @@ impl<'a> ResponsesTool<'a> {
 }
 
 /// How a vendor's Responses endpoint wants a transcript replayed.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct ResponsesDialect<'a> {
     /// The prefix the provider puts on the reasoning items it receives,
     /// which names its vendor; a thinking block signed by another vendor is
@@ -186,6 +187,8 @@ pub struct ResponsesDialect<'a> {
     /// When `Some`, maps each in-band `InferenceItem::ReasoningUpdate` catalog
     /// effort onto a Responses `configuration_update` wire effort.
     pub reasoning_updates: Option<fn(&str) -> &str>,
+    /// Where the images the vendor holds as files are named.
+    pub files: Option<&'a Named>,
 }
 
 /// How a replayed assistant message is written.
@@ -358,7 +361,8 @@ pub enum InputPart<'a> {
         text: Cow<'a, str>,
     },
     InputImage {
-        image_url: Cow<'a, str>,
+        #[serde(flatten)]
+        image: ImageSource<'a>,
         detail: &'static str,
     },
     InputAudio {
@@ -368,6 +372,16 @@ pub enum InputPart<'a> {
         filename: &'a str,
         file_data: String,
     },
+}
+
+/// Where the vendor finds an image: a URL, its bytes as a data URL, or a file
+/// it holds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub enum ImageSource<'a> {
+    #[serde(rename = "image_url")]
+    Url(Cow<'a, str>),
+    #[serde(rename = "file_id")]
+    File(String),
 }
 
 /// The transcript as a Responses request's `input`, in `dialect`.
@@ -381,7 +395,7 @@ pub fn responses_input<'a>(
             InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
                 input.push(InputItem::User(UserInput {
                     role: "user",
-                    content: responses_user_parts(content),
+                    content: responses_user_parts(content, dialect.files),
                 }));
             }
             InferenceItem::DeveloperContext { text } => {
@@ -458,7 +472,7 @@ pub fn responses_input<'a>(
                 ..
             } => {
                 let (call_id, _) = split_tool_use_id(tool_use_id);
-                push_tool_result(&mut input, call_id, output, dialect.tool_media);
+                push_tool_result(&mut input, call_id, output, dialect);
             }
         }
     }
@@ -492,9 +506,9 @@ fn push_tool_result<'a>(
     input: &mut Vec<InputItem<'a>>,
     call_id: &'a str,
     output: &'a [ResultPart],
-    media: ToolMedia,
+    dialect: &ResponsesDialect<'_>,
 ) {
-    match media {
+    match dialect.tool_media {
         ToolMedia::FollowUp => {
             input.push(InputItem::FunctionCallOutput(FunctionCallOutputInput {
                 kind: "function_call_output",
@@ -505,7 +519,7 @@ fn push_tool_result<'a>(
                 .iter()
                 .filter_map(|part| match part {
                     ResultPart::Image(bytes) => Some(InputPart::InputImage {
-                        image_url: Cow::Owned(data_url(bytes)),
+                        image: image_bytes(bytes, dialect.files),
                         detail: "auto",
                     }),
                     ResultPart::Audio(bytes) => Some(responses_audio_part(bytes)),
@@ -540,7 +554,7 @@ fn push_tool_result<'a>(
                 match part {
                     ResultPart::Text(text) => text_parts.push(Cow::Borrowed(text.as_str())),
                     ResultPart::Image(bytes) => media.push(InputPart::InputImage {
-                        image_url: Cow::Owned(data_url(bytes)),
+                        image: image_bytes(bytes, dialect.files),
                         detail: "auto",
                     }),
                     ResultPart::Audio(bytes) if supports_responses_audio(&bytes.media_type) => {
@@ -598,7 +612,7 @@ fn responses_audio_part(bytes: &MediaBytes) -> InputPart<'static> {
 
 /// A user message's content as Responses parts: text as text, PDFs as
 /// files, images as images, and supported recordings as audio.
-fn responses_user_parts(content: &[UserPart]) -> Vec<InputPart<'_>> {
+fn responses_user_parts<'a>(content: &'a [UserPart], files: Option<&Named>) -> Vec<InputPart<'a>> {
     content
         .iter()
         .map(|part| match part {
@@ -610,7 +624,7 @@ fn responses_user_parts(content: &[UserPart]) -> Vec<InputPart<'_>> {
                 file_data: data_url(bytes),
             },
             UserPart::Image(medium) => InputPart::InputImage {
-                image_url: media_url(medium),
+                image: image_source(medium, files),
                 detail: "auto",
             },
             UserPart::Video(medium) => InputPart::InputText {
@@ -663,8 +677,29 @@ pub enum ChatPart<'a> {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ImageUrl<'a> {
-    url: Cow<'a, str>,
+    #[serde(flatten)]
+    image: ChatImageSource<'a>,
     detail: &'static str,
+}
+
+/// [`ImageSource`] by the names Chat Completions has for it. The one of a file
+/// is Volcengine Ark's: OpenAI names no image's file here.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+enum ChatImageSource<'a> {
+    #[serde(rename = "url")]
+    Url(Cow<'a, str>),
+    #[serde(rename = "file_id")]
+    File(String),
+}
+
+impl<'a> From<ImageSource<'a>> for ImageUrl<'a> {
+    fn from(source: ImageSource<'a>) -> Self {
+        let image = match source {
+            ImageSource::Url(url) => ChatImageSource::Url(url),
+            ImageSource::File(id) => ChatImageSource::File(id),
+        };
+        Self { image, detail: "auto" }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -725,11 +760,14 @@ impl<'a> From<&'a ToolDefinition> for ChatTool<'a> {
 /// without thinking. Thinking is read from `reasoning_content` only, so only
 /// unsigned thinking of the same model goes back: another model's, or one
 /// another API signed, is no reasoning this endpoint gave.
+///
+/// The images the vendor holds as files are named in `files`.
 pub fn chat_messages<'a>(
     system_prompt: &'a str,
     items: &'a [InferenceItem],
     model_id: &str,
     interleaved_thinking: bool,
+    files: Option<&Named>,
 ) -> Vec<ChatMessage<'a>> {
     let mut messages = Vec::new();
     if !jush_shared_types::is_blank(system_prompt) {
@@ -743,7 +781,7 @@ pub fn chat_messages<'a>(
             InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
                 turn.flush(&mut messages, interleaved_thinking);
                 messages.push(ChatMessage::User {
-                    content: chat_user_content(content),
+                    content: chat_user_content(content, files),
                 });
             }
             InferenceItem::DeveloperContext { text } => {
@@ -781,7 +819,7 @@ pub fn chat_messages<'a>(
                     tool_call_id: tool_use_id,
                     content: tool_output_text(output),
                 });
-                push_tool_media(&mut messages, tool_use_id, output);
+                push_tool_media(&mut messages, tool_use_id, output, files);
             }
             InferenceItem::AssistantThinking {
                 model_id: thinker,
@@ -853,7 +891,7 @@ impl<'a> AssistantTurn<'a> {
 
 /// A user message's content as Chat Completions parts, as plain text when
 /// every part is text.
-fn chat_user_content(content: &[UserPart]) -> ChatContent<'_> {
+fn chat_user_content<'a>(content: &'a [UserPart], files: Option<&Named>) -> ChatContent<'a> {
     let mut parts = Vec::new();
     for part in content {
         match part {
@@ -867,10 +905,7 @@ fn chat_user_content(content: &[UserPart]) -> ChatContent<'_> {
                 },
             }),
             UserPart::Image(medium) => parts.push(ChatPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: media_url(medium),
-                    detail: "auto",
-                },
+                image_url: image_source(medium, files).into(),
             }),
             UserPart::Video(medium) => parts.push(ChatPart::Text {
                 text: Cow::Owned(medium.unsent_text(ModelMediaKind::Video)),
@@ -899,15 +934,13 @@ fn push_tool_media<'a>(
     messages: &mut Vec<ChatMessage<'a>>,
     tool_use_id: &str,
     output: &'a [ResultPart],
+    files: Option<&Named>,
 ) {
     let mut parts: Vec<ChatPart<'_>> = output
         .iter()
         .filter_map(|part| match part {
             ResultPart::Image(bytes) => Some(ChatPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: Cow::Owned(data_url(bytes)),
-                    detail: "auto",
-                },
+                image_url: image_bytes(bytes, files).into(),
             }),
             ResultPart::Video(bytes) | ResultPart::Audio(bytes) => Some(ChatPart::Text {
                 text: Cow::Owned(bytes.unsent_text()),
@@ -962,12 +995,17 @@ pub fn tool_arguments(input: &serde_json::Value) -> String {
     }
 }
 
-/// Where the vendor reads an image or a video: its URL, or its bytes as a
-/// data URL.
-fn media_url(medium: &Medium) -> Cow<'_, str> {
+fn image_source<'a>(medium: &'a Medium, files: Option<&Named>) -> ImageSource<'a> {
     match medium {
-        Medium::Bytes(bytes) => Cow::Owned(data_url(bytes)),
-        Medium::Url(url) => Cow::Borrowed(url),
+        Medium::Bytes(bytes) => image_bytes(bytes, files),
+        Medium::Url(url) => ImageSource::Url(Cow::Borrowed(url)),
+    }
+}
+
+fn image_bytes<'a>(bytes: &MediaBytes, files: Option<&Named>) -> ImageSource<'a> {
+    match files.and_then(|files| files.id(bytes)) {
+        Some(id) => ImageSource::File(id),
+        None => ImageSource::Url(Cow::Owned(data_url(bytes))),
     }
 }
 

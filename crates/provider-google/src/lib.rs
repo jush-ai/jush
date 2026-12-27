@@ -21,6 +21,7 @@ use jush_provider_common::{
     InferenceRequest, ModelWires, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
     RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, read_http_failure,
     audio::AudioMaker,
+    files::Files,
     images::ImageMaker,
     videos::VideoMaker,
 };
@@ -85,6 +86,9 @@ struct Shared {
     base_url: Url,
     clock: Arc<dyn Clock>,
     models: ModelWires,
+    /// The media Google holds as files; none for a compatible endpoint, whose
+    /// files, if it has any, may work otherwise.
+    files: Option<Arc<Files>>,
 }
 
 impl Shared {
@@ -108,6 +112,10 @@ impl GoogleProvider {
             Url::parse(GoogleConfig::DEFAULT_BASE_URL).expect("the default base URL parses")
         });
         let key = config.api_key.clone().map(|key| images::GeminiKey::new(key, base_url.clone(), clock.clone()));
+        let files = key
+            .clone()
+            .filter(|_| base_url.host_str() == Some("generativelanguage.googleapis.com"))
+            .map(|key| Files::new(key, clock.clone()));
         let images = key.clone().filter(|_| config.makes_images).map(images::KeyImages);
         let videos = key.clone().filter(|_| config.makes_videos).map(videos::KeyVideos);
         let audio = key.clone().filter(|_| config.makes_audio).map(audio::KeyAudio);
@@ -117,6 +125,7 @@ impl GoogleProvider {
                 base_url,
                 clock,
                 models: config.models,
+                files,
             }),
             key,
             images,

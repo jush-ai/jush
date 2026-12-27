@@ -11,6 +11,7 @@ use jush_provider_common::{
         ReasoningReplay, ResponsesDialect, ResponsesTool, SummaryOff, ToolMedia, chat_messages,
         PromptCacheOptions, prompt_cache_key, reasoning_effort, responses_input, responses_reasoning,
     },
+    files::Named,
     responses_socket::Encoded,
 };
 use jush_shared_types::is_blank;
@@ -23,6 +24,7 @@ pub(crate) fn responses(
     request: &InferenceRequest,
     signature_tag: &str,
     cache_ttl: Option<&str>,
+    files: Option<&Named>,
 ) -> Encoded {
     let dialect = ResponsesDialect {
         signature_tag,
@@ -31,6 +33,7 @@ pub(crate) fn responses(
         tool_media: ToolMedia::FollowUp,
         searches: None,
         reasoning_updates: None,
+        files,
     };
     let has_tools = !request.tools.is_empty();
     // The key routes a session's requests together, and the vendor caches by
@@ -102,10 +105,11 @@ pub(crate) fn chat_completions<'a>(
     request: &'a InferenceRequest,
     interleaved_thinking: bool,
     cache_ttl: Option<&'a str>,
+    files: &Named,
 ) -> Vec<u8> {
     let body = ChatBody {
         model: &request.model_id,
-        messages: chat_messages(&request.system_prompt, &request.items, &request.model_id, interleaved_thinking),
+        messages: chat_messages(&request.system_prompt, &request.items, &request.model_id, interleaved_thinking, Some(files)),
         stream: true,
         tools: request.tools.iter().map(ChatTool::from).collect(),
         tool_choice: (!request.tools.is_empty()).then_some("auto"),
