@@ -124,6 +124,7 @@ export function settingsSections(): SettingsNavGroup[] {
             { label: uiText('settings.agent.outputSpeed'), keywords: words(t('sections.agentPage.outputSpeedKeywords')) },
             { label: uiText('settings.agent.resumeAfterRestart'), keywords: words(t('sections.agentPage.restartKeywords')) },
             { label: uiText('settings.agent.resumeAtRetry'), keywords: words(t('sections.agentPage.retryKeywords')) },
+            { label: uiText('settings.agent.shareLocalTime'), keywords: words(t('sections.agentPage.shareLocalTimeKeywords')) },
             { label: uiText('settings.agent.compactIdle'), keywords: words(t('sections.agentPage.compactIdleKeywords')) },
             { label: uiText('settings.agent.idleLifetime'), keywords: words(t('sections.agentPage.idleLifetimeKeywords')) },
             { label: uiText('settings.agent.idleContext'), keywords: words(t('sections.agentPage.idleContextKeywords')) },

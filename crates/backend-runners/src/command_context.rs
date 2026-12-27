@@ -7,16 +7,16 @@ use jush_command_protocol::{
     DEVICE_SCOPE_PREFIX, PROVIDER_SCOPE_PREFIX,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
-use jush_web_api_protocol::settings::BrowserLocale;
 
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
 
 /// The locale commands receive until the user's browser reports one.
-pub fn default_locale() -> CommandLocale {
+pub fn default_locale(share_local_time: bool) -> CommandLocale {
     CommandLocale {
         time_zone: "UTC".into(),
         languages: vec!["en-US".into()],
+        share_local_time,
     }
 }
 
@@ -81,7 +81,8 @@ async fn context(
 pub const DEFAULT_COLOR_SCHEME: ColorScheme = ColorScheme::Light;
 
 /// What `user`'s commands receive of what their page reported: its
-/// browser's locale and the color scheme it shows.
+/// browser's locale, with whether the user shares their local time, and the
+/// color scheme it shows.
 pub struct Reported {
     pub locale: CommandLocale,
     pub color_scheme: ColorScheme,
@@ -90,10 +91,12 @@ pub struct Reported {
 /// What `user`'s page last reported, each part the default before one.
 pub async fn reported(control: &ControlService, user: &UserId) -> Result<Reported, StorageError> {
     let preferences = control.preferences(user.clone()).await?;
+    let share_local_time = preferences.shares_local_time();
     Ok(Reported {
-        locale: preferences
-            .locale
-            .map_or_else(default_locale, BrowserLocale::command_locale),
+        locale: match preferences.locale {
+            Some(locale) => locale.command_locale(share_local_time),
+            None => default_locale(share_local_time),
+        },
         color_scheme: preferences.color_scheme.unwrap_or(DEFAULT_COLOR_SCHEME),
     })
 }

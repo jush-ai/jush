@@ -45,6 +45,8 @@
       "resumeAtRetry": "利用上限のリセット後に再開",
       "resumeAtRetryDescription": "利用上限で停止したターンを、上限がリセットされたときに再開します。",
       "context": "コンテキスト",
+      "shareLocalTime": "現地時刻を共有",
+      "shareLocalTimeDescription": "エージェントに日付、時刻、タイムゾーンを伝え、エージェントのブラウザもそのタイムゾーンに設定します。",
       "compactIdle": "アイドル状態の会話を圧縮",
       "compactIdleDescription": "長い会話のプロンプトキャッシュが期限切れになる直前に会話を要約し、次のメッセージで全体を再送信せずに済むようにします。",
       "idleLifetime": "キャッシュの最短保持期間",

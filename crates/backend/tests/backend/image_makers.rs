@@ -1046,7 +1046,7 @@ async fn run_plugin(
         context: CommandContext {
             conversation: "conv-1".to_owned(),
             caller: CommandCaller::User {},
-            locale: CommandLocale { languages: vec!["en".to_owned()], time_zone: "UTC".to_owned() },
+            locale: CommandLocale { languages: vec!["en".to_owned()], time_zone: "UTC".to_owned(), share_local_time: true },
             color_scheme: ColorScheme::Light,
             settings: Default::default(),
         },

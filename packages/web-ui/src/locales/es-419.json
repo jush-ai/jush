@@ -45,6 +45,8 @@
       "resumeAtRetry": "Reanudar cuando se restablezca un límite de uso",
       "resumeAtRetryDescription": "Continúa un turno que se detuvo en un límite de uso cuando el límite se restablece.",
       "context": "Contexto",
+      "shareLocalTime": "Compartir tu hora local",
+      "shareLocalTimeDescription": "Le indica al agente la fecha, la hora y tu zona horaria, y configura su navegador con tu zona horaria.",
       "compactIdle": "Compactar chats inactivos",
       "compactIdleDescription": "Poco antes de que venza la caché del prompt de un chat largo, lo resume para que tu próximo mensaje no vuelva a enviarlo completo.",
       "idleLifetime": "Duración mínima de la caché",

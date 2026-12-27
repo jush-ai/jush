@@ -45,6 +45,8 @@
       "resumeAtRetry": "Nach Zurücksetzen eines Nutzungslimits fortsetzen",
       "resumeAtRetryDescription": "Setzt eine Runde, die an einem Nutzungslimit stoppte, fort, sobald das Limit zurückgesetzt wird.",
       "context": "Kontext",
+      "shareLocalTime": "Deine Ortszeit teilen",
+      "shareLocalTimeDescription": "Teilt dem Agenten Datum, Uhrzeit und deine Zeitzone mit und stellt seinen Browser auf deine Zeitzone ein.",
       "compactIdle": "Inaktive Chats komprimieren",
       "compactIdleDescription": "Fasst einen langen Chat kurz vor Ablauf seines Prompt-Caches zusammen, damit deine nächste Nachricht ihn nicht vollständig erneut sendet.",
       "idleLifetime": "Minimale Cache-Lebensdauer",

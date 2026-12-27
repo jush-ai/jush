@@ -45,6 +45,8 @@
       "resumeAtRetry": "사용 한도가 초기화되면 재개",
       "resumeAtRetryDescription": "사용 한도에 도달해 멈춘 턴을 한도가 초기화되면 이어서 실행합니다.",
       "context": "컨텍스트",
+      "shareLocalTime": "현지 시간 공유",
+      "shareLocalTimeDescription": "에이전트에 날짜, 시간, 시간대를 알리고 에이전트의 브라우저도 내 시간대로 설정합니다.",
       "compactIdle": "유휴 대화 압축",
       "compactIdleDescription": "긴 대화의 프롬프트 캐시가 만료되기 직전에 대화를 요약하여, 다음 메시지에서 전체 내용을 다시 보내지 않도록 합니다.",
       "idleLifetime": "최소 캐시 유지 시간",

@@ -6,7 +6,9 @@
 //! history searches read too; the minute is the backend's clock. Before any
 //! page reported a zone, or for one this build does not know, the block gives
 //! UTC and says the user's zone is unknown, so the model does not take UTC
-//! for the user's. The block follows the turn's input, never in the system
+//! for the user's. A user who does not share their local time (Settings ›
+//! Agent) has no block at all, not one in UTC: the model then asks a device's
+//! clock when it needs one. The block follows the turn's input, never in the system
 //! prompt, whose cache then holds across days.
 
 use std::rc::Weak;
@@ -26,7 +28,8 @@ const PERSISTENT_REFRESH_SECS: i64 = 10 * 60;
 
 /// The `user_time` context source: a block when the node's turn has none
 /// since it started or last resumed, so a compaction that drops it brings
-/// it again, and every ten minutes during an active persistent turn.
+/// it again, and every ten minutes during an active persistent turn; none
+/// while the user does not share their local time.
 pub(crate) struct UserTime {
     pub(crate) shard: Weak<Shard>,
 }
@@ -63,6 +66,9 @@ impl ContextSource for UserTime {
                 .preferences(shard.user().clone())
                 .await
                 .map_err(|error| format!("the user's time zone cannot be read: {error}"))?;
+            if !preferences.shares_local_time() {
+                return Ok(None);
+            }
             let zone = preferences.locale.map(|locale| locale.time_zone);
             Ok(Some(ContextAnswer::from(user_time(now, zone.as_deref()))))
         })

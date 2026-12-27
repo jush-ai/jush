@@ -45,6 +45,8 @@
       "resumeAtRetry": "Retomar quando um limite de uso for redefinido",
       "resumeAtRetryDescription": "Continua um turno que parou em um limite de uso quando o limite é redefinido.",
       "context": "Contexto",
+      "shareLocalTime": "Compartilhar seu horário local",
+      "shareLocalTimeDescription": "Informa ao agente a data, a hora e o seu fuso horário e configura o navegador dele com o seu fuso horário.",
       "compactIdle": "Compactar conversas inativas",
       "compactIdleDescription": "Pouco antes de o cache do prompt de uma conversa longa expirar, resume a conversa para que sua próxima mensagem não a reenvie inteira.",
       "idleLifetime": "Duração mínima do cache",

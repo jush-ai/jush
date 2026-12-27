@@ -239,6 +239,7 @@ fn context() -> CommandContext {
         caller: CommandCaller::agent(1),
         locale: CommandLocale {
             time_zone: "UTC".into(),
+            share_local_time: true,
             languages: vec!["en-US".into()],
         },
     }

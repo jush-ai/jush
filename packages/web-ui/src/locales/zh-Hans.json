@@ -45,6 +45,8 @@
       "resumeAtRetry": "用量限额重置后继续",
       "resumeAtRetryDescription": "轮次因用量限额而停止时，在限额重置后继续。",
       "context": "上下文",
+      "shareLocalTime": "共享本地时间",
+      "shareLocalTimeDescription": "告诉智能体当前日期、时间和你的时区，并将它的浏览器设为你的时区。",
       "compactIdle": "压缩闲置对话",
       "compactIdleDescription": "长对话的提示缓存即将过期前，先为它生成摘要，这样你的下一条消息就不必重新发送全部内容。",
       "idleLifetime": "最短缓存有效期",

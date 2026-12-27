@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "enter,nueva línea,salto de línea,teclado,teléfono,celular,móvil",
       "restartKeywords": "reiniciar,actualización,continuar",
       "retryKeywords": "límite de uso,cuota,restablecer",
+      "shareLocalTimeKeywords": "zona horaria,fecha,reloj,privacidad",
       "compactIdleKeywords": "compactación,compactar,caché del prompt,inactivo,resumen",
       "idleLifetimeKeywords": "caché del prompt,duración,TTL",
       "idleContextKeywords": "contexto,tokens,umbral,mínimo"

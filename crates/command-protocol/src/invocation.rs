@@ -155,6 +155,17 @@ pub struct CommandLocale {
         inner(length(chars, min = 1, max = 64))
     )]
     pub languages: Vec<String>,
+    /// Whether the user shares their local time (Settings › Agent): while
+    /// not, the conversation's browser keeps `time_zone` from its pages. What
+    /// a command shows or reads in the user's own time uses it either way.
+    /// A browser's record from before the setting reads as shared.
+    #[serde(default = "shared")]
+    #[garde(skip)]
+    pub share_local_time: bool,
+}
+
+fn shared() -> bool {
+    true
 }
 
 /// The light or dark color scheme the user's page shows. The web app reports

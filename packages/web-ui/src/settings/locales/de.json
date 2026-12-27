@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "Eingabetaste,neue Zeile,Zeilenumbruch,Tastatur,Telefon,Handy,mobil,enter",
       "restartKeywords": "Neustart,Update,fortsetzen,restart",
       "retryKeywords": "Nutzungslimit,Kontingent,zurücksetzen,quota",
+      "shareLocalTimeKeywords": "Zeitzone,Datum,Uhrzeit,Datenschutz,time zone",
       "compactIdleKeywords": "Komprimierung,komprimieren,Prompt-Cache,inaktiv,Zusammenfassung,compact",
       "idleLifetimeKeywords": "Prompt-Cache,Lebensdauer,TTL",
       "idleContextKeywords": "Kontext,Tokens,Schwelle,Minimum"

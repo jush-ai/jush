@@ -45,6 +45,8 @@
       "resumeAtRetry": "Resume after a usage limit resets",
       "resumeAtRetryDescription": "Continues a turn that stopped at a usage limit when the limit resets.",
       "context": "Context",
+      "shareLocalTime": "Share your local time",
+      "shareLocalTimeDescription": "Tells the agent the date, the time and your time zone, and sets its browser to your time zone.",
       "compactIdle": "Compact idle conversations",
       "compactIdleDescription": "Shortly before a long conversation’s prompt cache expires, summarizes it so your next message doesn’t resend all of it.",
       "idleLifetime": "Minimum cache lifetime",

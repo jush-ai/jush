@@ -45,6 +45,8 @@
       "resumeAtRetry": "使用上限重設後繼續",
       "resumeAtRetryDescription": "輪次因使用上限而停止時，在上限重設後繼續。",
       "context": "上下文",
+      "shareLocalTime": "分享本地時間",
+      "shareLocalTimeDescription": "告訴智慧體目前的日期、時間和你的時區，並將它的瀏覽器設為你的時區。",
       "compactIdle": "壓縮閒置對話",
       "compactIdleDescription": "長對話的提示快取即將過期前，先為它產生摘要，讓你的下一則訊息不必重新傳送全部內容。",
       "idleLifetime": "最短快取有效期",

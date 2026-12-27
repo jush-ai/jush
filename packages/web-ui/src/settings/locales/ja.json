@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "Enter,改行,キーボード,スマートフォン,モバイル",
       "restartKeywords": "再起動,アップデート,続行",
       "retryKeywords": "使用量の上限,クォータ,リセット",
+      "shareLocalTimeKeywords": "タイムゾーン,時間帯,日付,時計,プライバシー",
       "compactIdleKeywords": "圧縮,プロンプトキャッシュ,アイドル,要約",
       "idleLifetimeKeywords": "プロンプトキャッシュ,保持期間,TTL",
       "idleContextKeywords": "コンテキスト,トークン,しきい値,最小"

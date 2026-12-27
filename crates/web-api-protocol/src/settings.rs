@@ -710,11 +710,13 @@ pub struct BrowserLocale {
 }
 
 impl BrowserLocale {
-    /// The browser's facts a command receives.
-    pub fn command_locale(self) -> CommandLocale {
+    /// The browser's facts a command receives, with whether the user shares
+    /// their local time ([`Preferences::shares_local_time`]).
+    pub fn command_locale(self, share_local_time: bool) -> CommandLocale {
         CommandLocale {
             time_zone: self.time_zone,
             languages: self.languages,
+            share_local_time,
         }
     }
 }
@@ -989,6 +991,16 @@ pub struct Preferences {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub output_speed: Option<bool>,
+    /// Whether the model is told the user's date, time and time zone, and the
+    /// conversation's browser runs in that zone. Absent means yes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub share_local_time: Option<bool>,
     /// The windows pinned to a conversation's taskbar, by id, in their
     /// order, the same in every conversation. Absent means none.
     #[serde(
@@ -1058,6 +1070,13 @@ impl Preferences {
     /// on unless the user turned it off.
     pub fn suggests_replies(&self) -> bool {
         self.suggested_replies.unwrap_or(true)
+    }
+
+    /// Whether the model and the pages of the conversation's browser learn
+    /// the user's local time, Settings › Agent's switch, on unless the user
+    /// turned it off.
+    pub fn shares_local_time(&self) -> bool {
+        self.share_local_time.unwrap_or(true)
     }
 
     /// Whether the user turned the entry `provider` off.
@@ -1341,6 +1360,14 @@ pub struct PreferencesPatch {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub output_speed: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub share_local_time: Option<bool>,
     /// Replaces the pins whole.
     #[serde(
         default,
