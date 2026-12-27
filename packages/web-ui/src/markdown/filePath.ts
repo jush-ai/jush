@@ -172,6 +172,14 @@ export function messageFileTarget(target: string, places: MessagePlaces): Messag
 }
 
 /**
+ * The addresses DOMPurify keeps in a render, as its `ALLOWED_URI_REGEXP`: its
+ * own default, and a path from a Windows drive (`C:\Users\alex\report.md`),
+ * whose letter it takes for an unknown scheme. No browser runs or loads
+ * anything for a scheme of one letter.
+ */
+export const KEPT_ADDRESS_RE = /^(?:[a-z]:[\\/]|(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.-]+(?:[^a-z+.\-:]|$))/i
+
+/**
  * How a link to the web opens in a new tab: with no hold on the page, no
  * referrer, which on a shared page would carry its link, and no
  * endorsement a crawler would follow.
