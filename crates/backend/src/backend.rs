@@ -66,7 +66,7 @@ use jush_backend_http::{AppState, Edge, Listening, Site, WebBuildError, manage_s
 use jush_backend_user_shard::conversation::cost::follow_usage;
 use jush_backend_user_shard::conversation::search::{follow_resets, index_at_start};
 use jush_backend_user_shard::conversation::{
-    arm_idle_compactions, finish_deletions, recover_forks, resume_after_restart,
+    arm_failure_waits, arm_idle_compactions, finish_deletions, recover_forks, resume_after_restart,
 };
 use jush_backend_user_shard::services::{
     CloseError, ProviderSetup, ServiceKeys, ServiceSettings, Services, ServicesError, Storage,
@@ -644,6 +644,11 @@ impl Backend {
         // off. A failure does not stop the start: the marks stay for the next
         // start, and meanwhile the turns wait for the user's Resume.
         start_step("interrupted_turns", resume_after_restart(&services.control, &shards.shards())).await;
+        // Each failed turn that waits for its vendor goes on at the time the
+        // vendor named, which a restart keeps. A failure does not stop the
+        // start: the rows stay for the next one, and meanwhile the turns wait
+        // for what arrives.
+        start_step("failure_waits", arm_failure_waits(&services.control, &shards.shards())).await;
         // Each user's idle conversations compact at the times their last
         // requests set, which a restart keeps. A failure does not stop the
         // start: the next answered request sets its conversation's time again.

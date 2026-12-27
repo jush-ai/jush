@@ -29,6 +29,9 @@
 //!   that executable is the copy Jush installed and verified
 //!   (`releases.rs`). `AGY_CLI_DISABLE_AUTO_UPDATE` is the switch Google's
 //!   troubleshooting guide documents.
+//! - `agy` retries no request: it would send 9 in two minutes for each attempt
+//!   of the session's own retries (`crates/agent-session/src/retry.rs`). The
+//!   variable is in no document of Google's.
 //! - `agy` leads a process group of its own, so that what it starts ends with
 //!   it.
 //!
@@ -239,5 +242,6 @@ fn environment(home: &str) -> BTreeMap<String, Option<String>> {
         ("GEMINI_API_KEY".to_owned(), None),
         ("GOOGLE_API_KEY".to_owned(), None),
         ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), Some("true".to_owned())),
+        ("AGY_CLI_MODEL_API_MAX_RETRIES".to_owned(), Some("0".to_owned())),
     ])
 }

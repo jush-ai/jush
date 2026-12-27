@@ -21,37 +21,34 @@ fn asks(request: &jush_provider_common::InferenceRequest, read: &str) -> bool {
 }
 
 /// A root's failed turn holds a message from another agent: it is written
-/// into the failed turn and starts nothing. Once the failure has passed, the
-/// message held before still starts nothing by itself, while the next one
-/// opens a turn that reads both. A later failure holds again.
+/// into the failed turn and starts nothing. Once the failure has passed and
+/// what the turn took stays, the message held before starts nothing by itself,
+/// while the next one opens a turn that reads both. A later failure holds
+/// again, and goes on with what it took once it has passed: the model reads
+/// that last, and nothing Jush adds.
 // One session and four scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
 async fn a_message_after_a_failure_that_passed_opens_a_turn() {
-    let provider = ScriptedRuntime::new([used_up(), answer("read both"), used_up(), answer("unexpected")]);
+    let provider = ScriptedRuntime::new([used_up(), answer("read both"), used_up(), used_up()]);
     let store = MemoryTreeStore::new();
     let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
     session.send(text("build it"), turn("t1")).unwrap().await.unwrap_err();
     let failure = session.failed_turn().expect("the turn failed").id;
 
     let first = session.accept_agent_message(agent_message("one")).await.unwrap();
-    assert_eq!(
-        first,
-        jush_agent_session::AgentMessageDelivery::HeldByFailure {
-            error: "You've hit your usage limit".into(),
-        }
-    );
+    assert_eq!(first, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     let blocks = session.transcript().blocks;
     assert_eq!(kinds(&blocks[blocks.len() - 2..]), ["error", "agent_message"]);
     assert_eq!(provider.requests().len(), 1, "the failed turn holds the message");
 
-    session.failure_passed(&BlockId::try_from("another-failure").unwrap());
+    session.failure_passed(&BlockId::try_from("another-failure").unwrap(), TakenInput::GoesOn);
     let second = session.accept_agent_message(agent_message("two")).await.unwrap();
-    assert!(matches!(second, jush_agent_session::AgentMessageDelivery::HeldByFailure { .. }));
+    assert_eq!(second, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "another failure passing ends no hold");
 
-    session.failure_passed(&failure);
+    session.failure_passed(&failure, TakenInput::Stays);
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "what the hold wrote starts nothing by itself");
 
@@ -72,6 +69,19 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     session.accept_agent_message(agent_message("five")).await.unwrap();
     session.settled().await;
     assert_eq!(provider.requests().len(), 3, "the new failure holds again");
+
+    let failure = session.failed_turn().expect("the turn failed").id;
+    session.failure_passed(&failure, TakenInput::GoesOn);
+    until(|| provider.requests().len() == 4).await;
+    session.settled().await;
+    let request = &provider.requests()[3];
+    assert!(asks(request, "Result five"), "{:?}", request.items);
+    assert!(!asks(request, "Continue from where you left off."), "{:?}", request.items);
+
+    let failure = session.failed_turn().expect("the turn failed again").id;
+    session.failure_passed(&failure, TakenInput::GoesOn);
+    session.settled().await;
+    assert_eq!(provider.requests().len(), 4, "a failure that took nothing starts nothing");
 }
 
 /// Restoring an interrupted turn with waiting input in its checkpoint keeps
@@ -188,6 +198,7 @@ async fn interrupted_turn_holds_reports_until_passed_and_then_wakes_on_message()
     .await;
     restored.wake();
     restored.settled().await;
+    assert!(restored.failed_before_restore());
     // A command ending after an unresumed interruption must not start a turn.
     restored_commands.end("17");
     tokio::task::yield_now().await;
@@ -196,11 +207,12 @@ async fn interrupted_turn_holds_reports_until_passed_and_then_wakes_on_message()
 
     let failure = restored.failed_turn().expect("interrupted failure remains").id;
     let held = restored.accept_agent_message(agent_message("before-pass")).await.unwrap();
-    assert!(matches!(held, jush_agent_session::AgentMessageDelivery::HeldByFailure { .. }));
+    assert_eq!(held, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     restored.settled().await;
     assert_eq!(provider.requests().len(), 2);
 
-    restored.failure_passed(&failure);
+    assert!(!restored.failed_before_restore(), "the turn took input since");
+    restored.failure_passed(&failure, TakenInput::Stays);
     restored.settled().await;
     assert_eq!(provider.requests().len(), 2, "passing the hold starts nothing by itself");
 
@@ -238,16 +250,16 @@ async fn duplicate_agent_message_delivery_tracks_each_message() {
 
     // A message written into the failed turn remains held even if re-sent after `failure_passed`.
     let held = agent_message("held");
-    assert!(matches!(
+    assert_eq!(
         session.accept_agent_message(held.clone()).await.unwrap(),
-        jush_agent_session::AgentMessageDelivery::HeldByFailure { .. }
-    ));
+        jush_agent_session::AgentMessageDelivery::HeldByFailure
+    );
     session.settled().await;
-    session.failure_passed(&failure);
-    assert!(matches!(
+    session.failure_passed(&failure, TakenInput::Stays);
+    assert_eq!(
         session.accept_agent_message(held).await.unwrap(),
-        jush_agent_session::AgentMessageDelivery::HeldByFailure { .. }
-    ));
+        jush_agent_session::AgentMessageDelivery::HeldByFailure
+    );
     assert_eq!(provider.requests().len(), 2);
 }
 
@@ -294,12 +306,7 @@ async fn agent_message_during_compaction_over_failed_turn_is_held() {
         .accept_agent_message(agent_message("during-compact"))
         .await
         .unwrap();
-    assert_eq!(
-        delivery,
-        jush_agent_session::AgentMessageDelivery::HeldByFailure {
-            error: "You've hit your usage limit".into(),
-        }
-    );
+    assert_eq!(delivery, jush_agent_session::AgentMessageDelivery::HeldByFailure);
 
     let _ = release_compact.send(());
     compacting.await.unwrap();

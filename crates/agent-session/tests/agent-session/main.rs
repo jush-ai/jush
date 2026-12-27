@@ -8,7 +8,7 @@ use std::{
 
 use jush_agent_session::{
     ActionEnd, AgentSession, CompactionConfig, Continuation, EditContent, EditSubmission, ModelSwitch, NewContext, SeenContext,
-    SessionConfig, SessionDeps, SessionEvent, SessionInit, SessionRuntime, StartedCommand, StepOutcomes, SystemPrompt, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
+    SessionConfig, SessionDeps, SessionEvent, SessionInit, SessionRuntime, StartedCommand, StepOutcomes, SystemPrompt, TakenInput, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
 };
 use jush_conversation_lane_protocol::AbortTarget;
 use jush_provider_common::{

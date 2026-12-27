@@ -18,7 +18,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
 
-use jush_agent_server::{SetupFor, Wake, WakeReceipt};
+use jush_agent_server::{SetupFor, Wake};
 use jush_agent_session::{EndedTurn, Execution, TurnOutcome};
 use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_agent_tools::{
@@ -58,6 +58,8 @@ use jush_web_api_protocol::projects::{
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
+use super::failure_waits::FailureLook;
+use super::organize::{Delivery, delivered};
 use super::runs_on::runs_on;
 use crate::shard::Shard;
 
@@ -1215,10 +1217,8 @@ impl Shard {
             let receipt = self
                 .send_agent_message(&parent_id, sender, message, started_by)
                 .await?;
-            let stdout = match receipt.held_by_failure {
-                Some(error) => format!(
-                    "Message delivered to parent, but it did not wake because its last turn failed ({error}). The message waits there until the user resumes it or writes to it.\n"
-                ),
+            let stdout = match receipt.waits_until {
+                Some(until) => format!("{}\n", delivered("parent", until)),
                 None => "Message sent to parent.\n".to_owned(),
             };
             return Ok(AgentSent {
@@ -1285,18 +1285,19 @@ impl Shard {
                     wakes: false,
                 });
             }
-            // Whoever directs it decides that it goes on after a failed turn,
-            // which would hold the message for the user otherwise.
-            self.open_subagent(&child_id).await?;
-            self.pass_failure(&child_id);
             // A running turn takes it at its next step, where a queued
             // message would wait for the turn's end.
-            self.send_agent_message(&child_id, sender, message, started_by)
+            let receipt = self
+                .send_agent_message(&child_id, sender, message, started_by)
                 .await?;
+            let stdout = match receipt.waits_until {
+                Some(until) => format!("{}\n", delivered(&format!("subagent #{number}"), until)),
+                None => format!("Message sent to subagent #{number}.\n"),
+            };
             return Ok(AgentSent {
                 number,
                 reopened: false,
-                stdout: format!("Message sent to subagent #{number}.\n"),
+                stdout,
             });
         }
 
@@ -2067,6 +2068,12 @@ impl Shard {
                 return;
             };
             if !sub.is_running() {
+                return;
+            }
+            // A failed turn that goes on with what it took is no end.
+            if last.outcome == TurnOutcome::Failed
+                && shard.look_at_failure(&child_id).await == FailureLook::GoesOn
+            {
                 return;
             }
             // If reopened or a new turn started while waiting for the lock, stay live.
@@ -3598,7 +3605,7 @@ impl Shard {
         sender: Sender,
         content: String,
         origin: Option<BlockId>,
-    ) -> Result<WakeReceipt, String> {
+    ) -> Result<Delivery, String> {
         let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         let timestamp = self.services().clock.now();
         let message = |recipient: &NodeId| AgentMessage {

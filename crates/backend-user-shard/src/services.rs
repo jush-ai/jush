@@ -103,6 +103,10 @@ pub struct Services {
     pub server_storage: crate::server_storage::ServerStorage,
     /// The calls the schedules' URLs took this minute.
     pub hook_limits: crate::schedules::HookLimits,
+    /// Held by each conversation that opens as its failed turn goes on
+    /// (`crates/backend-user-shard/src/conversation/failure_waits.rs`): many
+    /// wait for one account's reset.
+    pub failure_openings: tokio::sync::Semaphore,
     pub runners: RunnerTuning,
     pub conversation_tuning: ConversationTuning,
     /// How the sockets to a page are timed.
@@ -520,6 +524,7 @@ impl Services {
             data_dir: settings.data_dir,
             server_storage: crate::server_storage::ServerStorage::default(),
             hook_limits: crate::schedules::HookLimits::default(),
+            failure_openings: tokio::sync::Semaphore::new(crate::conversation::restart_resume::at_once()),
             runners: settings.runners,
             conversation_tuning: settings.conversations,
             pages: settings.pages,

@@ -81,9 +81,12 @@ pub(super) enum Take {
     AgentMessages,
     /// The boundary after a step of tool calls writes all but the human
     /// steers, which stay pending until the request that carries them. The
-    /// user's Stop, a failure and a queued message sent now write the same,
-    /// and the steers join the next turn.
+    /// user's Stop and a queued message sent now write the same, and the steers
+    /// join the next turn.
     AllButSteers,
+    /// A failed turn takes what would open a turn, and goes on with it once its
+    /// failure has passed. The rest waits for the node's next turn.
+    Opening,
 }
 
 impl Take {
@@ -92,6 +95,7 @@ impl Take {
             Self::Everything => true,
             Self::AgentMessages => matches!(input, Input::Agent(_)),
             Self::AllButSteers => !matches!(input, Input::Steer(_)),
+            Self::Opening => matches!(input, Input::Agent(_) | Input::Report(_, Opens::Turn)),
         }
     }
 }

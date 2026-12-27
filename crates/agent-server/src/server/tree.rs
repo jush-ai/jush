@@ -75,9 +75,9 @@ pub(super) async fn stop_all(session: &AgentSession) {
 pub struct WakeReceipt {
     /// The node that received the message.
     pub node: NodeId,
-    /// Present when the message was persisted into a failed turn without
-    /// waking the recipient because that turn's failure has not passed yet.
-    pub held_by_failure: Option<String>,
+    /// The message was written into the node's failed turn, whose failure has
+    /// not passed yet, and started nothing.
+    pub held: bool,
 }
 
 /// What wakes a conversation's root agent from outside its own turn (such as a
@@ -925,20 +925,16 @@ impl<H: DeviceResolver> Tree<H> {
             Wake::Message(message) => match session.steer_message(message) {
                 Ok(()) => Ok(WakeReceipt {
                     node: root_id,
-                    held_by_failure: None,
+                    held: false,
                 }),
                 Err(SteerError::Closed) => Err(OWNER_CLOSING.to_owned()),
             },
             Wake::Notice(make) => {
                 let message = make(&root_id);
                 match session.accept_agent_message(message).await {
-                    Ok(AgentMessageDelivery::Woke) => Ok(WakeReceipt {
+                    Ok(delivery) => Ok(WakeReceipt {
                         node: root_id,
-                        held_by_failure: None,
-                    }),
-                    Ok(AgentMessageDelivery::HeldByFailure { error }) => Ok(WakeReceipt {
-                        node: root_id,
-                        held_by_failure: Some(error),
+                        held: delivery == AgentMessageDelivery::HeldByFailure,
                     }),
                     Err(AgentMessageError::Closed) => Err(OWNER_CLOSING.to_owned()),
                     Err(error) => Err(error.to_string()),

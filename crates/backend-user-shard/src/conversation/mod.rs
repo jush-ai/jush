@@ -9,7 +9,7 @@
 //! - the subscriptions' CLIs' work on the Subscriptions machine, and the
 //!   provider test;
 //! - the conversations' summaries and the failure facts of their history;
-//! - the resume of a failed turn at its retry time;
+//! - when the failure of a turn passes, and what the turn does then;
 //! - their deletion, and the search index that follows them.
 
 pub(crate) mod agents;
@@ -28,6 +28,7 @@ mod attachment_facts;
 mod failure_facts;
 mod history;
 pub(crate) mod idle_compaction;
+pub(crate) mod failure_waits;
 mod fork;
 mod instructions;
 mod live_reads;
@@ -41,7 +42,6 @@ pub(crate) mod pins;
 pub(crate) mod product;
 mod providers;
 pub(crate) mod restart_resume;
-pub(crate) mod retry_resume;
 mod runs_on;
 pub mod side_questions;
 pub mod search;
@@ -81,6 +81,7 @@ use jush_web_api_protocol::ids::UserId;
 pub use self::deletion::finish_deletions;
 pub use self::attachment_facts::{attachment_facts, named_blocks, replies, reply_block_facts};
 pub use self::failure_facts::failure_facts;
+pub use self::failure_waits::arm_failure_waits;
 pub use self::fork::{ForkRefusal, recover_forks};
 pub use self::idle_compaction::arm_idle_compactions;
 pub use self::restart_resume::resume_after_restart;

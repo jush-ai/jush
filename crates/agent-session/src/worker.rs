@@ -224,6 +224,11 @@ async fn execute(
             compaction::preflight(s, cancel).await?;
             turn::run(s, cancel).await
         }
+        ActionKind::GoOn => {
+            turn::apply_switch(s, cancel).await?;
+            compaction::preflight(s, cancel).await?;
+            turn::run(s, cancel).await
+        }
         ActionKind::Retry => retry(s, cancel).await,
         ActionKind::Resume { reason } => resume(s, cancel, reason.clone()).await,
         ActionKind::Edit => editing::run(s, cancel).await,

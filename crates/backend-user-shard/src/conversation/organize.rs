@@ -28,7 +28,7 @@ use jush_web_api_protocol::conversations::{ConversationPatch, ConversationStatus
 use jush_backend_device_access::attachment_commands;
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::root_of;
-use jush_agent_server::{Wake, WakeReceipt};
+use jush_agent_server::Wake;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
@@ -44,6 +44,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::cost_report::{ConversationCost, CostArgs, cost};
+use super::failure_waits::FailureLook;
 use super::history::{history_group, shell_word};
 use super::search::{ListScope, search_records};
 use crate::schedules::message::Finished;
@@ -62,7 +63,7 @@ const PROJECTS_SUMMARY: &str = "List the user's projects of every workspace: id,
 
 const LIST_SUMMARY: &str = "List the user's conversations of every workspace, active and archived, newest change first, twenty to a page: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle), when it was archived and the time of the last change. --archived lists only archived conversations, last archived first. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to `history --conversation` and `cost --conversation` to read it, and to `send` for an unarchived one; stderr names the next page.";
 
-const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. An attachment it names as <attachment id=\"a3\" /> goes along. A busy recipient takes it into its running turn; an idle one wakes unless its last turn failed (then the message waits there for the user). Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
+const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. An attachment it names as <attachment id=\"a3\" /> goes along. A busy recipient takes it into its running turn; an idle one wakes, at the latest when its provider's limit resets. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
 
 const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. An attachment it names as <attachment id=\"a3\" /> goes along. It starts in this conversation's device and directory, or in --project's, with this conversation's model and workflow, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; with --wake-when-done, you wake when its first turn ends, with how it ended and its last answer.";
 
@@ -262,16 +263,11 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
         None => name,
         Some(number) => format!("agent {number} of {name}"),
     };
-    let line = match receipt.held_by_failure {
-        Some(error) if wakes => format!(
-            "Delivered to {shown}, but it did not wake because its last turn failed ({error}). The message waits there until the user resumes that conversation or writes to it; you will wake once it finishes.\n"
-        ),
-        Some(error) => format!(
-            "Delivered to {shown}, but it did not wake because its last turn failed ({error}). The message waits there until the user resumes that conversation or writes to it.\n"
-        ),
-        None => format!("Sent to {shown}.{}\n", woken(wakes)),
+    let sent = match receipt.waits_until {
+        Some(until) => delivered(&shown, until),
+        None => format!("Sent to {shown}."),
     };
-    port.stdout(line).await?;
+    port.stdout(format!("{sent}{}\n", woken(wakes))).await?;
     Ok(0)
 }
 
@@ -327,6 +323,24 @@ struct Sender {
     origin: Option<BlockId>,
 }
 
+/// What the shard tells of a message from outside a conversation's tree.
+pub(crate) struct Delivery {
+    /// The agent that took it.
+    pub(crate) node: NodeId,
+    /// The agent's failed turn holds it and goes on with it at this time, when
+    /// its vendor takes requests again; none once it woke the agent.
+    pub(crate) waits_until: Option<Timestamp>,
+}
+
+/// What the sender reads of a message that `shown` holds until its vendor
+/// takes requests again.
+pub(crate) fn delivered(shown: &str, until: Timestamp) -> String {
+    format!(
+        "Delivered to {shown}. Its provider refuses requests until {}; it goes on with the message then.",
+        output::instant(until)
+    )
+}
+
 impl Shard {
     /// Wakes the agent `node` of the conversation with the message `message`
     /// builds for the agent that takes it (`AgentServer::wake`): an agent's
@@ -341,7 +355,7 @@ impl Shard {
         conversation: &ConversationId,
         _node: &NodeId,
         message: &dyn Fn(&NodeId) -> AgentMessage,
-    ) -> Result<WakeReceipt, String> {
+    ) -> Result<Delivery, String> {
         self.subagents().clear_direct_turn_intent(conversation);
         let root = root_of(conversation);
         if self.agent().tree(&root).is_none() {
@@ -354,11 +368,18 @@ impl Shard {
             self.restore_tree(conversation).await?;
         }
         let resuming = self.settle_failure_hold(conversation).await;
-        let mut receipt = self.agent().wake(&root, Wake::Notice(message)).await?;
-        if resuming {
-            receipt.held_by_failure = None;
-        }
-        Ok(receipt)
+        let receipt = self.agent().wake(&root, Wake::Notice(message)).await?;
+        // A turn that failed as the message came may hold it before the shard
+        // looked at its failure.
+        let waits_until = if receipt.held && !resuming {
+            match self.look_at_failure(conversation).await {
+                FailureLook::Waits(until) => Some(until),
+                FailureLook::GoesOn | FailureLook::Rests => None,
+            }
+        } else {
+            None
+        };
+        Ok(Delivery { node: receipt.node, waits_until })
     }
 
     /// Gives `to` the attachments of `from` that `text`, a message between
@@ -405,7 +426,7 @@ impl Shard {
 /// The wake is kept once the message is admitted, so a message the
 /// recipient holds on neither its path nor its queue was removed; the check
 /// after keeping it settles a rest that came first.
-async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &NodeId, content: &str) -> Result<WakeReceipt, String> {
+async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &NodeId, content: &str) -> Result<Delivery, String> {
     let content = shard.carry_attachments(&sender.sending, to, content).await?;
     let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
     let timestamp = shard.services().clock.now();
@@ -444,7 +465,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
         to_conversation = %to,
         kind = "conversation",
         message = %id,
-        held_by_failure = receipt.held_by_failure.is_some(),
+        waits_until_ms = receipt.waits_until.map(|until| until.as_millisecond()),
         "an agent's message to another conversation was accepted"
     );
     Ok(receipt)

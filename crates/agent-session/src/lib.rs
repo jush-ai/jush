@@ -323,9 +323,19 @@ impl SteerError {
 pub enum AgentMessageDelivery {
     /// Queued into a running turn or opened a new continuation turn.
     Woke,
-    /// Written into the last failed turn without opening a new turn because
-    /// the failure has not passed yet.
-    HeldByFailure { error: String },
+    /// Written into the last failed turn, whose failure has not passed yet.
+    HeldByFailure,
+}
+
+/// What a failed turn that took input while it waited does once its failure
+/// has passed ([`AgentSession::failure_passed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakenInput {
+    /// The turn goes on with it.
+    GoesOn,
+    /// It stays for what arrives next, as for a turn that failed long before
+    /// its conversation opened.
+    Stays,
 }
 
 /// Why an agent message was refused (`crates/agent-session/src/input.rs`).
@@ -882,6 +892,7 @@ impl AgentSession {
             } else if interrupted {
                 core.record_interruption();
             }
+            core.note_restored_failure();
             core.commit();
         });
         let commands = session.shared.read(|core| core.watched.commands());
@@ -1638,9 +1649,16 @@ impl AgentSession {
 
     /// Says that the failure of the failed turn whose record is `failure` has
     /// passed: a request could succeed again, so input that arrives from now on
-    /// opens a turn. The turn's Resume stays the user's.
-    pub fn failure_passed(&self, failure: &BlockId) {
-        self.shared.update(|core| core.failure_passed(failure));
+    /// opens a turn, and the turn goes on with what it took as `taken` says.
+    /// Without any, its Resume stays the user's. Answers whether it goes on.
+    pub fn failure_passed(&self, failure: &BlockId, taken: TakenInput) -> bool {
+        self.shared.update(|core| core.failure_passed(failure, taken))
+    }
+
+    /// Whether the last turn failed before the session was restored and took
+    /// nothing since, so what it holds may be of any age.
+    pub fn failed_before_restore(&self) -> bool {
+        self.shared.read(SessionCore::failed_before_restore)
     }
 
     /// Lets waiting input open a continuation again after

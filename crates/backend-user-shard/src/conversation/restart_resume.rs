@@ -80,7 +80,7 @@ pub const RESTART_REASON: &str = "Jush resumed this turn after the backend resta
 /// done for half a minute, and every request of a page waited as long. What an
 /// opening waits for on a device is waited for before, since a wait needs no
 /// processor.
-fn at_once() -> usize {
+pub(crate) fn at_once() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
 

@@ -65,7 +65,7 @@ use crate::conversation::subscription_cli::{SubscriptionCli, SubscriptionsMachin
 use crate::conversation::project_files::ProjectFiles;
 use crate::conversation::notifications::Notifications;
 use crate::conversation::restart_resume::RestartResumes;
-use crate::conversation::retry_resume::RetryResumes;
+use crate::conversation::failure_waits::FailureWaits;
 use crate::conversation::idle_compaction::IdleCompactions;
 use crate::conversation::search::SearchIndexer;
 use crate::conversation::suggested_replies::SuggestedReplies;
@@ -176,9 +176,8 @@ pub struct Shard {
     worktrees: worktrees::WorktreesHeld,
     /// The user's schedules' scheduler, change watches and URL calls.
     schedules: crate::schedules::Schedules,
-    /// Each conversation's timer for the retry time of its root's failed
-    /// turn.
-    retry_resumes: RetryResumes,
+    /// The conversations whose failed turn waits for its vendor.
+    failure_waits: FailureWaits,
     /// The conversations whose turn a restart interrupted that it resumes.
     restart_resumes: RestartResumes,
     /// Runtime state for independent subagent conversations.
@@ -287,7 +286,7 @@ impl Shard {
             forwards: port_forwards::ForwardsHeld::default(),
             worktrees: worktrees::WorktreesHeld::default(),
             schedules: crate::schedules::Schedules::default(),
-            retry_resumes: RetryResumes::default(),
+            failure_waits: FailureWaits::default(),
             restart_resumes: RestartResumes::default(),
             subagents: crate::conversation::agents::SubagentRuntime::default(),
             idle_compactions: IdleCompactions::default(),
@@ -321,8 +320,8 @@ impl Shard {
         &self.schedules
     }
 
-    pub(crate) fn retry_resumes(&self) -> &RetryResumes {
-        &self.retry_resumes
+    pub(crate) fn failure_waits(&self) -> &FailureWaits {
+        &self.failure_waits
     }
 
     pub(crate) fn restart_resumes(&self) -> &RestartResumes {
@@ -482,7 +481,7 @@ impl Shard {
         closed("the sync channels ended", self.sync_channels.wait()).await;
         self.services.sync.forget(self.user());
         self.stop_idle_watches();
-        self.retry_resumes.clear();
+        self.failure_waits.clear();
         self.idle_compactions.clear();
         self.ephemeral_expiry.clear();
         self.cloud.stop();
@@ -939,6 +938,9 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.
                         shard.tasks.spawn_local(shard.clone().follow_for_search());
+                        // So do the failed turns that wait for their vendor,
+                        // the changes of the user's providers.
+                        shard.tasks.spawn_local(shard.clone().follow_failure_waits());
                         // So do the processes prepared ahead, the changes of
                         // the accounts they were started with.
                         let changes = services.vault.account_changes();

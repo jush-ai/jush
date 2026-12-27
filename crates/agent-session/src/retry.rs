@@ -21,7 +21,9 @@ use jush_provider_common::{ErrorCode, ProviderFailure};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Attempts per request, the first included. Bounded so a request that
-    /// keeps failing ends instead of retrying without end.
+    /// keeps failing ends instead of retrying without end: ten last through a
+    /// vendor's short overload, about 75 seconds of waits on average, as Claude
+    /// Code's and OpenCode's do.
     pub max_attempts: u32,
     /// The cap of the random wait before the second attempt; it doubles with
     /// each retry.
@@ -34,7 +36,7 @@ pub struct RetryPolicy {
 impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
-            max_attempts: 4,
+            max_attempts: 10,
             base_delay: Duration::from_secs(1),
             max_delay: Duration::from_secs(30),
         }

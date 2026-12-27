@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     ActionEnd, ActionHandle, ActionReply, AdmissionError, AgentMessageDelivery, AgentMessageError, ErrorReport,
-    Execution, IdleCompactionDue, ModelSwitch, SessionEvent, Settle, Status, SteerError,
+    Execution, IdleCompactionDue, ModelSwitch, SessionEvent, Settle, Status, SteerError, TakenInput,
     cancel::{CancelReason, TurnCancel},
     compaction::{IDLE_COMPACTION_SHARE, IDLE_COMPACTION_WINDOW},
     editing::{EditCheck, EditError, EditInFlight, EditSubmission},
@@ -125,7 +125,10 @@ pub(crate) struct SessionCore {
     /// ([`failed_turn_holds`](Self::failed_turn_holds)). Not saved: the
     /// backend, which reads when a failure passes, says it again after a
     /// restore.
-    passed_failure: Option<BlockId>,
+    passed_failure: Option<PassedFailure>,
+    /// The record of the failed turn the session was restored with, until that
+    /// turn takes input again.
+    restored_failure: Option<BlockId>,
     /// The session sends one request per turn and runs no tool, as a
     /// session copy does.
     pub(super) one_request: bool,
@@ -314,8 +317,9 @@ pub(super) struct ActionRun {
     /// which clients see as `compacting_idle` from its start to its end.
     idle_compaction: bool,
     /// The transcript's revision when the action started: an action that
-    /// wrote nothing since has not begun.
-    started_at: u64,
+    /// wrote nothing since has not begun. None for one that goes on with a turn
+    /// already begun.
+    started_at: Option<u64>,
     /// The message a send started with, until its `user` block is written:
     /// clients show it as the turn's starting message, so the state holds
     /// every message the session accepted, and its held bytes stay.
@@ -471,6 +475,9 @@ pub(super) enum ActionKind {
     /// Input that arrived while nothing ran, command reports or agent
     /// messages: it opens a turn of its own, never shown in the queue.
     Continue,
+    /// The failed turn goes on with the input it took while it waited, which
+    /// its transcript holds already.
+    GoOn,
     Retry,
     /// Resumes the unfinished turn; `reason` says what made Jush resume it,
     /// none when the user did.
@@ -499,6 +506,7 @@ impl ActionKind {
         match self {
             Self::Send { .. } => "send",
             Self::Continue => "continue",
+            Self::GoOn => "go_on",
             Self::Retry => "retry",
             Self::Resume { .. } => "resume",
             Self::Compact { .. } => "compact",
@@ -513,6 +521,26 @@ impl ActionKind {
     fn runs_turn(&self) -> bool {
         !matches!(self, Self::Compact { .. } | Self::Clear | Self::Switch { .. })
     }
+}
+
+/// A failure that has passed: a request could succeed again.
+struct PassedFailure {
+    /// Its record.
+    failure: BlockId,
+    then: AfterFailure,
+}
+
+/// What the failed turn does with the input it took, once its failure has
+/// passed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterFailure {
+    /// The input stays for what arrives next.
+    Stays,
+    /// The turn goes on with it once nothing runs.
+    GoesOn,
+    /// The turn went on. It does once for each failure, since what ends it
+    /// again may leave no new record, as a save that fails.
+    WentOn,
 }
 
 /// What one `abort` found to stop.
@@ -729,6 +757,7 @@ impl SessionCore {
             activity: Activity::Idle,
             held: false,
             passed_failure: None,
+            restored_failure: None,
             one_request: parts.one_request,
             request_turn: parts.request_turn,
             disposing: false,
@@ -1125,7 +1154,7 @@ impl SessionCore {
     /// The steers that wait join the turn that starts at its first boundary.
     ///
     /// A root whose last turn failed writes the input that waits into that turn
-    /// instead.
+    /// instead, and goes on with it once the failure has passed.
     pub(super) fn start_next(&mut self) {
         if self.disposing {
             self.queue_steers(0);
@@ -1156,6 +1185,14 @@ impl SessionCore {
             Some(action) => {
                 let queued_ms = self.ms_since(action.admitted_at);
                 (action.kind, action.turn, action.reply, queued_ms)
+            }
+            None if self.goes_on() => {
+                if let Some(passed) = &mut self.passed_failure {
+                    passed.then = AfterFailure::WentOn;
+                }
+                self.log_wakeup("failure_passed");
+                let turn = self.transcript.last_turn().cloned().unwrap_or_else(|| self.new_turn());
+                (ActionKind::GoOn, turn, None, 0)
             }
             None if self.wants_continuation() => {
                 let cause = if self.inputs.has_report() { "report" } else { "agent_message" };
@@ -1195,7 +1232,7 @@ impl SessionCore {
             stage: TurnStage::Preparing,
             compacting: matches!(kind, ActionKind::Compact { .. }),
             idle_compaction: matches!(kind, ActionKind::Compact { idle: true }),
-            started_at: self.transcript.version().revision,
+            started_at: (!matches!(kind, ActionKind::GoOn)).then(|| self.transcript.version().revision),
             sends: matches!(kind, ActionKind::Send { .. }),
             runs_turn: kind.runs_turn(),
             unwritten,
@@ -1236,14 +1273,15 @@ impl SessionCore {
     ///
     /// A root's turn that ended with an `error` block does, while a child's
     /// parent decides for it. The user's action writes after the record, which
-    /// ends the hold. Otherwise each wakeup would start a turn that fails the
-    /// same way, a whole history sent for nothing.
+    /// ends the hold.
     ///
-    /// Once the failure has passed, as a usage limit does when an account has
-    /// room again, a wakeup would not fail the same way: input that arrives
-    /// then opens a turn as it does after an answered one. What the hold wrote
-    /// into the failed turn starts nothing by itself, since resuming the failed
-    /// work is the user's to decide.
+    /// The backend, which reads what the vendor said, says at once that a
+    /// failure has passed unless the vendor named when it takes requests again:
+    /// until then each wakeup would send a whole history to be refused
+    /// (`crates/backend-user-shard/src/conversation/failure_waits.rs`). Once it
+    /// has passed, input that arrives opens a turn as it does after an answered
+    /// one, and what the failed turn took meanwhile has it go on
+    /// ([`goes_on`](Self::goes_on)).
     ///
     /// A Stop holds nothing, since the user stopped the work, not the agent's
     /// ability to answer.
@@ -1252,7 +1290,39 @@ impl SessionCore {
             && self
                 .transcript
                 .turn_failure()
-                .is_some_and(|failure| self.passed_failure.as_ref() != Some(&failure.id))
+                .is_some_and(|failure| self.passed(&failure.id).is_none())
+    }
+
+    /// What follows the failure `failure`, once it has passed.
+    fn passed(&self, failure: &BlockId) -> Option<AfterFailure> {
+        self.passed_failure
+            .as_ref()
+            .filter(|passed| &passed.failure == failure)
+            .map(|passed| passed.then)
+    }
+
+    /// Whether the failed turn goes on by itself: its failure has passed, and
+    /// it took input after its record.
+    ///
+    /// The model reads that input last, as if it had arrived now. A turn goes on
+    /// once after each failure, and one that fails again has nothing after its
+    /// new record, so it cannot go on without end.
+    fn goes_on(&self) -> bool {
+        !self.held
+            && self.transcript.turn_failure().is_some_and(|failure| {
+                self.passed(&failure.id) == Some(AfterFailure::GoesOn) && self.took_input_after(&failure.id)
+            })
+    }
+
+    /// Whether an agent message or a command report stands after the record
+    /// `failure`.
+    fn took_input_after(&self, failure: &BlockId) -> bool {
+        self.transcript
+            .blocks()
+            .iter()
+            .rev()
+            .take_while(|block| block.id() != failure)
+            .any(|block| matches!(block, Block::AgentMessage(_) | Block::Wakeup(_)))
     }
 
     /// Whether no running or queued turn will run after the current activity
@@ -1282,30 +1352,43 @@ impl SessionCore {
     }
 
     fn agent_message_delivery(&self) -> AgentMessageDelivery {
-        if self.no_turn_follows()
-            && !self.held
-            && self.failed_turn_holds()
-            && let Some(failure) = self.transcript.turn_failure()
-        {
-            return AgentMessageDelivery::HeldByFailure {
-                error: failure.message.clone(),
-            };
+        if self.no_turn_follows() && !self.held && self.failed_turn_holds() {
+            return AgentMessageDelivery::HeldByFailure;
         }
         AgentMessageDelivery::Woke
     }
 
     /// Ends the hold of the failed turn whose record is `failure`, whose
-    /// failure has passed. A failure that is no longer the last turn's
-    /// changes nothing.
-    pub(super) fn failure_passed(&mut self, failure: &BlockId) {
-        if self
-            .transcript
-            .turn_failure()
-            .is_some_and(|last| &last.id == failure)
-        {
-            self.passed_failure = Some(failure.clone());
-            self.wake();
+    /// failure has passed, and has the turn go on with what it took as `taken`
+    /// says. Answers whether it goes on.
+    ///
+    /// A failure that is no longer the last turn's changes nothing. One said to
+    /// have passed twice goes on when either says so.
+    pub(super) fn failure_passed(&mut self, failure: &BlockId, taken: TakenInput) -> bool {
+        if self.transcript.turn_failure().is_none_or(|last| &last.id != failure) {
+            return false;
         }
+        let then = match (self.passed(failure), taken) {
+            (Some(AfterFailure::WentOn), _) => AfterFailure::WentOn,
+            (Some(AfterFailure::GoesOn), _) | (_, TakenInput::GoesOn) => AfterFailure::GoesOn,
+            (Some(AfterFailure::Stays) | None, TakenInput::Stays) => AfterFailure::Stays,
+        };
+        self.passed_failure = Some(PassedFailure { failure: failure.clone(), then });
+        let goes_on = self.goes_on();
+        self.wake();
+        goes_on
+    }
+
+    /// Notes the failure the session was restored with.
+    pub(super) fn note_restored_failure(&mut self) {
+        self.restored_failure = self.transcript.turn_failure().map(|failure| failure.id.clone());
+    }
+
+    /// Whether the last turn failed before the session was restored and took
+    /// nothing since.
+    pub(super) fn failed_before_restore(&self) -> bool {
+        self.restored_failure.is_some()
+            && self.transcript.turn_failure().map(|failure| &failure.id) == self.restored_failure.as_ref()
     }
 
     /// Writes the agent messages and command reports that wait into the failed
@@ -1321,7 +1404,10 @@ impl SessionCore {
         let Some(turn) = self.transcript.last_turn().cloned() else {
             return;
         };
-        self.write_inputs_into(turn, Take::Everything, "failed_turn");
+        if self.inputs.has_report() || self.inputs.has_agent_input() {
+            self.restored_failure = None;
+        }
+        self.write_inputs_into(turn, Take::Opening, "failed_turn");
     }
 
     /// Keeps waiting input from opening a continuation until the node's
@@ -1545,12 +1631,13 @@ impl SessionCore {
         self.release_media();
     }
 
-    /// Whether the running action wrote into the transcript: one that wrote
-    /// nothing has begun no turn, so nothing of it is left unfinished.
+    /// Whether the running action wrote into the transcript, or goes on with a
+    /// turn already begun: any other has begun no turn, so nothing of it is
+    /// left unfinished.
     fn action_began(&self) -> bool {
         matches!(
             &self.activity,
-            Activity::Running(run) if run.started_at != self.transcript.version().revision
+            Activity::Running(run) if run.started_at != Some(self.transcript.version().revision)
         )
     }
 
@@ -1844,11 +1931,11 @@ impl SessionCore {
     }
 
     /// A failed action writes the agent messages and the command reports
-    /// that wait, and completes the calls it did not run, then reports the
-    /// failure. The human steers open the next turn: the user's own act ends
-    /// the failure's hold, as a message sent then does.
+    /// that wait and would open a turn, and completes the calls it did not run,
+    /// then reports the failure. The human steers open the next turn: the user's
+    /// own act ends the failure's hold, as a message sent then does.
     pub(super) fn fail(&mut self, report: &ErrorReport) {
-        self.write_inputs(Take::AllButSteers, "failure");
+        self.write_inputs(Take::Opening, "failure");
         self.abort_executing_calls(&CallEnd::Failed(&report.message));
         self.commit();
         self.outbox.push(SessionEvent::Error {
@@ -2272,9 +2359,7 @@ impl SessionCore {
                 && let Some(failure) = self.transcript.turn_failure()
                 && self.written_after(&failure.id, &message.id)
             {
-                return Ok(AgentMessageDelivery::HeldByFailure {
-                    error: failure.message.clone(),
-                });
+                return Ok(AgentMessageDelivery::HeldByFailure);
             }
             return Ok(AgentMessageDelivery::Woke);
         }

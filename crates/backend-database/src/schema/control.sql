@@ -805,6 +805,17 @@ CREATE TABLE idle_compactions (
   carried         INTEGER NOT NULL CHECK (carried > 0)
 ) STRICT;
 
+-- The conversations whose root's last turn failed until a time the vendor
+-- named: the failure's record, that time and the account refused, none for an
+-- entry without accounts. A row goes with its conversation, once the user acts
+-- and once the failure has passed.
+CREATE TABLE failure_waits (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  error_id        TEXT NOT NULL,
+  retry_at        INTEGER NOT NULL,
+  account_id      TEXT
+) STRICT;
+
 -- Each share of a conversation or of one answer of it, behind its token,
 -- the only key to it (`sharing.md` § Storage and routes): its owner, its
 -- conversation, its kind, the answer's block for an answer's share, and when
