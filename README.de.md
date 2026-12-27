@@ -75,7 +75,7 @@ unterstützte Systeme, HTTPS, den Canary-Kanal und die Kosten jeder Variante.
 - **Programmieren**: Repositorys bearbeiten, Builds und Tests ausführen, jede Änderung als Diff prüfen.
 - **Recherche**: im Web suchen und Seiten, PDFs und Dokumente lesen.
 - **Echter Browser**: Jush steuert Chrome. Schau zu und übernimm jederzeit.
-- **Handy-Apps**: Apps auf iOS-Simulatoren und Android-Emulatoren installieren und testen.
+- **Handy-Apps**: Apps auf iOS-Simulatoren, Android-Emulatoren und Android-Geräten über adb installieren und testen.
 - **Dateien und Daten**: Dokumente, Tabellen und Bilder, zurück als Anhänge.
 - **Bilder, Video und Audio**: erstellt über die Modellanbieter, die du hinzufügst.
 - **Kommentare und Fragen**: Wörter in einer Antwort markieren und danach fragen.

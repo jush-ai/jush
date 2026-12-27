@@ -8,7 +8,7 @@
  */
 import type { Component } from 'vue'
 import { ArrowLeft, BookOpen, Camera, Circle, Columns2, House, Lock, RectangleVertical, RotateCcw, RotateCw, Square, SunMoon, Volume1, Volume2 } from '@lucide/vue'
-import type { FoldDevice, LiveFold, Posture, MobilePlatform, OnDevice, PressButton, RecordDevice, RotateDevice } from '../generated/plugin'
+import type { DeviceKind, FoldDevice, LiveFold, Posture, MobilePlatform, OnDevice, PressButton, RecordDevice, RotateDevice } from '../generated/plugin'
 
 /** A page method's call: its name and parameters. */
 export type DeviceCall =
@@ -59,6 +59,8 @@ export interface DeviceControl {
   platform?: MobilePlatform
   /** The folds whose devices alone have it, as only a foldable has Closed and Open, and only a hinged one Half Open. */
   folds?: readonly LiveFold['kind'][]
+  /** Whether a virtual display goes without it, as Lock turns the whole phone's screen off. */
+  notVirtual?: boolean
 }
 
 function fixed(label: ControlLabel, icon: Component, call: (device: string) => DeviceCall, group = false): DeviceControl {
@@ -106,7 +108,10 @@ export const DEVICE_CONTROLS: readonly DeviceControl[] = [
     ...fixed('toolbar.back', ArrowLeft, (device) => ({ method: 'press', params: { device, button: 'back' } })),
     platform: 'android',
   },
-  fixed('toolbar.lock', Lock, (device) => ({ method: 'press', params: { device, button: 'lock' } })),
+  {
+    ...fixed('toolbar.lock', Lock, (device) => ({ method: 'press', params: { device, button: 'lock' } })),
+    notVirtual: true,
+  },
   fixed('toolbar.volumeUp', Volume2, (device) => ({ method: 'press', params: { device, button: 'volume-up' } })),
   fixed('toolbar.volumeDown', Volume1, (device) => ({ method: 'press', params: { device, button: 'volume-down' } })),
   fixed('toolbar.screenshot', Camera, (device) => ({ method: 'screenshot', params: { device } }), true),
@@ -119,8 +124,10 @@ export const DEVICE_CONTROLS: readonly DeviceControl[] = [
   },
 ]
 
-/** The controls of a device of `platform` that folds as `fold` says, none of another platform's or fold's own. */
-export function deviceControls(platform: MobilePlatform | null, fold: LiveFold['kind'] | null = null): readonly DeviceControl[] {
+/** The controls of a device of `platform` that is `kind` and folds as `fold` says, none of another platform's or fold's own. */
+export function deviceControls(platform: MobilePlatform | null, fold: LiveFold['kind'] | null = null, kind: DeviceKind | null = null): readonly DeviceControl[] {
   return DEVICE_CONTROLS.filter((control) =>
-    (control.platform === undefined || control.platform === platform) && (control.folds === undefined || (fold !== null && control.folds.includes(fold))))
+    (control.platform === undefined || control.platform === platform)
+    && (control.folds === undefined || (fold !== null && control.folds.includes(fold)))
+    && !(control.notVirtual && kind === 'virtual-display'))
 }

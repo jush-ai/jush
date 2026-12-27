@@ -173,17 +173,22 @@ pub enum ColorScheme {
 /// conversation, followed by the entry's id.
 pub const PROVIDER_SCOPE_PREFIX: &str = "provider-";
 
+/// The start of the scope name of work the user asks of one of their devices
+/// outside any conversation, such as connecting a phone to it in Settings,
+/// followed by the device's id.
+pub const DEVICE_SCOPE_PREFIX: &str = "device-";
+
 /// Whether the scope `name` of a context is a conversation's, not the one of
 /// work that belongs to none: a resident names a conversation in its log only
 /// when the work serves one.
 pub fn is_conversation_scope(name: &str) -> bool {
-    !name.starts_with(PROVIDER_SCOPE_PREFIX)
+    !name.starts_with(PROVIDER_SCOPE_PREFIX) && !name.starts_with(DEVICE_SCOPE_PREFIX)
 }
 
 /// What a declared command knows beyond its arguments: which conversation it
 /// serves, who started it, and the locale and color scheme its results are
 /// presented in. Work that belongs to no conversation names the provider
-/// entry it serves instead.
+/// entry or the device it serves instead.
 ///
 /// The backend is its only source, and nothing reads it from the environment:
 /// a script can change variables, and every program a job runs inherits them.

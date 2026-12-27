@@ -63,7 +63,7 @@ A tabela a seguir compara os produtos recurso por recurso:
 | Simulador do iOS | ✓ | | ◐¹⁸ | ✓ | | | | |
 | Dispositivo iOS | | | | | | | | |
 | Emulador do Android | ✓ | | ◐¹⁸ | ✓ | | | | |
-| Dispositivo Android | | | ◐¹⁸ | ✓ | | | | |
+| Dispositivo Android | ✓ | | ◐¹⁸ | ✓ | | | | |
 | **Geração de mídia** | | | | | | | | |
 | Geração e edição de imagens | ✓ | ◐²¹ | ◐²¹ | ◐²¹ | ◐²¹ | | ◐²² | ◐²¹ |
 | Geração de vídeo | ✓ | | | | | | | |

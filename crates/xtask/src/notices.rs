@@ -89,6 +89,8 @@ struct Library {
 /// - idb's libraries and guest bridge, in jush-mobile's iOS helper
 ///   (`crates/plugin-mobile/command/build.rs`).
 /// - openatx's UI automation server, jush-mobile's Android helper.
+/// - scrcpy's server, which jush-mobile shows and operates a phone's screens
+///   through (`crates/plugin-mobile/command/build.rs`).
 /// - Cisco's OpenH264 binary, which the device's programs download to encode
 ///   where the device has no hardware encoder and to decode a recording's
 ///   frames, and whose binary license asks the product to credit it
@@ -109,7 +111,7 @@ struct Library {
 ///   them, the only one cargo-about looks for: jemalloc, the backend's memory
 ///   allocator (`crates/backend/src/main.rs`), and Oniguruma, which matches
 ///   the regular expressions of the runner's `find`.
-const LIBRARIES: [Library; 13] = [
+const LIBRARIES: [Library; 14] = [
     Library {
         name: "idb",
         version: "1.7.6",
@@ -121,6 +123,12 @@ const LIBRARIES: [Library; 13] = [
         version: "0.4.0",
         license: "MIT",
         notice: "crates/plugin-mobile/command/android/LICENSE-u2",
+    },
+    Library {
+        name: "scrcpy-server",
+        version: "5.2",
+        license: "Apache-2.0",
+        notice: "crates/plugin-mobile/command/android/LICENSE-scrcpy",
     },
     Library {
         name: "OpenH264",

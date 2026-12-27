@@ -1,6 +1,7 @@
 //! Where one picture differs from another, exactly: the test a source makes
 //! before it codes a picture, so that a screen that drew the same pixels again
-//! costs nothing.
+//! costs nothing. A source whose pictures come from a video asks whether they
+//! are [`alike`], since each coding of one picture gives slightly other pixels.
 
 use jush_shared_h264::Raw;
 use jush_shared_recording_protocol::Area;
@@ -36,5 +37,21 @@ pub fn changed(now: &Raw<'_>, before: &Raw<'_>) -> Option<Area> {
         y: top,
         width: (right - left + 1) as u32,
         height: bottom - top + 1,
+    })
+}
+
+/// Whether no color of `now` is more than `noise`, of 255, from `before`'s.
+pub fn alike(now: &Raw<'_>, before: &Raw<'_>, noise: u8) -> bool {
+    if (now.width, now.height, now.format) != (before.width, before.height, before.format) {
+        return false;
+    }
+    let length = now.width as usize * now.format.bytes();
+    if length == 0 {
+        return true;
+    }
+    now.pixels.chunks_exact(length).zip(before.pixels.chunks_exact(length)).all(|(a, b)| {
+        // The furthest of a whole row, which the compiler finds many colors
+        // at a time where a search for the first would take each alone.
+        a == b || a.iter().zip(b).fold(0, |furthest: u8, (a, b)| furthest.max(a.abs_diff(*b))) <= noise
     })
 }

@@ -1,6 +1,17 @@
 {
   "window": { "name": "Simulators" },
-  "open": { "listFailed": "Couldn’t Load Simulators", "loading": "Loading Simulators…", "none": "No Simulators", "here": "Open", "running": "Running", "elsewhere": "Another conversation has it open.", "unavailable": "Not Available", "opening": "Opening {name}…", "booting": "Starting {name}…" },
+  "open": { "listFailed": "Couldn’t Load Simulators", "loading": "Loading Simulators…", "none": "No Simulators", "here": "Open", "running": "Running", "elsewhere": "Another conversation has it open.", "unavailable": "Not Available", "opening": "Opening {name}…", "booting": "Starting {name}…", "phoneScreen": "Phone Screen", "newVirtualDisplay": "New Virtual Display" },
+  "virtualDisplay": { "name": "{phone} · Virtual Display {number}", "new": "{phone} · Virtual Display" },
+  "settings": {
+    "keywords": "simulator, emulator, phone, Android, iPhone",
+    "description": "To connect an Android phone, ask the agent in a conversation.",
+    "phonesOn": "Phones on {device}",
+    "loadingPhones": "Loading phones…",
+    "phonesFailed": "Couldn’t load the phones",
+    "noPhones": "No phones",
+    "disconnect": "Disconnect",
+    "trouble": { "unauthorized": "Allow debugging on the phone", "offline": "Offline", "not-answering": "Not answering" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Rotate Left",
@@ -45,7 +56,8 @@
     "control": "The simulator couldn’t do that",
     "open": "Couldn’t Open the Simulator",
     "save": "Couldn’t Save the File",
-    "deviceFilesUnreachable": "The device’s files can’t be reached right now."
+    "deviceFilesUnreachable": "The device’s files can’t be reached right now.",
+    "disconnectPhone": "Couldn’t Disconnect the Phone"
   },
   "reasons": {
     "invalid_input": "The simulator can’t take that.",
@@ -62,6 +74,9 @@
     "io_error": "The file couldn’t be written on the device.",
     "driver_error": "The simulator couldn’t do that.",
     "device_lost": "The simulator stopped.",
+    "adb_missing": "This device has no adb.",
+    "pairing_failed": "The phone didn’t accept the code. Get a new one on the phone and try again.",
+    "phone_unreachable": "The device can’t reach that phone.",
     "cancelled": "The request was canceled.",
     "mobile_unavailable": "Simulators couldn’t start on this device.",
     "capture_failed": "The simulator’s screen couldn’t be shown.",

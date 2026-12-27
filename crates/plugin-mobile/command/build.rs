@@ -28,7 +28,10 @@
 //!   driver uses (`android/`), with protox, so no `protoc` is needed;
 //! - fetches the Android helper, openatx's `u2.jar` (MIT), pinned by its
 //!   SHA-256, which the program carries as it is
-//!   (`crates/plugin-mobile/command/src/android/mod.rs`).
+//!   (`crates/plugin-mobile/command/src/android/mod.rs`);
+//! - fetches scrcpy's server (Apache-2.0) the same way, which shows and
+//!   operates a phone's screens
+//!   (`crates/plugin-mobile/command/src/android/scrcpy.rs`).
 //!
 //! # Without a helper
 //!
@@ -68,6 +71,14 @@ const U2_JAR: Pinned = Pinned {
     sha256: "0b74e83c55f443539a9f76f5ce023a51466b764b1100e4097a897053fdfc0eb6",
 };
 
+/// scrcpy's server, run on a phone with `app_process`. It takes no client of
+/// another version, so `src/android/scrcpy.rs` names this one's.
+const SCRCPY_SERVER: Pinned = Pinned {
+    url: "https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-server-v5.2",
+    file: "scrcpy-server-v5.2",
+    sha256: "24c077cb675b72adfa759e9d46a561585201a999fba172e196de85c71aae7e56",
+};
+
 /// A download the build trusts by its SHA-256.
 struct Pinned {
     url: &'static str,
@@ -78,6 +89,7 @@ struct Pinned {
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(jush_ios_helper)");
     println!("cargo::rustc-check-cfg=cfg(jush_android_helper)");
+    println!("cargo::rustc-check-cfg=cfg(jush_scrcpy_server)");
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-changed=android");
     for variable in [IOS_REQUIRED, IOS_ARCHIVE, ANDROID_REQUIRED] {
@@ -120,7 +132,8 @@ fn required(variable: &str) -> bool {
     env::var(variable).is_ok_and(|value| value == "required")
 }
 
-/// The emulator's gRPC client and server, and the Android helper.
+/// The emulator's gRPC client and server, the Android helper, and scrcpy's
+/// server.
 fn android(out: &Path) {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     let proto = manifest.join("android");
@@ -143,6 +156,15 @@ fn android(out: &Path) {
         }
         Err(error) if required => panic!("the Android helper was not fetched: {error}"),
         Err(error) => println!("cargo::warning=jush-mobile carries no Android helper: {error}"),
+    }
+    match fetch(&target_directory(out).join("android-helper"), &SCRCPY_SERVER, required) {
+        Ok(server) => {
+            fs::copy(&server, out.join("scrcpy-server")).expect("scrcpy's server is copied");
+            println!("cargo::rustc-env=JUSH_SCRCPY_SERVER_SHA256={}", SCRCPY_SERVER.sha256);
+            println!("cargo::rustc-cfg=jush_scrcpy_server");
+        }
+        Err(error) if required => panic!("scrcpy's server was not fetched: {error}"),
+        Err(error) => println!("cargo::warning=jush-mobile carries no scrcpy server: {error}"),
     }
 }
 

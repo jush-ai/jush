@@ -6,25 +6,31 @@
 //! simulators with `list` and opens one with `open`; opening wakes a stopped
 //! Cloud, as opening a browser tab does. Every other control operates what
 //! runs without waking it.
+//!
+//! Settings › Simulators is the user's part of the page: its methods are of the
+//! user, not of a conversation, and name the user's device whose adb knows the
+//! phones.
 
 use jush_command_declarations::NativeOperation;
 use jush_command_package_mobile_protocol::PACKAGE;
 use jush_command_package_mobile_protocol::mobile::{
     AppearanceChoice, AppearanceInput, AppearanceResult, CloseInput, CloseResult, DeviceId,
-    FailureDocument, FoldInput, FoldResult, Key, KeyInput, KeyResult, ListInput, ListResult, MobileErrorCode,
+    DeviceKind, DisconnectInput, DisconnectResult, FailureDocument, FoldInput, FoldResult, Key, KeyInput, KeyResult,
+    ListInput, ListResult, MobileErrorCode,
     MobileOperation, OpenInput, OpenResult, PREFIX, RecordAction, RecordInput, RecordResult, RecordTarget,
     RotateInput, RotateResult,
-    Rotation, ScreenshotInput, ScreenshotResult,
+    Rotation, ScreenshotInput, ScreenshotResult, Simulator,
 };
 use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope};
 use jush_web_api_protocol::error::ErrorCode;
+use jush_web_api_protocol::ids;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::tabs::{KIND, added_id};
 use crate::reason::ControlReason;
+use crate::tabs::{KIND, added_id};
 
 /// The operation `name` names, in the mobile package.
 pub(crate) fn operation(name: &str) -> NativeOperation {
@@ -32,6 +38,28 @@ pub(crate) fn operation(name: &str) -> NativeOperation {
         package: PACKAGE.into(),
         operation: format!("{PREFIX}{name}"),
     }
+}
+
+/// `phones { on }`: the phones the adb of the user's device `on` knows.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PhonesOn {
+    pub on: ids::DeviceId,
+}
+
+/// The phones of one of the user's devices.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Phones {
+    pub phones: Vec<Simulator>,
+}
+
+/// `disconnect_phone { on, phone }`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisconnectPhone {
+    pub on: ids::DeviceId,
+    pub phone: String,
 }
 
 /// `close { device }`, `screenshot { device }`.
@@ -134,6 +162,11 @@ pub struct Saved {
 pub(crate) fn page() -> Page {
     Page::new("@jush-ai/plugin-mobile")
         .tab_kind(KIND)
+        .method(Method::new::<PhonesOn, Phones>("phones", Scope::User).calls(operation("list")))
+        .method(
+            Method::new::<DisconnectPhone, DisconnectResult>("disconnect_phone", Scope::User)
+                .calls(operation("disconnect")),
+        )
         .method(Method::new::<ListInput, ListResult>("list", Scope::Conversation).calls(operation("list")))
         .method(Method::new::<OpenInput, Opened>("open", Scope::Conversation).calls(operation("open")))
         .method(Method::new::<OnDevice, CloseResult>("close", Scope::Conversation).calls(operation("close")))
@@ -173,6 +206,30 @@ pub(crate) async fn close(port: &PluginPort, device: &str) -> Result<(), PluginE
     }
 }
 
+/// Answers the page call `method` of the user's with `params`.
+pub(crate) async fn user_call(
+    method: &str,
+    params: Map<String, Value>,
+    port: &PluginPort,
+) -> Result<Value, PluginError> {
+    match method {
+        "phones" => {
+            let PhonesOn { on } = decode(params)?;
+            let listed: ListResult = run(&port.on(on), MobileOperation::List, ListInput {}, CallKind::Looks)
+                .await
+                .map_err(refused)?;
+            to_value(Phones { phones: listed.devices.into_iter().filter(|each| each.kind == DeviceKind::Phone).collect() })
+        }
+        "disconnect_phone" => {
+            let DisconnectPhone { on, phone } = decode(params)?;
+            to_value(
+                operate::<DisconnectResult, _>(&port.on(on), MobileOperation::Disconnect, DisconnectInput { phone }).await?,
+            )
+        }
+        method => Err(PluginError::failed(format!("the simulators have no method {method} of the user's"))),
+    }
+}
+
 /// Answers the page call `method` with `params` for `conversation`.
 pub(crate) async fn call(
     method: &str,
@@ -188,9 +245,7 @@ pub(crate) async fn call(
         // the conversation's devices changed, as it does for the agent's open.
         "open" => {
             let input: OpenInput = decode(params)?;
-            let opened = run::<OpenResult, _>(port, MobileOperation::Open, input, CallKind::Starts)
-                .await
-                .map_err(refused)?;
+            let opened: OpenResult = run(port, MobileOperation::Open, input, CallKind::Starts).await.map_err(refused)?;
             let on = port.device().await?.ok_or(PortFailure::Refused(PortRefusal::NotRunning))?;
             let tab = added_id(&on, opened.device.as_str());
             to_value(Opened { device: opened.device, tab })

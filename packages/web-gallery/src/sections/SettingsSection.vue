@@ -16,6 +16,7 @@ import GallerySettingsFull from '../components/GallerySettingsFull.vue'
 import GallerySettingsRows from '../components/GallerySettingsRows.vue'
 import GallerySkillsShowcase from '../components/GallerySkillsShowcase.vue'
 import GallerySkillsCalls from '../components/GallerySkillsCalls.vue'
+import GallerySimulatorsSettings from '../components/GallerySimulatorsSettings.vue'
 import GalleryWebSearchCalls from '../components/GalleryWebSearchCalls.vue'
 import GalleryWebSearchShowcase from '../components/GalleryWebSearchShowcase.vue'
 import GallerySpecimen from '../components/GallerySpecimen.vue'
@@ -28,7 +29,7 @@ import {
 } from '@jush-ai/web-ui/settings/sections'
 import GallerySettingsProviders from '../components/GallerySettingsProviders.vue'
 import { createSettingsState, gallerySessions, incompleteProviders, mockProviders } from '../fixtures/settings'
-import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
+import { galleryPageHost, openExaSignIn, skillsPlugin, simulatorsPlugin, webPlugin } from '../fixtures/plugins'
 import { PLUGIN_PAGES } from '../generated/pages'
 import { providePageHost, withPluginSections } from '@jush-ai/web-ui/plugins/page'
 import { useGalleryView } from '../gallery-views'
@@ -259,7 +260,7 @@ const noMailSessions = reactive<SettingsSessionHost>({
 // fixture's Plugins page has their plugin on, as the product's do.
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(full.skills), web: webPlugin(full.web) },
+    { skills: skillsPlugin(full.skills), web: webPlugin(full.web), mobile: simulatorsPlugin() },
     { openLink: openExaSignIn },
   ),
 )
@@ -772,6 +773,22 @@ const noCredentials = createCredentialState([])
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
             <GalleryWebSearchCalls />
+          </div>
+        </GallerySpecimen>
+      </GallerySection>
+
+      <GallerySection
+        title="Simulators"
+        note="The simulators plugin’s page over a plugin of its own. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
+      >
+        <GallerySpecimen variant="Wide" wide>
+          <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
+            <GallerySimulatorsSettings />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="Narrow · 360px">
+          <div class="w-[360px] max-w-full rounded-xl border border-line bg-surface-dialog p-4">
+            <GallerySimulatorsSettings :failing="['studio']" />
           </div>
         </GallerySpecimen>
       </GallerySection>

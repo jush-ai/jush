@@ -77,21 +77,7 @@ impl ProductPort for ShardPort {
     ) -> LocalBoxFuture<'a, Result<Value, PortFailure>> {
         Box::pin(async move {
             let shard = self.shard()?;
-            let package = shard
-                .services()
-                .native
-                .package(&operation.package)
-                .ok_or_else(|| failed("the catalog serves no such package"))?
-                .clone();
-            let call = ResidentCall {
-                binding: ResidentBinding {
-                    package,
-                    operation: operation.operation.clone(),
-                },
-                args,
-                input: input.into(),
-                max_bytes: CALL_ANSWER_MAX_BYTES,
-            };
+            let call = resident_call(&shard, operation, args, input)?;
             let kind = match kind {
                 CallKind::Starts => UserCallKind::Starts,
                 CallKind::Operates => UserCallKind::Operates,
@@ -102,9 +88,23 @@ impl ProductPort for ShardPort {
                 .user_call(conversation, device, kind, &call, cancel)
                 .await
                 .map_err(call_failure)?;
-            serde_json::from_slice(&answer).map_err(|error| {
-                failed(format!("the operation answered what is not JSON: {error}"))
-            })
+            json(&answer)
+        })
+    }
+
+    fn device_call<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        operation: &'a NativeOperation,
+        args: Map<String, Value>,
+        input: String,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Value, PortFailure>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            let call = resident_call(&shard, operation, args, input)?;
+            let answer = shard.device_shard().device_call(device, &call, cancel).await.map_err(call_failure)?;
+            json(&answer)
         })
     }
 
@@ -371,6 +371,32 @@ impl ProductPort for ShardPort {
             shard.tasks().spawn_local(work);
         }
     }
+}
+
+/// The call of `operation` with `args` and `input`.
+fn resident_call(
+    shard: &Shard,
+    operation: &NativeOperation,
+    args: Map<String, Value>,
+    input: String,
+) -> Result<ResidentCall, PortFailure> {
+    let package = shard
+        .services()
+        .native
+        .package(&operation.package)
+        .ok_or_else(|| failed("the catalog serves no such package"))?
+        .clone();
+    Ok(ResidentCall {
+        binding: ResidentBinding { package, operation: operation.operation.clone() },
+        args,
+        input: input.into(),
+        max_bytes: CALL_ANSWER_MAX_BYTES,
+    })
+}
+
+/// A package call's answer.
+fn json(answer: &Bytes) -> Result<Value, PortFailure> {
+    serde_json::from_slice(answer).map_err(|error| failed(format!("the operation answered what is not JSON: {error}")))
 }
 
 /// The client of a shard thread's plugins' outbound requests

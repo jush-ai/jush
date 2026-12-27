@@ -1,6 +1,17 @@
 {
   "window": { "name": "模拟器" },
-  "open": { "listFailed": "无法加载模拟器", "loading": "正在加载模拟器…", "none": "没有模拟器", "here": "已打开", "running": "正在运行", "elsewhere": "另一个对话已打开它。", "unavailable": "不可用", "opening": "正在打开“{name}”…", "booting": "正在启动“{name}”…" },
+  "open": { "listFailed": "无法加载模拟器", "loading": "正在加载模拟器…", "none": "没有模拟器", "here": "已打开", "running": "正在运行", "elsewhere": "另一个对话已打开它。", "unavailable": "不可用", "opening": "正在打开“{name}”…", "booting": "正在启动“{name}”…", "phoneScreen": "手机屏幕", "newVirtualDisplay": "新建虚拟屏" },
+  "virtualDisplay": { "name": "{phone} · 虚拟屏 {number}", "new": "{phone} · 虚拟屏" },
+  "settings": {
+    "keywords": "模拟器, 手机, 安卓, Android, iPhone",
+    "description": "要连接安卓手机，请在对话中告诉智能体。",
+    "phonesOn": "{device} 上的手机",
+    "loadingPhones": "正在加载手机…",
+    "phonesFailed": "无法加载手机",
+    "noPhones": "没有手机",
+    "disconnect": "断开连接",
+    "trouble": { "unauthorized": "请在手机上允许调试", "offline": "离线", "not-answering": "无响应" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "向左旋转",
@@ -45,7 +56,8 @@
     "control": "模拟器无法执行此操作",
     "open": "无法打开模拟器",
     "save": "无法存储文件",
-    "deviceFilesUnreachable": "目前无法访问设备上的文件。"
+    "deviceFilesUnreachable": "目前无法访问设备上的文件。",
+    "disconnectPhone": "无法断开手机"
   },
   "reasons": {
     "invalid_input": "模拟器无法接受此操作。",
@@ -62,6 +74,9 @@
     "io_error": "无法在设备上写入文件。",
     "driver_error": "模拟器无法执行此操作。",
     "device_lost": "模拟器已停止。",
+    "adb_missing": "此设备上没有 adb。",
+    "pairing_failed": "手机未接受配对码。请在手机上获取新的配对码后重试。",
+    "phone_unreachable": "设备无法连接到该手机。",
     "cancelled": "请求已取消。",
     "mobile_unavailable": "无法在这台设备上启动模拟器。",
     "capture_failed": "无法显示模拟器屏幕。",

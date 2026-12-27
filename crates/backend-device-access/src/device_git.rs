@@ -32,7 +32,6 @@ use jush_backend_blobs::blobs::UserBlobs;
 use jush_device_interface::{FileKind, Device as _, ProcessEnd, RmOptions, SpawnEnv, SpawnRequest};
 use jush_runner_client::RemoteDevice;
 use jush_shared_types::{BlobRef, StreamKind};
-use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::DeviceId;
 
 use crate::DeviceShard;
@@ -172,11 +171,9 @@ impl dyn DeviceShard + '_ {
     /// The device of the user's paired device `device`, while it is connected.
     async fn git_device(&self, device: &DeviceId) -> Result<RemoteDevice, DeviceGitError> {
         let Some(record) = self
-            .control()
-            .device(device.clone())
+            .paired_device(device)
             .await
             .map_err(|error| DeviceGitError::Failed(error.to_string()))?
-            .filter(|record| record.user == *self.user() && record.kind == DeviceKind::User)
         else {
             return Err(DeviceGitError::NotFound);
         };

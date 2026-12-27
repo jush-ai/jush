@@ -14,6 +14,8 @@
 //!                                                     ios: jush-ios-sim helper
 //!                                                     android: emulator gRPC,
 //!                                                              u2.jar over adb
+//!                                                     a phone: scrcpy's server
+//!                                                              and u2.jar over adb
 //! ```
 //!
 //! # What Jush does
@@ -32,8 +34,11 @@
 //!
 //! # What is supported
 //!
-//! - Only simulators are supported: an iPhone takes no input without a signed
-//!   XCTest runner on it, and a phone holds a person's real accounts.
+//! - Simulators and Android phones are supported: each phone adb reaches, over
+//!   the network or USB, by its own screen and by virtual displays that leave
+//!   that screen as it is (`crates/plugin-mobile/command/src/android/phone.rs`).
+//!   An iPhone is not, as it takes no input without a signed XCTest runner on
+//!   it.
 //! - Only paired devices run them, since a Cloud has neither Xcode nor the
 //!   hardware virtualization the Android Emulator needs.
 //! - Xcode and the Android SDK are the user's. Jush's own helpers, the iOS one

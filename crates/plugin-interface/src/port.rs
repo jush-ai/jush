@@ -84,7 +84,9 @@ pub enum PortMessage {
         scope: Scope,
     },
     /// Runs one operation of a package the plugin's commands bind, on
-    /// `device` or the request's device ([`PluginPort::on`]), with `input` as
+    /// `device` or the request's device ([`PluginPort::on`]), which for a
+    /// request of no conversation is a paired device of the user's that
+    /// `device` names, while it is connected; with `input` as
     /// what it reads: bulk content, such as a document, goes there rather
     /// than in `args`, which the command protocol bounds as metadata.
     PackageCall {

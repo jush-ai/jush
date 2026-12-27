@@ -2,8 +2,9 @@
 //!
 //! The plugin holds:
 //!
-//! - the `jush mobile` group, every leaf bound to an operation of the
-//!   `jush.mobile` command package, which runs it on the device;
+//! - the `jush mobile` group, whose leaves are bound to the operations of the
+//!   `jush.mobile` command package, which runs them on the device;
+//! - Settings › Simulators: the phones of the user's devices;
 //! - the `mobile` user stream of the live view, one per device a page shows;
 //! - the methods behind the window's controls, each the operation of the command
 //!   that does the same;
@@ -15,8 +16,8 @@
 
 mod commands;
 pub mod page;
-mod tabs;
 pub mod reason;
+mod tabs;
 
 use std::rc::Rc;
 
@@ -108,7 +109,7 @@ fn commands() -> CommandPlugin {
         .expect("the mobile group is a valid declaration")
 }
 
-/// One user's mobile plugin: its commands are all native, so only its page
+/// One user's mobile plugin: its commands are all native, so only its page's
 /// calls, its kind's tabs and the package's messages reach it.
 struct Instance {
     commands: CommandPlugin,
@@ -136,8 +137,14 @@ impl Plugin for Instance {
                     Ok(Reply::Result { result })
                 }
                 Request::PageCall {
-                    conversation: None, ..
-                } => Err(PluginError::undeclared("user method")),
+                    method,
+                    params,
+                    conversation: None,
+                    ..
+                } => {
+                    let result = page::user_call(&method, params, &port).await?;
+                    Ok(Reply::Result { result })
+                }
                 // The user closed a device's tab. The plugin adds the
                 // kind's tabs itself, for each device the conversation
                 // opens, by the agent's command or the user's Open.

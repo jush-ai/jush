@@ -1,11 +1,15 @@
-//! What Jush does inside an emulator over adb
+//! What Jush does inside an emulator or a phone over adb
 //! (`crates/plugin-mobile/command/src/android/mod.rs`):
 //!
 //! - the UI tree with its display rotation, a field's text and the clipboard,
 //!   through openatx's `u2.jar`, which `jush-mobile` carries and runs with
 //!   `app_process` as a shell process, not an installed app;
 //! - appearance, the keyboard's tutorials, and keys where the emulator has
-//!   no hardware keyboard to take its own, through the shell.
+//!   no hardware keyboard to take its own, through the shell;
+//! - the UI trees of every display at their full size, through Android's own
+//!   `uiautomator`, since the helper cuts a display's elements at the edges of
+//!   the first one's. It takes seconds, and the helper stops for it: Android
+//!   lets one client at a time automate its UI.
 
 use std::{sync::Arc, time::Duration};
 
@@ -14,7 +18,7 @@ use futures_util::{StreamExt as _, future::BoxFuture, stream::BoxStream};
 use http_body_util::{BodyExt as _, Full};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::{io::{AsyncBufReadExt, BufReader}, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::adb::Adb;
@@ -47,6 +51,11 @@ const PORT: u16 = 9018;
 const PID_FILE: &str = "/data/local/tmp/jush-u2.pid";
 /// How long the helper takes to start.
 const STARTING: Duration = Duration::from_secs(30);
+/// How long Android may take to let go of the UI automation of a tool that
+/// ended, which it does as it hears of the process's end.
+const LETTING_GO: Duration = Duration::from_secs(3);
+/// How often the helper is started again meanwhile.
+const LET_GO_POLL: Duration = Duration::from_millis(100);
 /// What the helper prints once it listens.
 const LISTENING: &str = "http server listening";
 /// What the helper prints when another client holds the UI automation
@@ -58,7 +67,7 @@ const OURS: &str = "CLASSPATH=/data/local/tmp/jush-u2-";
 
 /// Why a command that needs the helper fails while another client, such as
 /// Appium, holds the UI automation connection (`crates/plugin-mobile/command/src/android/mod.rs`).
-pub const TAKEN: &str = "another UI automation client, such as Appium, holds this emulator's UI automation; \
+pub const TAKEN: &str = "another UI automation client, such as Appium, holds this device's UI automation; \
                          Jush takes it back once that client lets it go";
 
 #[cfg(jush_android_helper)]
@@ -71,6 +80,9 @@ pub trait Guest: Send + Sync + 'static {
     /// The screen's tree, every window, as the helper dumps it: XML whose
     /// bounds are in Android's display pixels.
     fn hierarchy(&self) -> BoxFuture<'_, Result<String>>;
+    /// Every display's tree, each window's, as Android's own `uiautomator`
+    /// dumps them, with nothing cut.
+    fn windows(&self) -> BoxFuture<'_, Result<String>>;
     /// The package of the input method, whose window is the software
     /// keyboard; none when it cannot be read.
     fn keyboard(&self) -> BoxFuture<'_, Option<String>>;
@@ -131,8 +143,9 @@ pub trait Guest: Send + Sync + 'static {
     /// Starts `package`'s launcher activity as the launcher does, which
     /// brings a running app's task in front, after stopping the app when
     /// `restart`; answers once its first screen shows, whether its process
-    /// started anew.
-    fn launch<'a>(&'a self, package: &'a str, restart: bool) -> BoxFuture<'a, Result<bool>>;
+    /// started anew. The app shows on the display `display` numbers, moving
+    /// there when it runs on another, or where Android puts it.
+    fn launch<'a>(&'a self, package: &'a str, restart: bool, display: Option<u32>) -> BoxFuture<'a, Result<bool>>;
     /// The user id of the installed `package`, which all its processes run
     /// as.
     fn uid<'a>(&'a self, package: &'a str) -> BoxFuture<'a, Result<u32>>;
@@ -169,6 +182,9 @@ pub struct U2 {
     adb: Adb,
     serial: String,
     server: tokio::sync::Mutex<Option<Server>>,
+    /// Held by each call of the helper, and alone while it must not run; when
+    /// Android's own tool last read the displays.
+    automation: tokio::sync::RwLock<Option<Instant>>,
     /// The input method's package, read once.
     keyboard: tokio::sync::OnceCell<Option<String>>,
 }
@@ -179,6 +195,7 @@ impl U2 {
             adb,
             serial,
             server: tokio::sync::Mutex::default(),
+            automation: tokio::sync::RwLock::default(),
             keyboard: tokio::sync::OnceCell::new(),
         })
     }
@@ -262,13 +279,25 @@ impl U2 {
     /// helper starts again only once that client let it go, which Android
     /// enforces, and until then the call fails saying so.
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let calling = self.automation.read().await;
         {
             let mut server = self.server.lock().await;
             if server.as_ref().is_some_and(|running| running.ended.is_cancelled()) {
                 *server = None;
             }
             if server.is_none() {
-                *server = Some(self.start().await?);
+                *server = Some(loop {
+                    match self.start().await {
+                        // The tool this program ran is not the client that
+                        // holds it for long.
+                        Err(DriverError::Failed(why))
+                            if why == TAKEN && calling.is_some_and(|read| read.elapsed() < LETTING_GO) =>
+                        {
+                            tokio::time::sleep(LET_GO_POLL).await;
+                        }
+                        started => break started?,
+                    }
+                });
             }
         }
         let stream = self.adb.open(&self.serial, &format!("tcp:{PORT}")).await?;
@@ -330,6 +359,27 @@ impl Guest for U2 {
                 .as_str()
                 .map(str::to_owned)
                 .ok_or_else(|| DriverError::Failed("the Android helper dumped no tree".into()))
+        })
+    }
+
+    fn windows(&self) -> BoxFuture<'_, Result<String>> {
+        const DUMPED: &str = "/data/local/tmp/jush-windows.xml";
+        Box::pin(async move {
+            let mut alone = self.automation.write().await;
+            // The next call starts the helper again.
+            self.close().await;
+            let said = self
+                .adb
+                .shell(
+                    &self.serial,
+                    &format!("rm -f {DUMPED}; uiautomator dump --windows {DUMPED} 2>&1 | tail -n 3; cat {DUMPED} 2>/dev/null; rm -f {DUMPED}"),
+                )
+                .await?;
+            *alone = Some(Instant::now());
+            match said.find("<?xml") {
+                Some(start) => Ok(said[start..].to_owned()),
+                None => Err(DriverError::Failed(format!("the device's displays did not read: {}", said.trim()))),
+            }
         })
     }
 
@@ -574,7 +624,7 @@ impl Guest for U2 {
         })
     }
 
-    fn launch<'a>(&'a self, package: &'a str, restart: bool) -> BoxFuture<'a, Result<bool>> {
+    fn launch<'a>(&'a self, package: &'a str, restart: bool, display: Option<u32>) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
             let package = package_name(package)?;
             let resolved = self
@@ -599,8 +649,9 @@ impl Guest for U2 {
                 .shell(
                     &self.serial,
                     &format!(
-                        "am start -W {}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n '{component}'",
-                        if restart { "-S " } else { "" }
+                        "am start -W {}{}-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n '{component}'",
+                        if restart { "-S " } else { "" },
+                        display.map(|display| format!("--display {display} ")).unwrap_or_default()
                     ),
                 )
                 .await?;
@@ -658,17 +709,39 @@ impl Guest for U2 {
 
 /// The tree in `xml` as the commands read it: each window's elements that
 /// say or do something, in Android's display pixels; the keys of the
-/// input method `keyboard` names as keyboard keys.
-pub fn tree(xml: &str, keyboard: Option<&str>) -> Result<(u8, Vec<RawElement>)> {
+/// input method `keyboard` names as keyboard keys; of the display `display`
+/// numbers alone, or of every one. The rotation is the first display's.
+pub fn tree(xml: &str, keyboard: Option<&str>, display: Option<u32>) -> Result<(u8, Vec<RawElement>)> {
     let document = roxmltree::Document::parse(xml)
         .map_err(|error| DriverError::Failed(format!("the Android helper's tree does not read: {error}")))?;
     let root = document.root_element();
     let rotation = root.attribute("rotation").and_then(|rotation| rotation.parse::<u8>().ok()).unwrap_or(0) % 4;
     let mut elements = Vec::new();
-    for window in root.children().filter(|node| node.has_tag_name("node")) {
+    for window in windows(root, display) {
         elements.extend(element(window, keyboard));
     }
     Ok((rotation, elements))
+}
+
+/// The topmost node of each window the tree under `root` holds, on `display`
+/// or on every one: the helper's, whose nodes name their display, or
+/// `uiautomator`'s, where each display holds its windows.
+fn windows<'a, 'input>(root: roxmltree::Node<'a, 'input>, display: Option<u32>) -> Vec<roxmltree::Node<'a, 'input>> {
+    let named = |node: &roxmltree::Node<'_, '_>, attribute: &str| {
+        // A helper that names no display knows only the first.
+        let on = node.attribute(attribute).and_then(|id| id.parse::<u32>().ok()).unwrap_or(0);
+        display.is_none_or(|display| display == on)
+    };
+    if root.has_tag_name("displays") {
+        return root
+            .children()
+            .filter(|node| node.has_tag_name("display") && named(node, "id"))
+            .flat_map(|display| display.children().filter(|node| node.has_tag_name("window")))
+            .flat_map(|window| window.children().filter(|node| node.has_tag_name("hierarchy")))
+            .flat_map(|hierarchy| hierarchy.children().filter(|node| node.has_tag_name("node")))
+            .collect();
+    }
+    root.children().filter(|node| node.has_tag_name("node") && named(node, "display-id")).collect()
 }
 
 /// Whether one of the input viewports Android lists in `viewports`, as
@@ -694,13 +767,14 @@ fn takes_touches(viewports: &str, pixels: (f64, f64)) -> bool {
     })
 }
 
-/// The text of the focused node in the helper's tree `xml`; none when no
-/// node has the focus.
-pub fn focused_text(xml: &str) -> Result<Option<String>> {
+/// The text of the focused node in the tree `xml`, on `display` or on any;
+/// none when no node has the focus.
+pub fn focused_text(xml: &str, display: Option<u32>) -> Result<Option<String>> {
     let document = roxmltree::Document::parse(xml)
         .map_err(|error| DriverError::Failed(format!("the Android helper's tree does not read: {error}")))?;
-    Ok(document
-        .descendants()
+    Ok(windows(document.root_element(), display)
+        .into_iter()
+        .flat_map(|window| window.descendants())
         .find(|node| node.has_tag_name("node") && node.attribute("focused") == Some("true"))
         .map(|node| text(node).unwrap_or_default().to_owned()))
 }

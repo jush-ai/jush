@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use jush_command_package_mobile_protocol::{
     live::{LiveCorner, LiveCornerPoint, LiveCorners},
-    mobile::{Appearance, FoldDisplay, Orientation, MobilePlatform, PowerState, SCREENSHOT_LONG_SIDE},
+    mobile::{Appearance, DeviceKind, FoldDisplay, Orientation, MobilePlatform, PowerState, SCREENSHOT_LONG_SIDE},
 };
 use jush_live_view::stream::CaptureEvent;
 use jush_shared_recording::Sink;
@@ -268,6 +268,9 @@ impl Driver for Ios {
                         state,
                         native_id: simulator.udid,
                         name: simulator.name,
+                        default_name: None,
+                link: None,
+                        kind: DeviceKind::Simulator,
                         model: simulator.model,
                         os: simulator.os,
                     }

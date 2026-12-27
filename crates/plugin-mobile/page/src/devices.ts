@@ -69,6 +69,8 @@ export interface MobileApi {
   list(): Promise<ListResult>
   /** Opens the simulator of `nativeId`, booting it first when it is shut down, as `jush mobile open` does. */
   open(nativeId: string): Promise<Opened>
+  /** Opens a new virtual display of the phone of `nativeId`, as `jush mobile open --virtual` does. */
+  openVirtual(nativeId: string): Promise<Opened>
   close(device: string): Promise<void>
   rotate(device: string, turn: Turn): Promise<RotateResult>
   fold(device: string, to: string): Promise<FoldResult>
@@ -97,6 +99,7 @@ export function mobileApi(plugin: ConversationPlugin): MobileApi {
   return {
     list: () => call('list', {} satisfies ListInput, listResultSchema),
     open: (nativeId) => call('open', { device: nativeId } satisfies OpenInput, openedSchema),
+    openVirtual: (nativeId) => call('open', { device: nativeId, virtual: true } satisfies OpenInput, openedSchema),
     close: async (device) => {
       await call('close', { device } satisfies OnDevice, closeResultSchema)
     },

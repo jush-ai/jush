@@ -71,7 +71,7 @@ covers supported systems, HTTPS, the Canary channel and what each setup costs.
 - **Coding**: edit repositories, run builds and tests, review each change as a diff.
 - **Research**: search the web and read pages, PDFs and documents.
 - **Real browser**: Jush drives Chrome. Watch it and take over any time.
-- **Phone apps**: install and test apps on iOS Simulators and Android Emulators.
+- **Phone apps**: install and test apps on iOS Simulators, Android Emulators, and Android phones over adb.
 - **Files and data**: documents, spreadsheets and images, returned as attachments.
 - **Images, video and audio**: made through the model providers you add.
 - **Comments and questions**: select words in a reply to ask about them.

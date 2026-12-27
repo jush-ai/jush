@@ -52,6 +52,10 @@ hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 notify = "8.2"
 roxmltree = "0.21"
+# A phone's screen, which scrcpy's server sends as H.264
+# (`crates/plugin-mobile/command/src/android/scrcpy.rs`), decoded with Cisco's
+# library.
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 # The screen's corners as SystemUI draws them
 # (`crates/plugin-mobile/command/src/live.rs`): the rounded-corner drawable
 # read from its APK, copied to a

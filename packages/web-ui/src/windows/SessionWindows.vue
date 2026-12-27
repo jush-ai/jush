@@ -670,16 +670,23 @@ const systemAfter = computed<TaskbarItem[]>(() => props.own
   .filter((item) => ownOf(item.id)?.used || item.state !== 'closed'))
 /**
  * What Open lists: every window of the work but those that say it does not
- * (`openable`), a device's own window only the primary device's.
+ * (`openable`). A device's own window is the primary device's only, unless its
+ * entry lists what the device has to open (`openMenu`), such as its
+ * simulators, which each device has its own of.
  */
-const opens = computed<TaskbarOpen[]>(() => windows.value.filter((window) => window.window.openable !== false && !elsewhere(window)).map((window) => ({
-  kind: window.window.id,
-  icon: window.window.icon,
-  label: window.window.name(),
-  open: props.stage.find(window.window.id) !== undefined,
-  newTab: window.starts !== null && props.stage.find(window.window.id) !== undefined,
-  menu: window.offers?.openMenu,
-})))
+const opens = computed<TaskbarOpen[]>(() => {
+  const listed = windows.value.filter((window) => window.window.openable !== false && (!elsewhere(window) || window.offers !== null))
+  const tags = deviceTags(listed.map((window) => (window.offers === null ? null : window.window.device ?? null)), props.work?.devices ?? [])
+  return listed.map((window, at) => ({
+    kind: window.window.id,
+    icon: window.window.icon,
+    label: window.window.name(),
+    ...(tags[at] == null ? {} : { tag: tags[at] }),
+    open: props.stage.find(window.window.id) !== undefined,
+    newTab: window.starts !== null && props.stage.find(window.window.id) !== undefined,
+    menu: window.offers?.openMenu,
+  }))
+})
 
 function openFromMenu(id: string): void {
   const window = workOf(id)
@@ -822,6 +829,7 @@ function listPick(id: string): void {
           :key="`open-${entry.kind}`"
           :icon="entry.icon"
           :label="entry.label"
+          :detail="entry.tag"
           @select="entry.menu || listPick(entry.kind)"
         >
           <template v-if="entry.menu" #submenu>

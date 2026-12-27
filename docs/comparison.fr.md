@@ -63,7 +63,7 @@ Le tableau suivant compare les produits fonctionnalité par fonctionnalité :
 | Simulateur iOS | ✓ | | ◐¹⁸ | ✓ | | | | |
 | Appareil iOS | | | | | | | | |
 | Émulateur Android | ✓ | | ◐¹⁸ | ✓ | | | | |
-| Appareil Android | | | ◐¹⁸ | ✓ | | | | |
+| Appareil Android | ✓ | | ◐¹⁸ | ✓ | | | | |
 | **Génération de médias** | | | | | | | | |
 | Génération et retouche d’images | ✓ | ◐²¹ | ◐²¹ | ◐²¹ | ◐²¹ | | ◐²² | ◐²¹ |
 | Génération de vidéos | ✓ | | | | | | | |

@@ -1312,6 +1312,12 @@ export function createSettingsState() {
         enabled: true,
       },
       {
+        id: 'mobile',
+        name: 'Simulators',
+        description: 'Gives the agent the iOS simulators of the conversation’s device, which it drives with jush mobile and you watch and use in its window.',
+        enabled: true,
+      },
+      {
         id: 'skills',
         name: 'Skills',
         description: 'Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.',

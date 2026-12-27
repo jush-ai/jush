@@ -132,6 +132,8 @@ export function useGalleryWork(
   const othersPlugins = new Map(others.map((other) => [other.device, galleryBrowserPlugin(other, backend)]))
   // The conversation's simulators, whose plugin opens and closes devices for the work's `mobile` tabs.
   const mobile = galleryMobile(backend, screen)
+  // The simulators of the other devices, which Open lists by device.
+  const othersMobiles = new Map(others.map((other) => [other.device, galleryMobile(backend, screen, other.device)]))
   // The tasks the conversation's agent handed to Skydive, whose plugin opens the work's `skydive` tabs.
   const skydive = gallerySkydive(backend)
   // Each browser tells the plugin of every change of its tabs, as the browser package does
@@ -171,7 +173,7 @@ export function useGalleryWork(
   })
   backend.removed = (tab) => {
     if (tab.kind === 'mobile') {
-      mobile.removed(tab)
+      (othersMobiles.get(tab.device ?? '') ?? mobile).removed(tab)
     } else if (tab.kind === 'skydive') {
       skydive.removed(tab)
     } else if (tab.kind === 'browser') {
@@ -339,7 +341,7 @@ export function useGalleryWork(
     select(opened.selection)
   }
 
-  const host = galleryPageHost({ browser: browserPlugin(browser, others), mobile: mobile.plugin, skydive: skydive.plugin, widget: galleryWidgets }, {
+  const host = galleryPageHost({ browser: browserPlugin(browser, others), mobile: { ...mobile.plugin, on: (device) => othersMobiles.get(device)?.plugin }, skydive: skydive.plugin, widget: galleryWidgets }, {
     files,
     enabled,
     // A Markdown document the windows preview draws the blocks of these pages.

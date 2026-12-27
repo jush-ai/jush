@@ -7,6 +7,9 @@
 //! - A device Jush booted shuts down when its conversation closes it or is
 //!   released; a device the user booted is only let go. Nothing closes a
 //!   device for being unused: it lasts until someone closes it or it is gone.
+//! - A phone's virtual display, which opening makes, counts as booted by Jush,
+//!   and goes with its connection: it closes as lost where another device is
+//!   taken back.
 //! - The program's end shuts nothing down and forgets nothing: the record
 //!   ([`Kept`]) holds the simulators Jush booted and the open devices with
 //!   their conversations and handles.
@@ -43,7 +46,7 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use jush_command_package_mobile_protocol::mobile::{
-    DeviceId, DevicesChange, ListResult, MobileMessage, MobilePlatform, PowerState,
+    DeviceId, DeviceKind, DevicesChange, ListResult, MobileMessage, MobilePlatform, PowerState,
     Simulator, Unavailable,
 };
 use jush_command_protocol::ResidentSequence;
@@ -170,6 +173,16 @@ impl OpenDevice {
             reads: tokio::sync::Mutex::new(()),
             closed: CancellationToken::new(),
             gone: CancellationToken::new(),
+        }
+    }
+
+    /// What the record holds of it.
+    fn entry(&self) -> Opened {
+        Opened {
+            handle: self.handle.clone(),
+            conversation: self.conversation.clone(),
+            platform: self.platform,
+            native_id: self.native_id.clone(),
         }
     }
 
@@ -418,6 +431,12 @@ enum Probe {
     Unknown(String),
 }
 
+/// A virtual display to make on the phone that is opened.
+pub struct NewVirtual {
+    /// What the user's window calls it; none for one called after its phone.
+    pub name: Option<String>,
+}
+
 /// The device's open simulators and emulators.
 pub struct Devices {
     drivers: Vec<Arc<dyn Driver>>,
@@ -621,6 +640,11 @@ impl Devices {
             () = tokio::time::sleep(wait) => true,
             () = self.stopping.cancelled() => false,
         }
+    }
+
+    /// Whether a device of `native_id` is still to be taken back.
+    fn is_resuming(&self, native_id: &str) -> bool {
+        self.state.lock().expect("the registry is intact").resuming.contains_key(native_id)
     }
 
     /// The log of `entry`'s device while it is still to be taken back.
@@ -854,6 +878,14 @@ impl Devices {
         found.ok_or_else(|| MobileError::NotOpen(handle.clone()))
     }
 
+    /// The phones this device connects.
+    pub fn phones(&self) -> Result<Arc<crate::android::phone::Phones>, MobileError> {
+        self.drivers
+            .iter()
+            .find_map(|driver| driver.phones())
+            .ok_or_else(|| MobileError::Unavailable("this device connects no phones".into()))
+    }
+
     /// Every simulator of the device, as `conversation` sees them.
     pub async fn list(self: &Arc<Self>, conversation: &str) -> Result<ListResult, MobileError> {
         let mut devices = Vec::new();
@@ -882,11 +914,14 @@ impl Devices {
                     });
                 Simulator {
                     name: simulator.name,
+                    default_name: simulator.default_name,
+                    kind: simulator.kind,
                     platform: driver.platform(),
                     model: simulator.model,
                     os: simulator.os,
                     state: simulator.state,
                     native_id: simulator.native_id,
+                    link: simulator.link,
                     open: open
                         .filter(|(holder, _)| *holder == conversation)
                         .map(|(_, handle)| handle.clone()),
@@ -902,7 +937,8 @@ impl Devices {
 
     /// Opens the simulator `query` names, a name or a native id, for
     /// `conversation`, booting it when it is shut down. One the
-    /// conversation has open already answers as it is.
+    /// conversation has open already answers as it is. With `new_virtual`, it
+    /// opens a new virtual display of the phone `query` names instead.
     ///
     /// An open runs to its end on its own, whatever becomes of the request
     /// that asked for it: a simulator it booted is then either open, its
@@ -911,19 +947,42 @@ impl Devices {
         self: &Arc<Self>,
         conversation: &str,
         query: &str,
+        new_virtual: Option<NewVirtual>,
     ) -> Result<Arc<OpenDevice>, MobileError> {
         let devices = self.clone();
         let conversation = conversation.to_owned();
         let query = query.to_owned();
         self.tasks
-            .spawn(async move { devices.opening(&conversation, &query).await })
+            .spawn(async move { devices.opening(&conversation, &query, new_virtual).await })
             .await
             .map_err(|error| MobileError::Failed(format!("the open did not finish: {error}")))?
     }
 
-    async fn opening(self: &Arc<Self>, conversation: &str, query: &str) -> Result<Arc<OpenDevice>, MobileError> {
+    async fn opening(
+        self: &Arc<Self>,
+        conversation: &str,
+        query: &str,
+        new_virtual: Option<NewVirtual>,
+    ) -> Result<Arc<OpenDevice>, MobileError> {
         let _turn = self.turns.lock().await;
-        let (driver, simulator) = self.find(query).await?;
+        let (driver, mut simulator) = self.find(query).await?;
+        if let Some(NewVirtual { name }) = new_virtual {
+            // Shut down until the boot below, as a simulator is. A number the
+            // record still holds, from before this program started, is passed
+            // over: that display is gone, and closes as lost in a moment.
+            let phone = simulator.native_id;
+            let mut passed = Vec::new();
+            let made = loop {
+                match driver.new_virtual(&phone, name.as_deref()).await {
+                    Ok(made) if self.is_resuming(&made.native_id) => passed.push(made.native_id),
+                    made => break made,
+                }
+            };
+            for native_id in passed {
+                driver.shutdown(&native_id).await.map_err(MobileError::Driver)?;
+            }
+            simulator = made.map_err(MobileError::Driver)?;
+        }
         {
             let state = self.state.lock().expect("the registry is intact");
             if let Some(open) = state.open.get(&simulator.native_id) {
@@ -1008,12 +1067,7 @@ impl Devices {
         ));
         {
             let mut state = self.state.lock().expect("the registry is intact");
-            self.kept.opened(Opened {
-                handle: open.handle.clone(),
-                conversation: conversation.to_owned(),
-                platform: open.platform,
-                native_id: open.native_id.clone(),
-            });
+            self.kept.opened(open.entry());
             state.open.insert(open.native_id.clone(), open.clone());
         }
         self.changed(conversation);
@@ -1050,6 +1104,7 @@ impl Devices {
     /// it as any resuming device, and the erase then leaves it shut down
     /// when Jush booted it.
     pub async fn erase(self: &Arc<Self>, open: &Arc<OpenDevice>) -> Result<(), MobileError> {
+        self.driver(open.platform).erasable(&open.native_id).map_err(MobileError::Driver)?;
         let devices = self.clone();
         let open = open.clone();
         // A task of the resident's, so the caller's cancel never leaves the
@@ -1065,12 +1120,7 @@ impl Devices {
     }
 
     async fn erasing(self: &Arc<Self>, open: &Arc<OpenDevice>) -> Result<(), MobileError> {
-        let entry = Opened {
-            handle: open.handle.clone(),
-            conversation: open.conversation.clone(),
-            platform: open.platform,
-            native_id: open.native_id.clone(),
-        };
+        let entry = open.entry();
         {
             let _turn = self.turns.lock().await;
             let mut state = self.state.lock().expect("the registry is intact");
@@ -1189,7 +1239,9 @@ impl Devices {
     }
 
     /// The simulator `query` names, and its driver: a native id, else a
-    /// name, the booted one first, else the newest system's.
+    /// name, the booted one first, else the newest system's. A virtual
+    /// display's name is only what the user's window shows, so it never hides
+    /// a phone or a simulator of the same name.
     async fn find(&self, query: &str) -> Result<(Arc<dyn Driver>, crate::driver::Simulator), MobileError> {
         let mut named = Vec::new();
         let mut unavailable = Vec::new();
@@ -1202,7 +1254,7 @@ impl Devices {
                 if simulator.native_id == query {
                     return Ok((driver.clone(), simulator));
                 }
-                if simulator.name == query {
+                if simulator.name == query && simulator.kind != DeviceKind::VirtualDisplay {
                     named.push((driver.clone(), simulator));
                 }
             }
@@ -1365,12 +1417,7 @@ impl Devices {
             return;
         }
         let turn = self.turns.lock().await;
-        let entry = Opened {
-            handle: open.handle.clone(),
-            conversation: open.conversation.clone(),
-            platform: open.platform,
-            native_id: open.native_id.clone(),
-        };
+        let entry = open.entry();
         let removed = {
             let mut state = self.state.lock().expect("the registry is intact");
             match state.open.get(&open.native_id) {

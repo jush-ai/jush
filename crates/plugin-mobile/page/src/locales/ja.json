@@ -1,6 +1,17 @@
 {
   "window": { "name": "シミュレータ" },
-  "open": { "listFailed": "シミュレータを読み込めませんでした", "loading": "シミュレータを読み込み中…", "none": "シミュレータがありません", "here": "開いています", "running": "実行中", "elsewhere": "ほかの会話で開いています。", "unavailable": "利用できません", "opening": "{name}を開いています…", "booting": "{name}を起動しています…" },
+  "open": { "listFailed": "シミュレータを読み込めませんでした", "loading": "シミュレータを読み込み中…", "none": "シミュレータがありません", "here": "開いています", "running": "実行中", "elsewhere": "ほかの会話で開いています。", "unavailable": "利用できません", "opening": "{name}を開いています…", "booting": "{name}を起動しています…", "phoneScreen": "スマートフォンの画面", "newVirtualDisplay": "新規仮想ディスプレイ" },
+  "virtualDisplay": { "name": "{phone} · 仮想ディスプレイ {number}", "new": "{phone} · 仮想ディスプレイ" },
+  "settings": {
+    "keywords": "シミュレータ, エミュレータ, スマートフォン, Android, iPhone",
+    "description": "Android スマートフォンを接続するには、チャットでエージェントに頼んでください。",
+    "phonesOn": "{device} のスマートフォン",
+    "loadingPhones": "スマートフォンを読み込み中…",
+    "phonesFailed": "スマートフォンを読み込めませんでした",
+    "noPhones": "スマートフォンがありません",
+    "disconnect": "接続解除",
+    "trouble": { "unauthorized": "スマートフォンでデバッグを許可してください", "offline": "オフライン", "not-answering": "応答なし" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "左に回転",
@@ -45,7 +56,8 @@
     "control": "シミュレータで実行できませんでした",
     "open": "シミュレータを開けませんでした",
     "save": "ファイルを保存できませんでした",
-    "deviceFilesUnreachable": "現在デバイスのファイルにアクセスできません。"
+    "deviceFilesUnreachable": "現在デバイスのファイルにアクセスできません。",
+    "disconnectPhone": "スマートフォンの接続を解除できませんでした"
   },
   "reasons": {
     "invalid_input": "シミュレータはその操作を受け付けません。",
@@ -62,6 +74,9 @@
     "io_error": "デバイスにファイルを書き込めませんでした。",
     "driver_error": "シミュレータで実行できませんでした。",
     "device_lost": "シミュレータが停止しました。",
+    "adb_missing": "このデバイスには adb がありません。",
+    "pairing_failed": "スマートフォンがコードを受け付けませんでした。スマートフォンで新しいコードを表示して、もう一度お試しください。",
+    "phone_unreachable": "デバイスからそのスマートフォンに接続できません。",
     "cancelled": "要求はキャンセルされました。",
     "mobile_unavailable": "このデバイスでシミュレータを開始できませんでした。",
     "capture_failed": "シミュレータの画面を表示できませんでした。",

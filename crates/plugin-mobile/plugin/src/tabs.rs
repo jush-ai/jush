@@ -133,7 +133,13 @@ impl Work {
                     ("nativeId", Value::from(simulator.native_id.clone())),
                     ("name", Value::from(simulator.name.clone())),
                     ("platform", Value::from(simulator.platform.to_string())),
+                    ("kind", Value::from(simulator.kind.to_string())),
                 ]);
+                // A virtual display opened without a name, which the page
+                // names in the user's language.
+                if let Some(name) = &simulator.default_name {
+                    data.insert("defaultName".into(), serde_json::to_value(name).expect("a name serializes"));
+                }
                 // The model the driver reads, which the toolbar shows after the
                 // name; a device whose driver knows none has none.
                 if !simulator.model.is_empty() {

@@ -1,6 +1,17 @@
 {
   "window": { "name": "Simuladores" },
-  "open": { "listFailed": "Não foi possível carregar os simuladores", "loading": "Carregando simuladores…", "none": "Nenhum simulador", "here": "Aberto", "running": "Em execução", "elsewhere": "Outra conversa está com ele aberto.", "unavailable": "Indisponível", "opening": "Abrindo {name}…", "booting": "Iniciando {name}…" },
+  "open": { "listFailed": "Não foi possível carregar os simuladores", "loading": "Carregando simuladores…", "none": "Nenhum simulador", "here": "Aberto", "running": "Em execução", "elsewhere": "Outra conversa está com ele aberto.", "unavailable": "Indisponível", "opening": "Abrindo {name}…", "booting": "Iniciando {name}…", "phoneScreen": "Tela do celular", "newVirtualDisplay": "Nova tela virtual" },
+  "virtualDisplay": { "name": "{phone} · Tela virtual {number}", "new": "{phone} · Tela virtual" },
+  "settings": {
+    "keywords": "simulador, emulador, celular, Android, iPhone",
+    "description": "Para conectar um celular Android, peça ao agente em uma conversa.",
+    "phonesOn": "Celulares em {device}",
+    "loadingPhones": "Carregando celulares…",
+    "phonesFailed": "Não foi possível carregar os celulares",
+    "noPhones": "Nenhum celular",
+    "disconnect": "Desconectar",
+    "trouble": { "unauthorized": "Permita a depuração no celular", "offline": "Offline", "not-answering": "Não responde" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Girar para a esquerda",
@@ -45,7 +56,8 @@
     "control": "O simulador não conseguiu fazer isso",
     "open": "Não foi possível abrir o simulador",
     "save": "Não foi possível salvar o arquivo",
-    "deviceFilesUnreachable": "Os arquivos do dispositivo não estão acessíveis agora."
+    "deviceFilesUnreachable": "Os arquivos do dispositivo não estão acessíveis agora.",
+    "disconnectPhone": "Não foi possível desconectar o celular"
   },
   "reasons": {
     "invalid_input": "O simulador não aceita isso.",
@@ -62,6 +74,9 @@
     "io_error": "Não foi possível gravar o arquivo no dispositivo.",
     "driver_error": "O simulador não conseguiu fazer isso.",
     "device_lost": "O simulador parou.",
+    "adb_missing": "Este dispositivo não tem adb.",
+    "pairing_failed": "O celular não aceitou o código. Gere um novo no celular e tente novamente.",
+    "phone_unreachable": "O dispositivo não consegue acessar esse celular.",
     "cancelled": "A solicitação foi cancelada.",
     "mobile_unavailable": "Os simuladores não conseguiram iniciar neste dispositivo.",
     "capture_failed": "Não foi possível mostrar a tela do simulador.",

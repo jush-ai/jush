@@ -1,5 +1,8 @@
 //! The Android driver: the device's AVDs, booted with the SDK's emulator without
-//! a window.
+//! a window, and the phones adb knows, each one's own screen and its virtual
+//! displays (`phone.rs`). What follows is the emulators'; a phone's pictures
+//! and input go through scrcpy's server on it (`scrcpy.rs`), and the rest
+//! over adb as an emulator's.
 //!
 //! - Each open emulator's pictures, touches and keys go over its own gRPC
 //!   interface, with no adb in that path.
@@ -32,12 +35,15 @@ pub mod art;
 mod art_pin;
 pub mod axml;
 pub mod capture;
+mod connect;
 pub mod corners;
 pub mod emulator;
 pub mod guest;
 mod logcat;
+pub mod phone;
 pub mod process;
 pub mod record;
+pub mod scrcpy;
 pub mod screen;
 pub mod sdk;
 
@@ -56,7 +62,7 @@ use tokio_util::sync::CancellationToken;
 use jush_shared_recording::Sink;
 
 use jush_command_package_mobile_protocol::{
-    mobile::{Appearance, FoldDisplay, MobilePlatform, Orientation, PowerState, SCREENSHOT_LONG_SIDE},
+    mobile::{Appearance, DeviceKind, FoldDisplay, MobilePlatform, Orientation, PowerState, SCREENSHOT_LONG_SIDE},
 };
 
 use crate::{
@@ -143,8 +149,11 @@ impl Running {
 
 /// What the driver needs of the device's SDK; a test gives its own.
 pub trait Sdk: Send + Sync + 'static {
-    /// Why this device cannot run emulators, or none.
+    /// Why this device can neither run emulators nor reach phones, or none.
     fn unavailable(&self) -> Option<String>;
+    /// The adb server, started when it does not run; none where there is no
+    /// `adb` to start it with.
+    fn adb(&self) -> BoxFuture<'_, Result<Option<Adb>>>;
     fn avds(&self) -> BoxFuture<'_, Result<Vec<Avd>>>;
     fn running(&self) -> BoxFuture<'_, Result<Vec<Running>>>;
     /// Each emulator process with the AVD it runs, whether or not it said
@@ -169,10 +178,11 @@ pub trait Sdk: Send + Sync + 'static {
     fn device_art<'a>(&'a self, device: &'a str) -> BoxFuture<'a, Option<art::Folders>>;
 }
 
-/// The device's Android emulators.
+/// The device's Android emulators and the phones it reaches.
 pub struct Android {
     sdk: Arc<dyn Sdk>,
     codec: Arc<dyn Codec>,
+    phones: Arc<phone::Phones>,
 }
 
 impl Android {
@@ -183,7 +193,11 @@ impl Android {
     }
 
     pub fn with_sdk(sdk: Arc<dyn Sdk>, codec: Arc<dyn Codec>) -> Self {
-        Self { sdk, codec }
+        Self {
+            phones: phone::Phones::new(sdk.clone(), codec.clone()),
+            sdk,
+            codec,
+        }
     }
 
     async fn running(&self, avd: &str) -> Result<Option<Running>> {
@@ -280,6 +294,7 @@ impl Driver for Android {
         Box::pin(async {
             let running = self.sdk.running().await?;
             let processes = self.sdk.processes().await;
+            let phones = self.phones.list().await?;
             Ok(self
                 .sdk
                 .avds()
@@ -299,17 +314,54 @@ impl Driver for Android {
                         model: avd.model(),
                         native_id: avd.name,
                         name: avd.display,
+                        default_name: None,
+                        kind: DeviceKind::Simulator,
+                        link: None,
                         os: avd.os,
                         state,
                         boot,
                     }
                 })
+                .chain(phones)
                 .collect())
         })
     }
 
     fn boot<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.start(native_id, booting, false))
+        Box::pin(async move {
+            if self.phones.holds(native_id) {
+                // Not told to `booting`: a virtual display does not outlast
+                // this program, so there is none for the next to shut down.
+                return self.phones.boot(native_id).await;
+            }
+            self.start(native_id, booting, false).await
+        })
+    }
+
+    fn new_virtual<'a>(&'a self, native_id: &'a str, name: Option<&'a str>) -> BoxFuture<'a, Result<Simulator>> {
+        Box::pin(async move {
+            if !self.phones.holds(native_id) {
+                return Err(DriverError::Failed(format!(
+                    "{native_id} is an emulator, and only a phone adb knows shows a virtual display; an emulator reached with jush mobile connect counts as one"
+                )));
+            }
+            self.phones.reserve(native_id, name).await
+        })
+    }
+
+    fn phones(&self) -> Option<Arc<phone::Phones>> {
+        Some(self.phones.clone())
+    }
+
+    fn erasable(&self, native_id: &str) -> Result<()> {
+        if self.phones.holds(native_id) {
+            return Err(DriverError::Failed(
+                "a phone's factory reset takes its network and its adb authorization too, so it would not come back; \
+                 adb shell pm clear erases one app's data"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn erase<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>> {
@@ -318,6 +370,10 @@ impl Driver for Android {
 
     fn shutdown<'a>(&'a self, native_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            if self.phones.holds(native_id) {
+                self.phones.shutdown(native_id);
+                return Ok(());
+            }
             if let Some(running) = self.running(native_id).await? {
                 match self.stop(native_id, &running).await {
                     Ok(()) => return Ok(()),
@@ -336,6 +392,9 @@ impl Driver for Android {
 
     fn attach<'a>(&'a self, _conversation: &'a str, native_id: &'a str, log: Arc<Log>) -> BoxFuture<'a, Result<Arc<dyn Device>>> {
         Box::pin(async move {
+            if self.phones.holds(native_id) {
+                return self.phones.attach(native_id, log).await;
+            }
             let running = self
                 .running(native_id)
                 .await?
@@ -510,6 +569,22 @@ fn manifest(file: &std::path::Path) -> Result<InstalledApp> {
         app: text("package").ok_or_else(|| unread(&"its manifest names no package"))?,
         version: text("versionName"),
     })
+}
+
+/// Installs the APK `file` through `guest`; answers what it holds.
+async fn install_apk(guest: &dyn Guest, file: &std::path::Path) -> Result<InstalledApp> {
+    if !file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("apk")) {
+        return Err(DriverError::Failed(format!(
+            "Android installs an .apk, and {} is not one",
+            file.display()
+        )));
+    }
+    let path = file.to_owned();
+    let installed = tokio::task::spawn_blocking(move || manifest(&path))
+        .await
+        .map_err(|error| DriverError::Failed(format!("reading the APK stopped: {error}")))??;
+    guest.install(file).await?;
+    Ok(installed)
 }
 
 /// The number the emulator's hardware configuration gives `key`, from the
@@ -846,66 +921,7 @@ impl AndroidDevice {
                 () = followed => ended.cancel(),
             }
         });
-        self.follow_power().await
-    }
-
-    /// Follows whether the display is on as long as the device is open,
-    /// as Android announces it. A log that ends while the device is open,
-    /// as when adb lets go, is followed again from the state read anew; one
-    /// that cannot be followed again ends the device, as lost, rather than
-    /// leave its last state standing as the display's.
-    async fn follow_power(&self) -> Result<()> {
-        use futures_util::StreamExt as _;
-        let mut turns = self.guest.display().await?;
-        if let Some(on) = turns.next().await {
-            self.awake.send_replace(on);
-        }
-        let guest = self.guest.clone();
-        let awake = self.awake.clone();
-        let watching = self.watching.clone();
-        let ended = self.ended.clone();
-        tokio::spawn(async move {
-            let followed = async {
-                let tell = |on: bool| awake.send_if_modified(|current| std::mem::replace(current, on) != on);
-                // The first log may end before it told a turn; a log
-                // followed again that does is not followed over and over.
-                let mut again = false;
-                loop {
-                    let mut turned = false;
-                    while let Some(on) = turns.next().await {
-                        turned = true;
-                        tell(on);
-                    }
-                    if again && !turned {
-                        tracing::warn!(event = "android_power_log.ended_early", "the display's log ends as soon as it is followed");
-                        return;
-                    }
-                    turns = match guest.display().await {
-                        Ok(log) => log,
-                        Err(error) => {
-                            tracing::warn!(event = "android_power_log.follow_failed", %error, "the display's log cannot be followed again");
-                            return;
-                        }
-                    };
-                    again = true;
-                    // The first of a log followed again is the state now.
-                    match turns.next().await {
-                        Some(on) => {
-                            tell(on);
-                        }
-                        None => return,
-                    }
-                }
-            };
-            // The pictures' end tells the emulator's; dropping the turns
-            // stops following them in the emulator.
-            tokio::select! {
-                () = watching.cancelled() => {}
-                () = ended.cancelled() => {}
-                () = followed => ended.cancel(),
-            }
-        });
-        Ok(())
+        follow_power(&self.guest, &self.awake, &self.watching, &self.ended).await
     }
 
     fn picture_turns(&self) -> u8 {
@@ -977,7 +993,7 @@ impl AndroidDevice {
 
     /// The focused field's text, as the tree says it now.
     async fn focused_text(&self) -> Result<Option<String>> {
-        guest::focused_text(&self.guest.hierarchy().await?)
+        guest::focused_text(&self.guest.hierarchy().await?, None)
     }
 
     /// Puts the finger down at `at`; it is lifted as the answer is dropped
@@ -1029,6 +1045,69 @@ impl AndroidDevice {
         self.usb_key(usage, keyboard_event::KeyEventType::Keydown).await?;
         Ok(pressed)
     }
+}
+
+/// Follows whether the display is on as long as the device is open,
+/// as Android announces it. A log that ends while the device is open,
+/// as when adb lets go, is followed again from the state read anew; one
+/// that cannot be followed again ends the device, as lost, rather than
+/// leave its last state standing as the display's.
+async fn follow_power(
+    guest: &Arc<dyn Guest>,
+    awake: &watch::Sender<bool>,
+    watching: &CancellationToken,
+    ended: &CancellationToken,
+) -> Result<()> {
+    let mut turns = guest.display().await?;
+    if let Some(on) = turns.next().await {
+        awake.send_replace(on);
+    }
+    let guest = guest.clone();
+    let awake = awake.clone();
+    let watching = watching.clone();
+    let ended = ended.clone();
+    tokio::spawn(async move {
+        let followed = async {
+            let tell = |on: bool| awake.send_if_modified(|current| std::mem::replace(current, on) != on);
+            // The first log may end before it told a turn; a log
+            // followed again that does is not followed over and over.
+            let mut again = false;
+            loop {
+                let mut turned = false;
+                while let Some(on) = turns.next().await {
+                    turned = true;
+                    tell(on);
+                }
+                if again && !turned {
+                    tracing::warn!(event = "android_power_log.ended_early", "the display's log ends as soon as it is followed");
+                    return;
+                }
+                turns = match guest.display().await {
+                    Ok(log) => log,
+                    Err(error) => {
+                        tracing::warn!(event = "android_power_log.follow_failed", %error, "the display's log cannot be followed again");
+                        return;
+                    }
+                };
+                again = true;
+                // The first of a log followed again is the state now.
+                match turns.next().await {
+                    Some(on) => {
+                        tell(on);
+                    }
+                    None => return,
+                }
+            }
+        };
+        // The pictures' end tells the emulator's; dropping the turns
+        // stops following them in the emulator.
+        tokio::select! {
+            () = watching.cancelled() => {}
+            () = ended.cancelled() => {}
+            () = followed => ended.cancel(),
+        }
+    });
+    Ok(())
 }
 
 /// Touches the display shown at `at`, or lifts the finger, as Android
@@ -1278,7 +1357,7 @@ impl Device for AndroidDevice {
         Box::pin(async move {
             let xml = self.guest.hierarchy().await?;
             let keyboard = self.guest.keyboard().await;
-            let (display, mut elements) = guest::tree(&xml, keyboard.as_deref())?;
+            let (display, mut elements) = guest::tree(&xml, keyboard.as_deref(), None)?;
             let picture = self.picture_turns();
             fn place(elements: &mut [RawElement], geometry: &Geometry, display: u8, picture: u8) {
                 for element in elements {
@@ -1576,25 +1655,12 @@ impl Device for AndroidDevice {
     }
 
     fn install<'a>(&'a self, file: &'a std::path::Path) -> BoxFuture<'a, Result<InstalledApp>> {
-        Box::pin(async move {
-            if !file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("apk")) {
-                return Err(DriverError::Failed(format!(
-                    "an Android emulator installs an .apk, and {} is not one",
-                    file.display()
-                )));
-            }
-            let path = file.to_owned();
-            let installed = tokio::task::spawn_blocking(move || manifest(&path))
-                .await
-                .map_err(|error| DriverError::Failed(format!("reading the APK stopped: {error}")))??;
-            self.guest.install(file).await?;
-            Ok(installed)
-        })
+        Box::pin(install_apk(&*self.guest, file))
     }
 
     fn launch<'a>(&'a self, app: &'a str, restart: bool) -> BoxFuture<'a, Result<Launched>> {
         Box::pin(async move {
-            let started = self.guest.launch(app, restart).await?;
+            let started = self.guest.launch(app, restart, None).await?;
             // What an app prints goes to its log, as System.out.
             // `am start -W` returns once the first screen is drawn.
             Ok(Launched {

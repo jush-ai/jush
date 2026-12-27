@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use jush_command_package_mobile_protocol::{
     live::LiveCorners,
-    mobile::{Appearance, FoldDisplay, Orientation, MobilePlatform, Posture, PowerState},
+    mobile::{Appearance, DefaultName, DeviceKind, FoldDisplay, Orientation, MobilePlatform, PhoneLink, Posture, PowerState},
 };
 use jush_live_view::stream::CaptureEvent;
 use jush_shared_recording::Sink;
@@ -50,9 +50,14 @@ pub struct Simulator {
     /// The `simctl` id or AVD name.
     pub native_id: String,
     pub name: String,
+    /// What `name` is made of, for a virtual display opened without a name.
+    pub default_name: Option<DefaultName>,
+    pub kind: DeviceKind,
     pub model: String,
     pub os: String,
     pub state: PowerState,
+    /// How adb reaches it, for a phone's own screen.
+    pub link: Option<PhoneLink>,
     /// The mark of its current boot, which a later boot changes, such as
     /// when the boot began in seconds; none while it is shut down
     /// (`crates/plugin-mobile/command/src/devices.rs`).
@@ -407,6 +412,22 @@ pub trait Driver: Send + Sync + 'static {
     /// hears that it was.
     fn boot<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>>;
     fn shutdown<'a>(&'a self, native_id: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// A new virtual display of the phone `native_id` names, called `name`
+    /// or after the phone, which its own screen does not show, shut down
+    /// until it is booted; shutting it down removes it.
+    fn new_virtual<'a>(&'a self, native_id: &'a str, name: Option<&'a str>) -> BoxFuture<'a, Result<Simulator>> {
+        let _ = name;
+        Box::pin(async move { Err(DriverError::Failed(format!("{native_id} shows no virtual display; an Android phone does"))) })
+    }
+    /// The phones this driver connects; none for a platform without them.
+    fn phones(&self) -> Option<Arc<crate::android::phone::Phones>> {
+        None
+    }
+    /// Fails, saying why, for a device [`Self::erase`] cannot bring back.
+    fn erasable(&self, native_id: &str) -> Result<()> {
+        let _ = native_id;
+        Ok(())
+    }
     /// Erases a shut-down simulator to its factory state and boots it, as
     /// [`Self::boot`] does.
     fn erase<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>>;
@@ -561,9 +582,14 @@ pub trait Device: Send + Sync + 'static {
     /// Lets go of the device, restoring what attaching changed, and stops
     /// following its log.
     fn detach(&self) -> BoxFuture<'_, Result<()>>;
-    /// The `adb` serial of an open Android emulator, which the agent's own
-    /// `adb` commands take; none for a platform without one.
+    /// The `adb` serial of an open Android emulator or phone, which the
+    /// agent's own `adb` commands take; none for a platform without one.
     fn serial(&self) -> Option<String> {
+        None
+    }
+    /// Android's number of the virtual display the device is, which `am start
+    /// --display` takes; none for a device's own screen.
+    fn virtual_display(&self) -> Option<u32> {
         None
     }
 }

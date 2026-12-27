@@ -124,6 +124,17 @@ pub trait ProductPort {
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
 
+    /// Runs `operation` once on the user's paired device `device`, outside any
+    /// conversation, while it is connected, and answers its JSON result.
+    fn device_call<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        operation: &'a NativeOperation,
+        args: Map<String, Value>,
+        input: String,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
+
     /// Reads `reads` where `on` says in the form that never wakes the device;
     /// [`PortRefusal::NotRunning`] when it is not running, or, on the
     /// primary device of a device, when it is no longer that device's.
@@ -1966,11 +1977,17 @@ impl RequestPort {
                     }
                     .into());
                 }
-                let conversation = self.conversation()?;
                 let device = device.or_else(|| self.device.clone());
-                let result = product
-                    .package_call(conversation, device.as_ref(), &operation, args, input, kind, &self.cancel)
-                    .await?;
+                let result = match (&self.conversation, &device) {
+                    (Some(conversation), device) => {
+                        product
+                            .package_call(conversation, device.as_ref(), &operation, args, input, kind, &self.cancel)
+                            .await?
+                    }
+                    // A paired device is not woken, so the kind tells nothing.
+                    (None, Some(device)) => product.device_call(device, &operation, args, input, &self.cancel).await?,
+                    (None, None) => return Err(PortFailure::Refused(PortRefusal::NoConversation)),
+                };
                 PortAnswer::Called { result }
             }
             PortMessage::ReadReport { device } => {

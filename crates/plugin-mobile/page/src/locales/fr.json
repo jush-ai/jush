@@ -1,6 +1,17 @@
 {
   "window": { "name": "Simulateurs" },
-  "open": { "listFailed": "Impossible de charger les simulateurs", "loading": "Chargement des simulateurs…", "none": "Aucun simulateur", "here": "Ouvert", "running": "En cours", "elsewhere": "Une autre conversation l’a ouvert.", "unavailable": "Non disponible", "opening": "Ouverture de {name}…", "booting": "Démarrage de {name}…" },
+  "open": { "listFailed": "Impossible de charger les simulateurs", "loading": "Chargement des simulateurs…", "none": "Aucun simulateur", "here": "Ouvert", "running": "En cours", "elsewhere": "Une autre conversation l’a ouvert.", "unavailable": "Non disponible", "opening": "Ouverture de {name}…", "booting": "Démarrage de {name}…", "phoneScreen": "Écran du téléphone", "newVirtualDisplay": "Nouvel écran virtuel" },
+  "virtualDisplay": { "name": "{phone} · Écran virtuel {number}", "new": "{phone} · Écran virtuel" },
+  "settings": {
+    "keywords": "simulateur, émulateur, téléphone, Android, iPhone",
+    "description": "Pour connecter un téléphone Android, demandez à l’agent dans une conversation.",
+    "phonesOn": "Téléphones sur {device}",
+    "loadingPhones": "Chargement des téléphones…",
+    "phonesFailed": "Impossible de charger les téléphones",
+    "noPhones": "Aucun téléphone",
+    "disconnect": "Déconnecter",
+    "trouble": { "unauthorized": "Autorisez le débogage sur le téléphone", "offline": "Hors ligne", "not-answering": "Ne répond pas" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Pivoter à gauche",
@@ -45,7 +56,8 @@
     "control": "Le simulateur n’a pas pu le faire",
     "open": "Impossible d’ouvrir le simulateur",
     "save": "Impossible d’enregistrer le fichier",
-    "deviceFilesUnreachable": "Les fichiers de l’appareil sont inaccessibles pour le moment."
+    "deviceFilesUnreachable": "Les fichiers de l’appareil sont inaccessibles pour le moment.",
+    "disconnectPhone": "Impossible de déconnecter le téléphone"
   },
   "reasons": {
     "invalid_input": "Le simulateur ne peut pas accepter cela.",
@@ -62,6 +74,9 @@
     "io_error": "Le fichier n’a pas pu être écrit sur l’appareil.",
     "driver_error": "Le simulateur n’a pas pu le faire.",
     "device_lost": "Le simulateur s’est arrêté.",
+    "adb_missing": "Cet appareil n’a pas adb.",
+    "pairing_failed": "Le téléphone n’a pas accepté le code. Obtenez-en un nouveau sur le téléphone et réessayez.",
+    "phone_unreachable": "L’appareil ne peut pas joindre ce téléphone.",
     "cancelled": "La demande a été annulée.",
     "mobile_unavailable": "Les simulateurs n’ont pas pu démarrer sur cet appareil.",
     "capture_failed": "L’écran du simulateur n’a pas pu être affiché.",

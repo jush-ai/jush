@@ -36,6 +36,12 @@ import {
   signOutSchema,
   type WebState,
 } from '@jush-ai/plugin-web'
+import {
+  disconnectPhoneSchema,
+  phonesOnSchema,
+  type PhoneLink,
+  type Simulator,
+} from '@jush-ai/plugin-mobile'
 import { productWould } from '../product-would'
 import { galleryWorkspaces } from './workspaces'
 import { galleryDevices } from './devices'
@@ -418,6 +424,64 @@ export function webPlugin(state: WebState): GalleryPlugin {
         default:
           return unknownMethod(method)
       }
+    },
+  }
+}
+
+/** A phone of a gallery device's adb; one it cannot use says neither its system nor its model. */
+function phone(nativeId: string, link: PhoneLink, about?: { name: string; os: string }): Simulator {
+  return {
+    name: about?.name ?? nativeId,
+    kind: 'phone',
+    platform: 'android',
+    model: about?.name ?? '',
+    os: about?.os ?? 'Android',
+    state: link.trouble ? 'booting' : 'booted',
+    nativeId,
+    link,
+    elsewhere: false,
+  }
+}
+
+/** What the adb of each gallery device knows: the Mac's phones in each state, one on the PC, and none on the others. */
+function galleryPhones(): Map<string, readonly Simulator[]> {
+  return new Map([
+    ['mac', [
+      phone('192.0.2.10:5555', { network: true }, { name: 'Pixel 9', os: 'Android 16' }),
+      phone('R5CT60ABCDE', { network: false }, { name: 'Galaxy S25', os: 'Android 16' }),
+      phone('192.0.2.11:5555', { network: true, trouble: 'unauthorized' }),
+      phone('192.0.2.12:5555', { network: true, trouble: 'offline' }),
+    ]],
+    ['studio', [phone('192.0.2.20:5555', { network: true }, { name: 'Pixel 8a', os: 'Android 15' })]],
+  ])
+}
+
+/**
+ * The simulators plugin: a phone disconnects from its device after a beat.
+ * Reading the phones of the devices of `failing` fails the first time.
+ */
+export function simulatorsPlugin({ failing = [] }: { failing?: readonly string[] } = {}): GalleryPlugin {
+  const phones = galleryPhones()
+  const fails = new Set(failing)
+  return {
+    call: async (method, params) => {
+      switch (method) {
+        case 'phones': {
+          const { on } = phonesOnSchema.parse(params)
+          await beat(600)
+          if (fails.delete(on)) {
+            throw new PluginCallError('device_offline', 'the device is offline', { type: 'status', status: '409 Conflict' })
+          }
+          return { phones: phones.get(on) ?? [] }
+        }
+        case 'disconnect_phone': {
+          const { on, phone: serial } = disconnectPhoneSchema.parse(params)
+          await beat(400)
+          phones.set(on, (phones.get(on) ?? []).filter((each) => each.nativeId !== serial))
+          return { phone: serial }
+        }
+      }
+      return unknownMethod(method)
     },
   }
 }

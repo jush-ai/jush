@@ -1,6 +1,17 @@
 {
   "window": { "name": "Simulatoren" },
-  "open": { "listFailed": "Simulatoren konnten nicht geladen werden", "loading": "Simulatoren werden geladen …", "none": "Keine Simulatoren", "here": "Geöffnet", "running": "Läuft", "elsewhere": "Ein anderer Chat hat ihn geöffnet.", "unavailable": "Nicht verfügbar", "opening": "{name} wird geöffnet …", "booting": "{name} wird gestartet …" },
+  "open": { "listFailed": "Simulatoren konnten nicht geladen werden", "loading": "Simulatoren werden geladen …", "none": "Keine Simulatoren", "here": "Geöffnet", "running": "Läuft", "elsewhere": "Ein anderer Chat hat ihn geöffnet.", "unavailable": "Nicht verfügbar", "opening": "{name} wird geöffnet …", "booting": "{name} wird gestartet …", "phoneScreen": "Telefonbildschirm", "newVirtualDisplay": "Neues virtuelles Display" },
+  "virtualDisplay": { "name": "{phone} · Virtuelles Display {number}", "new": "{phone} · Virtuelles Display" },
+  "settings": {
+    "keywords": "Simulator, Emulator, Telefon, Android, iPhone",
+    "description": "Bitte den Agenten in einem Chat, ein Android-Telefon zu verbinden.",
+    "phonesOn": "Telefone an {device}",
+    "loadingPhones": "Telefone werden geladen …",
+    "phonesFailed": "Telefone konnten nicht geladen werden",
+    "noPhones": "Keine Telefone",
+    "disconnect": "Trennen",
+    "trouble": { "unauthorized": "Erlaube das Debugging auf dem Telefon", "offline": "Offline", "not-answering": "Antwortet nicht" }
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Nach links drehen",
@@ -45,7 +56,8 @@
     "control": "Der Simulator konnte das nicht ausführen",
     "open": "Simulator konnte nicht geöffnet werden",
     "save": "Datei konnte nicht gespeichert werden",
-    "deviceFilesUnreachable": "Die Dateien des Geräts sind gerade nicht erreichbar."
+    "deviceFilesUnreachable": "Die Dateien des Geräts sind gerade nicht erreichbar.",
+    "disconnectPhone": "Telefon konnte nicht getrennt werden"
   },
   "reasons": {
     "invalid_input": "Der Simulator kann das nicht annehmen.",
@@ -62,6 +74,9 @@
     "io_error": "Die Datei konnte auf dem Gerät nicht geschrieben werden.",
     "driver_error": "Der Simulator konnte das nicht ausführen.",
     "device_lost": "Der Simulator wurde beendet.",
+    "adb_missing": "Dieses Gerät hat kein adb.",
+    "pairing_failed": "Das Telefon hat den Code nicht akzeptiert. Rufe auf dem Telefon einen neuen ab und versuche es erneut.",
+    "phone_unreachable": "Das Gerät kann dieses Telefon nicht erreichen.",
     "cancelled": "Die Anfrage wurde abgebrochen.",
     "mobile_unavailable": "Simulatoren konnten auf diesem Gerät nicht starten.",
     "capture_failed": "Der Bildschirm des Simulators konnte nicht angezeigt werden.",

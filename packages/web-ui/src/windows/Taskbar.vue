@@ -84,6 +84,8 @@ export interface TaskbarOpen {
   kind: string
   icon: Component
   label: string
+  /** The name of the device it opens on, where Open lists the entry for several devices. */
+  tag?: string
   /** Whether a window of the kind is open already. */
   open: boolean
   /** Whether choosing it opens a new tab in its window. */
@@ -296,6 +298,7 @@ function press(item: TaskbarItem): void {
             :key="entry.kind"
             :icon="entry.icon"
             :label="entry.label"
+            :detail="entry.tag"
             :value="entry.menu ? undefined : entry.newTab ? t('newTab') : entry.open ? t('alreadyOpen') : undefined"
             value-faint
             @select="entry.menu || emit('open', entry.kind)"

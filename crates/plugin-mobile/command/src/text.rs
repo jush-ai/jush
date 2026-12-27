@@ -8,7 +8,7 @@ use jush_shared_types::output::{Cell, Table};
 
 use jush_command_package_mobile_protocol::mobile::{
     DeviceId, Element, ElementSummary, FoldDisplay, Frame, InspectResult, LOG_BYTES, LaunchResult, ListResult, LogEntry, LogLevel,
-    LogsResult, Orientation, MobilePlatform, Posture, PowerState, Simulator,
+    LogsResult, Orientation, MobilePlatform, PowerState, Simulator,
 };
 
 use crate::driver::Folded;
@@ -221,22 +221,10 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-/// A posture in the words of `fold`'s output.
-pub fn posture(posture: Posture) -> &'static str {
-    match posture {
-        Posture::Closed => "closed",
-        Posture::HalfOpen => "half open",
-        Posture::Open => "open",
-    }
-}
-
 /// How a foldable is folded, as `open`, `inspect` and `fold` say it:
 /// `half open at 130°`, or `closed` for one without a hinge's angle.
 pub fn folded(fold: Folded) -> String {
-    match fold.degrees() {
-        Some(degrees) => format!("{} at {degrees}°", posture(fold.posture())),
-        None => posture(fold.posture()).to_owned(),
-    }
+    fold.posture().text(fold.degrees())
 }
 
 /// A foldable's display in the words of `fold`'s output.

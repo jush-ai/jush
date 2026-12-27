@@ -15,16 +15,17 @@ use tokio_util::sync::CancellationToken;
 use jush_command_package_mobile_protocol::mobile::{
     Appearance, AppearanceChoice, ElementSummary, AppearanceResult, CloseResult, Direction, ElementRef, EraseResult,
     FLAT_DEGREES, FoldResult, FoldTo, InstallResult, LaunchResult, Posture,
-    InspectResult, Key, KeyResult, MobileOperation, OpenResult, Orientation,
+    InspectResult, Key, KeyResult, MobileOperation, OpenInput, OpenResult, Orientation,
     MobilePlatform, RecordAction, RecordInput, RecordTarget, Rotation, RotateResult,
-    FIND_SECONDS, ScreenshotResult, SurfaceResult, SwipeResult, TapResult, TypeResult, TypedField, WAIT_SECONDS,
+    DisconnectResult, FIND_SECONDS, PairResult, ScreenshotResult, SurfaceResult, SwipeResult, TapResult,
+    TypeResult, TypedField, WAIT_SECONDS,
     WaitResult,
 };
 use jush_shared_recording::{Answer, Library, Reading, started};
 use jush_shared_recording_protocol::{Input, InputBy};
 
 use crate::{
-    devices::{Devices, OpenDevice},
+    devices::{Devices, NewVirtual, OpenDevice},
     driver::{Button, Folded, KeyPress, Lifts, Points},
     error::MobileError,
     live::Hub,
@@ -163,10 +164,42 @@ pub async fn run(
                     .collect();
                 Ok(outcome)
             }
-            (MobileOperation::Open(input), _) => open_device(devices, call, &input.device).await,
+            (MobileOperation::Open(input), _) => open_device(devices, call, &input).await,
+            (MobileOperation::Pair(input), _) => {
+                let phone = devices.phones()?.pair(&input.address, &input.code).await?;
+                let text = match &phone {
+                    Some(phone) => format!("Paired and connected {}.\n", phone.text()),
+                    None => "Paired, but adb did not discover the phone on the network. Connect it with jush mobile connect \
+                             and the IP address and port its Wireless debugging screen shows, which are not the ones shown \
+                             with the code.\n"
+                        .to_owned(),
+                };
+                Outcome::result(PairResult { phone }, text)
+            }
+            (MobileOperation::Connect(input), _) => {
+                let phone = devices.phones()?.connect(&input.address).await?;
+                let text = format!("Connected {}.\n", phone.text());
+                Outcome::result(phone, text)
+            }
+            (MobileOperation::Disconnect(input), _) => {
+                devices.phones()?.disconnect(&input.phone).await?;
+                let text = format!("Disconnected {}.\n", input.phone);
+                Outcome::result(DisconnectResult { phone: input.phone }, text)
+            }
             (MobileOperation::Close(input), _) => {
+                // What a phone's screens are when they close, which says
+                // whose they were.
+                let closing = devices.of(call.conversation).into_iter().find(|open| open.handle == input.device);
+                let serial = closing.as_ref().and_then(|open| open.device.serial());
+                let on_phone = closing.as_ref().zip(serial).filter(|(open, serial)| open.native_id.starts_with(serial.as_str()));
                 let ended = devices.close(call.conversation, &input.device).await?;
                 let text = match (&ended.failure, ended.shut_down) {
+                    (None, true) if on_phone.is_some() => {
+                        format!("Closed {}, a virtual display, with what ran on it.\n", input.device)
+                    }
+                    (None, false) if on_phone.is_some() => {
+                        format!("Closed {}; the phone stays as it is.\n", input.device)
+                    }
                     (Some(failure), _) => format!(
                         "Closed {}, but it did not shut down: {failure}. It stays booted; shut it down with the platform's own tools.\n",
                         input.device
@@ -626,7 +659,11 @@ fn queue_of(operation: &MobileOperation) -> Queue {
         MobileOperation::Close(_) | MobileOperation::List(_) | MobileOperation::Open(_) | MobileOperation::Erase(_) => {
             Queue::Both
         }
-        MobileOperation::Logs(_) | MobileOperation::Surface(_) => Queue::Free,
+        MobileOperation::Logs(_)
+        | MobileOperation::Surface(_)
+        | MobileOperation::Pair(_)
+        | MobileOperation::Connect(_)
+        | MobileOperation::Disconnect(_) => Queue::Free,
     }
 }
 
@@ -641,41 +678,46 @@ async fn turn(open: &OpenDevice, queue: Queue) -> Vec<tokio::sync::MutexGuard<'_
     }
 }
 
-async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, query: &str) -> Result<Outcome, MobileError> {
-    let open = devices.open(call.conversation, query).await?;
+async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, input: &OpenInput) -> Result<Outcome, MobileError> {
+    let new_virtual = input.virtual_display == Some(true);
+    if input.name.is_some() && !new_virtual {
+        return Err(MobileError::Usage("--name goes with --virtual: every other device has a name of its own".into()));
+    }
+    let display = new_virtual.then(|| NewVirtual { name: input.name.clone() });
+    let open = devices.open(call.conversation, &input.device, display).await?;
     if call.agent {
         // Opening is the agent's first command on the device, ended.
         drop(open.agent_uses());
     }
+    if let Some(app) = &input.app
+        && let Err(error) = open.device.launch(app, false).await
+    {
+        // A virtual display made for an app that does not start is no use;
+        // any other device was open before, or stays for the next try.
+        if new_virtual && let Err(unclosed) = devices.close(call.conversation, &open.handle).await {
+            tracing::warn!(event = "mobile_device.stayed_open", handle = %open.handle, error = %unclosed, "a virtual display stayed open after its app did not start");
+        }
+        return Err(MobileError::Driver(error));
+    }
     let screen = *open.device.screen().borrow();
     let scale = Scale::of(&screen);
-    let serial = open.device.serial();
-    let native = match (open.platform, &serial) {
-        (MobilePlatform::Ios, _) => format!("simctl id {}", open.native_id),
-        (MobilePlatform::Android, Some(serial)) => format!("AVD {} · adb serial {serial}", open.native_id),
-        (MobilePlatform::Android, None) => format!("AVD {}", open.native_id),
+    let opened = OpenResult {
+        device: open.handle.clone(),
+        name: open.name.clone(),
+        platform: open.platform,
+        os: open.os.clone(),
+        native_id: open.native_id.clone(),
+        serial: open.device.serial(),
+        display: open.device.virtual_display(),
+        orientation: screen.orientation,
+        width: scale.width,
+        height: scale.height,
+        posture: screen.fold.map(Folded::posture),
+        degrees: screen.fold.and_then(Folded::degrees),
+        booted: open.booted,
     };
-    let folded = screen.fold.map(|fold| format!(" · {}", text::folded(fold))).unwrap_or_default();
-    let text = format!(
-        "{}  {} · {} · {}×{}{folded} · {native}\n",
-        open.handle, open.name, open.os, scale.width, scale.height
-    );
-    Outcome::result(
-        OpenResult {
-            device: open.handle.clone(),
-            name: open.name.clone(),
-            platform: open.platform,
-            os: open.os.clone(),
-            native_id: open.native_id.clone(),
-            serial,
-            orientation: screen.orientation,
-            width: scale.width,
-            height: scale.height,
-            posture: screen.fold.map(Folded::posture),
-            booted: open.booted,
-        },
-        text,
-    )
+    let text = opened.text();
+    Outcome::result(opened, text)
 }
 
 /// How a wait for a settled picture ended.

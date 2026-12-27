@@ -49,12 +49,17 @@ watch(recording, (now, was) => {
 })
 /**
  * The device's model as its driver reads it: the runner's once it said, the
- * tab's until then; none when the driver knows none, or when it is the
- * device's name, such as a simulator named iPhone 17 Pro.
+ * tab's until then; none when the driver knows none, or when the device's
+ * name says it, such as a simulator named iPhone 17 Pro or a virtual display
+ * called after its phone.
  */
-const model = computed(() => (device.model && device.model !== props.data.name ? device.model : null))
+const model = computed(() => {
+  const named = props.data.defaultName?.phone ?? props.data.name
+  return device.model && device.model !== named ? device.model : null
+})
 /** The controls of the device's platform, the tab's until the runner says: Back on Android alone. */
-const controls = computed(() => deviceControls(device.platform ?? props.data.platform, device.fold?.kind ?? null))
+const controls = computed(() =>
+  deviceControls(device.platform ?? props.data.platform, device.fold?.kind ?? null, props.data.kind ?? null))
 /**
  * A device on a hinge shows in 3D with its bar, where the browser draws
  * WebGL 2, which three.js needs; in its lit display's 2D frame elsewhere.

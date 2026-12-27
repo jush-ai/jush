@@ -43,7 +43,7 @@ import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import { providePageHost, sidebarEntries, withPluginSections } from '@jush-ai/web-ui/plugins/page'
 import { PLUGIN_PAGES } from '../generated/pages'
 import { createSettingsState } from '../fixtures/settings'
-import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
+import { galleryPageHost, openExaSignIn, skillsPlugin, simulatorsPlugin, webPlugin } from '../fixtures/plugins'
 import { productWould } from '../product-would'
 import WorkspaceSwitcher from '@jush-ai/web-ui/workspaces/WorkspaceSwitcher.vue'
 import { groupDot, type DotSource } from '@jush-ai/web-ui/sidebar/conversation-dot'
@@ -186,7 +186,7 @@ function addConversations(): void {
 const settings = createSettingsState()
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web) },
+    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web), mobile: simulatorsPlugin() },
     { openLink: openExaSignIn },
   ),
 )

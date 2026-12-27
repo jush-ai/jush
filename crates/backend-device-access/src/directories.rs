@@ -10,6 +10,7 @@
 //! the name then replaces what was typed, and the project of a directory that
 //! another project has is that project.
 
+use jush_backend_database::StorageError;
 use jush_backend_database::devices::DeviceRecord;
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::devices::DeviceKind;
@@ -36,20 +37,18 @@ impl dyn DeviceShard + '_ {
 
     /// `path` on the user's paired device `device_id` as typed.
     pub async fn device_directory(&self, device_id: &DeviceId, path: &str) -> Result<String, ChangeRefusal> {
-        let device = self.paired_device(device_id).await?;
+        let device = self.paired_device(device_id).await?.ok_or(ChangeRefusal::DeviceNotFound)?;
         if device.restricted {
             return Err(ChangeRefusal::RestrictedDevice);
         }
         typed_directory(&device, path)
     }
 
-    /// The user's paired device `device_id`.
-    async fn paired_device(&self, device_id: &DeviceId) -> Result<DeviceRecord, ChangeRefusal> {
-        self.control()
-            .device(device_id.clone())
-            .await?
-            .filter(|device| device.user == *self.user() && device.kind == DeviceKind::User)
-            .ok_or(ChangeRefusal::DeviceNotFound)
+    /// The user's paired device `device_id`; none for the Cloud, and for one
+    /// that is not theirs or no longer paired.
+    pub(crate) async fn paired_device(&self, device_id: &DeviceId) -> Result<Option<DeviceRecord>, StorageError> {
+        let record = self.control().device(device_id.clone()).await?;
+        Ok(record.filter(|record| record.user == *self.user() && record.kind == DeviceKind::User))
     }
 
     /// A move's destination `to` as typed, for the move to store and answer:
@@ -66,7 +65,7 @@ impl dyn DeviceShard + '_ {
     ) -> Result<ConversationTarget, ChangeRefusal> {
         match to {
             ConversationTarget::Device { device_id, path } => {
-                let device = self.paired_device(&device_id).await?;
+                let device = self.paired_device(&device_id).await?.ok_or(ChangeRefusal::DeviceNotFound)?;
                 if device.restricted {
                     return Err(ChangeRefusal::RestrictedDevice);
                 }

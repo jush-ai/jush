@@ -10,11 +10,12 @@
 import { ref, shallowRef, watch, type Ref } from 'vue'
 import { clientPlatform } from '@jush-ai/utils'
 import { pageVisibility, picturesSupported, type HeadlineText, type PluginCache } from '@jush-ai/plugin-sdk'
-import { LIVE_NO_FOCUSED_FIELD, type FoldResult, type ControlReason, type Simulator } from '../generated/plugin'
+import { LIVE_NO_FOCUSED_FIELD, type FoldResult, type ControlReason, type Opened, type Simulator } from '../generated/plugin'
 import { MobileError, type MobileApi } from '../devices'
 import { DeviceSession } from './session'
 import type { MobileTabData } from './kind'
 import type { DeviceCall } from './controls'
+import { shownName } from './name'
 import { t } from '../locales/text'
 
 /**
@@ -42,7 +43,8 @@ export interface MobileErrors {
 export interface Opening {
   /** Which opening it is, numbered from the first of the page. */
   id: number
-  nativeId: string
+  /** The simulator's; none for a virtual display, which has one only once it is made. */
+  nativeId: string | null
   name: string
   /** It was shut down, so it boots first, which can take a minute. */
   boots: boolean
@@ -160,7 +162,8 @@ export class MobileDevicesController {
    * device opened it or the work holds a tab of its simulator.
    */
   openingTab(opening: Opening): string | null {
-    const device = opening.device ?? this.held().find((data) => data.nativeId === opening.nativeId)?.device
+    const device = opening.device
+      ?? (opening.nativeId === null ? null : this.held().find((data) => data.nativeId === opening.nativeId)?.device)
     return device === undefined || device === null ? null : addedWorkTab(this.on, device)
   }
 
@@ -174,16 +177,34 @@ export class MobileDevicesController {
     if (this.openings.value.some((each) => each.nativeId === simulator.nativeId && !each.cancelled && !each.done)) {
       return
     }
+    const shown = simulator.open === undefined
+      ? { nativeId: simulator.nativeId, name: shownName(simulator), boots: simulator.state === 'shut-down' }
+      : null
+    await this.opening(shown, () => this.api.open(simulator.nativeId))
+  }
+
+  /**
+   * Opens a new virtual display of `phone`, as `open` opens a simulator.
+   * Each choice makes one more, whatever opens already.
+   */
+  async openVirtual(phone: Simulator): Promise<void> {
+    const shown = { nativeId: null, name: t('virtualDisplay.new', { phone: phone.name }), boots: false }
+    await this.opening(shown, () => this.api.openVirtual(phone.nativeId))
+  }
+
+  /** Runs `open` as the opening `shown` says, or without one, and selects the tab it answers. */
+  private async opening(shown: Pick<Opening, 'nativeId' | 'name' | 'boots'> | null, open: () => Promise<Opened>): Promise<void> {
     this.opened += 1
     const id = this.opened
-    if (simulator.open === undefined) {
-      const opening: Opening = { id, nativeId: simulator.nativeId, name: simulator.name, boots: simulator.state === 'shut-down', device: null, cancelled: false, done: false }
-      this.openings.value = [...this.openings.value, opening]
+    if (shown) {
+      this.openings.value = [...this.openings.value, { ...shown, id, device: null, cancelled: false, done: false }]
     }
     try {
-      const opened = await this.api.open(simulator.nativeId)
+      const opened = await open()
       const now = this.openings.value.find((each) => each.id === id)
       this.openings.value = this.openings.value.map((each) => each === now ? { ...each, device: opened.device } : each)
+      // The work may hold the tab already: only this answer says which one a virtual display's is.
+      this.settle()
       if (!now?.cancelled) {
         this.select(opened.tab)
       }
