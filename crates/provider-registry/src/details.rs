@@ -17,6 +17,7 @@ use jush_web_api_protocol::providers::{
 
 use crate::entry::{EntryCredential, ProviderEntry};
 use crate::registry::{ProviderRegistry, RegistryError};
+use crate::rotation::ReadAgain;
 
 /// What an entry without an account says, in its status and when a request
 /// is refused before inference: the user adds an account to use it.
@@ -75,7 +76,7 @@ impl ProviderRegistry {
     /// the active account, as one whose sign-in does not read, when no account
     /// is left, or when the accounts do not read.
     async fn serving_auth(&self, entry: &ProviderEntry) -> Option<AuthState> {
-        let candidates = self.candidates(entry, false).await.ok()?;
+        let candidates = self.candidates(entry, ReadAgain::None).await.ok()?;
         if candidates.iter().any(|candidate| entry.active() == Some(&candidate.id)) {
             return None;
         }

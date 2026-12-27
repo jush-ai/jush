@@ -160,6 +160,13 @@ impl QuotaWindow {
         }
     }
 
+    /// Whether the window's reset has passed at `now`: nothing of it is used
+    /// then, and when it next resets is unknown, though the vendor's last
+    /// report, made before, says how much was used.
+    pub fn has_reset(&self, now: Timestamp) -> bool {
+        self.resets_at.is_some_and(|reset| reset <= now)
+    }
+
     /// The window as an image's answer reports it: one of the account's
     /// image windows, apart from its own window of the same name.
     #[must_use]

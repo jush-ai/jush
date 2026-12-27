@@ -45,8 +45,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use jush_provider_common::quota::QuotaError;
 use jush_shared_types::{Metered, Model, QuotaSnapshot, QuotaWindow, QuotaWindowName, Rotation, Timestamp};
 use jush_web_api_protocol::ids::{CredentialId, ProviderId};
+
+use crate::quotas::probed_windows;
 
 /// How long an account whose failure and quota name no moment stays used up.
 pub const USED_UP_FOR_MS: i64 = 30 * 60 * 1000;
@@ -70,6 +73,50 @@ pub struct Candidate {
     pub id: CredentialId,
     pub label: String,
     pub snapshot: Option<QuotaSnapshot>,
+    /// Why its old snapshot was not read again, when a reader asked for that.
+    pub unread: Option<QuotaError>,
+}
+
+/// How old an account's snapshot may be before a choice under Smart, or an
+/// agent that asks for it, has it read again.
+const SNAPSHOT_FRESH_MS: i64 = 5 * 60 * 1000;
+
+impl Candidate {
+    /// When the vendor reported the account's own windows; none without a
+    /// snapshot. An image's answer leaves them as old as they were.
+    fn read_at(&self) -> Option<Timestamp> {
+        let snapshot = self.snapshot.as_ref()?;
+        Some(snapshot.read_at(Metered::Account).unwrap_or(snapshot.observed_at))
+    }
+
+    /// Whether the account's snapshot is old at `now`, or missing.
+    pub(crate) fn is_old(&self, now: Timestamp) -> bool {
+        self.read_at().is_none_or(|read| is_old(read, now))
+    }
+
+    /// Whether the account's snapshot is old at `now`, missing, or holds a
+    /// limit that is old: an answer reports some of an account's limits and
+    /// leaves the others as they were.
+    pub(crate) fn has_old_limit(&self, now: Timestamp) -> bool {
+        self.is_old(now)
+            || probed_windows(self.snapshot.as_ref()).any(|window| window.requested_at.is_none_or(|read| is_old(read, now)))
+    }
+}
+
+/// Whether a report the vendor made at `read` is older than five minutes at
+/// `now`.
+pub fn is_old(read: Timestamp, now: Timestamp) -> bool {
+    now.as_millisecond() - read.as_millisecond() > SNAPSHOT_FRESH_MS
+}
+
+/// Which accounts `ProviderRegistry::candidates` reads again first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadAgain {
+    None,
+    /// Those whose snapshot is old, for a choice under Smart.
+    Old,
+    /// Those with any old limit too, for a reader who is shown each limit.
+    OldLimits,
 }
 
 /// What a choice found.
@@ -426,8 +473,7 @@ fn account_room(snapshot: Option<&QuotaSnapshot>, model: &Model, metered: Metere
             continue;
         };
         let reset = window.resets_at.filter(|reset| *reset > now);
-        let used = if window.resets_at.is_some() && reset.is_none() {
-            // Its period ended: what it showed was used is free again.
+        let used = if window.has_reset(now) {
             0.0
         } else {
             (percent / 100.0).clamp(0.0, 1.0)

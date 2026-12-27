@@ -27,7 +27,7 @@ use jush_provider_common::{
     AccountSwitch, Ahead, ErrorCode, InferenceRequest, Provider, ProviderEvent, ProviderFailure, ProviderRun,
     ProviderRuntime, RequestLimits, RuntimeEnv,
 };
-use jush_provider_registry::rotation::{Candidate, Choice, Running, USED_UP_FOR_MS, window_used_up};
+use jush_provider_registry::rotation::{Candidate, Choice, ReadAgain, Running, USED_UP_FOR_MS, window_used_up};
 use jush_shared_types::{
     AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, ModelWire, NodeId,
     QuotaWindowName, Rotation, Timestamp, UnavailableSetting, session_context_window,
@@ -593,7 +593,7 @@ impl ConversationRuntime {
         let now = self.scope.services.clock.now();
         if let Some(named) = named.filter(|named| named.rotation == rotation) {
             let candidates = provider_registry
-                .candidates(entry, false)
+                .candidates(entry, ReadAgain::None)
                 .await
                 .map_err(|error| refused(error.to_string(), None))?;
             let kept = candidates

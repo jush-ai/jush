@@ -2,8 +2,9 @@
 //!
 //! The agent lists and shows the user's provider entries with their models,
 //! adds, edits and removes entries, turns them and their models off and on in
-//! the model menu, chooses and orders a subscription's accounts, and searches
-//! models.dev to add, edit and remove the models of an entry's configured list.
+//! the model menu, lists the subscriptions' accounts with what is left of their
+//! limits, chooses and orders them, and searches models.dev to add, edit and
+//! remove the models of an entry's configured list.
 //!
 //! `edit` takes the entry `show --json` prints as a JSON merge patch, so every
 //! setting Settings > Providers changes has one name here, the protocol's,
@@ -25,11 +26,13 @@ use std::rc::Rc;
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::root_of;
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
+use jush_provider_registry::rotation::{ReadAgain, is_old};
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcInvocation, RpcPort, TypedRpc};
 use jush_agent_tools::EFFORT_OFF;
 use jush_shared_types::{
-    AccountInfo, ContextChoice, FileExtension, ModelSelection, ThinkingForm, WireApi, applied_context_limit, context_word, model_reads_images,
-    output::{Cell, Fields, Table, note, warning},
+    AccountInfo, ContextChoice, FileExtension, ModelSelection, QuotaKind, QuotaScope, QuotaUnit, QuotaWindow, ThinkingForm, Timestamp, WireApi,
+    applied_context_limit, context_word, model_reads_images,
+    output::{Cell, Fields, Table, instant, note, one_line, warning},
 };
 use jush_web_api_protocol::ids::CredentialId;
 use jush_web_api_protocol::auth::UserDto;
@@ -50,10 +53,10 @@ use crate::conversation::organize::verb;
 use crate::conversation::product::entries;
 use crate::provider_settings::ProviderRefusal;
 
-const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; choose and order a subscription's accounts; and search models.dev to add models to an entry's list. A change reaches every conversation.";
+const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; list a subscription's accounts with what is left of their limits, choose and order them; and search models.dev to add models to an entry's list. A change reaches every conversation.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "The user's model providers and their models.";
+const ENTRY: &str = "The user's model providers, their models and what is left of each account's limits.";
 
 const LIST_SUMMARY: &str = "List each provider entry: its id, its name in Settings, its kind, its count of models and its status (Ready, or what it still needs); jush providers show lists an entry's models. --all adds the entries and models the user turned off. A read.";
 
@@ -69,9 +72,9 @@ const HIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, of
 
 const UNHIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, back on in the user's model menu.";
 
-const ACCOUNTS_SUMMARY: &str = "A subscription entry's accounts: list them, choose the one it infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
+const ACCOUNTS_SUMMARY: &str = "The subscription entries' accounts: list them with what is left of their limits, choose the one an entry infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
 
-const ACCOUNTS_LIST_SUMMARY: &str = "List a subscription entry's accounts in their order: each one's id, label, whether the entry infers with it now and, for an account whose CLI runs on the server's machines, whether it connects through the server or a proxy, which only Settings changes. A read.";
+const ACCOUNTS_LIST_SUMMARY: &str = "List the accounts of the subscription entries named, or of every one not turned off, in their order: each one's id, entry, label, whether the entry infers with it now, for an account whose CLI runs on the server's machines what it connects through, the server or a proxy, which only Settings changes, its plan and what is left of each of its limits, such as `5h 59%` of a five-hour limit, with when it resets. A report older than five minutes is read from the vendor again first, which can take some seconds. --json adds the amounts, the rates and the caps the vendor reports. A read.";
 
 const ACCOUNTS_ACTIVATE_SUMMARY: &str = "Make one of a subscription entry's accounts the one it infers with.";
 
@@ -102,6 +105,7 @@ const API_KEY_STDIN: &str = "Read the entry's key from stdin, one line; pipe it 
 const API_KEY: &str = "The key, read from stdin with --api-key-stdin.";
 const PATCH: &str = "The changes, a JSON object such as {\"cacheTtl\": \"1h\", \"throughDevice\": null}; with --api-key-stdin, the key.";
 const ENTRIES: &str = "The entries, by name or id, in the order to put them.";
+const ACCOUNTS_ENTRIES: &str = "The subscription entries, by name or id; without it, every one not turned off.";
 const KIND: &str = "What the model makes: text, the model menu's; audio, for a compatible API whose audio shape is chosen, making what its shape makes, speech for openai-speech. Text without it.";
 const MODEL_ID: &str = "The model's id as the entry's vendor names it.";
 const MODEL_NAME: &str = "The model's name in the model menu; its id without one.";
@@ -202,18 +206,59 @@ struct ModelContext {
     limit: Option<u32>,
 }
 
-/// An account as `accounts list` lists it.
+/// The input of `accounts list`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AccountsArgs {
+    entry: Option<Vec<String>>,
+}
+
+/// An account as the `accounts` commands list it.
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ListedAccount {
     id: String,
     label: String,
+    entry_id: String,
+    /// The entry's name in Settings.
+    entry: String,
     /// Whether the entry infers with it now.
     active: bool,
+    /// Whether the vendor signed it out; its limits are left out then.
+    signed_out: bool,
     /// For an account whose CLI runs on the server's machines, what it
     /// connects through.
     #[serde(skip_serializing_if = "Option::is_none")]
     connects_through: Option<ConnectsThrough>,
+    /// Its plan, when the vendor names it.
+    plan: Option<String>,
+    /// Its limits as the vendor reports them; absent from the answers of
+    /// `activate` and `order`, which read none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limits: Option<Vec<AccountLimit>>,
+}
+
+/// One limit of an account, with what is left of it now.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct AccountLimit {
+    kind: QuotaKind,
+    /// How long one period lasts, in seconds; null when unknown.
+    period_seconds: Option<u64>,
+    /// What the limit is for when that is not the whole account.
+    scope: Option<QuotaScope>,
+    /// The share left, from 0 to 100; null when unknown.
+    left_percent: Option<u8>,
+    /// The amount left, in `unit`; null when the vendor reports none.
+    left: Option<f64>,
+    /// The whole amount, in `unit`; null when the vendor reports none.
+    limit: Option<f64>,
+    unit: Option<QuotaUnit>,
+    /// When it resets, or when it did if that has passed since the report;
+    /// null when unknown.
+    resets_at: Option<Timestamp>,
+    /// When the vendor reported it; null when unknown.
+    read_at: Option<Timestamp>,
 }
 
 /// What an account connects through: the server, or a proxy by its name.
@@ -513,8 +558,8 @@ pub(crate) fn providers_group(shard: std::rc::Weak<Shard>) -> GroupBuilder {
             GroupBuilder::new("accounts", ACCOUNTS_SUMMARY)
                 .leaf(
                     LeafBuilder::rpc("list", ACCOUNTS_LIST_SUMMARY)
-                        .input::<EntryArgs>()
-                        .describe("entry", ENTRY_ARG)
+                        .input::<AccountsArgs>()
+                        .describe("entry", ACCOUNTS_ENTRIES)
                         .positionals(["entry"])
                         .json_output::<Vec<ListedAccount>>()
                         .bind(TypedRpc::new(verb(shard.clone(), list_accounts))),
@@ -966,12 +1011,86 @@ async fn show_in_menu(
     answer(&port, call.invocation.json, shown).await
 }
 
-/// A user who only infers with the entry sees no account, as in Settings.
-async fn list_accounts(shard: Rc<Shard>, call: Call<EntryArgs>, port: RpcPort) -> Result<u8, RpcError> {
+/// A user who only infers with an entry sees none of its accounts, as in
+/// Settings.
+async fn list_accounts(shard: Rc<Shard>, call: Call<AccountsArgs>, port: RpcPort) -> Result<u8, RpcError> {
+    let command = call.invocation.path.join(" ");
     let user = user(&shard).await?;
-    let entry = scoped(&shard, &user, &call.args.entry).await?;
-    let disclose = Vault::manages(&user.id, &entry);
-    accounts_answer(&shard, &port, call.invocation.json, &entry, disclose).await
+    let named = call.args.entry.is_some();
+    let mut entries: Vec<ProviderEntry> = Vec::new();
+    match call.args.entry {
+        None => {
+            let scope = shard.scope().await.map_err(failed)?;
+            entries.extend(
+                scope
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind() == CredentialKind::Subscription)
+                    .filter(|entry| Vault::manages(&user.id, entry) && !scope.preferences.hides_provider(&entry.id))
+                    .cloned(),
+            );
+        }
+        Some(names) => {
+            for named_as in names {
+                let entry = scoped(&shard, &user, &named_as).await?;
+                if entry.kind() == CredentialKind::ApiKey {
+                    let what = format!("{} has an API key, and no accounts", entry.label);
+                    port.stderr(note(&command, &what)).await?;
+                } else if !Vault::manages(&user.id, &entry) {
+                    let what = format!("the accounts of {} are shown to the user who configures it", entry.label);
+                    port.stderr(note(&command, &what)).await?;
+                } else if !entries.iter().any(|listed| listed.id == entry.id) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    let registry = &shard.services().provider_registry;
+    let read = futures_util::future::join_all(entries.iter().map(|entry| registry.candidates(entry, ReadAgain::OldLimits))).await;
+    // One moment after the last read, so a limit that reset meanwhile is
+    // whole in every column.
+    let now = registry.now();
+    let mut accounts = Vec::new();
+    for (entry, read) in entries.iter().zip(read) {
+        let (candidates, mut warnings) = match read {
+            Ok(candidates) => (candidates, Vec::new()),
+            // The accounts still list, with their kept reports.
+            Err(error) => (Vec::new(), vec![format!("the limits of {} could not be read: {}", entry.label, reason(&error))]),
+        };
+        let listed = accounts_of(&shard, entry, Some(now)).await?;
+        if named && listed.is_empty() {
+            let what = format!("{} has no account; the user signs in to one in Settings > Providers", entry.label);
+            port.stderr(note(&command, &what)).await?;
+        }
+        for account in &listed {
+            let unread = candidates.iter().find(|candidate| candidate.id.as_str() == account.id).and_then(|candidate| candidate.unread.as_ref());
+            if account.signed_out {
+                warnings.push(format!(
+                    "the vendor signed {} of {} out; the user signs in to it again in Settings > Providers",
+                    account.label, entry.label
+                ));
+            } else if let Some(error) = unread {
+                warnings.push(format!("the limits of {} of {} could not be read: {}", account.label, entry.label, reason(error)));
+            }
+        }
+        for what in warnings {
+            port.stderr(warning(&command, &what)).await?;
+        }
+        accounts.extend(listed);
+    }
+    accounts_answer(&port, call.invocation.json, &accounts, Some(now)).await
+}
+
+/// `error` as a warning says it: on one line, and its first 300 characters.
+/// A subscription's command-line tool can fail with 64 KiB of its own output,
+/// which the agent would read at each call until the account is read again;
+/// the server's log has it whole.
+fn reason(error: &impl ToString) -> String {
+    let words = one_line(&error.to_string());
+    match words.char_indices().nth(300) {
+        Some((end, _)) => format!("{}…", &words[..end]),
+        None => words,
+    }
 }
 
 async fn activate_account(shard: Rc<Shard>, call: Call<AccountArgs>, port: RpcPort) -> Result<u8, RpcError> {
@@ -987,7 +1106,8 @@ async fn activate_account(shard: Rc<Shard>, call: Call<AccountArgs>, port: RpcPo
             .map_err(failed)?;
     }
     let entry = managed(&shard, &user, entry.id.as_str()).await?;
-    accounts_answer(&shard, &port, call.invocation.json, &entry, true).await
+    let accounts = accounts_of(&shard, &entry, None).await?;
+    accounts_answer(&port, call.invocation.json, &accounts, None).await
 }
 
 async fn order_accounts(shard: Rc<Shard>, call: Call<AccountOrderArgs>, port: RpcPort) -> Result<u8, RpcError> {
@@ -1007,7 +1127,8 @@ async fn order_accounts(shard: Rc<Shard>, call: Call<AccountOrderArgs>, port: Rp
             .await
             .map_err(failed)?;
     }
-    accounts_answer(&shard, &port, call.invocation.json, &entry, true).await
+    let accounts = accounts_of(&shard, &entry, None).await?;
+    accounts_answer(&port, call.invocation.json, &accounts, None).await
 }
 
 /// The entry `named_as` names among the user's.
@@ -1060,67 +1181,140 @@ fn account_named(accounts: &[AccountInfo], named: &str) -> Result<CredentialId, 
     CredentialId::try_from(account.id.as_str()).map_err(failed)
 }
 
-/// The entry's accounts in their order, the active one marked; none unless
-/// `disclose`.
-async fn accounts_answer(
+/// The accounts of the subscription `entry` in their order, with what is left
+/// of their limits at `limits`, when it is given.
+async fn accounts_of(
     shard: &Shard,
-    port: &RpcPort,
-    json_output: bool,
     entry: &ProviderEntry,
-    disclose: bool,
-) -> Result<u8, RpcError> {
-    let vault = &shard.services().vault;
-    let listed = vault_accounts::list(vault, entry, disclose)
-        .await
-        .map_err(failed)?;
+    limits: Option<Timestamp>,
+) -> Result<Vec<ListedAccount>, RpcError> {
+    let services = shard.services();
+    let registry = &services.provider_registry;
     // An account whose CLI runs on the server's machines connects through
     // the server or a proxy.
-    let mut through = std::collections::HashMap::new();
-    if disclose && shard.services().provider_registry.cli(entry).is_some() {
-        for record in vault.accounts(entry.id.clone()).await.map_err(failed)? {
-            let connects = match &record.proxy {
-                Some(proxy) => ConnectsThrough::Proxy {
-                    name: vault
-                        .proxy_name(proxy)
-                        .await
-                        .map_err(failed)?
-                        .unwrap_or_else(|| proxy.to_string()),
-                },
-                None => ConnectsThrough::Server,
-            };
-            through.insert(record.id.into_string(), connects);
-        }
+    let on_machine = registry.cli(entry).is_some();
+    let mut accounts = Vec::new();
+    for record in registry.store().accounts(entry.id.clone()).await.map_err(failed)? {
+        let connects_through = match &record.proxy {
+            _ if !on_machine => None,
+            Some(proxy) => Some(ConnectsThrough::Proxy {
+                name: services
+                    .vault
+                    .proxy_name(proxy)
+                    .await
+                    .map_err(failed)?
+                    .unwrap_or_else(|| proxy.to_string()),
+            }),
+            None => Some(ConnectsThrough::Server),
+        };
+        let snapshot = registry.quotas().latest(&entry.id, &record);
+        let windows = snapshot.as_ref().filter(|_| !record.signed_out).map_or(&[][..], |snapshot| &snapshot.windows);
+        accounts.push(ListedAccount {
+            entry_id: entry.id.as_str().to_owned(),
+            entry: entry.label.clone(),
+            active: entry.active() == Some(&record.id),
+            id: record.id.into_string(),
+            label: record.label,
+            signed_out: record.signed_out,
+            connects_through,
+            limits: limits.map(|now| windows.iter().map(|window| AccountLimit::at(window, now)).collect()),
+            plan: snapshot.and_then(|snapshot| snapshot.plan).map(|plan| plan.label),
+        });
     }
-    let accounts: Vec<ListedAccount> = listed
-        .accounts
-        .into_iter()
-        .map(|account| ListedAccount {
-            active: listed.active.as_ref().is_some_and(|active| active.as_str() == account.id),
-            connects_through: through.remove(&account.id),
-            id: account.id,
-            label: account.label,
-        })
-        .collect();
+    Ok(accounts)
+}
+
+/// The accounts as a table, a row for each, or as JSON; with what is left of
+/// their limits at `limits`, when they were read for it.
+async fn accounts_answer(
+    port: &RpcPort,
+    json_output: bool,
+    accounts: &[ListedAccount],
+    limits: Option<Timestamp>,
+) -> Result<u8, RpcError> {
     if json_output {
         return json(port, &accounts).await;
     }
-    if !disclose {
-        return out(port, format!("The accounts of {} are shown to the user who configures it.\n", entry.label)).await;
+    let columns = ["id", "entry", "account", "active", "connects through", "plan"];
+    let mut table = Table::new(columns.into_iter().chain(limits.map(|_| "left")));
+    for account in accounts {
+        let through = account.connects_through.as_ref().map(|through| match through {
+            ConnectsThrough::Server => "server",
+            ConnectsThrough::Proxy { name } => name,
+        });
+        let left = limits.map(|now| match account.signed_out {
+            true => "signed out".to_owned(),
+            false => {
+                let limits = account.limits.iter().flatten();
+                limits.filter_map(|limit| limit.left_text(now)).collect::<Vec<_>>().join(", ")
+            }
+        });
+        let cells: [Cell; 6] = [
+            account.id.as_str().into(),
+            account.entry.as_str().into(),
+            account.label.as_str().into(),
+            account.active.into(),
+            through.into(),
+            account.plan.as_deref().into(),
+        ];
+        table.row(cells.into_iter().chain(left.map(Cell::from)));
     }
-    if accounts.is_empty() {
-        return out(port, format!("{} has no account; the user signs in to one in Settings > Providers.\n", entry.label)).await;
+    out(port, table.render()).await
+}
+
+impl AccountLimit {
+    /// `window` as it stands at `now`.
+    fn at(window: &QuotaWindow, now: Timestamp) -> Self {
+        // What a vendor does not say is as unknown after a reset.
+        let since_reset = |used: f64| if window.has_reset(now) { 0.0 } else { used };
+        let used_percent = window.used_percent.map(since_reset);
+        let used = window.used.map(since_reset);
+        Self {
+            kind: window.kind,
+            period_seconds: window.period_seconds,
+            scope: window.scope.clone(),
+            // Settings rounds the share used down, once it drops what floats
+            // add: 0.29 of a limit is 28.999999999999996 percent.
+            left_percent: used_percent.map(|used| 100 - ((used * 1e9).round() / 1e9).clamp(0.0, 100.0).floor() as u8),
+            left: window.limit.zip(used).map(|(limit, used)| ((limit - used).max(0.0) * 100.0).round() / 100.0),
+            limit: window.limit,
+            unit: window.limit.and(window.unit),
+            resets_at: window.resets_at,
+            read_at: window.requested_at,
+        }
     }
-    let mut text = String::new();
-    for account in &accounts {
-        let mark = if account.active { " (active)" } else { "" };
-        let through = match &account.connects_through {
-            Some(ConnectsThrough::Server) => "  connects through the server".to_owned(),
-            Some(ConnectsThrough::Proxy { name }) => format!("  connects through {name}"),
-            None => String::new(),
+
+    /// What is left of it, such as `7d Fable 19% (resets 2026-03-09T08:00:00Z)`,
+    /// with when an old report was made. None for a rate and for a cap, of
+    /// which nothing is left over.
+    fn left_text(&self, now: Timestamp) -> Option<String> {
+        let credits = match self.kind {
+            QuotaKind::Limit => None,
+            QuotaKind::Credits => Some("credits".to_owned()),
+            QuotaKind::Requests | QuotaKind::Tokens | QuotaKind::Cap => return None,
         };
-        text.push_str(&format!("{}  {}{mark}{through}\n", account.id, account.label));
+        let scope = self.scope.as_ref().map(|scope| scope.label.as_ref().unwrap_or(&scope.kind).clone());
+        let left = self.left_percent.map_or_else(|| "unknown".to_owned(), |percent| format!("{percent}%"));
+        let words = [self.period_seconds.map(period), scope, credits, Some(left)];
+        let reset = self.resets_at.filter(|reset| *reset <= now);
+        let notes = [
+            // A limit that reset since is whole, whatever the report said.
+            self.read_at.filter(|read| reset.is_none() && is_old(*read, now)).map(|read| format!("as of {}", instant(read))),
+            self.resets_at.map(|at| format!("{} {}", if reset.is_some() { "reset" } else { "resets" }, instant(at))),
+        ];
+        let words = words.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        Some(if notes.is_empty() { words } else { format!("{words} ({notes})") })
     }
-    out(port, text).await
+}
+
+/// A limit's period in the largest unit that divides it: `5h`, `7d`, `90m`.
+fn period(seconds: u64) -> String {
+    let (size, unit) = [(86_400, "d"), (3600, "h"), (60, "m")]
+        .into_iter()
+        .find(|(size, _)| seconds >= *size && seconds.is_multiple_of(*size))
+        .unwrap_or((1, "s"));
+    format!("{}{unit}", seconds / size)
 }
 
 async fn order(shard: Rc<Shard>, call: Call<OrderArgs>, port: RpcPort) -> Result<u8, RpcError> {

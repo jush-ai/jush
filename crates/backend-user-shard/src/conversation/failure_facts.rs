@@ -30,7 +30,7 @@ use jush_web_api_protocol::ids::{CredentialId, ProviderId};
 
 use jush_backend_providers::vault::entries::Vault;
 use jush_provider_registry::registry::ProviderRegistry;
-use jush_provider_registry::rotation::Candidate;
+use jush_provider_registry::rotation::{Candidate, ReadAgain};
 use jush_provider_registry::entry::ProviderEntry;
 
 use crate::shard::device_requests::through_device;
@@ -239,7 +239,7 @@ fn named_account(error: &ErrorBlock) -> Option<CredentialId> {
 /// The accounts of `entry` when it has several; none for one account, and
 /// when they cannot be read.
 async fn several_accounts(provider_registry: &ProviderRegistry, entry: &ProviderEntry) -> Option<Vec<Candidate>> {
-    match provider_registry.candidates(entry, false).await {
+    match provider_registry.candidates(entry, ReadAgain::None).await {
         Ok(candidates) if candidates.len() >= 2 => Some(candidates),
         Ok(_) => None,
         Err(error) => {

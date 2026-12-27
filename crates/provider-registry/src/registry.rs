@@ -36,7 +36,7 @@ use jush_web_api_protocol::providers::{ModelKind, ProviderDto, SETUP_MESSAGE, Se
 use jush_web_api_protocol::text::EndpointUrl;
 
 use crate::catalog_cache::ModelCatalogCache;
-use crate::rotation::{AccountRotation, Candidate, Choice};
+use crate::rotation::{AccountRotation, Candidate, Choice, ReadAgain};
 use crate::families::{
     AccountBinding, ApiKeyArgs, CompatibleAudioArgs, FamilyArgs, FamilyCredential, FamilyError,
     FamilyRegistry, ProviderFamily, SubscriptionArgs,
@@ -47,7 +47,7 @@ use crate::vendors::{VendorCatalog, sort_by_name};
 pub const MEDIA_FAMILY: &str = "media";
 use crate::entry::{EntryCredential, ProviderEntry};
 use crate::quotas::{AccountQuotas, BackgroundRead};
-use crate::store::{RegistryStore, StoreError};
+use crate::store::{RegistryStore, StoreError, StoredAccount};
 
 /// Why an entry's provider could not be built.
 #[derive(Debug, thiserror::Error)]
@@ -75,9 +75,6 @@ type Built = (ProviderEntry, ModelWires, Arc<dyn Provider>);
 /// The provider of an entry and an account: the active one's, or another's
 /// that an agent took under the entry's rotation.
 type BuiltKey = (ProviderId, Option<CredentialId>);
-
-/// How old a snapshot Smart compares may be before it is read again.
-const SNAPSHOT_FRESH_MS: i64 = 5 * 60 * 1000;
 
 /// The account operations a login runs: its family's own over the machine
 /// its sign-in runs on, or else the provider's.
@@ -164,7 +161,7 @@ impl ProviderRegistry {
         };
         match quota.probe(ProbeAsk::Routine).await {
             Ok(_) => BackgroundRead::Read,
-            Err(QuotaError::Waiting { until }) => {
+            Err(QuotaError::Waiting { until, .. }) => {
                 tracing::debug!(event = "account_usage.background_read_waits", provider = %entry, account = %account, %until, "a background usage read waits after an earlier attempt");
                 BackgroundRead::Waits(until)
             }
@@ -484,72 +481,75 @@ impl ProviderRegistry {
     }
 
     /// The entry's accounts in the list's order with their snapshots, for a
-    /// choice under its rotation, which passes over an account its vendor
-    /// signed out (`crates/provider-claude-code/src/account.rs`).
+    /// choice under its rotation or an agent's `jush providers accounts list`. An
+    /// account its vendor signed out is left out
+    /// (`crates/provider-claude-code/src/account.rs`).
     ///
-    /// With `fresh`, a snapshot older than five minutes, or none, is read again
-    /// first by a free probe once the account's probes' wait has passed, and a
-    /// probe that fails or waits leaves the snapshot as it was
+    /// The accounts `read_again` says are read again first, by a free probe
+    /// once the account's probes' wait has passed, and a probe that fails or
+    /// waits leaves the snapshot as it was
     /// (`crates/provider-registry/src/rotation.rs`).
     pub async fn candidates(
         &self,
         entry: &ProviderEntry,
-        fresh: bool,
+        read_again: ReadAgain,
     ) -> Result<Vec<Candidate>, RegistryError> {
         let mut records = self.store.accounts(entry.id.clone()).await?;
         records.retain(|record| !record.signed_out);
-        let now = self.clock.now().as_millisecond();
+        let candidate = |record: &StoredAccount, unread: Option<QuotaError>| Candidate {
+            id: record.id.clone(),
+            label: record.label.clone(),
+            snapshot: self.quotas.latest(&entry.id, record),
+            unread,
+        };
+        let now = self.clock.now();
         let mut stale = Vec::new();
         for record in &records {
-            let latest = self.quotas.latest(&entry.id, record);
-            // An image's answer leaves the account's own windows as old as
-            // they were.
-            let old = latest.as_ref().is_none_or(|snapshot| {
-                let read = snapshot.read_at(Metered::Account).unwrap_or(snapshot.observed_at);
-                now - read.as_millisecond() > SNAPSHOT_FRESH_MS
-            });
-            if fresh && old {
+            let old = match read_again {
+                ReadAgain::None => false,
+                ReadAgain::Old => candidate(record, None).is_old(now),
+                ReadAgain::OldLimits => candidate(record, None).has_old_limit(now),
+            };
+            if old {
                 stale.push((record.id.clone(), self.provider_of(entry, Some(&record.id)).await?));
             }
         }
         // The probes run at the edge, whose client the providers send with,
-        // together; the choice waits for all of them.
+        // together; the caller waits for all of them.
         let probes = stale.into_iter().map(|(account, provider)| {
             let provider_id = entry.id.clone();
             let probed = account.clone();
             let probe = self.quotas.edge().spawn(async move {
-                let Some(quota) = provider.quota() else {
-                    return;
-                };
-                match quota.probe(ProbeAsk::Routine).await {
-                    Ok(_) => {}
-                    Err(QuotaError::Waiting { until }) => {
-                        tracing::debug!(event = "account_usage.read_waits", provider = %provider_id, account = %probed, kept = "snapshot", %until, "an account's usage was not read before a choice: its probes wait after an attempt; its snapshot stays");
+                let error = provider.quota()?.probe(ProbeAsk::Routine).await.err()?;
+                match &error {
+                    QuotaError::Waiting { until, .. } => {
+                        tracing::debug!(event = "account_usage.read_waits", provider = %provider_id, account = %probed, kept = "snapshot", %until, "an account's old usage was not read again: its probes wait after an attempt; its snapshot stays");
                     }
-                    Err(QuotaError::Stopped) => {
-                        tracing::debug!(event = "account_usage.read_skipped", provider = %provider_id, account = %probed, kept = "snapshot", reason = "machine_stopped", "an account's usage was not read before a choice: its machine is stopped; its snapshot stays");
+                    QuotaError::Stopped => {
+                        tracing::debug!(event = "account_usage.read_skipped", provider = %provider_id, account = %probed, kept = "snapshot", reason = "machine_stopped", "an account's old usage was not read again: its machine is stopped; its snapshot stays");
                     }
-                    Err(error) => {
-                        tracing::warn!(event = "account_usage.read_failed", provider = %provider_id, account = %probed, kept = "snapshot", %error, "an account's usage was not read before a choice; its snapshot stays");
+                    error => {
+                        tracing::warn!(event = "account_usage.read_failed", provider = %provider_id, account = %probed, kept = "snapshot", %error, "an account's old usage was not read again; its snapshot stays");
                     }
                 }
+                // It was read less than five minutes ago: what is older is
+                // a limit its vendor reports no more.
+                (!matches!(error, QuotaError::Waiting { failed: None, .. })).then_some(error)
             });
             async move { (account, probe.await) }
         });
+        let mut unread = HashMap::new();
         for (account, probe) in futures_util::future::join_all(probes).await {
             // A probe that panicked read nothing; the snapshot stays.
-            if let Err(error) = probe {
+            let failed = probe.unwrap_or_else(|error| {
                 tracing::warn!(event = "account_usage.probe_failed", provider = %entry.id, account = %account, %error, "an account's usage probe ended without an answer");
+                Some(QuotaError::Unavailable("the usage read ended without an answer".into()))
+            });
+            if let Some(error) = failed {
+                unread.insert(account, error);
             }
         }
-        Ok(records
-            .iter()
-            .map(|record| Candidate {
-                id: record.id.clone(),
-                label: record.label.clone(),
-                snapshot: self.quotas.latest(&entry.id, record),
-            })
-            .collect())
+        Ok(records.iter().map(|record| candidate(record, unread.remove(&record.id))).collect())
     }
 
     /// Takes an account of `entry` under its rotation for a request of
@@ -565,7 +565,7 @@ impl ProviderRegistry {
     ) -> Result<(Option<Choice>, Vec<Candidate>), RegistryError> {
         let rotation = entry.rotation();
         let candidates = self
-            .candidates(entry, rotation == Rotation::Smart)
+            .candidates(entry, if rotation == Rotation::Smart { ReadAgain::Old } else { ReadAgain::None })
             .await?;
         let choice = self
             .rotation

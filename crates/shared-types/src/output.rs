@@ -17,7 +17,9 @@
 //! - A list's first column is the ID the group's `show` takes, and every ID a
 //!   list prints, `show` finds (but the root agent, which `jush agent list`
 //!   lists for its place in the tree only).
-//! - A cell holds one value, and nested data is `show`'s, never a column.
+//! - A cell holds one value, and nested data is `show`'s, never a column. The
+//!   one exception is what is left of an account's limits, by which an agent
+//!   chooses between the accounts of a list.
 //! - A list shows what is current, with objects kept as history behind `--all`.
 //! - An empty list prints its header row alone.
 //!
@@ -263,7 +265,7 @@ impl Fields {
 /// `text` on one line: each line break and the space around it a single
 /// space, and every other control character a visible escape, so a value
 /// can neither break the layout nor command a terminal.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     let joined = if text.contains('\n') {
         text.lines()
             .map(str::trim)

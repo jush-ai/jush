@@ -53,6 +53,7 @@ use jush_plugin_host::{MediaCall, VideoJob};
 use jush_provider_registry::store::StoreError;
 use jush_provider_registry::registry::{RegistryError, MakerOf};
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
+use jush_provider_registry::rotation::ReadAgain;
 use jush_backend_device_access::root_of;
 use jush_device_interface::{JobCaller, PortError};
 use jush_plugin_interface::{
@@ -247,7 +248,7 @@ async fn standing(services: &Services, route: &Route, model: &str) -> Result<Sta
         return Ok(Standing::NotSignedIn);
     };
     let provider_registry = &services.provider_registry;
-    let mut candidates = provider_registry.candidates(entry, false).await?;
+    let mut candidates = provider_registry.candidates(entry, ReadAgain::None).await?;
     if entry.rotation() == Rotation::Manual {
         candidates.retain(|candidate| &candidate.id == active);
     }

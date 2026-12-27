@@ -15,9 +15,10 @@
 //! a probe that needed one could not say why. An observation costs nothing
 //! extra and never fails a request: a response it cannot read is ignored.
 //!
-//! A snapshot is information for the user and for choosing an account under
-//! rotation. Inference admission never reads it and the model never sees it. A
-//! window the vendor does not report is absent, never a made-up percentage.
+//! A snapshot is information for the user, for an agent that asks
+//! (`jush providers accounts list`) and for choosing an account under rotation.
+//! Inference admission never reads it, and no prompt holds it. A window the
+//! vendor does not report is absent, never a made-up percentage.
 //!
 //! An account is probed one probe at a time, through the gate every provider
 //! of the account shares ([`ProbeGate`]): a probe asked while another runs
@@ -162,7 +163,7 @@ impl ProviderQuota {
         {
             let until = attempt.waits_until();
             if requested_at < until {
-                return Err(QuotaError::Waiting { until });
+                return Err(QuotaError::Waiting { until, failed: attempt.outcome.clone().err().map(Box::new) });
             }
         }
         let outcome = self.read(requested_at, ask).await;
@@ -401,9 +402,9 @@ impl Attempt {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum QuotaError {
     /// A routine probe met the account's wait, which ends at `until`: it read
-    /// nothing.
-    #[error("the account's usage is read again after {until}")]
-    Waiting { until: Timestamp },
+    /// nothing. `failed` is why the attempt it waits after failed, if it did.
+    #[error("{}the account's usage is read again after {until}", failed.as_ref().map(|failed| format!("{failed}; ")).unwrap_or_default())]
+    Waiting { until: Timestamp, failed: Option<Box<QuotaError>> },
     /// The family has no usage endpoint to probe.
     #[error("this provider cannot read its usage")]
     Unsupported,
