@@ -842,6 +842,40 @@ pub enum UserPart {
     },
 }
 
+impl InferenceItem {
+    /// The media the item holds the bytes of.
+    pub fn media(&self) -> Vec<&MediaBytes> {
+        match self {
+            Self::UserMessage { content } | Self::UserSteer { content } => {
+                content.iter().filter_map(UserPart::bytes).collect()
+            }
+            Self::ToolResult { output, .. } => output.iter().filter_map(ResultPart::bytes).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl UserPart {
+    fn bytes(&self) -> Option<&MediaBytes> {
+        match self {
+            Self::Image(Medium::Bytes(bytes))
+            | Self::Video(Medium::Bytes(bytes))
+            | Self::Audio(bytes)
+            | Self::Document { bytes, .. } => Some(bytes),
+            Self::Text(_) | Self::Image(Medium::Url(_)) | Self::Video(Medium::Url(_)) => None,
+        }
+    }
+}
+
+impl ResultPart {
+    fn bytes(&self) -> Option<&MediaBytes> {
+        match self {
+            Self::Image(bytes) | Self::Video(bytes) | Self::Audio(bytes) | Self::Document { bytes, .. } => Some(bytes),
+            Self::Text(_) => None,
+        }
+    }
+}
+
 /// A message's image or video as a request carries it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Medium {
