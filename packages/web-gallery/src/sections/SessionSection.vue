@@ -829,6 +829,7 @@ function exhibitAgentOpens() {
 /** The simulators specimen: a strip with no browser tab, where the agent opens devices. */
 const mobileWork = useWorkTabs('file', { browser: galleryBrowser([]) })
 const skydiveWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const narrowSkydiveWork = useWorkTabs('file', { browser: galleryBrowser([]) })
 const undecodedSkydiveWork = useWorkTabs('file', { browser: galleryBrowser([]), pictures: async () => false })
 const editWork = useWorkTabs('change')
 // The gallery's own conversation browser stands behind every specimen's `browser`
@@ -4346,18 +4347,28 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Skydive"
-        note="The screen tasks the agent handed to Skydive, a tab each in their window, the skydive plugin’s `skydive` kind (`crates/plugin-skydive/page/src/index.ts`). Hand Over a Task as the Agent starts one as jush skydive run does: the window shows the picture Skydive gets, a mark where it last acted, how the task goes and for how long, and what was written. Skydive fills the form in, then asks and stops; what you send goes to it, and a task that stopped goes on. Stop, or closing the tab, stops the task. Every part keeps its room in every state."
+        note="The screen tasks the agent handed to Skydive, a tab each in their window, the skydive plugin’s `skydive` kind (`crates/plugin-skydive/page/src/index.ts`). Hand Over a Task as the Agent starts one as jush skydive run does: the window shows the picture Skydive gets, a mark where it last acted, how the task goes and for how long, and what was written. Skydive fills the form in, then asks and stops; what you send goes to it, and a task that stopped goes on. Stop, or closing the tab, stops the task. The texts stand beside the picture in a wide window and below it in a narrow one, whatever the picture’s shape. Every part keeps its room in every state."
       >
         <GallerySpecimen variant="tabs · the conversation’s tasks · live" wide>
           <div class="gallery-frame flex h-[34rem] overflow-hidden">
             <GalleryWorkWindows class="w-full" :work="skydiveWork" />
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
-            <Button size="sm" @click="skydiveWork.skydive.agentRuns()">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.agentRuns('phone')">Hand Over a Phone Task as the Agent</Button>
             <Button size="sm" @click="skydiveWork.skydive.agentTells()">Tell It Something as the Agent</Button>
             <Button size="sm" @click="skydiveWork.skydive.fails()">Break the Connection</Button>
             <Button size="sm" @click="skydiveWork.skydive.pictureFails()">Fail the Picture</Button>
             <Button size="sm" @click="skydiveWork.skydive.runnerRestarts()">Restart the Runner</Button>
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="a narrow window · the texts below the picture" wide>
+          <div class="gallery-frame flex h-[44rem] w-[36rem] max-w-full overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="narrowSkydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="narrowSkydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="narrowSkydiveWork.skydive.agentRuns('phone')">Hand Over a Phone Task as the Agent</Button>
           </div>
         </GallerySpecimen>
         <GallerySpecimen variant="a web browser that can’t show live video · the texts alone" wide>
@@ -4365,7 +4376,7 @@ onBeforeUnmount(() => {
             <GalleryWorkWindows class="w-full" :work="undecodedSkydiveWork" />
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
-            <Button size="sm" @click="undecodedSkydiveWork.skydive.agentRuns()">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="undecodedSkydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
           </div>
         </GallerySpecimen>
       </GallerySection>

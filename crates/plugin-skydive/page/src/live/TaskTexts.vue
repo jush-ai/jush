@@ -8,7 +8,8 @@ import { t } from '../locales/text'
 
 /**
  * What was written in a task, the newest in sight, and the field that tells
- * Skydive something. A task that stopped goes on with what it is told.
+ * Skydive something. A task that stopped goes on with what it is told. Beside
+ * the picture it has the tab's height; below it, a height of its own.
  */
 const props = defineProps<{
   id: string
@@ -49,8 +50,8 @@ async function send(): Promise<void> {
 </script>
 
 <template>
-  <div class="flex flex-none flex-col border-t border-line">
-    <ScrollArea ref="area" class="h-36" viewport-class="px-3 py-2">
+  <div class="flex flex-none flex-col border-t border-line @2xl:min-h-0 @2xl:border-l @2xl:border-t-0">
+    <ScrollArea ref="area" class="h-36 @2xl:h-auto @2xl:min-h-0 @2xl:flex-1" viewport-class="px-3 py-2">
       <div ref="written" class="flex flex-col gap-2 text-chrome leading-5">
         <div v-for="(line, index) in lines" :key="index">
           <div class="text-detail" :class="TONES[line.by]">{{ t(`speakers.${line.by}`) }}</div>

@@ -4,8 +4,9 @@
  *
  * - The gallery's plugin, which opens a task's `skydive` tab as the task
  *   starts and stops a task whose tab is closed, as the backend's does.
- * - A live view per task, which draws the page the task works on, fills its
- *   form in step by step as Skydive would, and speaks the `skydive` protocol.
+ * - A live view per task, which draws the screen the task works on, a web page
+ *   or a phone, fills its form in step by step as Skydive would, and speaks the
+ *   `skydive` protocol.
  */
 import { LIVE_CONTROL_FRAME, type LiveActivity } from '@jush-ai/protocol'
 import {
@@ -31,8 +32,12 @@ import type { GalleryWorkRecord } from './work-record'
 const STEP_MS = 1500
 /** How long the gallery's runner takes to restart. */
 const RESTART_MS = 4000
-/** The page a task works on, in its own pixels. */
-const PAGE = { width: 1280, height: 800 }
+/** The screens a task works on, each in its own pixels, and where the form lies on it at which scale. */
+const SCREENS = {
+  page: { name: 'Browser t', width: 1280, height: 800, form: { x: 0, y: 0, scale: 1 } },
+  phone: { name: 'Demo iPhone m', width: 780, height: 1688, form: { x: -94, y: 138, scale: 1.3 } },
+} as const
+type ScreenKind = keyof typeof SCREENS
 const decoder = new TextDecoder()
 
 /** The form's fields, and what Skydive enters. */
@@ -54,6 +59,7 @@ const FAILURE = 'the connection to Skydive failed: the peer stopped answering'
 /** A task the gallery's device has. */
 interface GalleryTask {
   task: Task
+  screen: ScreenKind
   /** How many of the form's steps are done. */
   steps: number
   activity: LiveActivity
@@ -65,8 +71,8 @@ export interface GallerySkydive {
   plugin: GalleryPlugin
   /** The work tab of a task its user closed: the task stops, as `jush skydive stop` does. */
   removed(tab: WorkTab): void
-  /** The agent hands Skydive a task with `jush skydive run`: its tab joins the Skydive window. */
-  agentRuns(): void
+  /** The agent hands Skydive a task on `screen` with `jush skydive run`: its tab joins the Skydive window. */
+  agentRuns(screen: ScreenKind): void
   /** The agent tells the last task something while it works, as `jush skydive send` does. */
   agentTells(): void
   /** The last task's connection breaks. */
@@ -141,10 +147,9 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
   function step(each: GalleryTask): void {
     const field = FIELDS[each.steps]
     each.steps += 1
-    each.activity = {
-      active: true,
-      point: field ? { x: 320, y: field.y + 22 } : { x: ORDER.x + ORDER.width / 2, y: ORDER.y + ORDER.height / 2 },
-    }
+    const { form } = SCREENS[each.screen]
+    const point = field ? { x: 320, y: field.y + 22 } : { x: ORDER.x + ORDER.width / 2, y: ORDER.y + ORDER.height / 2 }
+    each.activity = { active: true, point: { x: form.x + point.x * form.scale, y: form.y + point.y * form.scale } }
     changed(each)
     if (each.steps < FILLED) {
       each.working = setTimeout(() => step(each), STEP_MS)
@@ -215,16 +220,17 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
         end(each, 'stopped')
       }
     },
-    agentRuns: () => {
+    agentRuns: (screen) => {
       const number = tasks.size + 1
       const each: GalleryTask = {
         task: {
           id: `sd${number}`,
-          surface: `Browser t${number}`,
+          surface: `${SCREENS[screen].name}${number}`,
           state: 'working',
           startedAt: Date.now(),
           lines: [{ by: 'agent', text: TASK }],
         },
+        screen,
         steps: 0,
         activity: { active: false },
         working: null,
@@ -272,7 +278,7 @@ export function gallerySkydive(work: GalleryWorkRecord): GallerySkydive {
   }
 }
 
-/** One task's stream of a page, as a `jush-skydive` resident serves it: it speaks only while it is looked at. */
+/** One task's stream of its screen, as a `jush-skydive` resident serves it: it speaks only while it is looked at. */
 class TaskView {
   looked = false
   private watching: string | null = null
@@ -339,15 +345,17 @@ class TaskView {
     if (!each) {
       return
     }
+    const { width, height } = SCREENS[each.screen]
     this.changed(each)
     this.send({
       type: 'stream',
-      generation: this.pictures.begin(PAGE.width, PAGE.height),
-      ...PAGE,
-      pictureWidth: PAGE.width,
-      pictureHeight: PAGE.height,
+      generation: this.pictures.begin(width, height),
+      width,
+      height,
+      pictureWidth: width,
+      pictureHeight: height,
     })
-    this.pictures.run(each.task.id, (context) => paint(context, each.steps))
+    this.pictures.run(each.task.id, (context) => paint(context, each.screen, each.steps))
   }
 
   /** The device could not code the picture; it does again three seconds later. */
@@ -374,10 +382,24 @@ class TaskView {
   }
 }
 
-/** The page a task works on after `steps` of it: a shop's delivery form. */
-function paint(context: CanvasRenderingContext2D, steps: number): void {
+/** The screen a task works on after `steps` of it: a shop's delivery form, on a phone between its status bar and Home bar. */
+function paint(context: CanvasRenderingContext2D, screen: ScreenKind, steps: number): void {
+  const { width, height, form } = SCREENS[screen]
   context.fillStyle = '#ffffff'
-  context.fillRect(0, 0, PAGE.width, PAGE.height)
+  context.fillRect(0, 0, width, height)
+  if (screen === 'phone') {
+    context.fillStyle = '#0f172a'
+    context.font = '600 34px system-ui, sans-serif'
+    context.fillText('9:41', 90, 76)
+    context.beginPath()
+    context.roundRect(268, 32, 244, 66, 33)
+    context.roundRect(636, 50, 56, 28, 8)
+    context.roundRect(262, 1660, 256, 10, 5)
+    context.fill()
+  }
+  context.save()
+  context.translate(form.x, form.y)
+  context.scale(form.scale, form.scale)
   context.fillStyle = '#0f172a'
   context.font = '600 32px system-ui, sans-serif'
   context.fillText('Delivery', 120, 112)
@@ -402,4 +424,5 @@ function paint(context: CanvasRenderingContext2D, steps: number): void {
   context.fillStyle = '#0f172a'
   context.font = '18px system-ui, sans-serif'
   context.fillText(steps > FILLED ? 'Order 4711 is on its way.' : 'Total $24.00', 330, ORDER.y + 30)
+  context.restore()
 }
