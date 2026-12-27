@@ -375,8 +375,18 @@ jobs:
             tar -xf "$archive" -C native-target
           done
       # proot for Simple Isolation Clouds, built on the architecture it runs
-      # on, beside the executables, where the server release takes it from.
+      # on, beside the executables, where the server release takes it from. The
+      # key names all it is built from, so it is built again only when a pin or
+      # its build script changes, or when GitHub dropped the entry.
+      - id: proot
+        uses: actions/cache@v6
+        with:
+          path: |
+            native-target/${{ matrix.target }}/release/proot
+            native-target/${{ matrix.target }}/release/proot-sources
+          key: proot-${{ matrix.target }}-${{ hashFiles('crates/machine-manager/proot/build.sh', 'crates/machine-manager/proot/release.json') }}
       - name: Build proot
+        if: steps.proot.outputs.cache-hit != 'true'
         run: |
           builder=$(jq -r .builder crates/machine-manager/proot/release.json)
           docker run --rm -v "$PWD:/work" -w /work "$builder" \
