@@ -197,17 +197,7 @@ impl Shard {
         let ended_commands = self.ended_commands(&record.id).await;
         let notifications_card = services.control.notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
-        let (board_owner, board_effective) = if pool_mode {
-            (record.id.clone(), effective.clone())
-        } else if let Some(identity) = &subagent
-            && let Some(root_id) = &identity.root_conversation_id
-            && let Some(root_rec) = services.control.conversation(root_id.clone()).await?
-        {
-            let root_eff = self.effective_workflow_of(&root_rec).await?;
-            (root_rec.id, root_eff)
-        } else {
-            (record.id.clone(), effective.clone())
-        };
+        let (board_owner, board_effective) = self.board_source(&record, &effective).await?;
         let board = self.conversation_board(&board_owner, &board_effective).await?;
         let pool_agents = self.pool_agents(&effective, board.as_ref()).await?;
         Ok(ConversationMetadata {

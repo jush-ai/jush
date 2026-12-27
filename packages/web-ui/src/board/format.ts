@@ -3,14 +3,7 @@ import { elapsedBetween } from '../composables/useElapsedTime'
 import type { MessageAgent } from '../agent/agent-links'
 import { formatAge, formatClockAgo, formatClockRange, formatShortClock, formatSpan } from '../ui/dates'
 import { t } from './locales/text'
-import type { BoardCellValue, BoardColumn, BoardColumnType, BoardRow, BoardTone } from './types'
-
-export type BoardSortDirection = 'asc' | 'desc'
-
-export interface BoardSort {
-  columnId: string
-  direction: BoardSortDirection
-}
+import type { BoardCellValue, BoardColumn, BoardColumnType, BoardRow, BoardSort, BoardTone } from './types'
 
 /** Whether a column right-aligns its header and values. */
 export function isNumericColumn(type: BoardColumnType): boolean {
@@ -317,7 +310,7 @@ function agentStatusRank(agent: MessageAgent | null): number {
 export function sortBoardRows(
   rows: readonly BoardRow[],
   columns: readonly BoardColumn[],
-  sort: BoardSort | null,
+  sort: BoardSort | undefined,
   findAgent: (number: number) => MessageAgent | null,
   nowMs: number,
 ): BoardRow[] {

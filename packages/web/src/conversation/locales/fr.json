@@ -25,6 +25,7 @@
     "changeWorkflow": "Impossible de changer de flux de travail",
     "pauseSchedule": "Impossible de modifier la planification",
     "deleteSchedule": "Impossible de supprimer la planification",
+    "sortBoard": "Impossible de trier le tableau des tâches",
     "clearDraft": "Impossible d’effacer le brouillon",
     "recallMessage": "Impossible de rappeler le message",
     "connectionLost": "Connexion perdue",

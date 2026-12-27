@@ -47,7 +47,7 @@ function openWindow(): void {
         />
       </Tooltip>
     </div>
-    <BoardPanel v-if="board" :board="board" embedded />
+    <BoardPanel v-if="board" :board="board" embedded @sort="(sort) => context?.sort(sort)" />
     <div v-else class="px-4 py-5 text-center text-detail text-fg-subtle">
       {{ t('unavailable') }}
     </div>

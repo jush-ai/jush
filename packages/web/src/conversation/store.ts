@@ -99,6 +99,7 @@ import {
   type ConversationDraft,
   type ConversationWorkflowList,
   type SavedListing,
+  type BoardSortChange,
   type ConversationMetadata,
   type ConversationPatch,
   type FieldChange,
@@ -113,7 +114,7 @@ import {
   type ScheduleChange,
   type SuggestedReplyUse,
 } from '../api/generated/web-api'
-import type { WorkflowChoice } from '@jush-ai/protocol'
+import type { BoardSort, WorkflowChoice } from '@jush-ai/protocol'
 import { isEmptyMessage, joinMessageContent, storedMessageContent } from '@jush-ai/web-ui/agent/message-input/message-content'
 import type { RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
 import { blobPicture, commentFileIds, createConversationUploads, pendingFileIds, referenced, sendingFileIds } from './uploads'
@@ -3666,6 +3667,42 @@ export const useConversations = defineStore('conversations', () => {
       })
   }
 
+  /**
+   * Sorts the task board the conversation `id` shows, or with null shows its
+   * rows in the order they were added: the board shows it at once, and goes
+   * back if the backend refuses.
+   */
+  async function sortBoard(id: string, sort: BoardSort | null): Promise<void> {
+    const conversation = items.value.find((item) => item.id === id)
+    if (!conversation || conversation.persistence !== 'synced') {
+      return
+    }
+    const change = conversation.metadata.change((metadata) => {
+      const { board } = metadata
+      // Metadata that holds the sort already stays the same object, which lets
+      // the change leave: else it would show again once a later click's left.
+      return !board || (board.sort?.columnId === sort?.columnId && board.sort?.direction === sort?.direction)
+        ? metadata
+        : { ...metadata, board: { ...board, sort: sort ?? undefined } }
+    })
+    const signal = lifetime.signal
+    await writes
+      .run(id, async () => {
+        signal.throwIfAborted()
+        change.send()
+        await apiRequest(`/conversations/${encodeURIComponent(id)}/board/sort`, {
+          method: 'PUT',
+          signal,
+          ...jsonBody({ sort } satisfies BoardSortChange),
+        })
+        change.land()
+      })
+      .catch((error) => {
+        change.drop()
+        report('failures.sortBoard', t('failures.sortBoard'), error)
+      })
+  }
+
   /** Whether two choices of the Workflow menu are the same. */
   /** The conversation's model settings become the last choice where it belongs. */
   function rememberModel(conversation: Conversation): void {
@@ -5089,6 +5126,7 @@ export const useConversations = defineStore('conversations', () => {
     changeWorkflow,
     pauseSchedule,
     deleteSchedule,
+    sortBoard,
     settleStartingWorkflow,
     send,
     retrySend,

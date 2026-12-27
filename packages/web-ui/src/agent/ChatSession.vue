@@ -78,7 +78,7 @@ import StatusDot from '../ui/StatusDot.vue'
 import BoardPanel from '../board/BoardPanel.vue'
 import { provideMessageBoard } from '../board/board-context'
 import { useBoardWindow } from '../board/board-window'
-import type { ConversationBoard } from '../board/types'
+import type { BoardSort, ConversationBoard } from '../board/types'
 import SchedulesButton from '../schedules/SchedulesButton.vue'
 import SchedulesMenu from '../schedules/SchedulesMenu.vue'
 import { t as scheduleText } from '../schedules/locales/text'
@@ -335,6 +335,8 @@ const emit = defineEmits<{
   pauseSchedule: [id: string, paused: boolean]
   /** Delete a schedule that wakes the conversation, from the Schedules menu. */
   deleteSchedule: [id: string]
+  /** The user sorted the task board, in its window or in a reply; null for the order its rows were added. */
+  sortBoard: [sort: BoardSort | null]
   /**
    * A failure's record turned the preference to resume at its time on or off.
    */
@@ -911,6 +913,7 @@ const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('ab
 const boardWindow = useBoardWindow(() => props.board)
 provideMessageBoard(() => ({
   board: props.board ?? null,
+  sort: (sort) => emit('sortBoard', sort),
   open: props.board ? () => windowsArea.value?.show('board') : undefined,
 }))
 // Another conversation's windows show their own tabs.
@@ -1435,6 +1438,7 @@ watch(
           <BoardPanel
             v-else-if="id === 'board' && board"
             :board="board"
+            @sort="(sort) => emit('sortBoard', sort)"
           />
         </template>
         <template #trailing="{ id }">

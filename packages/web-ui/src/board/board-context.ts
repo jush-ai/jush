@@ -1,13 +1,16 @@
 import { inject, provide, type InjectionKey } from 'vue'
-import type { ConversationBoard } from './types'
+import type { BoardSort, ConversationBoard } from './types'
 
 /**
  * The conversation's live task board as embedded `<board />` blocks in replies
- * read it: the current board state and an optional action to open the full Task
- * Board window. Absent on read-only surfaces such as shared conversations.
+ * read it: the current board state, the user's sort of it, and an optional
+ * action to open the full Task Board window. Absent on read-only surfaces such
+ * as shared conversations.
  */
 export interface MessageBoardContext {
   board: ConversationBoard | null
+  /** The user sorted the board; null for the order its rows were added. */
+  sort: (sort: BoardSort | null) => void
   open?: () => void
 }
 

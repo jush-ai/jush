@@ -109,7 +109,8 @@ pub use agent_message::{
 };
 pub use board::{
     BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType, BoardDatetimeDisplay,
-    BoardEnumOption, BoardRow, BoardSchema, BoardTone, ConversationBoard,
+    BoardEnumOption, BoardRow, BoardSchema, BoardSort, BoardSortDirection, BoardTone,
+    ConversationBoard,
 };
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,

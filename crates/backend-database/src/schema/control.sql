@@ -1170,12 +1170,14 @@ CREATE TABLE server_settings (
 ) STRICT;
 
 -- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`),
--- isolated by `(conversation_id, workflow_id)`.
+-- isolated by `(conversation_id, workflow_id)`. `sort_json` is how the user
+-- sorted it, null for the order of its rows' positions.
 CREATE TABLE conversation_boards (
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   workflow_id     TEXT NOT NULL,
   schema_json     TEXT NOT NULL,
   updated_at      INTEGER NOT NULL,
+  sort_json       TEXT,
   PRIMARY KEY (conversation_id, workflow_id)
 ) STRICT;
 
@@ -1193,12 +1195,13 @@ CREATE TABLE conversation_board_rows (
 CREATE INDEX conversation_board_rows_order ON conversation_board_rows (conversation_id, workflow_id, position);
 
 -- A project's shared workflow-defined task board in worker pool mode, isolated
--- by `(project_id, workflow_id)`.
+-- by `(project_id, workflow_id)`. `sort_json` is as in `conversation_boards`.
 CREATE TABLE project_boards (
   project_id  TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
   workflow_id TEXT NOT NULL,
   schema_json TEXT NOT NULL,
   updated_at  INTEGER NOT NULL,
+  sort_json   TEXT,
   PRIMARY KEY (project_id, workflow_id)
 ) STRICT;
 

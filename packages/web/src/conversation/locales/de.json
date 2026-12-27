@@ -25,6 +25,7 @@
     "changeWorkflow": "Workflow konnte nicht geändert werden",
     "pauseSchedule": "Zeitplan konnte nicht geändert werden",
     "deleteSchedule": "Zeitplan konnte nicht gelöscht werden",
+    "sortBoard": "Aufgabenboard konnte nicht sortiert werden",
     "clearDraft": "Entwurf konnte nicht verworfen werden",
     "recallMessage": "Nachricht konnte nicht zurückgeholt werden",
     "connectionLost": "Verbindung unterbrochen",

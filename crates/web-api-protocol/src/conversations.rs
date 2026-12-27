@@ -428,6 +428,18 @@ pub struct SubagentIdentity {
     pub error: Option<String>,
 }
 
+/// `PUT /conversations/:id/board/sort`: how the user sorts the task board the
+/// conversation shows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardSortChange {
+    /// Null for the order the rows were added.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<jush_shared_types::BoardSort>")]
+    #[garde(dive)]
+    pub sort: Option<jush_shared_types::BoardSort>,
+}
+
 /// Summary of one subagent conversation belonging to a top-level conversation's
 /// `Agents` window, `agent:<number>` links, and cost breakdown.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]

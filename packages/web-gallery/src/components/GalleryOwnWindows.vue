@@ -11,7 +11,7 @@ import { useCommandWindows } from '@jush-ai/web-ui/agent/command-windows'
 import BoardPanel from '@jush-ai/web-ui/board/BoardPanel.vue'
 import { provideMessageBoard } from '@jush-ai/web-ui/board/board-context'
 import { useBoardWindow } from '@jush-ai/web-ui/board/board-window'
-import type { ConversationBoard } from '@jush-ai/web-ui/board/types'
+import type { BoardSort, ConversationBoard } from '@jush-ai/web-ui/board/types'
 import type { TranscriptReveal } from '@jush-ai/web-ui/agent/history'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
 import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
@@ -57,6 +57,7 @@ const emit = defineEmits<{
   abort: []
   abortAgent: [id: string]
   abortTerminal: [id: string]
+  sortBoard: [sort: BoardSort | null]
   readOutput: [id: string]
   revealed: []
 }>()
@@ -136,6 +137,7 @@ watch(
 )
 provideMessageBoard(() => ({
   board: props.board ?? null,
+  sort: (sort) => emit('sortBoard', sort),
   open: props.board ? () => show('board') : undefined,
 }))
 provideMessageAgents(() => ({
@@ -193,6 +195,7 @@ provideMessageAgents(() => ({
       <BoardPanel
         v-else-if="id === 'board' && board"
         :board="board"
+        @sort="(sort) => emit('sortBoard', sort)"
       />
       <TerminalPanel
         v-else

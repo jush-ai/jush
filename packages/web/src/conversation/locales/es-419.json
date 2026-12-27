@@ -25,6 +25,7 @@
     "changeWorkflow": "No se pudo cambiar el flujo de trabajo",
     "pauseSchedule": "No se pudo cambiar la programación",
     "deleteSchedule": "No se pudo eliminar la programación",
+    "sortBoard": "No se pudo ordenar el tablero de tareas",
     "clearDraft": "No se pudo borrar el borrador",
     "recallMessage": "No se pudo recuperar el mensaje",
     "connectionLost": "Se perdió la conexión",

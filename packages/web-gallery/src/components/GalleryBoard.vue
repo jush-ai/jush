@@ -18,6 +18,7 @@ const {
   agents,
   terminals,
   enabled,
+  sort,
   board,
   simulateUpdate,
   addRow,
@@ -76,6 +77,7 @@ function pauseSchedule(id: string, paused: boolean): void {
         @abort="abortAllAgents"
         @abort-agent="abortAgent"
         @abort-terminal="abortTerminal"
+        @sort-board="(by) => (sort = by)"
       >
         <div class="flex h-full flex-col justify-end p-3">
           <AssistantTextBlock

@@ -5,14 +5,15 @@
 //! specified column patches onto the existing row's `cells_json` and records
 //! the active schema snapshot in `conversation_boards`, so concurrent subagents
 //! updating different rows or different columns of the same row never overwrite
-//! one another. Deleting a conversation cascades to both tables; forking a
-//! conversation leaves the destination board empty.
+//! one another. The board's record also holds how the user sorted it, which
+//! outlives its rows. Deleting a conversation cascades to both tables; forking
+//! a conversation leaves the destination board empty.
 
 use std::collections::{BTreeMap, HashSet};
 
 use jush_shared_types::{
-    BoardAutoStamp, BoardCellValue, BoardColumnType, BoardRow, BoardSchema, NodeId, Timestamp,
-    WorkflowChoice,
+    BoardAutoStamp, BoardCellValue, BoardColumnType, BoardRow, BoardSchema, BoardSort, NodeId,
+    Timestamp, WorkflowChoice,
 };
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
@@ -31,6 +32,8 @@ const PROJECT_ROWS_TABLE: &str = "project_board_rows";
 pub struct StoredBoard {
     pub schema: BoardSchema,
     pub rows: Vec<BoardRow>,
+    /// How the user sorted it; none for the order of `rows`.
+    pub sort: Option<BoardSort>,
 }
 
 /// One column-level mutation applied by [`ControlService::board_set_row`].
@@ -203,21 +206,21 @@ pub(crate) fn merge_project_boards_in(
     if from_project == into_project {
         return Ok(());
     }
-    let boards: Vec<(String, String, i64)> = connection
+    let boards: Vec<(String, String, i64, Option<String>)> = connection
         .prepare_cached(
-            "SELECT workflow_id, schema_json, updated_at
+            "SELECT workflow_id, schema_json, updated_at, sort_json
              FROM project_boards WHERE project_id = ?1",
         )?
         .query_map([from_project.as_str()], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<_, _>>()?;
 
-    for (workflow_id, schema_json, updated_at) in boards {
+    for (workflow_id, schema_json, updated_at, sort_json) in boards {
         connection.execute(
-            "INSERT OR IGNORE INTO project_boards (project_id, workflow_id, schema_json, updated_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![into_project.as_str(), workflow_id, schema_json, updated_at],
+            "INSERT OR IGNORE INTO project_boards (project_id, workflow_id, schema_json, updated_at, sort_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![into_project.as_str(), workflow_id, schema_json, updated_at, sort_json],
         )?;
         let mut next_pos: i64 = connection
             .prepare_cached(
@@ -282,9 +285,9 @@ pub(crate) fn carry_over_conversation_boards_in(
         return Ok(());
     }
 
-    let source_boards: Vec<(String, String, i64)> = connection
+    let source_boards: Vec<(String, String, i64, Option<String>)> = connection
         .prepare_cached(
-            "SELECT cb.conversation_id, cb.schema_json, cb.updated_at
+            "SELECT cb.conversation_id, cb.schema_json, cb.updated_at, cb.sort_json
              FROM conversation_boards cb
              JOIN conversations c ON c.id = cb.conversation_id
              WHERE c.target_project_id = ?1
@@ -297,22 +300,22 @@ pub(crate) fn carry_over_conversation_boards_in(
              ORDER BY cb.updated_at DESC",
         )?
         .query_map(params![project_id.as_str(), workflow_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<_, _>>()?;
 
-    let Some((_, newest_schema, newest_updated_at)) = source_boards.first() else {
+    let Some((_, newest_schema, newest_updated_at, newest_sort)) = source_boards.first() else {
         return Ok(());
     };
     connection.execute(
-        "INSERT INTO project_boards (project_id, workflow_id, schema_json, updated_at)
-         VALUES (?1, ?2, ?3, ?4)",
-        params![project_id.as_str(), workflow_id, newest_schema, newest_updated_at],
+        "INSERT INTO project_boards (project_id, workflow_id, schema_json, updated_at, sort_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project_id.as_str(), workflow_id, newest_schema, newest_updated_at, newest_sort],
     )?;
 
     let mut next_pos: i64 = 1;
     let mut used_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (conv_id, _, _) in &source_boards {
+    for (conv_id, _, _, _) in &source_boards {
         let rows: Vec<(String, String, i64, Option<String>)> = connection
             .prepare_cached(
                 "SELECT row_key, cells_json, updated_at, updated_by_node
@@ -423,17 +426,22 @@ impl ControlService {
         workflow_id: String,
     ) -> Result<Option<StoredBoard>, StorageError> {
         self.call(move |connection, _| {
-            let schema_raw: Option<String> = connection
+            let stored: Option<(String, Option<String>)> = connection
                 .prepare_cached(
-                    "SELECT schema_json FROM conversation_boards
+                    "SELECT schema_json, sort_json FROM conversation_boards
                      WHERE conversation_id = ?1 AND workflow_id = ?2",
                 )?
-                .query_row(params![conversation.as_str(), workflow_id], |row| row.get(0))
+                .query_row(params![conversation.as_str(), workflow_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
-            let Some(schema_raw) = schema_raw else {
+            let Some((schema_raw, sort_raw)) = stored else {
                 return Ok(None);
             };
             let schema: BoardSchema = json(BOARDS_TABLE, "schema_json", &schema_raw)?;
+            let sort: Option<BoardSort> = sort_raw
+                .map(|raw| json(BOARDS_TABLE, "sort_json", &raw))
+                .transpose()?;
             let mut statement = connection.prepare_cached(
                 "SELECT row_key, cells_json, updated_at
                  FROM conversation_board_rows
@@ -453,7 +461,27 @@ impl ControlService {
                     updated_at,
                 });
             }
-            Ok(Some(StoredBoard { schema, rows }))
+            Ok(Some(StoredBoard { schema, rows, sort }))
+        })
+        .await
+    }
+
+    /// Stores how the user sorted `(conversation, workflow_id)`'s board. A
+    /// board no row was ever written to has no record and keeps no sort.
+    pub async fn sort_board(
+        &self,
+        conversation: ConversationId,
+        workflow_id: String,
+        sort: Option<BoardSort>,
+    ) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection
+                .prepare_cached(
+                    "UPDATE conversation_boards SET sort_json = ?3
+                     WHERE conversation_id = ?1 AND workflow_id = ?2",
+                )?
+                .execute(params![conversation.as_str(), workflow_id, sort.as_ref().map(to_json)])?;
+            Ok(())
         })
         .await
     }
@@ -630,17 +658,22 @@ impl ControlService {
         workflow_id: String,
     ) -> Result<Option<StoredBoard>, StorageError> {
         self.call(move |connection, _| {
-            let schema_raw: Option<String> = connection
+            let stored: Option<(String, Option<String>)> = connection
                 .prepare_cached(
-                    "SELECT schema_json FROM project_boards
+                    "SELECT schema_json, sort_json FROM project_boards
                      WHERE project_id = ?1 AND workflow_id = ?2",
                 )?
-                .query_row(params![project.as_str(), workflow_id], |row| row.get(0))
+                .query_row(params![project.as_str(), workflow_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
                 .optional()?;
-            let Some(schema_raw) = schema_raw else {
+            let Some((schema_raw, sort_raw)) = stored else {
                 return Ok(None);
             };
             let schema: BoardSchema = json(PROJECT_BOARDS_TABLE, "schema_json", &schema_raw)?;
+            let sort: Option<BoardSort> = sort_raw
+                .map(|raw| json(PROJECT_BOARDS_TABLE, "sort_json", &raw))
+                .transpose()?;
             let mut statement = connection.prepare_cached(
                 "SELECT row_key, cells_json, updated_at
                  FROM project_board_rows
@@ -661,7 +694,27 @@ impl ControlService {
                     updated_at,
                 });
             }
-            Ok(Some(StoredBoard { schema, rows }))
+            Ok(Some(StoredBoard { schema, rows, sort }))
+        })
+        .await
+    }
+
+    /// Stores how the user sorted `(project, workflow_id)`'s shared board, as
+    /// `sort_board` does a conversation's.
+    pub async fn sort_project_board(
+        &self,
+        project: ProjectId,
+        workflow_id: String,
+        sort: Option<BoardSort>,
+    ) -> Result<(), StorageError> {
+        self.call(move |connection, _| {
+            connection
+                .prepare_cached(
+                    "UPDATE project_boards SET sort_json = ?3
+                     WHERE project_id = ?1 AND workflow_id = ?2",
+                )?
+                .execute(params![project.as_str(), workflow_id, sort.as_ref().map(to_json)])?;
+            Ok(())
         })
         .await
     }

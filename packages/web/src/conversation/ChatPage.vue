@@ -529,6 +529,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     :ended-terminals="endedTerminals"
     @pause-schedule="(schedule, paused) => store.pauseSchedule(conversation!.id, schedule, paused)"
     @delete-schedule="(schedule) => store.deleteSchedule(conversation!.id, schedule)"
+    @sort-board="(sort) => store.sortBoard(conversation!.id, sort)"
   >
     <template #place
       ><ProjectInfo ref="place" :project="project" :conversation="conversation"

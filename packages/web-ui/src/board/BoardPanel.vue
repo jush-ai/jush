@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onScopeDispose, ref, watch } from 'vue'
+import { computed, onScopeDispose, watch } from 'vue'
 import { Check, ChevronDown, ChevronUp, ChevronsUpDown, Copy, Minus } from '@lucide/vue'
 import AgentMark from '../agent/AgentMark.vue'
 import { agentPhaseWords, useMessageAgents, type MessageAgent } from '../agent/agent-links'
@@ -31,19 +31,19 @@ import {
   isCenteredColumn,
   isNumericColumn,
   sortBoardRows,
-  type BoardSort,
 } from './format'
 import { t } from './locales/text'
-import type { BoardCellValue, BoardColumn, BoardRow, ConversationBoard } from './types'
+import type { BoardCellValue, BoardColumn, BoardRow, BoardSort, ConversationBoard } from './types'
 
 /**
  * The conversation's read-only Task Board table.
  *
  * Columns follow the active workflow's schema in order. Clicking a column header
  * cycles ascending, descending, and insertion order, with empty cells always
- * last. `subagent` cells show live agent marks and open the Agents window on
- * that agent's tab; running `elapsed` cells tick together on the shared clock
- * with tabular numerals so nothing shifts while values update.
+ * last. The sort is the board's, which its host keeps, so every table of one
+ * board shows one order. `subagent` cells show live agent marks and open the
+ * Agents window on that agent's tab; running `elapsed` cells tick together on
+ * the shared clock with tabular numerals so nothing shifts while values update.
  */
 const props = defineProps<{
   board: ConversationBoard
@@ -51,18 +51,12 @@ const props = defineProps<{
   embedded?: boolean
 }>()
 
-const agents = useMessageAgents()
-const sort = ref<BoardSort | null>(null)
+const emit = defineEmits<{
+  /** The user sorted the board; null for the order its rows were added. */
+  sort: [sort: BoardSort | null]
+}>()
 
-// Drop a sort whose column disappeared after a workflow schema edit.
-watch(
-  () => props.board.columns,
-  (columns) => {
-    if (sort.value && !columns.some((column) => column.id === sort.value?.columnId)) {
-      sort.value = null
-    }
-  },
-)
+const agents = useMessageAgents()
 
 /**
  * Whether any visible cell or tooltip depends on current wall time: live
@@ -136,24 +130,26 @@ function findAgent(number: number): MessageAgent | null {
 }
 
 const sortedRows = computed(() =>
-  sortBoardRows(props.board.rows, props.board.columns, sort.value, findAgent, nowMs.value),
+  sortBoardRows(props.board.rows, props.board.columns, props.board.sort, findAgent, nowMs.value),
 )
 
 function toggleSort(columnId: string): void {
-  if (sort.value?.columnId !== columnId) {
-    sort.value = { columnId, direction: 'asc' }
-  } else if (sort.value.direction === 'asc') {
-    sort.value = { columnId, direction: 'desc' }
+  const sort = props.board.sort
+  if (sort?.columnId !== columnId) {
+    emit('sort', { columnId, direction: 'asc' })
+  } else if (sort.direction === 'asc') {
+    emit('sort', { columnId, direction: 'desc' })
   } else {
-    sort.value = null
+    emit('sort', null)
   }
 }
 
 function ariaSort(columnId: string): 'ascending' | 'descending' | 'none' {
-  if (sort.value?.columnId !== columnId) {
+  const sort = props.board.sort
+  if (sort?.columnId !== columnId) {
     return 'none'
   }
-  return sort.value.direction === 'asc' ? 'ascending' : 'descending'
+  return sort.direction === 'asc' ? 'ascending' : 'descending'
 }
 
 function openAgent(number: number): void {
@@ -293,22 +289,23 @@ function cellAlignClass(column: BoardColumn): string {
               >
                 <button
                   type="button"
-                  class="flex h-full w-full cursor-default items-center gap-1 transition-colors duration-150 hover:text-fg"
+                  class="flex h-full w-full cursor-default items-center gap-1 transition-colors duration-150 enabled:hover:text-fg"
                   :class="headerAlignClass(column)"
+                  :disabled="board.rows.length === 0"
                   @click="toggleSort(column.id)"
                 >
                   <span class="truncate">{{ columnDisplayLabel(column, board.builtIn) }}</span>
                   <component
                     :is="
-                      sort?.columnId === column.id
-                        ? sort.direction === 'asc'
+                      board.sort?.columnId === column.id
+                        ? board.sort.direction === 'asc'
                           ? ChevronUp
                           : ChevronDown
                         : ChevronsUpDown
                     "
                     :size="ICON_PX.in20"
                     class="shrink-0"
-                    :class="sort?.columnId === column.id ? 'text-fg' : 'text-fg-faint'"
+                    :class="board.sort?.columnId === column.id ? 'text-fg' : 'text-fg-faint'"
                   />
                 </button>
               </th>

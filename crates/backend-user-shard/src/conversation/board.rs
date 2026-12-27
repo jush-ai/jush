@@ -5,23 +5,25 @@
 //! clear rows while the conversation's active workflow enables a board. Every
 //! `set` applies column-level patches inside a single SQLite transaction so
 //! parallel subagents never overwrite one another, then marks
-//! `Part::Metadata(conversation)` so every page viewing the conversation
-//! updates live.
+//! `Part::Metadata` of every open conversation that shows the board, so their
+//! pages update live. How the user sorts the board on a page is stored with it,
+//! and no command reads or writes it.
 
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
 
 use jush_backend_database::board::{
-    BoardCellPatch, BoardClearOutcome, BoardRemoveOutcome, BoardSetOutcome,
+    BoardCellPatch, BoardClearOutcome, BoardRemoveOutcome, BoardSetOutcome, StoredBoard,
 };
 use jush_backend_database::StorageError;
+use jush_backend_database::conversation_index::ConversationRecord;
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_page_sync::Part;
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{Cell, Table};
 use jush_shared_types::{
-    BoardCellValue, BoardColumn, BoardColumnType, BoardRow, BoardSchema, ConversationBoard,
-    MAX_SAFE_INTEGER, Timestamp, WorkflowChoice,
+    BoardCellValue, BoardColumn, BoardColumnType, BoardRow, BoardSchema, BoardSort,
+    ConversationBoard, MAX_SAFE_INTEGER, Timestamp, WorkflowChoice,
 };
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use schemars::JsonSchema;
@@ -96,6 +98,28 @@ struct RemovedAnswer {
 #[serde(rename_all = "camelCase")]
 struct ClearedAnswer {
     removed: u64,
+}
+
+/// The board a page shows: the active workflow's schema over the stored rows,
+/// or, while none enables it, the rows that remain, paused.
+fn shown_board(
+    active: WorkflowBoardLookup,
+    stored: Option<StoredBoard>,
+) -> Option<ConversationBoard> {
+    let (enabled, schema, rows, sort) = match (active, stored) {
+        (WorkflowBoardLookup::Enabled(schema), Some(saved)) => (true, schema, saved.rows, saved.sort),
+        (WorkflowBoardLookup::Enabled(schema), None) => (true, schema, Vec::new(), None),
+        (_, Some(saved)) if !saved.rows.is_empty() => (false, saved.schema, saved.rows, saved.sort),
+        _ => return None,
+    };
+    Some(ConversationBoard {
+        enabled,
+        built_in: schema.built_in,
+        title: schema.title,
+        columns: schema.columns,
+        rows,
+        sort,
+    })
 }
 
 /// The `board` group, whose handlers act in `shard`.
@@ -207,24 +231,7 @@ impl Shard {
                 let stored = control
                     .project_board(project_id.clone(), workflow_id.clone())
                     .await?;
-                match active {
-                    WorkflowBoardLookup::Enabled(schema) => Ok(Some(ConversationBoard {
-                        enabled: true,
-                        built_in: schema.built_in,
-                        title: schema.title,
-                        columns: schema.columns,
-                        rows: stored.map(|saved| saved.rows).unwrap_or_default(),
-                    })),
-                    _ => Ok(stored.filter(|saved| !saved.rows.is_empty()).map(|saved| {
-                        ConversationBoard {
-                            enabled: false,
-                            built_in: saved.schema.built_in,
-                            title: saved.schema.title,
-                            columns: saved.schema.columns,
-                            rows: saved.rows,
-                        }
-                    })),
-                }
+                Ok(shown_board(active, stored))
             }
             EffectiveWorkflow::Conversation(choice) => {
                 let WorkflowChoice::Workflow { id: wf_id, .. } = choice else {
@@ -237,25 +244,91 @@ impl Shard {
                         .await;
                 }
                 let stored = control.board(id.clone(), wf_id.clone()).await?;
-                match active {
-                    WorkflowBoardLookup::Enabled(schema) => Ok(Some(ConversationBoard {
-                        enabled: true,
-                        built_in: schema.built_in,
-                        title: schema.title,
-                        columns: schema.columns,
-                        rows: stored.map(|saved| saved.rows).unwrap_or_default(),
-                    })),
-                    _ => Ok(stored.filter(|saved| !saved.rows.is_empty()).map(|saved| {
-                        ConversationBoard {
-                            enabled: false,
-                            built_in: saved.schema.built_in,
-                            title: saved.schema.title,
-                            columns: saved.schema.columns,
-                            rows: saved.rows,
-                        }
-                    })),
+                Ok(shown_board(active, stored))
+            }
+        }
+    }
+
+    /// Whose board the page of `record` shows, with the workflow it is of: a
+    /// subagent's conversation shows that of the conversation it came from,
+    /// unless both are in the project's pool. `effective` is the workflow
+    /// `record` itself runs.
+    pub(crate) async fn board_source(
+        &self,
+        record: &ConversationRecord,
+        effective: &EffectiveWorkflow,
+    ) -> Result<(ConversationId, EffectiveWorkflow), StorageError> {
+        if !matches!(effective, EffectiveWorkflow::ProjectPool { .. })
+            && let Some(root) = record
+                .subagent
+                .as_ref()
+                .and_then(|subagent| subagent.root_conversation_id.clone())
+            && let Some(root) = self.services().control.conversation(root).await?
+        {
+            let effective = self.effective_workflow_of(&root).await?;
+            return Ok((root.id, effective));
+        }
+        Ok((record.id.clone(), effective.clone()))
+    }
+
+    /// Stores how the user sorted the board the page of `record` shows, and
+    /// tells the pages that show it.
+    pub async fn sort_board(
+        &self,
+        record: &ConversationRecord,
+        sort: Option<BoardSort>,
+    ) -> Result<(), StorageError> {
+        let control = &self.services().control;
+        let effective = self.effective_workflow_of(record).await?;
+        let (owner, effective) = self.board_source(record, &effective).await?;
+        match effective {
+            EffectiveWorkflow::ProjectPool {
+                project_id,
+                workflow_id,
+                ..
+            } => {
+                control
+                    .sort_project_board(project_id.clone(), workflow_id, sort)
+                    .await?;
+                self.mark_project_pool_metadata(&project_id).await;
+            }
+            EffectiveWorkflow::Conversation(choice) => {
+                if let WorkflowChoice::Workflow { id: workflow_id, .. } = choice {
+                    control.sort_board(owner.clone(), workflow_id, sort).await?;
+                }
+                self.mark_conversation_board(&owner).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks the metadata of the open conversations that show `target`'s board.
+    async fn mark_board(&self, target: &BoardTarget) {
+        match target {
+            BoardTarget::ProjectPool { project_id, .. } => {
+                self.mark_project_pool_metadata(project_id).await;
+            }
+            BoardTarget::Conversation { owner, .. } => self.mark_conversation_board(owner).await,
+        }
+    }
+
+    /// Marks the metadata of `owner` and of its subagents that a page has open,
+    /// which all show `owner`'s board.
+    async fn mark_conversation_board(&self, owner: &ConversationId) {
+        self.mark(Part::Metadata(owner.clone()));
+        let open = self.services().sync.followed_conversations(self.user());
+        match self.services().control.subagents_among(owner.clone(), open).await {
+            Ok(subagents) => {
+                for id in subagents {
+                    self.mark(Part::Metadata(id));
                 }
             }
+            Err(error) => tracing::warn!(
+                event = "board.open_subagents_unread",
+                conversation = %owner,
+                %error,
+                "the open subagents of a conversation were not told of a change of its board"
+            ),
         }
     }
 
@@ -265,19 +338,15 @@ impl Shard {
         &self,
         caller_conversation: &ConversationId,
     ) -> Result<(ConversationId, EffectiveWorkflow), RpcError> {
-        let caller_effective = self
-            .effective_workflow(caller_conversation)
+        let record = self
+            .services()
+            .control
+            .conversation(caller_conversation.clone())
             .await
-            .map_err(failed)?;
-        if matches!(caller_effective, EffectiveWorkflow::ProjectPool { .. }) {
-            return Ok((caller_conversation.clone(), caller_effective));
-        }
-        let owner = self.board_owner(caller_conversation).await?;
-        if owner == *caller_conversation {
-            return Ok((owner, caller_effective));
-        }
-        let owner_effective = self.effective_workflow(&owner).await.map_err(failed)?;
-        Ok((owner, owner_effective))
+            .map_err(failed)?
+            .ok_or_else(|| failed("the conversation is gone"))?;
+        let effective = self.effective_workflow_of(&record).await.map_err(failed)?;
+        self.board_source(&record, &effective).await.map_err(failed)
     }
 
     /// Reads the active board target and schema for a mutating command call
@@ -396,23 +465,6 @@ impl Shard {
                     },
                 }
             }
-        }
-    }
-
-    /// Resolves which conversation owns the task board for `caller_conversation`
-    /// (`root_conversation_id` when `caller_conversation` is a subagent).
-    async fn board_owner(&self, caller_conversation: &ConversationId) -> Result<ConversationId, RpcError> {
-        match self
-            .services()
-            .control
-            .subagent_conversation(caller_conversation.clone())
-            .await
-            .map_err(failed)?
-        {
-            Some(sub) => Ok(sub
-                .root_conversation_id
-                .unwrap_or_else(|| caller_conversation.clone())),
-            None => Ok(caller_conversation.clone()),
         }
     }
 
@@ -602,17 +654,7 @@ async fn set(shard: Rc<Shard>, call: Call<SetArgs>, port: RpcPort) -> Result<u8,
         BoardSetOutcome::Gone => return Err(failed("the conversation or project is gone")),
     };
 
-    match &target {
-        BoardTarget::ProjectPool { project_id, .. } => {
-            shard.mark_project_pool_metadata(project_id).await;
-        }
-        BoardTarget::Conversation { owner, .. } => {
-            shard.mark(Part::Metadata(owner.clone()));
-            if *owner != caller_conversation {
-                shard.mark(Part::Metadata(caller_conversation));
-            }
-        }
-    }
+    shard.mark_board(&target).await;
     if call.invocation.json {
         let answer = serde_json::to_string(&SetAnswer { created, row })
             .expect("board set answer serializes");
@@ -671,17 +713,7 @@ async fn remove(shard: Rc<Shard>, call: Call<RemoveArgs>, port: RpcPort) -> Resu
     };
 
     if results.iter().any(|(_, removed)| *removed) {
-        match &target {
-            BoardTarget::ProjectPool { project_id, .. } => {
-                shard.mark_project_pool_metadata(project_id).await;
-            }
-            BoardTarget::Conversation { owner, .. } => {
-                shard.mark(Part::Metadata(owner.clone()));
-                if *owner != caller_conversation {
-                    shard.mark(Part::Metadata(caller_conversation));
-                }
-            }
-        }
+        shard.mark_board(&target).await;
     }
 
     let mut any_failed = false;
@@ -739,17 +771,7 @@ async fn clear(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8
         BoardClearOutcome::Gone => return Err(failed("the conversation or project is gone")),
     };
     if removed > 0 {
-        match &target {
-            BoardTarget::ProjectPool { project_id, .. } => {
-                shard.mark_project_pool_metadata(project_id).await;
-            }
-            BoardTarget::Conversation { owner, .. } => {
-                shard.mark(Part::Metadata(owner.clone()));
-                if *owner != caller_conversation {
-                    shard.mark(Part::Metadata(caller_conversation));
-                }
-            }
-        }
+        shard.mark_board(&target).await;
     }
     if call.invocation.json {
         let answer = serde_json::to_string(&ClearedAnswer { removed })
@@ -811,12 +833,15 @@ async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
         }
         EffectiveWorkflow::Conversation(_) => None,
     };
+    // The sort is the user's view of the board; the rows are listed in the
+    // order they were added.
     let board = ConversationBoard {
         enabled: true,
         built_in: schema.built_in,
         title: schema.title,
         columns: schema.columns,
         rows: stored.map(|saved| saved.rows).unwrap_or_default(),
+        sort: None,
     };
 
     if call.invocation.json {

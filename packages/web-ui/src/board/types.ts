@@ -10,6 +10,7 @@ export type {
   BoardDatetimeDisplay,
   BoardEnumOption,
   BoardRow,
+  BoardSort,
   BoardTone,
   ConversationBoard,
 } from '@jush-ai/protocol'

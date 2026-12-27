@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import type { PoolAgentView } from '@jush-ai/web-ui/agent/agent-links'
-import type { ConversationBoard } from '@jush-ai/web-ui/board/types'
+import type { BoardSort, ConversationBoard } from '@jush-ai/web-ui/board/types'
 import { useMessageFiles } from '@jush-ai/web-ui/markdown/message-files'
 import DeviceMenu from '@jush-ai/web-ui/targets/DeviceMenu.vue'
 import type { MenuDevice } from '@jush-ai/web-ui/targets/types'
@@ -59,11 +59,13 @@ const poolAgents = ref<PoolAgentView[]>([
   },
 ])
 
+const sort = ref<BoardSort | null>(null)
 const board = computed<ConversationBoard>(() => ({
   enabled: true,
   title: 'Project Board',
   columns: GALLERY_BOARD_COLUMNS,
   rows: galleryBoardRows(),
+  sort: sort.value ?? undefined,
 }))
 
 const blocks: Block[] = inRequests([
@@ -121,6 +123,7 @@ function stopWorker(conversationId: string): void {
       @show-subagent="() => {}"
       @open-conversation="(at) => productWould(`Open Pool Worker Conversation ${at.conversationId}`)"
       @abort-pool-worker="stopWorker"
+      @sort-board="(by) => (sort = by)"
       @find-pool-worker="() => {}"
       @rename="session.title = $event"
       @save-scroll="(_id, state) => (session.scroll = state)"

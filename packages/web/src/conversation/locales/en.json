@@ -25,6 +25,7 @@
     "changeWorkflow": "Could Not Change the Workflow",
     "pauseSchedule": "Could Not Change the Schedule",
     "deleteSchedule": "Could Not Delete the Schedule",
+    "sortBoard": "Could Not Sort the Task Board",
     "clearDraft": "Could Not Clear the Draft",
     "recallMessage": "Could Not Recall the Message",
     "connectionLost": "Connection Lost",

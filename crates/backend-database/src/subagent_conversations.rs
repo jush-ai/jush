@@ -739,6 +739,28 @@ impl ControlService {
         .await
     }
 
+    /// Those of `among` that are subagents of `root_id`, running or ended.
+    pub async fn subagents_among(
+        &self,
+        root_id: ConversationId,
+        among: BTreeSet<ConversationId>,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.read(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM subagent_conversations
+                 WHERE conversation_id = ?1 AND root_conversation_id = ?2)",
+            )?;
+            let mut subagents = Vec::new();
+            for id in among {
+                if statement.query_row(params![id.as_str(), root_id.as_str()], |row| row.get(0))? {
+                    subagents.push(id);
+                }
+            }
+            Ok(subagents)
+        })
+        .await
+    }
+
     /// Those of `among` that belong to `project_id`: its own conversations and
     /// its subagents, running or ended.
     pub async fn project_members_among(

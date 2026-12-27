@@ -252,6 +252,7 @@ pub fn web() -> Vec<Root> {
         receives::<conversations::ConversationFrame>(),
         receives::<conversations::CommandCall>(),
         receives::<conversations::EndedOutput>(),
+        sends::<conversations::BoardSortChange>(),
         sends::<conversations::ConversationPatch>(),
         receives::<conversations::ConversationUpdate>(),
         sends::<conversations::ConversationBatch>(),

@@ -37,6 +37,7 @@ mod auth;
 mod schedules;
 mod blobs;
 mod blocks;
+mod board;
 mod body;
 mod cloud;
 mod connection;
@@ -696,6 +697,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             post(push::dismiss_card),
         )
         .route("/conversations/{id}/pins/{pin}", delete(pins::unpin))
+        .route("/conversations/{id}/board/sort", put(board::sort))
         .route(
             "/conversations/{id}/schedules/{schedule}",
             patch(schedules::change).delete(schedules::delete),
