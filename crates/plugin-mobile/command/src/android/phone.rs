@@ -67,7 +67,7 @@ use super::{
 };
 use crate::{
     driver::{
-        Button, Device, DeviceCapture, DriverError, Frame, FrameArea, Framed, InstalledApp, KeyPress, Launched, Lifts, Png,
+        Button, Device, DeviceCapture, DriverError, Frame, FrameArea, Framed, InstalledApp, KeyPress, LONG_PRESS, Launched, Lifts, Png,
         Points, RawElement, Rect, Result, SWIPE_STEP, Screen, Simulator, TouchPhase, swiped,
     },
     keys,
@@ -1113,6 +1113,14 @@ impl Device for PhoneDevice {
                 tokio::time::sleep(SWIPE_REST).await;
             }
             finger.release()
+        })
+    }
+
+    fn long_press(&self) -> BoxFuture<'_, Result<Duration>> {
+        Box::pin(async move {
+            // Its user may have set another; `null` when nobody did.
+            let set = self.sh("settings get secure long_press_timeout").await?;
+            Ok(set.trim().parse().map_or(LONG_PRESS, Duration::from_millis))
         })
     }
 

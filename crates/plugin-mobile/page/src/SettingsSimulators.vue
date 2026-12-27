@@ -5,6 +5,7 @@ import {
   SettingsGroup,
   SettingsPage,
   SettingsRow,
+  Switch,
   type Action,
   type PageContext,
 } from '@jush-ai/plugin-sdk'
@@ -13,15 +14,19 @@ import type { Simulator } from './generated/plugin'
 import { t } from './locales/text'
 
 /**
- * Settings › Simulators: the phones each connected device of the user's
- * reaches, a group for each device. A phone is added in a conversation, where the agent takes its
+ * Settings › Simulators: whether the agent's input goes in as a person gives
+ * it, and the phones each connected device of the user's reaches, a group for
+ * each device. A phone is added in a conversation, where the agent takes its
  * address and code, so the page only shows the phones and disconnects them.
  */
 defineProps<{
+  humanInput: boolean
   /** The user's connected devices, each with its phones. */
   devices: readonly DevicePhones[]
   /** The page's operation of a method on what a key names (`PageContext.operation`), which its control shows working. */
   operation?: PageContext['operation']
+  /** Turns human input on or off; the switch works until it settles. */
+  onSetHumanInput?: Action<[enabled: boolean]>
   /** Disconnects the phone of an adb serial from a device; the button works until it settles. */
   onDisconnect?: Action<[device: string, phone: string]>
   /** Reads a device's phones again. */
@@ -39,6 +44,17 @@ function detail(phone: Simulator): string {
 
 <template>
   <SettingsPage :title="t('window.name')" :description="t('settings.description')">
+    <SettingsGroup>
+      <SettingsRow :label="t('settings.humanInput')" :description="t('settings.humanInputDescription')">
+        <Switch
+          :model-value="humanInput"
+          size="sm"
+          :aria-label="t('settings.humanInput')"
+          :operation="operation?.('set_human_input', 'human-input')"
+          @update:model-value="onSetHumanInput?.($event)"
+        />
+      </SettingsRow>
+    </SettingsGroup>
     <SettingsGroup v-for="device in devices" :key="device.id" :title="t('settings.phonesOn', { device: device.name })">
       <RegionStatus v-if="device.phones === 'loading'" class="min-h-24" status="loading" :label="t('settings.loadingPhones')" />
       <RegionStatus

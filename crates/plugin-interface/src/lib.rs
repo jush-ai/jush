@@ -65,7 +65,7 @@ pub use web::{
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
 pub use port::{
-    CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
+    COMMAND_SETTINGS, CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
     WorkspaceName, Workspaces, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
     DeviceReport, StoredReport, StoredValue,
 };

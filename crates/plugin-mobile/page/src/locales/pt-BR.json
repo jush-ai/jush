@@ -3,7 +3,9 @@
   "open": { "listFailed": "Não foi possível carregar os simuladores", "loading": "Carregando simuladores…", "none": "Nenhum simulador", "here": "Aberto", "running": "Em execução", "elsewhere": "Outra conversa está com ele aberto.", "unavailable": "Indisponível", "opening": "Abrindo {name}…", "booting": "Iniciando {name}…", "phoneScreen": "Tela do celular", "newVirtualDisplay": "Nova tela virtual" },
   "virtualDisplay": { "name": "{phone} · Tela virtual {number}", "new": "{phone} · Tela virtual" },
   "settings": {
-    "keywords": "simulador, emulador, celular, Android, iPhone",
+    "keywords": "simulador, emulador, celular, Android, iPhone, entrada humana, tocar, deslizar, digitar, human input",
+    "humanInput": "Entrada humana",
+    "humanInputDescription": "O agente e o Skydive tocam, deslizam e digitam no ritmo e com os movimentos de uma pessoa. Vale para os dispositivos abertos a partir de agora.",
     "description": "Para conectar um celular Android, peça ao agente em uma conversa.",
     "phonesOn": "Celulares em {device}",
     "loadingPhones": "Carregando celulares…",
@@ -57,6 +59,7 @@
     "open": "Não foi possível abrir o simulador",
     "save": "Não foi possível salvar o arquivo",
     "deviceFilesUnreachable": "Os arquivos do dispositivo não estão acessíveis agora.",
+    "setHumanInput": "Não foi possível alterar a entrada humana",
     "disconnectPhone": "Não foi possível desconectar o celular"
   },
   "reasons": {

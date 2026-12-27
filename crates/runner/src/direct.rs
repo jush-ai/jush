@@ -357,6 +357,8 @@ impl Operations for DeviceOperations {
                     caller: CommandCaller::User {},
                     locale: request.introduction.locale.clone(),
                     color_scheme: request.introduction.color_scheme,
+                    // A view reads none: a device keeps what it was opened with.
+                    settings: Default::default(),
                 },
                 package: request.binding.package,
                 operation: request.binding.operation,

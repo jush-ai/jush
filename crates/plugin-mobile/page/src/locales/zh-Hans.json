@@ -3,7 +3,9 @@
   "open": { "listFailed": "无法加载模拟器", "loading": "正在加载模拟器…", "none": "没有模拟器", "here": "已打开", "running": "正在运行", "elsewhere": "另一个对话已打开它。", "unavailable": "不可用", "opening": "正在打开“{name}”…", "booting": "正在启动“{name}”…", "phoneScreen": "手机屏幕", "newVirtualDisplay": "新建虚拟屏" },
   "virtualDisplay": { "name": "{phone} · 虚拟屏 {number}", "new": "{phone} · 虚拟屏" },
   "settings": {
-    "keywords": "模拟器, 手机, 安卓, Android, iPhone",
+    "keywords": "模拟器, 手机, 安卓, Android, iPhone, 拟人输入, 点按, 滑动, 打字",
+    "humanInput": "拟人输入",
+    "humanInputDescription": "智能体和 Skydive 点按、滑动和打字时，采用真人的节奏和轨迹。对新打开的设备生效。",
     "description": "要连接安卓手机，请在对话中告诉智能体。",
     "phonesOn": "{device} 上的手机",
     "loadingPhones": "正在加载手机…",
@@ -57,6 +59,7 @@
     "open": "无法打开模拟器",
     "save": "无法存储文件",
     "deviceFilesUnreachable": "目前无法访问设备上的文件。",
+    "setHumanInput": "无法更改拟人输入",
     "disconnectPhone": "无法断开手机"
   },
   "reasons": {

@@ -3,7 +3,9 @@
   "open": { "listFailed": "Couldn’t Load Simulators", "loading": "Loading Simulators…", "none": "No Simulators", "here": "Open", "running": "Running", "elsewhere": "Another conversation has it open.", "unavailable": "Not Available", "opening": "Opening {name}…", "booting": "Starting {name}…", "phoneScreen": "Phone Screen", "newVirtualDisplay": "New Virtual Display" },
   "virtualDisplay": { "name": "{phone} · Virtual Display {number}", "new": "{phone} · Virtual Display" },
   "settings": {
-    "keywords": "simulator, emulator, phone, Android, iPhone",
+    "keywords": "simulator, emulator, phone, Android, iPhone, human input, tap, swipe, typing",
+    "humanInput": "Human input",
+    "humanInputDescription": "The agent and Skydive tap, swipe, and type with a person’s timing and movement. Applies to devices opened from now on.",
     "description": "To connect an Android phone, ask the agent in a conversation.",
     "phonesOn": "Phones on {device}",
     "loadingPhones": "Loading phones…",
@@ -57,6 +59,7 @@
     "open": "Couldn’t Open the Simulator",
     "save": "Couldn’t Save the File",
     "deviceFilesUnreachable": "The device’s files can’t be reached right now.",
+    "setHumanInput": "Couldn’t Change Human Input",
     "disconnectPhone": "Couldn’t Disconnect the Phone"
   },
   "reasons": {

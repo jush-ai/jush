@@ -17,6 +17,7 @@ import type {
 } from '@jush-ai/web-ui/settings/types'
 import type { SkillsState, SourceState } from '@jush-ai/plugin-skills'
 import type { WebState } from '@jush-ai/plugin-web'
+import type { MobileSettings } from '@jush-ai/plugin-mobile'
 import { commitOf } from './plugins'
 import { DAY_SECONDS, HOUR_SECONDS, WEEK_SECONDS, windowNamed } from './usage-limits'
 import { createCredentialState, demoCredentials, manyCredentials } from './credentials'
@@ -1407,6 +1408,7 @@ export function createSettingsState() {
       deviceSkills: false,
     } as SkillsState,
     web: { account: null, key: null, inUse: 'anonymous' } as WebState,
+    simulators: { humanInput: false } as MobileSettings,
     archived: [
       { id: 'oauth', title: 'OAuth refresh token rotation', archivedAt: '2026-09-02T16:42:00Z', project: 'api' },
       { id: 'holiday', title: 'Holiday schedule survey', archivedAt: '2026-08-21T02:05:00Z', project: null },

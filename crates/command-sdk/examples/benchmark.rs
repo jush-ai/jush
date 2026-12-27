@@ -234,6 +234,7 @@ async fn main() -> Result<(), Error> {
 fn context() -> CommandContext {
     CommandContext {
         color_scheme: jush_command_protocol::ColorScheme::Light,
+        settings: Default::default(),
         conversation: "conversation".into(),
         caller: CommandCaller::agent(1),
         locale: CommandLocale {

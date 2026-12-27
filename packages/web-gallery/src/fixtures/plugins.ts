@@ -39,6 +39,8 @@ import {
 import {
   disconnectPhoneSchema,
   phonesOnSchema,
+  setHumanInputSchema,
+  type MobileSettings,
   type PhoneLink,
   type Simulator,
 } from '@jush-ai/plugin-mobile'
@@ -457,15 +459,23 @@ function galleryPhones(): Map<string, readonly Simulator[]> {
 }
 
 /**
- * The simulators plugin: a phone disconnects from its device after a beat.
- * Reading the phones of the devices of `failing` fails the first time.
+ * The simulators plugin over the settings `state`: human input turns on or
+ * off after a beat, and a phone disconnects from its device after one. Reading
+ * the phones of the devices of `failing` fails the first time.
  */
-export function simulatorsPlugin({ failing = [] }: { failing?: readonly string[] } = {}): GalleryPlugin {
+export function simulatorsPlugin(state: MobileSettings, { failing = [] }: { failing?: readonly string[] } = {}): GalleryPlugin {
   const phones = galleryPhones()
   const fails = new Set(failing)
   return {
+    state: () => ({ ...state }),
     call: async (method, params) => {
       switch (method) {
+        case 'set_human_input': {
+          const { enabled } = setHumanInputSchema.parse(params)
+          await beat(400)
+          state.humanInput = enabled
+          return null
+        }
         case 'phones': {
           const { on } = phonesOnSchema.parse(params)
           await beat(600)

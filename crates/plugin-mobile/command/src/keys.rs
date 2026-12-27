@@ -10,7 +10,10 @@
 
 use std::sync::Arc;
 
-use crate::driver::{Device, Result};
+use crate::{
+    driver::{Device, Result},
+    human::TYPING,
+};
 
 /// The usage of Left Shift.
 pub const SHIFT: u32 = 0xe1;
@@ -160,6 +163,9 @@ tokio::task_local! {
 pub async fn enter(device: &Arc<dyn Device>, text: &str) -> Result<usize> {
     // The agent's typing is drawn as its keys go out, a run at a time.
     let _told = TYPED.try_with(|told| told(text));
+    // While the device's human input is on, the text goes in with a person's
+    // rhythm (`crates/plugin-mobile/command/src/human.rs`).
+    let human = TYPING.try_with(Clone::clone).ok().flatten();
     let moves = |key: &Typed| matches!(*key, (ENTER | TAB, _));
     let mut given = 0;
     for run in runs(text) {
@@ -169,15 +175,27 @@ pub async fn enter(device: &Arc<dyn Device>, text: &str) -> Result<usize> {
                     if given > 0 {
                         device.settled(given).await;
                     }
-                    device.type_keys(keys).await?;
-                    given = keys.len();
+                    given = match &human {
+                        Some(human) => {
+                            human.type_keys(device, keys).await?;
+                            // The app had time to take those before the last.
+                            1
+                        }
+                        None => {
+                            device.type_keys(keys).await?;
+                            keys.len()
+                        }
+                    };
                 }
             }
             Run::Inserted(text) => {
                 if given > 0 {
                     device.settled(given).await;
                 }
-                device.insert(&text).await?;
+                match &human {
+                    Some(human) => human.insert(device, &text).await?,
+                    None => device.insert(&text).await?,
+                }
                 given = 0;
             }
         }

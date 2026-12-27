@@ -3,7 +3,9 @@
   "open": { "listFailed": "無法載入模擬器", "loading": "正在載入模擬器…", "none": "沒有模擬器", "here": "已開啟", "running": "正在執行", "elsewhere": "另一個對話已開啟它。", "unavailable": "無法使用", "opening": "正在開啟「{name}」…", "booting": "正在啟動「{name}」…", "phoneScreen": "手機螢幕", "newVirtualDisplay": "新增虛擬螢幕" },
   "virtualDisplay": { "name": "{phone} · 虛擬螢幕 {number}", "new": "{phone} · 虛擬螢幕" },
   "settings": {
-    "keywords": "模擬器, 手機, 安卓, Android, iPhone",
+    "keywords": "模擬器, 手機, 安卓, Android, iPhone, 擬人輸入, 點按, 滑動, 打字",
+    "humanInput": "擬人輸入",
+    "humanInputDescription": "智慧代理和 Skydive 點按、滑動和打字時，採用真人的節奏和軌跡。對新開啟的裝置生效。",
     "description": "要連接安卓手機，請在對話中告訴智慧代理。",
     "phonesOn": "{device} 上的手機",
     "loadingPhones": "正在載入手機…",
@@ -57,6 +59,7 @@
     "open": "無法開啟模擬器",
     "save": "無法儲存檔案",
     "deviceFilesUnreachable": "目前無法取用裝置上的檔案。",
+    "setHumanInput": "無法更改擬人輸入",
     "disconnectPhone": "無法中斷手機連線"
   },
   "reasons": {

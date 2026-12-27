@@ -186,9 +186,9 @@ pub fn is_conversation_scope(name: &str) -> bool {
 }
 
 /// What a declared command knows beyond its arguments: which conversation it
-/// serves, who started it, and the locale and color scheme its results are
-/// presented in. Work that belongs to no conversation names the provider
-/// entry or the device it serves instead.
+/// serves, who started it, the locale and color scheme its results are
+/// presented in, and the user's settings of the plugins. Work that belongs to
+/// no conversation names the provider entry or the device it serves instead.
 ///
 /// The backend is its only source, and nothing reads it from the environment:
 /// a script can change variables, and every program a job runs inherits them.
@@ -208,6 +208,11 @@ pub struct CommandContext {
     /// The color scheme of the user's page, as it last reported it.
     #[garde(skip)]
     pub color_scheme: ColorScheme,
+    /// What the user set of each plugin's commands, by the plugin's id, as the
+    /// plugin keeps it: so a command knows it on a device that cannot ask the
+    /// backend, such as a restricted one.
+    #[garde(skip)]
+    pub settings: BTreeMap<String, serde_json::Value>,
 }
 
 /// The metadata that opens a native command invocation.

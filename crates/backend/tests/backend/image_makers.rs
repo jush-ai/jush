@@ -1048,6 +1048,7 @@ async fn run_plugin(
             caller: CommandCaller::User {},
             locale: CommandLocale { languages: vec!["en".to_owned()], time_zone: "UTC".to_owned() },
             color_scheme: ColorScheme::Light,
+            settings: Default::default(),
         },
         caller: None,
         stdin: false,

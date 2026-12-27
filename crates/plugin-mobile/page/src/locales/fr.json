@@ -3,7 +3,9 @@
   "open": { "listFailed": "Impossible de charger les simulateurs", "loading": "Chargement des simulateurs…", "none": "Aucun simulateur", "here": "Ouvert", "running": "En cours", "elsewhere": "Une autre conversation l’a ouvert.", "unavailable": "Non disponible", "opening": "Ouverture de {name}…", "booting": "Démarrage de {name}…", "phoneScreen": "Écran du téléphone", "newVirtualDisplay": "Nouvel écran virtuel" },
   "virtualDisplay": { "name": "{phone} · Écran virtuel {number}", "new": "{phone} · Écran virtuel" },
   "settings": {
-    "keywords": "simulateur, émulateur, téléphone, Android, iPhone",
+    "keywords": "simulateur, émulateur, téléphone, Android, iPhone, saisie humaine, toucher, balayer, human input",
+    "humanInput": "Saisie humaine",
+    "humanInputDescription": "L’agent et Skydive touchent, balaient et écrivent au rythme et avec les gestes d’une personne. S’applique aux appareils ouverts à partir de maintenant.",
     "description": "Pour connecter un téléphone Android, demandez à l’agent dans une conversation.",
     "phonesOn": "Téléphones sur {device}",
     "loadingPhones": "Chargement des téléphones…",
@@ -57,6 +59,7 @@
     "open": "Impossible d’ouvrir le simulateur",
     "save": "Impossible d’enregistrer le fichier",
     "deviceFilesUnreachable": "Les fichiers de l’appareil sont inaccessibles pour le moment.",
+    "setHumanInput": "Impossible de modifier la saisie humaine",
     "disconnectPhone": "Impossible de déconnecter le téléphone"
   },
   "reasons": {

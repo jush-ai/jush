@@ -7,9 +7,9 @@
 //! Cloud, as opening a browser tab does. Every other control operates what
 //! runs without waking it.
 //!
-//! Settings › Simulators is the user's part of the page: its methods are of the
-//! user, not of a conversation, and name the user's device whose adb knows the
-//! phones.
+//! Settings › Simulators is the user's part of the page: its state and methods
+//! are of the user, not of a conversation. Those of the phones name the user's
+//! device whose adb knows them.
 
 use jush_command_declarations::NativeOperation;
 use jush_command_package_mobile_protocol::PACKAGE;
@@ -21,7 +21,7 @@ use jush_command_package_mobile_protocol::mobile::{
     RotateInput, RotateResult,
     Rotation, ScreenshotInput, ScreenshotResult, Simulator,
 };
-use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope};
+use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope, State};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids;
 use schemars::JsonSchema;
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::reason::ControlReason;
+use crate::settings;
 use crate::tabs::{KIND, added_id};
 
 /// The operation `name` names, in the mobile package.
@@ -38,6 +39,22 @@ pub(crate) fn operation(name: &str) -> NativeOperation {
         package: PACKAGE.into(),
         operation: format!("{PREFIX}{name}"),
     }
+}
+
+/// The user's settings of the simulators, as Settings › Simulators shows them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSettings {
+    /// Whether the agent's input goes in as a person gives it.
+    pub human_input: bool,
+}
+
+/// `set_human_input { enabled }`: whether the agent's input goes in as a
+/// person gives it, on each device opened from now on.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetHumanInput {
+    pub enabled: bool,
 }
 
 /// `phones { on }`: the phones the adb of the user's device `on` knows.
@@ -162,6 +179,8 @@ pub struct Saved {
 pub(crate) fn page() -> Page {
     Page::new("@jush-ai/plugin-mobile")
         .tab_kind(KIND)
+        .user_state(State::new::<MobileSettings>())
+        .method(Method::new::<SetHumanInput, ()>("set_human_input", Scope::User))
         .method(Method::new::<PhonesOn, Phones>("phones", Scope::User).calls(operation("list")))
         .method(
             Method::new::<DisconnectPhone, DisconnectResult>("disconnect_phone", Scope::User)
@@ -206,6 +225,13 @@ pub(crate) async fn close(port: &PluginPort, device: &str) -> Result<(), PluginE
     }
 }
 
+/// The user's settings, as the page shows them.
+pub(crate) async fn state(port: &PluginPort) -> Result<Value, PluginError> {
+    to_value(MobileSettings {
+        human_input: settings::read(port).await?.human_input,
+    })
+}
+
 /// Answers the page call `method` of the user's with `params`.
 pub(crate) async fn user_call(
     method: &str,
@@ -213,6 +239,12 @@ pub(crate) async fn user_call(
     port: &PluginPort,
 ) -> Result<Value, PluginError> {
     match method {
+        "set_human_input" => {
+            let SetHumanInput { enabled } = decode(params)?;
+            settings::write(port, |settings| settings.human_input = enabled).await?;
+            port.changed(Scope::User).await?;
+            Ok(Value::Null)
+        }
         "phones" => {
             let PhonesOn { on } = decode(params)?;
             let listed: ListResult = run(&port.on(on), MobileOperation::List, ListInput {}, CallKind::Looks)

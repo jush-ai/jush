@@ -58,6 +58,7 @@ use jush_shared_recording_protocol::{EndReason, Input, InputBy, InputPhase, Reco
 use crate::{
     driver::{Device, Driver, DriverError},
     error::MobileError,
+    human::Human,
     kept::{Entry, Kept, Opened},
     log::Log,
     refs::Refs,
@@ -117,6 +118,9 @@ pub struct OpenDevice {
     /// Counts the changes of what the device's views say of it besides its
     /// screen, such as its recording, which only its own views follow.
     changes: watch::Sender<u64>,
+    /// Its human input (`crates/plugin-mobile/command/src/human.rs`); none
+    /// while that is off.
+    human: Mutex<Option<Arc<Human>>>,
     /// The commands that act on the device, the user's controls and
     /// the agent's taps, swipes, typing and keys, rotations and appearance,
     /// take turns in the order they arrive (`crates/plugin-mobile/command/src/live.rs`).
@@ -168,6 +172,7 @@ impl OpenDevice {
             commands: Mutex::new(Vec::new()),
             control_recording: Mutex::new(None),
             changes: watch::Sender::new(0),
+            human: Mutex::default(),
             saved: Mutex::default(),
             inputs: tokio::sync::Mutex::new(()),
             reads: tokio::sync::Mutex::new(()),
@@ -183,7 +188,13 @@ impl OpenDevice {
             conversation: self.conversation.clone(),
             platform: self.platform,
             native_id: self.native_id.clone(),
+            human: self.human().map(|human| human.seed()),
         }
+    }
+
+    /// Its human input, while that is on.
+    pub fn human(&self) -> Option<Arc<Human>> {
+        self.human.lock().expect("the switch is intact").clone()
     }
 
     /// Follows the changes of what the device's views say of it besides its
@@ -692,6 +703,7 @@ impl Devices {
                     resuming.log,
                 ));
                 *open.saved.lock().expect("the saved files are intact") = resuming.carried;
+                *open.human.lock().expect("the switch is intact") = entry.human.map(|seed| Arc::new(Human::new(seed)));
                 state.open.insert(entry.native_id.clone(), open.clone());
                 Some(open)
             } else {
@@ -1073,6 +1085,18 @@ impl Devices {
         self.changed(conversation);
         self.tasks.spawn(self.clone().lifetime(open.clone()));
         Ok(open)
+    }
+
+    /// Turns the human input of `open` on, drawn from `seed`, or off, as the
+    /// user's setting was when it opened; a resident that starts again finds
+    /// it as it was.
+    pub fn set_human(&self, open: &OpenDevice, seed: Option<u32>) {
+        *open.human.lock().expect("the switch is intact") = seed.map(|seed| Arc::new(Human::new(seed)));
+        let state = self.state.lock().expect("the registry is intact");
+        // One that closed meanwhile has left the record.
+        if state.open.get(&open.native_id).is_some_and(|now| now.handle == open.handle) {
+            self.kept.opened(open.entry());
+        }
     }
 
     /// Closes `conversation`'s device `handle`; answers whether it shut down.

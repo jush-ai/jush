@@ -260,7 +260,7 @@ const noMailSessions = reactive<SettingsSessionHost>({
 // fixture's Plugins page has their plugin on, as the product's do.
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(full.skills), web: webPlugin(full.web), mobile: simulatorsPlugin() },
+    { skills: skillsPlugin(full.skills), web: webPlugin(full.web), mobile: simulatorsPlugin(full.simulators) },
     { openLink: openExaSignIn },
   ),
 )
@@ -779,16 +779,16 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Simulators"
-        note="The simulators plugin’s page over a plugin of its own. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
+        note="The simulators plugin’s page over a plugin of its own. Human input starts off, as a new user finds it, and turns on or off after a beat, its switch working until then. The agent has no command for it. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
       >
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
             <GallerySimulatorsSettings />
           </div>
         </GallerySpecimen>
-        <GallerySpecimen variant="Narrow · 360px">
+        <GallerySpecimen variant="On, Narrow · 360px">
           <div class="w-[360px] max-w-full rounded-xl border border-line bg-surface-dialog p-4">
-            <GallerySimulatorsSettings :failing="['studio']" />
+            <GallerySimulatorsSettings human-input :failing="['studio']" />
           </div>
         </GallerySpecimen>
       </GallerySection>

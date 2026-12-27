@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use jush_plugin_interface::{DirectoryFile, DeviceDirectory};
+use jush_plugin_interface::{COMMAND_SETTINGS, DirectoryFile, DeviceDirectory};
 use jush_plugin_host::store::{PluginValue, ValueWrite, Written};
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::ids::{UserId, WorkspaceId};
@@ -120,6 +120,25 @@ impl ControlService {
                 .optional()?;
             row.map(|(document, revision)| plugin_value(&document, revision))
                 .transpose()
+        })
+        .await
+    }
+
+    /// What `user` set of each plugin's commands, by the plugin's id
+    /// ([`COMMAND_SETTINGS`]).
+    pub async fn command_settings(&self, user: UserId) -> Result<BTreeMap<String, serde_json::Value>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT plugin, document, revision FROM plugin_values
+                 WHERE user_id = ?1 AND key = ?2",
+            )?;
+            let mut rows = statement.query(params![user.as_str(), COMMAND_SETTINGS])?;
+            let mut settings = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let value = plugin_value(&row.get::<_, String>(1)?, row.get(2)?)?;
+                settings.insert(row.get(0)?, value.document);
+            }
+            Ok(settings)
         })
         .await
     }

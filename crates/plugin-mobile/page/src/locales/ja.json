@@ -3,7 +3,9 @@
   "open": { "listFailed": "シミュレータを読み込めませんでした", "loading": "シミュレータを読み込み中…", "none": "シミュレータがありません", "here": "開いています", "running": "実行中", "elsewhere": "ほかの会話で開いています。", "unavailable": "利用できません", "opening": "{name}を開いています…", "booting": "{name}を起動しています…", "phoneScreen": "スマートフォンの画面", "newVirtualDisplay": "新規仮想ディスプレイ" },
   "virtualDisplay": { "name": "{phone} · 仮想ディスプレイ {number}", "new": "{phone} · 仮想ディスプレイ" },
   "settings": {
-    "keywords": "シミュレータ, エミュレータ, スマートフォン, Android, iPhone",
+    "keywords": "シミュレータ, エミュレータ, スマートフォン, Android, iPhone, 人間らしい入力, タップ, スワイプ, human input",
+    "humanInput": "人間らしい入力",
+    "humanInputDescription": "エージェントと Skydive が、人の速さと動きでタップ、スワイプ、入力します。これから開くデバイスに適用されます。",
     "description": "Android スマートフォンを接続するには、チャットでエージェントに頼んでください。",
     "phonesOn": "{device} のスマートフォン",
     "loadingPhones": "スマートフォンを読み込み中…",
@@ -57,6 +59,7 @@
     "open": "シミュレータを開けませんでした",
     "save": "ファイルを保存できませんでした",
     "deviceFilesUnreachable": "現在デバイスのファイルにアクセスできません。",
+    "setHumanInput": "人間らしい入力を変更できませんでした",
     "disconnectPhone": "スマートフォンの接続を解除できませんでした"
   },
   "reasons": {

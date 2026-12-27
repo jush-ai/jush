@@ -3,7 +3,9 @@
   "open": { "listFailed": "No se pudieron cargar los simuladores", "loading": "Cargando simuladores…", "none": "No hay simuladores", "here": "Abierto", "running": "En ejecución", "elsewhere": "Otro chat lo tiene abierto.", "unavailable": "No disponible", "opening": "Abriendo {name}…", "booting": "Iniciando {name}…", "phoneScreen": "Pantalla del teléfono", "newVirtualDisplay": "Nueva pantalla virtual" },
   "virtualDisplay": { "name": "{phone} · Pantalla virtual {number}", "new": "{phone} · Pantalla virtual" },
   "settings": {
-    "keywords": "simulador, emulador, teléfono, Android, iPhone",
+    "keywords": "simulador, emulador, teléfono, Android, iPhone, entrada humana, tocar, deslizar, escribir, human input",
+    "humanInput": "Entrada humana",
+    "humanInputDescription": "El agente y Skydive tocan, deslizan y escriben con el ritmo y los movimientos de una persona. Se aplica a los dispositivos que se abran a partir de ahora.",
     "description": "Para conectar un teléfono Android, pídeselo al agente en un chat.",
     "phonesOn": "Teléfonos en {device}",
     "loadingPhones": "Cargando teléfonos…",
@@ -57,6 +59,7 @@
     "open": "No se pudo abrir el simulador",
     "save": "No se pudo guardar el archivo",
     "deviceFilesUnreachable": "No se puede acceder a los archivos del dispositivo en este momento.",
+    "setHumanInput": "No se pudo cambiar la entrada humana",
     "disconnectPhone": "No se pudo desconectar el teléfono"
   },
   "reasons": {

@@ -343,6 +343,16 @@ pub struct PhoneLink {
     pub trouble: Option<PhoneTrouble>,
 }
 
+/// What the user set of the plugin's commands in Settings › Simulators, which
+/// every command carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CommandSettings {
+    /// Whether the agent's input goes in as a person gives it, on each device
+    /// opened from then on.
+    pub human_input: bool,
+}
+
 /// One simulator as `list` shows it, or a phone's screen: an Android phone
 /// adb knows, which is booted while adb reaches it and booting while it does
 /// not, or a virtual display open on one.
@@ -583,6 +593,11 @@ pub struct OpenInput {
     #[schemars(with = "String")]
     #[garde(length(chars, min = 1))]
     pub app: Option<String>,
+    /// Repeat the human input drawn from this seed, which an earlier open printed
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u32")]
+    #[garde(skip)]
+    pub seed: Option<u32>,
 }
 
 impl DeviceInput for OpenInput {
@@ -722,6 +737,9 @@ pub struct OpenResult {
     pub degrees: Option<u16>,
     /// Whether this open booted it, so closing it shuts it down.
     pub booted: bool,
+    /// The seed of its human input; none while the user has that off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
 }
 
 impl OpenResult {
@@ -738,8 +756,9 @@ impl OpenResult {
             (MobilePlatform::Android, None) => format!("AVD {}", self.native_id),
         };
         let folded = self.posture.map(|posture| format!(" · {}", posture.text(self.degrees))).unwrap_or_default();
+        let human = self.seed.map(|seed| format!(" · human input, seed {seed}")).unwrap_or_default();
         format!(
-            "{}  {} · {} · {}×{}{folded} · {native}\n",
+            "{}  {} · {} · {}×{}{folded} · {native}{human}\n",
             self.device, self.name, self.os, self.width, self.height
         )
     }

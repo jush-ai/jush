@@ -151,7 +151,7 @@ function leaveShown(would: TitleText): void {
 const settings = createSettingsState()
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web), mobile: simulatorsPlugin() },
+    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web), mobile: simulatorsPlugin(settings.simulators) },
     { openLink: openExaSignIn },
   ),
 )

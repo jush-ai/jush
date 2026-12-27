@@ -458,6 +458,10 @@ pub fn swiped(from: Points, to: Points) -> impl Iterator<Item = Points> {
     })
 }
 
+/// The longest a system takes for a long press as it is delivered: iOS takes
+/// 0.5 s, and Android 0.4 s or 0.5 s by its version.
+pub const LONG_PRESS: Duration = Duration::from_millis(500);
+
 /// How long a screen draws nothing once its app has taken its input: Chrome
 /// on Android misplaced characters typed up to 0.05 s after a tap.
 const TAKEN: Duration = Duration::from_millis(100);
@@ -486,6 +490,10 @@ pub trait Device: Send + Sync + 'static {
     fn touch(&self, phase: TouchPhase, at: Points) -> BoxFuture<'_, Result<()>>;
     fn tap(&self, at: Points, seconds: f64) -> BoxFuture<'_, Result<()>>;
     fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>>;
+    /// How long a finger stays down for the system to take a long press.
+    fn long_press(&self) -> BoxFuture<'_, Result<Duration>> {
+        Box::pin(async { Ok(LONG_PRESS) })
+    }
     fn press(&self, button: Button) -> BoxFuture<'_, Result<()>>;
     fn key(&self, key: KeyPress) -> BoxFuture<'_, Result<()>>;
     /// Turns the screen on, and never off.

@@ -22,6 +22,10 @@ use jush_shared_types::DecodeError;
 /// `jush mobile` commands and the `mobile` user stream bind to.
 pub const PACKAGE: &str = "jush.mobile";
 
+/// The id of the package's plugin, by which a command finds what the user set
+/// of it ([`mobile::CommandSettings`]).
+pub const PLUGIN: &str = "mobile";
+
 /// An invocation of the package: the operation its name names, with the
 /// operation's checked arguments.
 #[derive(Debug, Clone, PartialEq)]

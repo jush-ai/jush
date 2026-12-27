@@ -53,6 +53,7 @@ pub mod devices;
 pub mod driver;
 mod error;
 mod frame;
+mod human;
 pub mod ios;
 mod kept;
 mod keys;
@@ -263,6 +264,14 @@ impl Handler for JushMobile {
                 Err(OperationError::Invalid(error)) => Err(MobileError::Usage(error.to_string())),
             };
             let json = context.request.json == Some(true);
+            // One this program does not read is a newer plugin's: it counts as none set.
+            let settings = context
+                .request
+                .context
+                .settings
+                .get(jush_command_package_mobile_protocol::PLUGIN)
+                .and_then(|settings| serde_json::from_value(settings.clone()).ok())
+                .unwrap_or_default();
             let call = operations::Call {
                 conversation: &context.request.context.conversation,
                 command: &context.request.command,
@@ -273,6 +282,7 @@ impl Handler for JushMobile {
                     .then(|| scratch.clone()),
                 library,
                 agent: context.request.context.caller.agent_number().is_some(),
+                settings,
                 cancel: &context.cancellation,
             };
             let outcome = match operation {

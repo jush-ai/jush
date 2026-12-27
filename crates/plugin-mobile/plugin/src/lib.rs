@@ -4,7 +4,8 @@
 //!
 //! - the `jush mobile` group, whose leaves are bound to the operations of the
 //!   `jush.mobile` command package, which runs them on the device;
-//! - Settings › Simulators: the phones of the user's devices;
+//! - Settings › Simulators: the user's switch of human input, which every
+//!   command carries to the device, and the phones of their devices;
 //! - the `mobile` user stream of the live view, one per device a page shows;
 //! - the methods behind the window's controls, each the operation of the command
 //!   that does the same;
@@ -17,6 +18,7 @@
 mod commands;
 pub mod page;
 pub mod reason;
+mod settings;
 mod tabs;
 
 use std::rc::Rc;
@@ -110,7 +112,7 @@ fn commands() -> CommandPlugin {
 }
 
 /// One user's mobile plugin: its commands are all native, so only its page's
-/// calls, its kind's tabs and the package's messages reach it.
+/// state and calls, its kind's tabs and the package's messages reach it.
 struct Instance {
     commands: CommandPlugin,
     work: tabs::Work,
@@ -145,6 +147,9 @@ impl Plugin for Instance {
                     let result = page::user_call(&method, params, &port).await?;
                     Ok(Reply::Result { result })
                 }
+                Request::PageState { .. } => Ok(Reply::State {
+                    state: page::state(&port).await?,
+                }),
                 // The user closed a device's tab. The plugin adds the
                 // kind's tabs itself, for each device the conversation
                 // opens, by the agent's command or the user's Open.
@@ -177,7 +182,6 @@ impl Plugin for Instance {
                     port.changed(Scope::Conversation).await?;
                     Ok(Reply::Done)
                 }
-                Request::PageState { .. } => Err(PluginError::undeclared("page state")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),

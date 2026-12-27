@@ -23,6 +23,12 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
+/// The key of the plugin value that holds what the user set of the plugin's
+/// commands. Every command the user's jobs and pages run carries it, by the
+/// plugin's id (`CommandContext::settings` in
+/// `crates/command-protocol/src/invocation.rs`), so it holds no secret.
+pub const COMMAND_SETTINGS: &str = "command_settings";
+
 /// One operation a plugin asks of Jush.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(

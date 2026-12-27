@@ -3,7 +3,9 @@
   "open": { "listFailed": "Simulatoren konnten nicht geladen werden", "loading": "Simulatoren werden geladen …", "none": "Keine Simulatoren", "here": "Geöffnet", "running": "Läuft", "elsewhere": "Ein anderer Chat hat ihn geöffnet.", "unavailable": "Nicht verfügbar", "opening": "{name} wird geöffnet …", "booting": "{name} wird gestartet …", "phoneScreen": "Telefonbildschirm", "newVirtualDisplay": "Neues virtuelles Display" },
   "virtualDisplay": { "name": "{phone} · Virtuelles Display {number}", "new": "{phone} · Virtuelles Display" },
   "settings": {
-    "keywords": "Simulator, Emulator, Telefon, Android, iPhone",
+    "keywords": "Simulator, Emulator, Telefon, Android, iPhone, menschliche Eingabe, tippen, wischen, human input",
+    "humanInput": "Menschliche Eingabe",
+    "humanInputDescription": "Der Agent und Skydive tippen, wischen und schreiben im Tempo und mit den Bewegungen eines Menschen. Gilt für Geräte, die ab jetzt geöffnet werden.",
     "description": "Bitte den Agenten in einem Chat, ein Android-Telefon zu verbinden.",
     "phonesOn": "Telefone an {device}",
     "loadingPhones": "Telefone werden geladen …",
@@ -57,6 +59,7 @@
     "open": "Simulator konnte nicht geöffnet werden",
     "save": "Datei konnte nicht gespeichert werden",
     "deviceFilesUnreachable": "Die Dateien des Geräts sind gerade nicht erreichbar.",
+    "setHumanInput": "Menschliche Eingabe konnte nicht geändert werden",
     "disconnectPhone": "Telefon konnte nicht getrennt werden"
   },
   "reasons": {

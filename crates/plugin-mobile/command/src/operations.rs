@@ -4,7 +4,11 @@
 //! for a settled picture.
 
 use jush_shared_types::output::warning;
-use std::{sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -17,7 +21,7 @@ use jush_command_package_mobile_protocol::mobile::{
     FLAT_DEGREES, FoldResult, FoldTo, InstallResult, LaunchResult, Posture,
     InspectResult, Key, KeyResult, MobileOperation, OpenInput, OpenResult, Orientation,
     MobilePlatform, RecordAction, RecordInput, RecordTarget, Rotation, RotateResult,
-    DisconnectResult, FIND_SECONDS, PairResult, ScreenshotResult, SurfaceResult, SwipeResult, TapResult,
+    CommandSettings, DisconnectResult, FIND_SECONDS, PairResult, ScreenshotResult, SurfaceResult, SwipeResult, TapResult,
     TypeResult, TypedField, WAIT_SECONDS,
     WaitResult,
 };
@@ -28,6 +32,7 @@ use crate::{
     devices::{Devices, NewVirtual, OpenDevice},
     driver::{Button, Folded, KeyPress, Lifts, Points},
     error::MobileError,
+    human::TYPING,
     live::Hub,
     refs::Listed,
     scale::Scale,
@@ -76,6 +81,8 @@ pub struct Call<'a> {
     /// Whether the agent runs it, which the view shows; the user's window
     /// controls are the user's, and show nothing (`crates/plugin-mobile/command/src/live.rs`).
     pub agent: bool,
+    /// What the user set in Settings › Simulators.
+    pub settings: CommandSettings,
     pub cancel: &'a CancellationToken,
 }
 
@@ -279,14 +286,13 @@ pub async fn run(
                 let (at, element) = match input.at.as_slice() {
                     [target] => {
                         let listed = element(&open, target, input.timeout).await?;
-                        (listed.1.frame.centre(), Some(listed))
+                        (landing(&open, &listed.1), Some(listed))
                     }
                     [x, y] => (point(&scale, x, y)?, None),
                     _ => return Err(MobileError::Usage("tap takes an element, or x and y".into())),
                 };
-                let seconds = if input.long == Some(true) { LONG_PRESS_SECONDS } else { 0.0 };
                 let _lift = open.touching(at, at);
-                acting(&open, call, at, open.device.tap(at, seconds)).await?;
+                acting(&open, call, at, tap(&open, at, input.long == Some(true))).await?;
                 let point = scale.point(at);
                 let summary = element.map(|(reference, listed)| summary(reference, &listed));
                 let text = match &summary {
@@ -321,7 +327,13 @@ pub async fn run(
                     }
                 };
                 let _lift = open.touching(from, to);
-                acting(&open, call, to, open.device.swipe(from, to, Lifts::Moving)).await?;
+                let swiping = async {
+                    match open.human() {
+                        Some(human) => human.swipe(&open.device, from, to, Lifts::Moving).await,
+                        None => open.device.swipe(from, to, Lifts::Moving).await,
+                    }
+                };
+                acting(&open, call, to, swiping).await?;
                 let (start, end) = (scale.point(from), scale.point(to));
                 let text = match &element {
                     Some(element) => format!(
@@ -362,7 +374,7 @@ pub async fn run(
                         None
                     }
                     Some((_, listed)) => {
-                        let at = listed.frame.centre();
+                        let at = landing(&open, listed);
                         let tapped = typing::Tapped {
                             role: listed.role.clone(),
                             label: listed.label.clone(),
@@ -375,7 +387,7 @@ pub async fn run(
                         for within in [typing::RETAP, typing::LANDING] {
                             {
                                 let _lift = open.touching(at, at);
-                                acting(&open, call, at, open.device.tap(at, 0.0)).await?;
+                                acting(&open, call, at, tap(&open, at, false)).await?;
                             }
                             match typing::focus_after(&open.device, &tapped, before.as_ref(), within).await? {
                                 typing::Focus::Came(focused) => {
@@ -679,12 +691,30 @@ async fn turn(open: &OpenDevice, queue: Queue) -> Vec<tokio::sync::MutexGuard<'_
 }
 
 async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, input: &OpenInput) -> Result<Outcome, MobileError> {
+    let human = call.settings.human_input;
     let new_virtual = input.virtual_display == Some(true);
     if input.name.is_some() && !new_virtual {
         return Err(MobileError::Usage("--name goes with --virtual: every other device has a name of its own".into()));
     }
+    if input.seed.is_some() && !human {
+        return Err(MobileError::Usage(
+            "--seed repeats human input, which the user has off in Settings › Simulators".into(),
+        ));
+    }
     let display = new_virtual.then(|| NewVirtual { name: input.name.clone() });
     let open = devices.open(call.conversation, &input.device, display).await?;
+    // The user's setting holds from an open on. Opening a device that is open
+    // already leaves the draws of its input where they are.
+    let seed = match (human, input.seed, open.human()) {
+        (false, _, _) => None,
+        (true, Some(seed), _) => Some(seed),
+        (true, None, Some(human)) => Some(human.seed()),
+        // Each hasher of the standard library has keys of its own.
+        (true, None, None) => Some(RandomState::new().hash_one(()) as u32),
+    };
+    if input.seed.is_some() || seed != open.human().map(|human| human.seed()) {
+        devices.set_human(&open, seed);
+    }
     if call.agent {
         // Opening is the agent's first command on the device, ended.
         drop(open.agent_uses());
@@ -715,6 +745,7 @@ async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, input: &OpenInput)
         posture: screen.fold.map(Folded::posture),
         degrees: screen.fold.and_then(Folded::degrees),
         booted: open.booted,
+        seed,
     };
     let text = opened.text();
     Outcome::result(opened, text)
@@ -861,6 +892,7 @@ fn typed_text(open: &OpenDevice, characters: usize, typed: &typing::Typed) -> (V
                     label: field.label.clone(),
                     identifier: field.identifier.clone(),
                     frame: field.frame,
+                    controls: Vec::new(),
                 };
                 TypedField {
                     element: summary(refs.add(listed.clone()), &listed),
@@ -944,6 +976,22 @@ fn across(listed: &Listed, direction: Direction) -> (Points, Points) {
     )
 }
 
+/// Where a tap on `listed` goes: its middle, or about there while the device's
+/// human input is on.
+fn landing(open: &OpenDevice, listed: &Listed) -> Points {
+    match open.human() {
+        Some(human) => human.landing(listed, open.device.screen().borrow().points),
+        None => listed.frame.centre(),
+    }
+}
+
+async fn tap(open: &OpenDevice, at: Points, long: bool) -> crate::driver::Result<()> {
+    match open.human() {
+        Some(human) => human.tap(&open.device, at, long).await,
+        None => open.device.tap(at, if long { LONG_PRESS_SECONDS } else { 0.0 }).await,
+    }
+}
+
 /// Delivers input at `at`, which the view marks when the agent taps
 /// (`crates/plugin-mobile/command/src/live.rs`).
 async fn acting<T>(
@@ -988,6 +1036,9 @@ async fn press(open: &OpenDevice, key: Key, by: InputBy) -> Result<(), MobileErr
         Key::Delete => 0x2a,
         Key::Tab => crate::keys::TAB,
     };
+    if let (InputBy::Agent, Some(human)) = (by, open.human()) {
+        return Ok(human.press_key(&open.device, usage).await?);
+    }
     open.device.key(KeyPress { usage, down: true }).await?;
     Ok(open.device.key(KeyPress { usage, down: false }).await?)
 }
@@ -1295,12 +1346,14 @@ fn reading_of<'a>(call: &'a Call<'_>, input: &'a RecordInput, output: Option<&'a
 /// Types `text` on the device as the agent, the recording drawing each run
 /// of keys as it goes out.
 async fn typed(open: &Arc<OpenDevice>, text: &str) -> Result<typing::Typed, MobileError> {
-    crate::keys::TYPED.scope(told(open), typing::type_text(&open.device, text)).await
+    let typing = TYPING.scope(open.human(), typing::type_text(&open.device, text));
+    crate::keys::TYPED.scope(told(open), typing).await
 }
 
 /// `typed` at `field`, the one a tap focused.
 async fn typed_at(open: &Arc<OpenDevice>, text: &str, field: Option<typing::Field>) -> Result<typing::Typed, MobileError> {
-    crate::keys::TYPED.scope(told(open), typing::type_at(&open.device, field, text)).await
+    let typing = TYPING.scope(open.human(), typing::type_at(&open.device, field, text));
+    crate::keys::TYPED.scope(told(open), typing).await
 }
 
 /// Reports each run of keys `type` sends as the agent's input.

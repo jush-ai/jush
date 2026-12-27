@@ -73,6 +73,7 @@ async fn context(
         caller,
         locale,
         color_scheme,
+        settings: control.command_settings(user.clone()).await?,
     })
 }
 

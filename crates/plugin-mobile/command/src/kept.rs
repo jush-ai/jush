@@ -52,6 +52,10 @@ pub struct Opened {
     pub platform: MobilePlatform,
     #[garde(length(min = 1))]
     pub native_id: String,
+    /// The seed of its human input, while that is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub human: Option<u32>,
 }
 
 /// The file's content.

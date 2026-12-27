@@ -78,6 +78,7 @@ use jush_live_view_protocol::{
 use crate::{
     error::MobileError,
     devices::{Devices, OpenDevice},
+    human::TYPING,
     driver::{
         Device, DeviceCapture, DriverError, Folded, FrameArea, Framed, KeyPress, Lifts, Points, SWIPE_STEP, Screen,
         TouchPhase, swiped,
@@ -593,6 +594,8 @@ impl Deliver for DeviceInput {
             (Some(kind), last) => *last = Some((kind, 1)),
             (None, _) => {}
         }
+        // The user's own hand needs no other.
+        let human = target.human().filter(|_| program);
         let closed = target.closed.clone();
         futures_util::future::Either::Right(async move {
             let giving = async {
@@ -601,20 +604,30 @@ impl Deliver for DeviceInput {
                 }
                 let drawn = key.is_none_or(|press| press.down).then(|| *device.drawn().borrow());
                 let delivered = if let Some((phase, at)) = step {
-                    match from {
+                    match (&human, phase, from) {
                         // A program says only where its finger goes.
-                        Some(from) if program && phase == TouchPhase::Move => drag(&device, from, at).await,
+                        (Some(human), TouchPhase::Move, Some(from)) => human.drag(&device, from, at).await,
+                        (Some(human), TouchPhase::Down, _) => human.down(&device, at).await.map(drop),
+                        (Some(human), TouchPhase::Up, _) => human.up(&device, at).await,
+                        (_, TouchPhase::Move, Some(from)) if program => drag(&device, from, at).await,
                         _ => device.touch(phase, at).await,
                     }
                 } else if let Some((from, to)) = scroll {
                     // A program scrolls by a distance and looks where it ended; a
                     // person's wheel turn is a flick.
                     let lifts = if by == InputBy::Agent { Lifts::Rested } else { Lifts::Moving };
-                    device.swipe(from, to, lifts).await
+                    match &human {
+                        Some(human) => human.swipe(&device, from, to, lifts).await,
+                        None => device.swipe(from, to, lifts).await,
+                    }
                 } else if let Some(press) = key {
-                    device.key(press).await
+                    let pressed = device.key(press).await;
+                    if let Some(human) = human.as_ref().filter(|_| press.down) {
+                        human.hold_key().await;
+                    }
+                    pressed
                 } else if let Some(text) = &text {
-                    match keys::enter(&device, text).await {
+                    match TYPING.scope(human.clone(), keys::enter(&device, text)).await {
                         Ok(given) if program => {
                             device.settled(given).await;
                             Ok(())
