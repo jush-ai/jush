@@ -344,7 +344,7 @@ pub async fn publish_commands(
     Ok(publish_native(
         &commands,
         files,
-        jush_shared_artifacts::BUILD_VERSION,
+        jush_shared_artifacts::build_version(),
         runners.as_ref(),
         &objects,
         cancel,
@@ -373,7 +373,7 @@ impl Backend {
         if let Some(recorded) = std::fs::read(&record)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<UpdateRecord>(&bytes).ok())
-            .filter(|recorded| recorded.to == jush_shared_artifacts::BUILD_VERSION)
+            .filter(|recorded| recorded.to == jush_shared_artifacts::build_version())
         {
             update.recorded(recorded);
         }

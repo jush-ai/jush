@@ -227,7 +227,7 @@ pub(crate) async fn assemble(options: &Options, cancel: &CancellationToken) -> R
             output: &release,
             caches: &options.caches,
             versioning,
-            version: jush_shared_artifacts::BUILD_VERSION,
+            version: jush_shared_artifacts::build_version(),
         };
         println!("{}", native::package(&spec, cancel).await?);
         native::split(&release, executable, stage.path(), &files, cancel).await?;

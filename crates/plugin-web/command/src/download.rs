@@ -19,12 +19,9 @@ use reqwest::{
 const ACCEPT_TYPES: &str = "text/markdown, text/html;q=0.9, */*;q=0.8";
 
 /// The User-Agent, a crawler's form naming the program, since a site
-/// refuses a request that names none.
-const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (compatible; jush-fetch/",
-    env!("CARGO_PKG_VERSION"),
-    ")"
-);
+/// refuses a request that names none. The number is the fetcher's own, as in
+/// `ChatGPT-User/1.0`, and changes with how it asks for pages.
+const USER_AGENT: &str = "Mozilla/5.0 (compatible; jush-fetch/1.0)";
 
 /// The header Cloudflare puts on a challenge page, which only a browser
 /// running its script passes.

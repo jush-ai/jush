@@ -20,8 +20,8 @@
 //! recorder's snapshots and journal in `command-sdk`, and `xtask`'s release
 //! packaging.
 //!
-//! The crate also owns `BUILD_VERSION`, the version every program and package
-//! reports.
+//! The crate also owns the build version ([`build_version`]), which the server's
+//! programs and every package report.
 
 mod archive;
 mod coding;
@@ -52,12 +52,39 @@ pub use publish::{
     publish_directory,
 };
 pub use release::{ReleaseFile, ReleaseRecord, publish_release};
-/// The build version, which every program reports and a server release is
-/// named by: the `[workspace.package]` version of the `Cargo.toml` the build
-/// compiled. The build workflow writes the commit's own version there before it
-/// compiles (`.github/actions/stamp-version`); a developer's build keeps the
-/// committed workspace version.
-pub const BUILD_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The version the program's `main` gave with [`stamp!`].
+static STAMPED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// The build version, which the server's programs report and a server release is
+/// named by: the one the program is stamped with, else, as in a developer's
+/// build, the committed workspace version.
+///
+/// It is no constant, which would compile every crate that depends on this one
+/// again at each build: only the programs themselves hold it.
+pub fn build_version() -> &'static str {
+    STAMPED.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// Makes `version` this process's build version; the first call holds.
+pub fn set_build_version(version: &'static str) {
+    let _ = STAMPED.set(version);
+}
+
+/// Stamps the program with the build version `JUSH_BUILD_VERSION` held as the
+/// program's own crate compiled, if it was set, as the build workflow does. Each
+/// program of the server calls it first in `main`.
+///
+/// The runner and the command programs have no version: they are known by their
+/// content, so one that did not change is the same file in the next release, and
+/// no device replaces it.
+#[macro_export]
+macro_rules! stamp {
+    () => {
+        if let Some(version) = option_env!("JUSH_BUILD_VERSION") {
+            $crate::set_build_version(version);
+        }
+    };
+}
 
 /// The HTTP client the downloads take, so a caller names it without a
 /// dependency of its own; `client` makes the one every download uses.

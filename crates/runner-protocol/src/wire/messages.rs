@@ -128,7 +128,12 @@ pub enum Inbound {
     /// programs of the release's `packages` into its artifact cache, keeping
     /// the ones it runs now, and answers `prefetched` or `prefetch_failed`
     /// (`crates/runner/src/update.rs`).
+    ///
+    /// `id` is the digest of what it names: two server releases can hold the
+    /// same runner release and other programs.
     Prefetch {
+        #[garde(custom(digest))]
+        id: String,
         #[garde(custom(digest))]
         release: String,
         #[garde(custom(digest))]
@@ -1279,17 +1284,17 @@ pub enum Outbound {
     Pong {
         jobs: u64,
     },
-    /// The executable of the runner release a `prefetch` named is in
+    /// The executable of the runner release the `prefetch` `id` named is in
     /// place in the installation.
     Prefetched {
         #[garde(custom(digest))]
-        release: String,
+        id: String,
     },
-    /// A `prefetch` failed, for `reason`; the update after the switch
+    /// The `prefetch` `id` failed, for `reason`; the update after the switch
     /// downloads what is missing.
     PrefetchFailed {
         #[garde(custom(digest))]
-        release: String,
+        id: String,
         reason: String,
     },
     SyncDone {

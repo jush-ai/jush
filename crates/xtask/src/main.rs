@@ -330,6 +330,11 @@ fn end_with_parent() -> std::io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    // The version what it packages gets. xtask reads it as it runs, so one
+    // build of it serves every version.
+    if let Ok(version) = std::env::var("JUSH_BUILD_VERSION") {
+        jush_shared_artifacts::set_build_version(version.leak());
+    }
     let cli = Cli::parse();
     if let Err(error) = end_with_parent() {
         // xtask still runs; only the end of its parent no longer ends it.

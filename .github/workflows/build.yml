@@ -17,10 +17,16 @@
 #   commit.
 #
 # The version of a build is its series and the number of commits in the
-# commit's history (`.github/scripts/version.sh`). It is written into Cargo.toml and
-# Cargo.lock of each job's checkout (`.github/actions/stamp-version`), never
-# committed, so the same commit always builds the same version and no commit
-# exists only to change a number.
+# commit's history (`.github/scripts/version.sh`), never committed, so the same
+# commit always builds the same version and no commit exists only to change a
+# number. `JUSH_BUILD_VERSION` gives it to the server's three programs, the web
+# app and the release's packages. The runner and the command programs have none,
+# and no library holds it (`crates/shared-artifacts/src/lib.rs`).
+#
+# So a build compiles only what changed since the last one: each job keeps the
+# workspace's compiled crates (`.github/actions/rust-cache`). A runner or a
+# command program none of whose crates changed is the last build's file, byte for
+# byte, compressed copy included.
 #
 # No build is cancelled: one that runs finishes. Of the pushes that arrive while
 # one runs, only the newest waits and takes the place of the one that waited
@@ -117,7 +123,6 @@ jobs:
   # both have compile twice when the cache does not hold them.
   programs:
     name: ${{ matrix.group }} ${{ matrix.target }}
-    needs: version
     runs-on: ${{ matrix.runner }}
     strategy:
       # Every job's result in one run: any failure stops the release anyway,
@@ -162,9 +167,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.target }}-${{ matrix.group }}
-      - uses: ./.github/actions/stamp-version
-        with:
-          version: ${{ needs.version.outputs.version }}
+          products: compressed
       # xtask builds alone here, without its features, which leaves out the
       # commands this job does not run and the crates they need.
       - name: Build
@@ -172,7 +175,8 @@ jobs:
       # Jush's own certificate, the same in every release, so macOS keeps
       # the user's grants to the runner across updates
       # (`crates/runner/src/autostart.rs`). Signed
-      # before packaging, which hashes the program as it ships.
+      # before packaging, which hashes the program as it ships. The signature
+      # names a fixed time, so signing the same program gives the same bytes.
       - name: Sign the runner
         if: contains(matrix.target, 'apple') && matrix.group == 'runner'
         env:
@@ -187,28 +191,37 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
           rcodesign="$RUNNER_TEMP/$name/rcodesign"
           runner=".cache/native-target/${{ matrix.target }}/release/jush-runner"
+          # A file of its own: Cargo's, which the next build finds, is the same
+          # one by a hard link, and stays unsigned.
+          cp "$runner" "$runner.signed" && mv "$runner.signed" "$runner"
           (
             umask 077
             echo "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
             printf %s "$PASSWORD" > "$RUNNER_TEMP/signing.password"
           )
           "$rcodesign" sign --p12-file "$RUNNER_TEMP/signing.p12" --p12-password-file "$RUNNER_TEMP/signing.password" \
-            --binary-identifier ai.jush.runner --timestamp-url none "$runner"
+            --binary-identifier ai.jush.runner --timestamp-url none \
+            --signing-time 2026-12-01T00:00:00Z "$runner"
           rm "$RUNNER_TEMP/signing.p12" "$RUNNER_TEMP/signing.password"
           # macOS remembers a grant for this identifier and certificate.
           "$rcodesign" print-signature-info "$runner" > "$RUNNER_TEMP/signature.txt"
           grep -F '(identifier "ai.jush.runner") and (certificate root = H"78e247958ced7352a27bf0ead23d200ca0fcace1")' "$RUNNER_TEMP/signature.txt"
           grep -F 'signature_verifies: true' "$RUNNER_TEMP/signature.txt"
-      # Packaging compresses each program into the cache, by its SHA-256,
-      # where the server release finds the copies made, so it compresses
-      # none itself; what packaging publishes is thrown away.
+      # Packaging compresses each program into `compressed`, by its SHA-256,
+      # unless the last build's copy is there. The server release finds the
+      # copies there, so it compresses none itself; what packaging publishes is
+      # thrown away, and so are the copies it names none of.
       - name: Compress the programs
         run: |
+          mkdir -p compressed
           for argument in ${{ matrix.packages }}; do
             [ "$argument" != --package ] || continue
             cargo run --locked --package xtask --no-default-features -- native package \
               --package "$argument" --target ${{ matrix.target }} \
               --output "$RUNNER_TEMP/packages/$argument" --compressed compressed
+          done
+          for copy in compressed/*; do
+            grep -rqF --include='*.json' "$(basename "$copy")" "$RUNNER_TEMP/packages" || rm "$copy"
           done
       - uses: ./.github/actions/collect-programs
         with:
@@ -239,6 +252,8 @@ jobs:
             runner: ubuntu-26.04
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04-arm
+    env:
+      JUSH_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -249,11 +264,17 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           key: ${{ matrix.target }}
-      - uses: ./.github/actions/stamp-version
-        with:
-          version: ${{ needs.version.outputs.version }}
       - name: Build
         run: cargo run --locked --package xtask --no-default-features -- native build --target ${{ matrix.target }} --package jush-backend --package jush-machine-manager --package jush-server
+      # A server compares these versions as it upgrades, and a program that
+      # is not stamped would say the committed one.
+      - name: Check the programs' versions
+        run: |
+          for program in jush-backend jush-machine-manager jush-server; do
+            said=$(".cache/native-target/${{ matrix.target }}/release/$program" --version)
+            echo "$said"
+            [ "$said" = "$program $JUSH_BUILD_VERSION" ]
+          done
       - uses: ./.github/actions/collect-programs
         with:
           name: native-${{ matrix.target }}-server
@@ -269,6 +290,8 @@ jobs:
       # The job builds no program: xtask with what `contracts` reads is all the
       # Rust it needs (`scripts/xtask.ts`).
       JUSH_XTASK_FEATURES: contracts
+      # The page shows it at Settings › About.
+      JUSH_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -286,15 +309,11 @@ jobs:
       # program has them, the vendored crates' own files, the accepted licenses
       # and the settings, the programs and their targets, and cargo-about. Any
       # change makes all of it again, with every license checked, and a job that
-      # fails saves nothing. Restored before the version is stamped, which would
-      # change the key at every build.
+      # fails saves nothing.
       - uses: actions/cache@v6
         with:
           path: .cache/notices
           key: notices-cargo-about-${{ env.ABOUT_VERSION }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'vendor/**', 'crates/xtask/src/notices.rs', 'crates/xtask/src/native/mod.rs', 'crates/command-protocol/src/package.rs', 'crates/runner-protocol/src/release.rs') }}
-      - uses: ./.github/actions/stamp-version
-        with:
-          version: ${{ needs.version.outputs.version }}
       - run: bun install --frozen-lockfile
       # The packages the web app imports are built first, as their dist/.
       - run: bun run build
@@ -331,7 +350,7 @@ jobs:
             runner: ubuntu-26.04-arm
             target: aarch64-unknown-linux-musl
     env:
-      VERSION: ${{ needs.version.outputs.version }}
+      JUSH_BUILD_VERSION: ${{ needs.version.outputs.version }}
     steps:
       # For the image build script, proot's build script and their pins.
       - uses: actions/checkout@v7
@@ -385,7 +404,7 @@ jobs:
           "$RUNNER_TEMP/xtask/xtask" server-release --publish --output "$RUNNER_TEMP/root" \
             --server ${{ matrix.target }} --web "$RUNNER_TEMP/web" \
             --artifacts native-target --compressed compressed
-          tar --zstd -cf "dist/server/jush-$VERSION-server-linux-${{ matrix.arch }}.tar.zst" \
+          tar --zstd -cf "dist/server/jush-$JUSH_BUILD_VERSION-server-linux-${{ matrix.arch }}.tar.zst" \
             -C "$RUNNER_TEMP/root" .
           cp "native-target/${{ matrix.target }}/release/jush-server" \
             "dist/server/jush-server-${{ matrix.target }}"
@@ -421,7 +440,7 @@ jobs:
             --output "$RUNNER_TEMP/out/image" \
             --mirror http://azure.archive.ubuntu.com/ubuntu
           mkdir -p dist/image
-          tar -cf "dist/image/jush-$VERSION-image-linux-${{ matrix.arch }}.tar" -C "$RUNNER_TEMP/out" image
+          tar -cf "dist/image/jush-$JUSH_BUILD_VERSION-image-linux-${{ matrix.arch }}.tar" -C "$RUNNER_TEMP/out" image
           echo "key=ubuntu-packages-${{ matrix.arch }}-$(ls "$RUNNER_TEMP/packages" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
       - name: Save the Ubuntu packages
         if: steps.packages.outputs.cache-matched-key != steps.image.outputs.key

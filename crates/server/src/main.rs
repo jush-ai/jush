@@ -24,8 +24,8 @@
 //! A server runs one release at a time, and every part of Jush on it follows
 //! that release. Nothing negotiates versions: the backend, the machine manager,
 //! the web app, the runners and the command programs of a deployment are always
-//! built from one build version, so none of the wires between them accepts
-//! another.
+//! what one commit builds, so none of the wires between them accepts another
+//! version.
 //!
 //! Only these meet a part of another release, each a contract that a release
 //! never breaks:
@@ -101,7 +101,7 @@ use crate::{journal::Journal, layout::Layout, notices::Notices, settings::Settin
 
 /// Installs, upgrades and rolls back this Jush server.
 #[derive(Parser)]
-#[command(name = "jush-server", version = jush_shared_artifacts::BUILD_VERSION)]
+#[command(name = "jush-server", version = jush_shared_artifacts::build_version())]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -196,6 +196,7 @@ fn main() -> ExitCode {
     // A panic leaves its report on standard error
     // (`crates/xtask/src/native/build.rs`).
     jush_shared_cli::install_panic_hook();
+    jush_shared_artifacts::stamp!();
     // What this program writes, releases, units, snapshots and the update's
     // record, is read by the services' own users, so its modes never follow
     // the umask of the shell that ran it, as dpkg's do not.
@@ -292,7 +293,7 @@ fn earlier_names(layout: &Layout, command: &Action) -> Result<bool, Box<dyn std:
 
 /// This program's release.
 pub(crate) fn own_version() -> Version {
-    Version::parse(jush_shared_artifacts::BUILD_VERSION).expect("the build version is a version")
+    Version::parse(jush_shared_artifacts::build_version()).expect("the build version is a version")
 }
 
 /// Runs `work` holding the lock that keeps one `jush-server` at a time,

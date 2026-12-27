@@ -194,7 +194,7 @@ impl Mcp {
             "params": {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": { "name": "jush", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "jush", "version": jush_shared_artifacts::build_version() },
             },
         });
         let response = post(port, bearer, None, None, &initialize, deadline).await?;
