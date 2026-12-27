@@ -34,7 +34,7 @@ use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, 
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_backend_database::wakes::PendingWake;
+use jush_backend_database::wakes::{PendingWake, WakeState};
 use jush_backend_database::workspaces::WorkspaceRecord;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchText};
@@ -430,7 +430,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &
             recipient_node: (receipt.node != root_of(to)).then(|| receipt.node.clone()),
             sender: sender.sending.clone(),
             sender_node: sender.node.clone(),
-            notice: None,
+            state: WakeState::Waiting,
         };
         shard
             .services()
@@ -438,7 +438,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &
             .keep_wake(wake.clone())
             .await
             .map_err(|error| format!("the message was delivered, but its wake was not kept: {error}"))?;
-        shard.check_kept_wake(&wake).await;
+        shard.check_kept_wake(wake);
     }
     tracing::info!(
         event = "agent_message.sent",

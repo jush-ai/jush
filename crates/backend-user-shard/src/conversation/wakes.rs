@@ -1,303 +1,182 @@
-//! Waking the sender of a message when the work it started in another
-//! conversation ends (`jush conversation send --wake-when-done`).
+//! A requested wake follows one message, not an assignment. At rest the
+//! saved path must hold that message before the execution's end. Check a
+//! late or recovered request in the same way, also requiring saved rest.
 //!
-//! `send` and `new` keep a wake for such a message in the control database
-//! (`crates/backend-database/src/wakes.rs`) once the message is admitted.
-//! The work ends when the recipient rests after it, its subagents and
-//! commands done, as a `--when-done` schedule fires: each open wake whose
-//! message comes before the last turn's end settles there, with a notice of
-//! how that turn ended and its last answer. A rest that came before the wake
-//! was kept is found by the check that follows keeping it.
+//!   admitted message -> waiting -> bound end -> saved notice -> receipt
+//!                           |                      ^
+//!                           +-- input or end gone -+
 //!
-//! ```text
-//!   admit ─► keep ─► check ──┐
-//!                            ├─► settle: notice kept ─► wake the agent
-//!   rest after the message ──┘   that sent it, which goes on when it
-//!                                has ended (`AgentServer::wake`)
-//!                                ─► forget
-//! ```
-//!
-//! A message `--agent` sent to a subagent of the recipient, or that went on
-//! to an agent above it, waits in that agent's transcript: the work ends at
-//! the first rest of the recipient once the wake is kept, the agent's turn
-//! that took it done, and the notice tells the main agent's last turn, as
-//! for any message.
-//!
-//! The notice is kept before it goes, its id naming the end and the agent it
-//! wakes and its time the end's, so a delivery that failed is tried again
-//! as the same message at the next rest of any of the user's conversations
-//! and at the shard's start, and the sender's agent takes it once.
-//!
-//! - A wake whose message an edit removed from the recipient's path wakes its
-//!   sender to say so.
-//! - The recipient's deletion wakes every sender still waiting, to say it
-//!   was deleted, once the deletion is done.
-//! - A sender archived or deleted wakes for nothing: its wake goes.
+//! Bind in the source's rest order. Copy attachments and deliver outside
+//! that order. Never hold up the next rest for a slow recipient. Deletion
+//! reads the outstanding requests before removing them with the source.
 
-use jush_agent_session::{AgentSession, EndedTurn, Notice, TurnOutcome};
-use jush_backend_database::tree;
-use jush_backend_database::wakes::PendingWake;
+use jush_agent_session::Notice;
+use jush_backend_database::{StorageError, tree::{self, Delivery, EndedTurn, InputResult, Terminal}};
+use jush_backend_database::wakes::{PendingWake, WakeState};
 use jush_backend_device_access::root_of;
 use jush_shared_types::{
-    AgentMessage, AgentMessageEvent, CompletionOutcome, NodeId, Sender, SenderConversation, Timestamp, done_id,
+    AgentMessage, AgentMessageEvent, BlockId, CompletionOutcome, NodeId, Sender, SenderConversation, Timestamp, done_id,
 };
 use jush_web_api_protocol::ids::ConversationId;
 
 use crate::schedules::message::{Finished, turn_end};
 use crate::shard::Shard;
 
-/// What a wake's notice tells.
 enum Told {
-    /// The work the message started ended, its last turn so.
-    Ended(Finished),
-    /// The recipient's path no longer holds the message.
+    Ended(EndedTurn),
     Removed,
-    /// The recipient was deleted.
     Deleted,
 }
 
 impl Shard {
-    /// `conversation` rests after work, its last turn ended as `end`, a
-    /// failed one with `error`: each wake whose message came before settles,
-    /// and each notice not delivered yet is tried again.
-    pub(crate) fn settle_wakes_at_rest(&self, conversation: &ConversationId, end: EndedTurn, error: Option<String>) {
+    pub(crate) async fn recover_wakes(&self) {
+        let control = &self.services().control;
+        if let Some(wakes) = self.retry_handoff("recover wakes", self.user(), || control.pending_wakes(self.user().clone())).await {
+            for wake in wakes { self.check_kept_wake(wake) }
+        }
+    }
+
+    /// The recipient may have rested between admission and keeping the
+    /// request. Without a new execution only this request can be due.
+    pub(super) fn check_kept_wake(&self, wake: PendingWake) {
         let shard = self.this();
-        let conversation = conversation.clone();
         self.tasks().spawn_local(async move {
-            shard.settle_wakes(&conversation, &end, error).await;
-            shard.deliver_undelivered_wakes().await;
+            if let WakeState::Ready(notice) = &wake.state {
+                shard.deliver_wake(&wake, notice.clone()).await;
+                return;
+            }
+            let _binding = shard.rest.binding.acquire(wake.recipient.clone()).await;
+            shard.check_wake(wake, None).await;
         });
     }
 
-    /// The wake of `wake`'s message was just kept: settles it when the
-    /// recipient already rests after the message.
-    pub(crate) async fn check_kept_wake(&self, wake: &PendingWake) {
-        // A subagent's message has no place in the main agent's turns to
-        // compare a rest with: the rest after the turn it starts settles it.
-        if wake.recipient_node.is_some() {
-            return;
-        }
-        let Some(tree) = self.agent().tree(&root_of(&wake.recipient)) else {
-            return;
-        };
-        if tree.is_running() || self.has_live_children(&wake.recipient).await {
-            return;
-        }
-        let session = tree.root().session();
-        let Some(end) = session.ended_turn_result() else {
-            return;
-        };
-        let error = failure(&session, &end);
-        self.settle_wakes(&wake.recipient, &end, error).await;
-    }
-
-    /// Delivers each notice of the user's wakes that is not delivered yet.
-    pub(crate) async fn deliver_undelivered_wakes(&self) {
-        let wakes = match self.services().control.undelivered_wakes(self.user().clone()).await {
-            Ok(wakes) => wakes,
-            Err(error) => {
-                tracing::warn!(event = "wake.read_failed", user = %self.user(), %error, "the wakes waiting for delivery were not read");
-                return;
-            }
-        };
+    pub(super) async fn bind_wakes(&self, conversation: &ConversationId, end: &BlockId) {
+        let control = &self.services().control;
+        let Some(wakes) = self.retry_handoff("read wakes", conversation, || control.conversation_wakes(conversation.clone())).await else { return };
         for wake in wakes {
-            if let Some(notice) = wake.notice.clone() {
-                self.deliver_wake(&wake, notice).await;
-            }
+            if wake.state == WakeState::Waiting { self.check_wake(wake, Some(end)).await }
         }
     }
 
-    /// Settles each open wake of `conversation` whose message comes before
-    /// `end`, the end of its last turn.
-    async fn settle_wakes(&self, conversation: &ConversationId, end: &EndedTurn, error: Option<String>) {
+    async fn check_wake(&self, mut wake: PendingWake, end: Option<&BlockId>) {
         let control = &self.services().control;
-        let wakes = match control.conversation_wakes(conversation.clone()).await {
-            Ok(wakes) => wakes,
-            Err(error) => {
-                tracing::warn!(event = "wake.read_failed", %conversation, %error, "the wakes a conversation's messages asked for were not read");
-                return;
-            }
-        };
-        let open: Vec<PendingWake> = wakes.into_iter().filter(|wake| wake.notice.is_none()).collect();
-        if open.is_empty() {
-            return;
+        let read = self.retry_handoff("read wake input", &wake.message, || self.wake_result(&wake, end)).await;
+        let Some((round, told)) = read.flatten() else { return };
+        if let Told::Ended(end) = &told && wake.state == WakeState::Waiting {
+            let bound = self.retry_handoff("bind wake", &wake.message, || control.bind_wake(&wake, end)).await;
+            if bound != Some(true) { return }
+            wake.state = WakeState::Bound(end.id.clone());
         }
-        // A tree that closed since its rest settles at its next one.
-        let Some(tree) = self.agent().tree(&root_of(conversation)) else {
-            return;
-        };
-        let session = tree.root().session();
-        let round = tree.root().record().round;
-        let title = control.conversation(conversation.clone()).await.ok().flatten().and_then(|record| record.title);
-        let finished = Finished { conversation: conversation.clone(), title, end: end.clone(), error };
-        let now = control.now();
-        for wake in open {
-            let told = match &wake.recipient_node {
-                None => told_at_rest(&session, &wake, &finished).await.map_err(|error| error.to_string()),
-                Some(node) => self.told_by_agent(conversation, node, &wake, &finished).await,
-            };
-            let told = match told {
-                Ok(Some(told)) => told,
-                Ok(None) => continue,
-                Err(error) => {
-                    // The wake stays; the next rest reads it again.
-                    tracing::warn!(event = "wake.turn_read_failed", %conversation, message = %wake.message, %error, "a woken message's place was not read");
-                    continue;
-                }
-            };
-            let mut notice = notice(&wake, finished.title.as_deref(), round, &told, now);
-            notice.content = self.carry_attachments_of_notice(conversation, &wake.sender, notice.content).await;
-            if let Err(error) = control.settle_wake(wake.recipient.clone(), wake.message.clone(), notice.clone()).await {
-                tracing::warn!(event = "wake.notice_unsaved", %conversation, message = %wake.message, %error, "a wake's notice was not kept, so a failed delivery is not tried again");
-            }
-            self.deliver_wake(&wake, notice).await;
-        }
-    }
-
-    /// The notices to deliver once `conversation` is deleted, one for each
-    /// wake its messages asked for that waits: of the end of its work when
-    /// that ended, of the deletion otherwise.
-    pub(crate) async fn wakes_of_deleted(&self, conversation: &ConversationId) -> Vec<(PendingWake, AgentMessage)> {
-        let control = &self.services().control;
-        let wakes = match control.conversation_wakes(conversation.clone()).await {
-            Ok(wakes) => wakes,
-            Err(error) => {
-                tracing::warn!(event = "wake.read_failed", %conversation, %error, "the wakes a deleted conversation's messages asked for were not read");
-                return Vec::new();
-            }
-        };
-        if wakes.is_empty() {
-            return Vec::new();
-        }
-        let tree = self.agent().tree(&root_of(conversation));
-        let round = tree.as_ref().map_or(1, |tree| tree.root().record().round);
-        let title = control.conversation(conversation.clone()).await.ok().flatten().and_then(|record| record.title);
-        // The work ended when the tree rests after the message.
-        let resting = tree.as_ref().filter(|tree| !tree.is_running()).map(|tree| tree.root().session());
-        let rest = resting.as_ref().and_then(|session| {
-            let end = session.ended_turn_result()?;
-            let error = failure(session, &end);
-            Some((session, Finished { conversation: conversation.clone(), title: title.clone(), end, error }))
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            let control = &shard.services().control;
+            let source = shard.retry_handoff("read wake source", &wake.message, || control.conversation(wake.recipient.clone())).await;
+            let Some(source) = source.flatten() else { return };
+            let mut notice = notice(&wake, source.title.as_deref(), round, &told, control.now());
+            notice.content = shard.carry_attachments_of_notice(&wake.recipient, &wake.sender, notice.content).await;
+            let stored = shard.retry_handoff("save wake notice", &wake.message, || control.settle_wake(&wake, &notice)).await;
+            if stored == Some(true) { shard.deliver_wake(&wake, notice).await }
         });
-        let now = control.now();
-        let mut notices = Vec::new();
-        for wake in wakes {
-            if let Some(notice) = wake.notice.clone() {
-                notices.push((wake, notice));
-                continue;
-            }
-            let told = match (&rest, &wake.recipient_node) {
-                (Some((session, finished)), None) => match told_at_rest(session, &wake, finished).await {
-                    Ok(Some(Told::Ended(finished))) => Told::Ended(finished),
-                    _ => Told::Deleted,
-                },
-                (Some((_, finished)), Some(node)) => match self.told_by_agent(conversation, node, &wake, finished).await {
-                    Ok(Some(Told::Ended(finished))) => Told::Ended(finished),
-                    _ => Told::Deleted,
-                },
-                (None, _) => Told::Deleted,
-            };
-            let mut notice = notice(&wake, title.as_deref(), round, &told, now);
-            notice.content = self.carry_attachments_of_notice(conversation, &wake.sender, notice.content).await;
-            notices.push((wake, notice));
-        }
-        notices
     }
 
-    /// Wakes `wake`'s sender with `notice`, and forgets the wake once it is
-    /// delivered or its sender is gone.
-    pub(crate) async fn deliver_wake(&self, wake: &PendingWake, notice: AgentMessage) {
+    async fn wake_result(
+        &self, wake: &PendingWake, end: Option<&BlockId>,
+    ) -> Result<Option<(u64, Told)>, StorageError> {
+        let conversation = &wake.recipient;
+        let root = root_of(conversation);
+        let end = match &wake.state {
+            WakeState::Ready(_) => return Ok(None),
+            WakeState::Bound(id) => Some(id.clone()),
+            WakeState::Waiting => end.cloned(),
+        };
+        if end.is_none() && (self.restart_resumes().contains(conversation)
+            || self.agent().tree(&root).is_some_and(|tree| tree.is_running())
+            || self.has_live_children(conversation).await)
+        {
+            return Ok(None);
+        }
+        let (node, message) = (wake.recipient_node.clone(), wake.message.clone());
+        let result = self.services().conversations.read(conversation, move |db| {
+            let result = tree::message_result(db, &root, node.as_ref(), &message, end.as_ref())?;
+            let round = tree::node_record(db, &root)?.map_or(1, |node| node.round);
+            Ok((round, result))
+        }).await?;
+        let Some((round, result)) = result else { return Ok(None) };
+        let told = match result {
+            InputResult::Pending => return Ok(None),
+            InputResult::Missing => Told::Removed,
+            InputResult::Ended(end) => Told::Ended(end),
+        };
+        Ok(Some((round, told)))
+    }
+
+    /// Save any qualifying answers before stopping the tree. The deletion
+    /// transaction decides which notices still need delivery, not this read.
+    pub(super) async fn prepare_wakes_for_deletion(&self, conversation: &ConversationId, title: Option<&str>) -> u64 {
         let control = &self.services().control;
-        let sender = match control.conversation(wake.sender.clone()).await {
-            Ok(sender) => sender,
-            Err(error) => {
-                // The wake stays; the next try reads the sender again.
-                tracing::warn!(event = "wake.sender_read_failed", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's sender was not read");
-                return;
-            }
-        };
-        let waiting = sender.is_some_and(|record| record.owner == *self.user() && !record.archived());
-        if waiting {
-            let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-            if let Err(error) = self.wake_agent(&wake.sender, Notice::Requested, &message).await {
-                // The notice stays; the next try delivers it.
-                tracing::warn!(event = "wake.undelivered", conversation = %wake.recipient, to_conversation = %wake.sender, %error, "a wake's notice was not delivered");
-                return;
-            }
-            tracing::info!(event = "wake.delivered", conversation = %wake.recipient, to_conversation = %wake.sender, message = %wake.message, notice = %notice.id, "a message's sender was woken");
-        }
-        if let Err(error) = control.forget_wake(wake.recipient.clone(), wake.message.clone()).await {
-            tracing::warn!(event = "wake.not_forgotten", conversation = %wake.recipient, message = %wake.message, %error, "a settled wake stays, and its sender takes the same notice again, once");
-        }
-    }
-}
-
-impl Shard {
-    /// What `wake`'s notice tells while `conversation` rests after
-    /// `finished`'s turn, its message having reached the agent `node`: the
-    /// work ended when that agent's path holds the message, which it took
-    /// before the rest; none while the tree runs, as the turn the message
-    /// started does.
-    async fn told_by_agent(
-        &self,
-        conversation: &ConversationId,
-        node: &NodeId,
-        wake: &PendingWake,
-        finished: &Finished,
-    ) -> Result<Option<Told>, String> {
-        let Some(tree) = self.agent().tree(&root_of(conversation)) else {
-            return Ok(None);
-        };
-        if tree.is_running() || self.has_live_children(&wake.recipient).await {
-            return Ok(None);
-        }
-        let held = match tree.node(node) {
-            Some(live) => {
-                let session = live.session();
-                if session.waits(&wake.message) {
-                    return Ok(None);
+        let round = self.agent().tree(&root_of(conversation)).map_or(1, |tree| tree.root().record().round);
+        let Ok(wakes) = control.conversation_wakes(conversation.clone()).await else { return round };
+        for wake in wakes {
+            if let Ok(Some((round, told @ Told::Ended(_)))) = self.wake_result(&wake, None).await {
+                let mut answer = notice(&wake, title, round, &told, control.now());
+                answer.content = self.carry_attachments_of_notice(conversation, &wake.sender, answer.content).await;
+                if let Err(error) = control.settle_wake(&wake, &answer).await {
+                    tracing::warn!(event = "wake.notice_unsaved", %conversation, %error);
                 }
-                session.position(&wake.message).await.map_err(|error| error.to_string())?.is_some()
             }
-            None => {
-                let (node, message) = (node.clone(), wake.message.clone());
-                self.services()
-                    .conversations
-                    .read(conversation, move |connection| tree::holds_block(connection, &node, &message))
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .unwrap_or(false)
-            }
+        }
+        round
+    }
+
+    pub(super) fn wake_after_deletion(&self, wake: PendingWake, title: Option<&str>, round: u64) {
+        let outgoing = match &wake.state {
+            WakeState::Ready(notice) => notice.clone(),
+            _ => notice(&wake, title, round, &Told::Deleted, self.services().control.now()),
         };
-        Ok(Some(if held { Told::Ended(finished.clone()) } else { Told::Removed }))
+        let shard = self.this();
+        self.tasks().spawn_local(async move { shard.deliver_wake(&wake, outgoing).await });
     }
-}
 
-/// What `wake`'s notice tells while `session`'s tree rests after
-/// `finished`'s turn: none while its message waits or comes after it.
-async fn told_at_rest(
-    session: &AgentSession,
-    wake: &PendingWake,
-    finished: &Finished,
-) -> Result<Option<Told>, jush_agent_store::StoreError> {
-    // The queue is read first: a message leaves it only for the path.
-    if session.waits(&wake.message) {
-        return Ok(None);
+    async fn deliver_wake(&self, wake: &PendingWake, notice: AgentMessage) {
+        let control = &self.services().control;
+        let delivered = self.retry_handoff("deliver wake", &wake.message, || self.send_wake(wake, &notice)).await;
+        let Some(delivered) = delivered else { return };
+        let forgotten = self.retry_handoff("acknowledge wake", &wake.message, || {
+            control.forget_wake(wake.recipient.clone(), wake.message.clone())
+        }).await;
+        if delivered && forgotten.is_some() {
+            tracing::info!(event = "wake.delivered", conversation = %wake.recipient, to_conversation = %wake.sender,
+                message = %wake.message, notice = %notice.id, "a message's sender was woken");
+        }
     }
-    let Some(message) = session.position(&wake.message).await? else {
-        // Admitted before the wake was kept, a message on neither the queue
-        // nor the path was removed by an edit.
-        return Ok(Some(Told::Removed));
-    };
-    let ended = session.position(&finished.end.id).await?.is_some_and(|end| end > message);
-    Ok(ended.then(|| Told::Ended(finished.clone())))
-}
 
-/// The error of `end`, the session's last turn, when it failed.
-fn failure(session: &AgentSession, end: &EndedTurn) -> Option<String> {
-    match end.outcome {
-        TurnOutcome::Failed => session.failed_turn().map(|failure| failure.message),
-        _ => None,
+    async fn send_wake(&self, wake: &PendingWake, notice: &AgentMessage) -> Result<bool, String> {
+        let sender = self.services().control.conversation(wake.sender.clone()).await.map_err(|error| error.to_string())?;
+        if !sender.is_some_and(|record| record.owner == *self.user() && !record.archived()) { return Ok(false) }
+        let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
+        let root = root_of(&wake.sender);
+        let expected = message(&root);
+        let delivery = self.services().conversations.read(&wake.sender, move |db| {
+            tree::delivery(db, &root, &expected.id, Some(&expected))
+        }).await.map_err(|error| error.to_string())?.unwrap_or(Delivery::Absent);
+        match delivery {
+            Delivery::Written => {}
+            Delivery::Conflict => return Err("a different message has the wake's ID".to_owned()),
+            Delivery::Queued | Delivery::Absent => {
+                self.wake_agent(&wake.sender, Notice::Requested, &message).await?;
+                let tree = self.agent().tree(&root_of(&wake.sender)).ok_or("the sender closed")?;
+                let session = tree.root().session();
+                if session.waits(&notice.id) {
+                    tokio::select! {
+                        _ = self.closed() => return Ok(false),
+                        _ = session.inputs_taken() => {}
+                    }
+                    if session.waits(&notice.id) { return Err("the notice is still queued".to_owned()) }
+                }
+                session.flush().await.map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -308,20 +187,20 @@ fn notice(wake: &PendingWake, title: Option<&str>, round: u64, told: &Told, now:
     let root = root_of(&wake.recipient);
     let name = Finished::name_of(&wake.recipient, title);
     let (end, at, outcome, content) = match told {
-        Told::Ended(finished) => (
-            finished.end.id.clone(),
-            finished.end.at,
-            completion(&finished.end),
+        Told::Ended(end) => (
+            end.id.clone(),
+            end.created_at,
+            completion(end),
             format!(
                 "The work a message from this agent started in {name} ended; its last turn {}",
-                turn_end(finished)
+                turn_end(&wake.recipient, end)
             ),
         ),
         Told::Removed => (
             wake.message.clone(),
             now,
             CompletionOutcome::Aborted,
-            format!("The {name} no longer holds a message from this agent: the user edited the conversation before it."),
+            format!("The user edited {name} before the work this agent requested could be reported."),
         ),
         Told::Deleted => (
             wake.message.clone(),
@@ -351,8 +230,8 @@ fn notice(wake: &PendingWake, title: Option<&str>, round: u64, told: &Told, now:
 /// How a turn's end reads as a completion.
 fn completion(end: &EndedTurn) -> CompletionOutcome {
     match end.outcome {
-        TurnOutcome::Answered => CompletionOutcome::Completed,
-        TurnOutcome::Failed => CompletionOutcome::Failed,
-        TurnOutcome::Stopped => CompletionOutcome::Aborted,
+        Terminal::Response => CompletionOutcome::Completed,
+        Terminal::Error => CompletionOutcome::Failed,
+        Terminal::Abort => CompletionOutcome::Aborted,
     }
 }

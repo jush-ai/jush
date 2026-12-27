@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use jush_backend_database::StorageError;
-use jush_backend_database::schedules::{NewCall, PendingCall, RunCause};
+use jush_backend_database::schedules::{NewCall, PendingCall};
 use jush_backend_database::tree;
 use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_device_access::root_of;
@@ -49,7 +49,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-use super::runs::{Fired, Payload};
+use super::runs::Fired;
 use crate::shard::Shard;
 
 /// The wait each call of a burst restarts.
@@ -424,17 +424,7 @@ async fn gather_until_quiet(
         return;
     }
     let at = control.now();
-    shard
-        .fire(
-            &schedule,
-            Fired {
-                cause: RunCause::Url,
-                task: None,
-                at,
-                payload: Payload::Calls(calls.into_iter().map(Call::from).collect()),
-            },
-        )
-        .await;
+    shard.fire(&schedule, at, Fired::Calls(calls.into_iter().map(Call::from).collect())).await;
 }
 
 /// The calls a URL takes a minute, the refused ones included; more are

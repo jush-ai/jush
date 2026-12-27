@@ -10,7 +10,7 @@
 //! - Another conversation's finish adds how its last turn ended and its last
 //!   answer, worded as the notice of a wake words them ([`turn_end`]).
 
-use jush_agent_session::{EndedTurn, TurnOutcome};
+use jush_backend_database::tree::{EndedTurn, Terminal};
 use jush_backend_database::schedules::{RunCause, StoredSchedule};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::ConversationId;
@@ -51,7 +51,6 @@ pub(crate) struct Finished {
     pub conversation: ConversationId,
     pub title: Option<String>,
     pub end: EndedTurn,
-    pub error: Option<String>,
 }
 
 impl Finished {
@@ -70,27 +69,27 @@ impl Finished {
     }
 }
 
-/// How `finished`'s turn ended, after its subject: "ended with an answer:"
+/// How the turn ended, after its subject: "ended with an answer:"
 /// and the answer's first 16 KB, with where the rest is read when it is
 /// longer; "failed: " and the error; or "was stopped by the user.".
-pub(crate) fn turn_end(finished: &Finished) -> String {
-    match finished.end.outcome {
-        TurnOutcome::Answered => match &finished.end.answer {
+pub(crate) fn turn_end(conversation: &ConversationId, end: &EndedTurn) -> String {
+    match end.outcome {
+        Terminal::Response => match &end.answer {
             Some(answer) => {
                 let (shown, cut) = first_bytes(answer, CUT_BYTES);
                 let mut text = format!("ended with an answer:\n\n{}", shown.trim_end());
                 if cut {
                     text.push_str(&format!(
                         "\n\n(Its first 16 KB; `jush conversation history --conversation {}` reads the rest.)",
-                        finished.conversation
+                        conversation
                     ));
                 }
                 text
             }
             None => "ended without a written answer.".to_owned(),
         },
-        TurnOutcome::Failed => format!("failed: {}", finished.error.as_deref().unwrap_or("no reason was recorded")),
-        TurnOutcome::Stopped => "was stopped by the user.".to_owned(),
+        Terminal::Error => format!("failed: {}", end.error_message.as_deref().unwrap_or("no reason was recorded")),
+        Terminal::Abort => "was stopped by the user.".to_owned(),
     }
 }
 
@@ -154,7 +153,7 @@ pub(crate) fn text(schedule: &StoredSchedule, prompt: &str, cause: RunCause, at:
         Extra::None => {}
         Extra::Done(finished) => {
             text.push_str(&format!("\n\nThe last turn of {} ", finished.name()));
-            text.push_str(&turn_end(finished));
+            text.push_str(&turn_end(&finished.conversation, &finished.end));
         }
         Extra::Change { before, now } => {
             for (label, output) in [("before", before), ("now", now)] {

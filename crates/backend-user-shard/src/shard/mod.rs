@@ -942,7 +942,7 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         let owner = shard.clone();
                         shard.tasks.spawn_local(async move {
                             owner.delegation().recover().await;
-                            if !owner.is_closing() { owner.deliver_undelivered_wakes().await }
+                            tokio::join!(owner.recover_wakes(), owner.recover_finishes());
                         });
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.

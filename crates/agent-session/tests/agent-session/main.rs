@@ -594,6 +594,16 @@ fn gated_turn(events: Vec<ProviderEvent>) -> (Turn, oneshot::Sender<()>) {
     (turn, release)
 }
 
+fn assert_asked_answer(session: &AgentSession, store: &MemoryTreeStore, expected: &str) {
+    let last = session.take_turn_ends_asked_by_user().pop().unwrap();
+    let saved = store.path(&root());
+    let [.., Block::Text(text), Block::Response(response)] = saved.as_slice() else {
+        panic!("expected a saved answer, got {:?}", kinds(&saved));
+    };
+    assert_eq!(last.id, response.id);
+    assert_eq!(text.text, expected);
+}
+
 /// A schedule's run's message, under `id`.
 fn scheduled_message(id: &str) -> jush_shared_types::QueuedMessage {
     jush_shared_types::QueuedMessage {

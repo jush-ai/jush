@@ -16,7 +16,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use jush_agent_session::AssignmentPermit;
-use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_database::StorageError;
 use jush_backend_database::delegation::{Closed, Closing, End, Invocation, Membership, RoundId, ScopeChange, Stop};
 use jush_backend_database::subagent_conversations::{SubagentConversationRecord as Member, SubagentOutcome};
@@ -24,7 +23,7 @@ use jush_backend_database::tree::{RoundState, Terminal};
 use jush_backend_device_access::{conversation_of, root_of};
 use jush_backend_device_access::round_jobs::{Check, Evidence};
 use jush_shared_gates::KeyedSerialGate;
-use jush_shared_types::{NodeId, SessionPhase};
+use jush_shared_types::NodeId;
 use jush_web_api_protocol::ids::ConversationId;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
@@ -238,24 +237,16 @@ impl Delegation {
     }
 }
 
-/// A device reconnect or an open page can restore the tree before this
-/// read. The interruption record a restore writes is not a new answer.
-fn saved_terminal(state: &RoundState) -> bool {
-    state.facts.phase == SessionPhase::Idle && state.facts.last_turn.as_ref()
-        .is_some_and(|last| last.error_code.as_deref() != Some(INTERRUPTED_CODE))
-}
-
 fn saved_end(state: Option<RoundState>) -> End {
     // Unlike a batch abandoned on restart, even a turn without a saved
     // answer must recheck outstanding work in the closing transaction.
     let stopped = End::Turn { outcome: SubagentOutcome::Aborted, error: None, written: String::new() };
     let Some(state) = state else { return stopped };
-    if !saved_terminal(&state) { return stopped }
-    let Some(last) = state.facts.last_turn else { return stopped };
+    let Some(last) = state.facts.saved_end() else { return stopped };
     let outcome = match last.outcome {
         Terminal::Response => SubagentOutcome::Completed,
         Terminal::Abort => SubagentOutcome::Aborted,
         Terminal::Error => SubagentOutcome::Error,
     };
-    End::Turn { outcome, error: last.error_message, written: state.written }
+    End::Turn { outcome, error: last.error_message.clone(), written: state.written }
 }

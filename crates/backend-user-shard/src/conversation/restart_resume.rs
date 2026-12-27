@@ -127,6 +127,7 @@ impl Drop for Resuming<'_> {
         }
         self.shard.mark(Part::Conversation(self.conversation.clone()));
         self.shard.delegation().recheck(self.conversation.clone());
+        self.shard.follow_runs(&self.conversation);
     }
 }
 

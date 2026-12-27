@@ -19,7 +19,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use jush_agent_session::AskedTurnEnd;
+use jush_agent_transcript::AskedEnd;
 use jush_shared_types::{BlockId, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
 use tokio_util::sync::CancellationToken;
@@ -117,7 +117,7 @@ impl ShownTurns {
     /// follow, and each answered message of a session but the one its newest
     /// end answers: a later `user` block came after it, so only a rewrite of
     /// the path, as the page's Regenerate makes, answers it again.
-    pub(crate) fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd> {
+    pub(crate) fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedEnd>) -> Option<AskedEnd> {
         let mut all = self.messages.borrow_mut();
         let Some(messages) = all.get_mut(conversation) else {
             return ends.into_iter().last();
@@ -130,9 +130,9 @@ impl ShownTurns {
                 latest.insert(asked.session, request.clone());
             }
         }
-        let shown = |end: &AskedTurnEnd| {
+        let shown = |end: &AskedEnd| {
             let asked = end.request.as_ref().and_then(|request| messages.get(request));
-            asked.is_some_and(|asked| asked.told.contains(&end.end.id) || asked.follows())
+            asked.is_some_and(|asked| asked.told.contains(&end.id) || asked.follows())
         };
         let unshown = ends.into_iter().rev().find(|end| !shown(end));
         messages.retain(|message, asked| {

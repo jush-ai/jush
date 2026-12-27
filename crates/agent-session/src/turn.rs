@@ -326,7 +326,7 @@ pub(super) async fn apply_switch(
 }
 
 /// Writes the waiting input into the turn: human steers, command reports
-/// and agent messages. An agent message written is saved at once.
+/// and agent messages. Save inputs from other work before using them.
 async fn write_taken(s: &SessionShared, cancel: &TurnCancel, take: Take, boundary: &'static str) -> Result<(), TurnError> {
     if s.update(|core| core.write_inputs(take, boundary)) {
         persist::save_input(s, cancel).await?;
@@ -880,19 +880,6 @@ async fn read(
                 if std::mem::take(&mut holding) {
                     s.release_events();
                 }
-                // The response's end, without a call to run, ends the turn
-                // unless the turn goes on: its text completes, and the closing
-                // save follows before the phase goes idle.
-                //
-                // The events wait for that end, or for the turn to go on
-                // (`run_turn`), so a page never sees the finished text of a
-                // running turn that has nothing more to run.
-                let answered = matches!(event, ProviderEvent::Response(_))
-                    && s.read(|core| core.transcript.pending_tool_calls().is_empty());
-                if answered {
-                    s.hold_events();
-                    holding = true;
-                }
                 let completes_text = !matches!(
                     event,
                     ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
@@ -936,7 +923,12 @@ async fn read(
                         if step.status != OpaqueStatus::Running
                             && !matches!(step.view, OpaqueView::Reasoning)
                             && !core.transcript.updates_ended_opaque(step));
-                    core.apply_event(event);
+                    // The bus publishes this update on return. Hold the
+                    // final text for the closing save or the continuation.
+                    if core.apply_event(event) {
+                        s.hold_events();
+                        holding = true;
+                    }
                     if step_ended {
                         core.start_waiting(WaitStart::StepEnded);
                     }

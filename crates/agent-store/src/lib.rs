@@ -655,6 +655,9 @@ impl ClosePhase {
     }
 }
 
+/// An error with this code records an unfinished turn, not a model result.
+pub const INTERRUPTED_CODE: &str = "interrupted";
+
 /// The state row of a node's checkpoint: everything the session saves
 /// beside its transcript rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]

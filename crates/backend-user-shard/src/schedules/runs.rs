@@ -15,18 +15,28 @@
 //! turn that runs takes it at its next step, as it takes the composer's Steer;
 //! an agent that ended goes on with it. The run records the agent its message
 //! reached and ends with the turn the message started or joined there, read
-//! from that agent's session, or from its transcript once it has ended; a once
-//! schedule is deleted with it, unless it was skipped.
+//! from its saved path. A once schedule is deleted with it unless skipped.
+//!
+//! A subscription keeps an accepted occurrence until the input is saved:
+//!
+//!   source end -> pending finish -> running run -> saved input -> run end
+//!                        |                              |
+//!                        +------ same ID on retry ------+
+//!
+//! After a restart, a receipt on any branch rules out another delivery.
+//! Only the current branch can supply the run's answer.
 
 use std::rc::Rc;
+use std::time::Instant;
 
 use jush_agent_server::Wake;
-use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
-use jush_backend_database::tree;
+use jush_backend_database::StorageError;
+use jush_backend_database::schedules::{PendingFinish, RunCause, RunEnd, StoredRun, StoredSchedule, new_run_id};
+use jush_backend_database::tree::{self, InputResult};
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::{
-    Block, BlockId, NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId,
+    NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp, TurnId,
     UserContentBlock,
 };
 use jush_web_api_protocol::devices::DeviceKind;
@@ -37,35 +47,24 @@ use super::hooks::Call;
 use super::message;
 use crate::shard::Shard;
 
-/// What fired a run, with what its message carries of it.
-pub(crate) struct Fired {
-    pub cause: RunCause,
-    /// When the trigger fired: a time of the schedule, or now.
-    pub at: Timestamp,
-    /// The repeat's task it runs; none for a single trigger.
-    pub task: Option<String>,
-    pub payload: Payload,
-}
-
-pub(crate) enum Payload {
-    None,
-    /// A change watch's output before and now, each cut to its last 16 KB.
+/// Ordinary triggers cannot fire a subscription. Only the accepted
+/// occurrence supplies its run and the block to read on recovery.
+pub(super) enum Fired {
+    Time(Option<String>),
+    Now(Option<String>),
     Change { before: message::Output, now: message::Output },
-    /// A URL's calls, oldest first.
     Calls(Vec<Call>),
-    /// Another conversation's last turn, which ended as it finished.
-    Done(message::Finished),
 }
 
-impl Fired {
-    pub(crate) fn time(at: Timestamp, task: Option<String>) -> Self {
-        Self {
-            cause: RunCause::Time,
-            at,
-            task,
-            payload: Payload::None,
-        }
-    }
+enum Payload {
+    Trigger(Fired),
+    Done(PendingFinish),
+}
+
+struct Start {
+    schedule: StoredSchedule,
+    run: StoredRun,
+    runnable: Result<(), Unrunnable>,
 }
 
 /// A repeat's tasks; none for a single trigger.
@@ -88,8 +87,23 @@ pub(crate) fn cause_of(trigger: &Trigger) -> RunCause {
     }
 }
 
-fn new_run_id() -> ScheduleRunId {
-    ScheduleRunId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty")
+/// Keep the input identity in the first write of the run. A second write
+/// to assign one would leave a gap a crash could turn into a lost message.
+fn new_run(
+    schedule: &StoredSchedule, id: ScheduleRunId, cause: RunCause, at: Timestamp, task: Option<String>,
+    runnable: &Result<(), Unrunnable>,
+) -> StoredRun {
+    let skipped = matches!(runnable, Err(Unrunnable::Gone | Unrunnable::Offline(_)));
+    let turn = (!skipped).then(|| TurnId::try_from(id.as_str()).expect("a run ID is not empty"));
+    StoredRun {
+        id, schedule: schedule.id.clone(), cause, at, task,
+        state: if skipped { RunState::Skipped } else { RunState::Running },
+        note: match runnable {
+            Err(Unrunnable::Offline(device)) => Some(RunNote::Offline { device: device.clone() }),
+            _ => None,
+        },
+        line: None, turn, agent: None, notified: false,
+    }
 }
 
 /// A run skipped as it fired, for `note`.
@@ -123,52 +137,57 @@ pub(crate) enum Unrunnable {
 impl Shard {
     /// Whether `schedule`'s conversation can run a run now, or why not: it
     /// is archived or gone, or its device is offline.
-    pub(crate) async fn runnable(&self, schedule: &StoredSchedule) -> Result<(), Unrunnable> {
+    async fn runnable(&self, schedule: &StoredSchedule, reconnect: Option<Instant>) -> Result<(), Unrunnable> {
+        match self.retry_handoff("read schedule target", &schedule.id, || self.blocked(schedule, reconnect)).await {
+            Some(None) => Ok(()),
+            Some(Some(why)) => Err(why),
+            None => Err(Unrunnable::Gone), // Closing: no new work.
+        }
+    }
+
+    async fn blocked(&self, schedule: &StoredSchedule, reconnect: Option<Instant>) -> Result<Option<Unrunnable>, StorageError> {
         let control = &self.services().control;
-        let record = match control.conversation(schedule.conversation.clone()).await {
-            Ok(Some(record)) if record.owner == *self.user() && !record.archived() => record,
-            _ => return Err(Unrunnable::Gone),
-        };
+        let Some(record) = control.conversation(schedule.conversation.clone()).await?
+            .filter(|record| record.owner == *self.user() && !record.archived())
+        else { return Ok(Some(Unrunnable::Gone)) };
         // The device its agent works on: a subagent's own device when it moved
         // to one, else the conversation's primary device (including a subagent
         // that only changed its directory on the primary device).
-        let agent_device = self
-            .agent_placement(schedule)
-            .await
-            .ok()
-            .flatten()
+        let agent_device = self.agent_placement(schedule).await?
             .and_then(|placement| placement.device)
             .and_then(|device| DeviceId::try_from(device).ok());
         let device = match agent_device {
             Some(device) => Some(device),
-            None => self
-                .device_shard()
-                .resolve_target(&record)
-                .await
-                .ok()
-                .and_then(|target| target.device().cloned()),
+            None => self.device_shard().resolve_target(&record).await?.device().cloned(),
         };
         if let Some(device) = device
-            && let Some(name) = self.offline_device(&device).await
+            && let Some(name) = self.offline_device(&device).await?
         {
-            return Err(match self.devices().returning(&device) {
+            // A crash cannot leave the shutdown's list of returning devices.
+            // Give already accepted work the same chance to reach its runner.
+            let grace = reconnect.and_then(|until| until.checked_duration_since(Instant::now()));
+            return Ok(Some(match self.devices().returning(&device).or(grace) {
                 Some(rest) => Unrunnable::Returning { device, rest },
                 None => Unrunnable::Offline(name),
-            });
+            }));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Whether `schedule`'s conversation can run a run, as `runnable`
     /// answers, once a returning device is back or its wait is over.
     pub(crate) async fn runnable_after_return(&self, schedule: &StoredSchedule) -> Result<(), Unrunnable> {
-        match self.runnable(schedule).await {
+        self.after_return(schedule, self.runnable(schedule, None).await).await
+    }
+
+    async fn after_return(&self, schedule: &StoredSchedule, status: Result<(), Unrunnable>) -> Result<(), Unrunnable> {
+        match status {
             Err(Unrunnable::Returning { device, rest }) => {
                 self.devices().returned(&device, rest).await;
-                match self.runnable(schedule).await {
+                match self.runnable(schedule, None).await {
                     // The wait is over: the device is offline.
                     Err(Unrunnable::Returning { device, .. }) => Err(Unrunnable::Offline(
-                        self.offline_device(&device).await.unwrap_or_else(|| device.to_string()),
+                        self.offline_device(&device).await.ok().flatten().unwrap_or_else(|| device.to_string()),
                     )),
                     other => other,
                 }
@@ -180,9 +199,10 @@ impl Shard {
     /// The name of `device` when it is a paired device without a live
     /// runner; none for one that is online and for the Cloud, which a run
     /// wakes.
-    pub(crate) async fn offline_device(&self, device: &DeviceId) -> Option<String> {
-        let record = self.services().control.device(device.clone()).await.ok().flatten()?;
-        (record.kind == DeviceKind::User && !self.devices().connected(device)).then_some(record.name)
+    async fn offline_device(&self, device: &DeviceId) -> Result<Option<String>, StorageError> {
+        Ok(self.services().control.device(device.clone()).await?
+            .filter(|record| record.kind == DeviceKind::User && !self.devices().connected(device))
+            .map(|record| record.name))
     }
 
     /// The schedule's run whose message the conversation's agent `node` works
@@ -198,77 +218,146 @@ impl Shard {
         input(node).or_else(|| input(&root))
     }
 
-    /// Fires a run of `schedule`: records it, skipped when its conversation
-    /// cannot run it, and otherwise carries it in a task of its own.
-    pub(crate) async fn fire(&self, schedule: &StoredSchedule, fired: Fired) {
+    pub(crate) fn fire_done(&self, source: ConversationId, end: tree::EndedTurn, at: Timestamp) {
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            let control = &shard.services().control;
+            let accepted = shard.retry_handoff("accept subscriptions", &source, || {
+                control.accept_finishes(shard.user().clone(), source.clone(), &end, at)
+            }).await;
+            if let Some(accepted) = accepted {
+                for finish in accepted { shard.queue_finish(finish, None) }
+            }
+        });
+    }
+
+    pub(crate) async fn recover_finishes(&self) {
         let control = &self.services().control;
+        let pending = self.retry_handoff("recover subscriptions", self.user(), || control.pending_finishes(self.user().clone())).await;
+        if let Some(pending) = pending {
+            let until = Instant::now() + jush_backend_runners::devices::RETURN_GRACE;
+            for finish in pending { self.queue_finish(finish, Some(until)) }
+        }
+    }
+
+    fn queue_finish(&self, finish: PendingFinish, reconnect: Option<Instant>) {
+        let Some(carried) = Carried::take(self.this(), finish.run.clone()) else { return };
+        let shard = self.this();
+        self.tasks().spawn_local(async move {
+            let start = shard.retry_handoff("register subscription", &finish.run, || shard.start_finish(&finish, reconnect)).await;
+            if let Some(start) = start.flatten() { shard.launch(start, Payload::Done(finish), carried) }
+        });
+    }
+
+    async fn start_finish(
+        &self, finish: &PendingFinish, reconnect: Option<Instant>,
+    ) -> Result<Option<Start>, StorageError> {
+        let control = &self.services().control;
+        let Some(schedule) = control.schedule(finish.schedule.clone()).await? else { return Ok(None) };
+        let conversation = &schedule.conversation;
+        let recorded = control.schedule_run(finish.run.clone()).await?;
+        if let Some(run) = &recorded {
+            let node = root_of(conversation);
+            let turn = run.turn.clone();
+            let received = self.services().conversations.read(conversation, move |db| match turn {
+                Some(turn) => tree::received_schedule(db, &node, &turn),
+                None => Ok(false),
+            }).await?.unwrap_or(false);
+            if received || run.state != RunState::Running {
+                control.forget_finish(finish.run.clone()).await?;
+                self.follow_runs(conversation);
+                return Ok(None);
+            }
+        }
+        if !finish.applies(&schedule) {
+            if let Some(run) = recorded {
+                self.end_run(&run, conversation, RunEnd::Skipped(None)).await;
+            } else {
+                control.forget_finish(finish.run.clone()).await?;
+            }
+            return Ok(None);
+        }
+        let runnable = self.runnable(&schedule, reconnect).await;
+        let run = match recorded {
+            Some(run) => run,
+            None => {
+                let run = new_run(&schedule, finish.run.clone(), RunCause::Done, finish.at, None, &runnable);
+                let day = super::schedule_day(&schedule, finish.at);
+                if !control.register_finish(finish.clone(), run.clone(), day).await? {
+                    self.mark(Part::Metadata(conversation.clone()));
+                    return Ok(None);
+                }
+                self.fired(&schedule, &run);
+                run
+            }
+        };
+        Ok(Some(Start { schedule, run, runnable }))
+    }
+
+    /// Record a run before sending anything. While it is on its way, a
+    /// status change must not mistake it for an unread message.
+    pub(super) async fn fire(&self, schedule: &StoredSchedule, at: Timestamp, fired: Fired) {
         let id = new_run_id();
-        // Before the run is recorded, so no settlement takes it for one that a
-        // backend before left.
-        let carried = Carried::new(self.this(), id.clone());
-        let runnable = self.runnable(schedule).await;
-        let skipped = matches!(runnable, Err(Unrunnable::Gone | Unrunnable::Offline(_)));
-        let note = match &runnable {
-            Err(Unrunnable::Offline(device)) => Some(RunNote::Offline { device: device.clone() }),
-            _ => None,
+        let Some(carried) = Carried::take(self.this(), id.clone()) else { return };
+        let runnable = self.runnable(schedule, None).await;
+        let (cause, task) = match &fired {
+            Fired::Time(task) => (RunCause::Time, task.clone()),
+            Fired::Now(task) => (RunCause::Now, task.clone()),
+            Fired::Change { .. } => (RunCause::Change, None),
+            Fired::Calls(_) => (RunCause::Url, None),
         };
-        let mut run = StoredRun {
-            id,
-            schedule: schedule.id.clone(),
-            cause: fired.cause,
-            at: fired.at,
-            task: fired.task.clone(),
-            state: if skipped { RunState::Skipped } else { RunState::Running },
-            note,
-            line: None,
-            turn: None,
-            agent: None,
-            notified: false,
-        };
-        if let Err(error) = control.insert_schedule_run(run.clone()).await {
+        let run = new_run(schedule, id, cause, at, task, &runnable);
+        if let Err(error) = self.services().control.insert_schedule_run(run.clone()).await {
             tracing::error!(event = "schedule_run.start_failed", user = %self.user(), schedule = %schedule.id, run = %run.id, %error, "a run was not recorded, and did not start");
             return;
         }
+        self.fired(schedule, &run);
+        self.launch(Start { schedule: schedule.clone(), run, runnable }, Payload::Trigger(fired), carried);
+    }
+
+    fn fired(&self, schedule: &StoredSchedule, run: &StoredRun) {
+        let skipped = run.state == RunState::Skipped;
         tracing::info!(
             event = "schedule.fired",
             user = %self.user(),
             schedule = %schedule.id,
             run = %run.id,
-            trigger = cause_name(fired.cause),
+            trigger = cause_name(run.cause),
             conversation = %schedule.conversation,
             skipped_reason = skipped.then(|| run.note.as_ref().map_or("gone", note_name)),
             "a schedule fired"
         );
         self.mark(Part::Metadata(schedule.conversation.clone()));
-        if skipped {
-            return;
-        }
+    }
+
+    fn launch(&self, start: Start, payload: Payload, carried: Carried) {
+        let Start { schedule, run, runnable } = start;
+        if run.state != RunState::Running { return }
         let shard = self.this();
-        let schedule = schedule.clone();
         self.tasks().spawn_local(async move {
-            let _carried = carried;
             // A returning device is waited for in this task, the run
             // recorded already, so the scheduler goes on and never starts it
             // twice; still away after the wait, it is skipped.
-            let runnable = match runnable {
-                Err(Unrunnable::Returning { .. }) => shard.runnable_after_return(&schedule).await,
-                runnable => runnable,
+            let runnable = tokio::select! {
+                _ = shard.closed() => return,
+                result = shard.after_return(&schedule, runnable) => result,
             };
             if let Err(unrunnable) = runnable {
-                run.state = RunState::Skipped;
-                run.note = match unrunnable {
+                let note = match unrunnable {
                     Unrunnable::Gone => None,
                     Unrunnable::Offline(device) => Some(RunNote::Offline { device }),
                     Unrunnable::Returning { device, .. } => Some(RunNote::Offline { device: device.to_string() }),
                 };
-                shard.end_run(run, &schedule.conversation).await;
+                shard.end_run(&run, &schedule.conversation, RunEnd::Skipped(note)).await;
                 return;
             }
-            if let Err(message) = shard.carry(&schedule, &mut run, fired).await {
-                run.state = RunState::Failed;
-                run.note = Some(RunNote::TurnFailed { message, code: None });
-                shard.end_run(run, &schedule.conversation).await;
+            if let Err(message) = shard.carry(&schedule, &run, payload).await {
+                let end = RunEnd::Failed(RunNote::TurnFailed { message, code: None });
+                shard.end_run(&run, &schedule.conversation, end).await;
             }
+            // A fast answer may have ended before the input save returned.
+            drop(carried);
+            shard.follow_runs(&schedule.conversation);
         });
     }
 
@@ -279,38 +368,47 @@ impl Shard {
     /// The run is skipped when its schedule was paused, held back, given
     /// another trigger or deleted before its message went. One that someone
     /// asked for goes on all the same.
-    async fn carry(&self, schedule: &StoredSchedule, run: &mut StoredRun, fired: Fired) -> Result<(), String> {
+    async fn carry(&self, schedule: &StoredSchedule, run: &StoredRun, payload: Payload) -> Result<(), String> {
         let control = &self.services().control;
         let conversation = schedule.conversation.clone();
-        let turn = TurnId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
-        run.turn = Some(turn.clone());
-        control.update_schedule_run(run.clone()).await.map_err(|error| error.to_string())?;
+        let turn = run.turn.as_ref().expect("a running schedule has an input");
         self.mark(Part::Conversation(conversation.clone()));
-        self.restore_tree(&conversation).await?;
+        self.restore_for_run(&conversation).await?;
         let root = root_of(&conversation);
-        let prompt = message::prompt_of(schedule, fired.task.as_deref());
-        let text = match fired.payload {
-            Payload::None => message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::None),
-            Payload::Change { before, now } => message::text(
-                schedule,
-                prompt,
-                fired.cause,
-                fired.at,
-                &message::Extra::Change { before, now },
-            ),
-            Payload::Calls(calls) => {
+        let prompt = message::prompt_of(schedule, run.task.as_deref());
+        let extra = match payload {
+            Payload::Trigger(Fired::Time(_) | Fired::Now(_)) => message::Extra::None,
+            Payload::Trigger(Fired::Change { before, now }) => message::Extra::Change { before, now },
+            Payload::Trigger(Fired::Calls(calls)) => {
                 let written = self.write_bodies(&conversation, &root, &run.id, &calls).await?;
-                message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Calls { calls, written })
+                message::Extra::Calls { calls, written }
             }
-            Payload::Done(mut finished) => {
+            Payload::Done(finish) => {
+                let saved = self.retry_handoff("read subscription answer", &run.id, || {
+                    let (root, id) = (root_of(&finish.source), finish.end.clone());
+                    self.services().conversations.read(&finish.source, move |db| tree::saved_turn(db, &root, &id))
+                }).await;
+                let Some(saved) = saved else { return Ok(()) };
+                let Some(end) = saved.flatten() else {
+                    self.end_run(run, &conversation, RunEnd::Skipped(None)).await;
+                    return Ok(());
+                };
+                let source = self.retry_handoff("read subscription source", &run.id, || control.conversation(finish.source.clone())).await;
+                let Some(source) = source else { return Ok(()) };
+                let Some(source) = source else {
+                    self.end_run(run, &conversation, RunEnd::Skipped(None)).await;
+                    return Ok(());
+                };
+                let mut finished = message::Finished { conversation: finish.source, title: source.title, end };
                 // The answer alone: the prompt names this conversation's own.
                 if let Some(answer) = finished.end.answer.take() {
                     let carried = self.carry_attachments_of_notice(&finished.conversation, &conversation, answer).await;
                     finished.end.answer = Some(carried);
                 }
-                message::text(schedule, prompt, fired.cause, fired.at, &message::Extra::Done(finished))
+                message::Extra::Done(finished)
             }
         };
+        let text = message::text(schedule, prompt, run.cause, run.at, &extra);
         let message = QueuedMessage {
             comments: Vec::new(),
             id: turn.clone(),
@@ -319,45 +417,53 @@ impl Shard {
                 schedule_id: schedule.id.clone(),
                 run_id: run.id.clone(),
                 name: schedule.name.clone(),
-                at: fired.at,
+                at: run.at,
                 unread: schedule.unread,
             }),
         };
         // Each of those sets anew from when it counts.
-        let stored = control.schedule(schedule.id.clone()).await.map_err(|error| error.to_string())?;
+        let Some(stored) = self.retry_handoff("check schedule", &run.id, || control.schedule(schedule.id.clone())).await else {
+            return Ok(());
+        };
         let stands = stored.is_some_and(|stored| stored.on() && stored.since == schedule.since);
         if run.cause != RunCause::Now && !stands {
-            run.state = RunState::Skipped;
-            run.turn = None;
-            self.end_run(run.clone(), &conversation).await;
+            self.end_run(run, &conversation, RunEnd::Skipped(None)).await;
             return Ok(());
         }
-        let _ = self.agent().wake(&root, Wake::Message(message)).await?;
+        let tree = self.agent().tree(&root).ok_or("the conversation's tree closed")?;
+        self.agent().wake(&root, Wake::Message(message)).await?;
+        let session = tree.root().session();
+        if self.retry_handoff("save schedule input", &run.id, || session.flush()).await.is_some()
+            && run.cause == RunCause::Done
+        {
+            self.retry_handoff("acknowledge subscription", &run.id, || control.forget_finish(run.id.clone())).await;
+        }
         Ok(())
     }
 
     /// Records the run's end, which woke `conversation`, and tells the
     /// pages; a once schedule whose time woke the conversation is deleted, and
     /// a URL's calls that came while it worked start the next run.
-    pub(crate) async fn end_run(&self, run: StoredRun, conversation: &ConversationId) {
-        let schedule = run.schedule.clone();
-        let id = run.id.clone();
+    async fn end_run(&self, run: &StoredRun, conversation: &ConversationId, end: RunEnd) {
+        let schedule = &run.schedule;
+        let id = &run.id;
+        let saved = self.retry_handoff("end schedule run", id, || {
+            self.services().control.end_schedule_run(id.clone(), end.clone())
+        }).await;
+        let Some(Some(state)) = saved else { return };
         // A schedule that fires once is spent when its time's message reached
         // the conversation. One the agent ran now still has its time ahead,
         // and one whose run was skipped or failed before its message went
         // stays, and its menu row says why.
-        let spent = run.cause == RunCause::Time && run.turn.is_some();
+        let spent = run.cause == RunCause::Time && run.turn.is_some() && state != RunState::Skipped;
         let ms = u64::try_from(self.services().control.now().as_millisecond() - run.at.as_millisecond()).unwrap_or(0);
-        let outcome = match run.state {
-            RunState::Running => "running",
+        let outcome = match state {
+            RunState::Running => unreachable!("an end is terminal"),
             RunState::Done => "done",
             RunState::Notified => "notified",
             RunState::Skipped => "skipped",
             RunState::Failed => "failed",
         };
-        if let Err(error) = self.services().control.update_schedule_run(run).await {
-            tracing::warn!(event = "schedule_run.end_record_failed", %schedule, run = %id, %error, "a run's end was not recorded");
-        }
         tracing::info!(
             event = "schedule_run.ended",
             user = %self.user(),
@@ -369,10 +475,10 @@ impl Shard {
             "a schedule's run ended"
         );
         if spent {
-            self.delete_spent_once(conversation, &schedule).await;
+            self.delete_spent_once(conversation, schedule).await;
         }
         self.schedules_changed(conversation);
-        self.run_ended(&schedule).await;
+        self.run_ended(schedule).await;
     }
 
     /// Deletes the schedule `id` of `conversation` when it fires once.
@@ -386,83 +492,73 @@ impl Shard {
         }
     }
 
-    /// The conversation's tree started or stopped working, or closed: each
-    /// running run whose message went there ends once the turn it started or
-    /// joined has ended.
+    /// A change asks for a check. If it comes during a read, check again
+    /// before releasing the conversation. It cannot itself finish a run.
     pub(crate) fn follow_runs(&self, conversation: &ConversationId) {
+        if self.is_closing() || self.schedules().settling.borrow_mut().insert(conversation.clone(), true).is_some() { return }
         let shard = self.this();
         let conversation = conversation.clone();
         self.tasks().spawn_local(async move {
-            shard.settle_runs(&conversation).await;
+            let checks = &shard.schedules().settling;
+            while !shard.is_closing() && checks.borrow()[&conversation] {
+                checks.borrow_mut().insert(conversation.clone(), false);
+                shard.settle_runs(&conversation).await;
+            }
+            checks.borrow_mut().remove(&conversation);
         });
     }
 
     async fn settle_runs(&self, conversation: &ConversationId) {
-        let runs = match self.services().control.running_runs_in(conversation.clone()).await {
-            Ok(runs) => runs,
-            Err(error) => {
-                tracing::warn!(event = "schedule_runs.read_failed", %conversation, %error, "the running runs were not read");
-                return;
-            }
-        };
-        for mut run in runs {
-            if self.schedules().carried.borrow().contains(&run.id) {
+        if self.restart_resumes().contains(conversation) { return }
+        let control = &self.services().control;
+        let runs = self.retry_handoff("read runs", conversation, || control.running_runs_in(conversation.clone())).await;
+        let Some(runs) = runs else { return };
+        for run in runs {
+            if self.schedules().carried.borrow().contains(&run.id) { continue }
+            let Some(turn) = &run.turn else {
+                // A run from an older backend, recorded before it chose the input.
+                self.end_run(&run, conversation, RunEnd::Skipped(None)).await;
                 continue;
-            }
-            let end = match &run.turn {
-                // The backend that fired it ended before its message went.
-                None => TurnEnd::Unread,
-                Some(turn) => match turn_end(self, conversation, run.agent.as_ref(), turn).await {
-                    Ok(Some(end)) => end,
-                    Ok(None) => continue,
-                    Err(error) => {
-                        // The run stays running; the next settle of the
-                        // conversation reads it again.
-                        tracing::warn!(event = "schedule_run.turn_read_failed", %conversation, run = %run.id, %error, "a run's turn was not read");
-                        continue;
-                    }
-                },
             };
-            match end {
-                // A run whose agent ran `jush notify send` is Notified.
-                TurnEnd::Answered(line) => {
-                    run.state = if run.notified { RunState::Notified } else { RunState::Done };
-                    run.line = line;
-                }
-                TurnEnd::Unread => {
-                    run.state = RunState::Skipped;
-                    run.turn = None;
-                }
-                TurnEnd::Failed { message, code } => {
-                    run.state = RunState::Failed;
-                    run.note = Some(RunNote::TurnFailed { message, code });
-                }
+            let root = root_of(conversation);
+            let node = run.agent.as_ref().unwrap_or(&root);
+            // An opening tree is visible before the session gets its
+            // queue back. Flushing then would overwrite the saved queue.
+            if let Some(tree) = self.agent().ready_tree(&root).await
+                && let Some(live) = tree.node(node)
+                && live.session().phase() == SessionPhase::Idle
+            {
+                self.retry_handoff("save schedule result", &run.id, || live.session().flush()).await;
             }
-            self.end_run(run, conversation).await;
+            let result = self.retry_handoff("read schedule result", &run.id, || {
+                let (node, turn) = (node.clone(), turn.clone());
+                self.services().conversations.read(conversation, move |db| tree::scheduled_result(db, &node, &turn))
+            }).await;
+            let end = match result {
+                None | Some(Some(InputResult::Pending)) => continue,
+                Some(None | Some(InputResult::Missing)) => RunEnd::Skipped(None),
+                Some(Some(InputResult::Ended(turn))) => RunEnd::Turn(turn),
+            };
+            self.end_run(&run, conversation, end).await;
         }
     }
 
-    /// The runs a run of the backend before left running: each whose
-    /// conversation no tree holds now ends as its checkpoint says; the
-    /// others end with their turns.
+    /// Open the conversations that still owe a run an outcome. A saved
+    /// input may still be queued, or a graceful restart may resume its turn.
     pub(crate) async fn settle_left_runs(&self) {
-        let runs = match self.services().control.running_runs(self.user().clone()).await {
-            Ok(runs) => runs,
-            Err(error) => {
-                tracing::warn!(event = "schedule_runs.left_read_failed", user = %self.user(), %error, "the runs left running were not read");
-                return;
-            }
-        };
-        let conversations: std::collections::BTreeSet<ConversationId> =
-            runs.into_iter().map(|(_, conversation)| conversation).collect();
+        let control = &self.services().control;
+        let conversations = self.retry_handoff("recover runs", self.user(), || control.conversations_with_runs(self.user().clone())).await;
+        let Some(conversations) = conversations else { return };
+        // One unavailable store must not keep unrelated schedules from firing.
         for conversation in conversations {
-            // A turn the shutdown interrupted resumes, which ends it; one
-            // that lost its message failed to start.
-            if let Err(error) = self.restore_tree(&conversation).await {
-                tracing::warn!(event = "schedule_run.conversation_open_failed", %conversation, %error, "a run's conversation did not open");
-                continue;
-            }
-            self.settle_runs(&conversation).await;
+            let shard = self.this();
+            self.tasks().spawn_local(async move {
+                if let Err(error) = shard.restore_for_run(&conversation).await {
+                    tracing::warn!(event = "schedule_run.conversation_open_failed", %conversation, %error, "a run's conversation did not open");
+                    return;
+                }
+                shard.follow_runs(&conversation);
+            });
         }
     }
 }
@@ -493,9 +589,9 @@ struct Carried {
 }
 
 impl Carried {
-    fn new(shard: Rc<Shard>, run: ScheduleRunId) -> Self {
-        shard.schedules().carried.borrow_mut().insert(run.clone());
-        Self { shard, run }
+    fn take(shard: Rc<Shard>, run: ScheduleRunId) -> Option<Self> {
+        if !shard.schedules().carried.borrow_mut().insert(run.clone()) { return None }
+        Some(Self { shard, run })
     }
 }
 
@@ -503,99 +599,4 @@ impl Drop for Carried {
     fn drop(&mut self) {
         self.shard.schedules().carried.borrow_mut().remove(&self.run);
     }
-}
-
-/// How a run's turn ended.
-enum TurnEnd {
-    /// With the start of its last answer, none when it gave none, or when
-    /// the user stopped it before one.
-    Answered(Option<String>),
-    /// With its error block's message and code.
-    Failed { message: String, code: Option<String> },
-    /// Before it began: the agent never read its message, as when it was
-    /// stopped, or the message withdrawn, while it waited.
-    Unread,
-}
-
-/// How the turn that the message `turn` started or joined ended, of the
-/// conversation's agent `node`, the main agent for none, from its blocks after
-/// the message through the next one: wherever they are for a live agent
-/// (`AgentSession::turn_blocks`), and in its transcript for one that has
-/// ended, which rests. None while its message waits or the turn runs, and
-/// while the conversation's tree is closed, whose agents' state its restore
-/// settles.
-async fn turn_end(
-    shard: &Shard,
-    conversation: &ConversationId,
-    node: Option<&NodeId>,
-    turn: &TurnId,
-) -> Result<Option<TurnEnd>, String> {
-    let root = root_of(conversation);
-    // One that is opening has not given its session the messages it kept.
-    let Some(open) = shard.agent().ready_tree(&root).await else {
-        return Ok(None);
-    };
-    let node = node.cloned().unwrap_or(root);
-    if let Some(live) = open.node(&node) {
-        let session = live.session();
-        let steer = BlockId::try_from(turn.as_str().to_owned()).expect("a turn id is not empty");
-        let ahead = session.knows_turn(turn) || session.waits(&steer);
-        let resting = session.phase() == SessionPhase::Idle;
-        let blocks = session.turn_blocks(turn).await.map_err(|error| error.to_string())?;
-        return Ok(match blocks {
-            Some(blocks) => turn_end_in(&blocks, resting),
-            None if ahead => None,
-            None => Some(TurnEnd::Unread),
-        });
-    }
-    let turn = turn.clone();
-    let blocks = shard
-        .services()
-        .conversations
-        .read(conversation, move |connection| {
-            // One its tree is still bringing back has not ended.
-            let ended = tree::node_record(connection, &node)?.is_some_and(|record| record.closed.is_some());
-            if !ended {
-                return Ok(None);
-            }
-            Ok(Some(tree::turn_blocks(connection, &node, &turn)?))
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .flatten();
-    Ok(blocks.and_then(|blocks| blocks.map_or(Some(TurnEnd::Unread), |blocks| turn_end_in(&blocks, true))))
-}
-
-/// How a turn ended from `blocks`, the blocks after its message; none while
-/// it runs: it is not `resting` and no other message follows it.
-fn turn_end_in(blocks: &[Block], resting: bool) -> Option<TurnEnd> {
-    let later = blocks.iter().position(|block| matches!(block, Block::User(_)));
-    // A turn followed by another's message has ended; the last one ends
-    // when the root rests.
-    if later.is_none() && !resting {
-        return None;
-    }
-    let end = later.unwrap_or(blocks.len());
-    let mut answer = None;
-    let mut failure = None;
-    for block in &blocks[..end] {
-        match block {
-            Block::Text(text) if !jush_shared_types::is_blank(&text.text) => {
-                answer = Some(text.text.clone());
-                failure = None;
-            }
-            Block::Error(error) if !error.outside_turn => failure = Some((error.message.clone(), error.code.clone())),
-            Block::Response(_) => failure = None,
-            _ => {}
-        }
-    }
-    Some(match failure {
-        Some((message, code)) => TurnEnd::Failed { message, code },
-        None => TurnEnd::Answered(answer.map(|answer| {
-            answer
-                .chars()
-                .take(jush_web_api_protocol::push::ANSWER_START_CHARS)
-                .collect()
-        })),
-    })
 }

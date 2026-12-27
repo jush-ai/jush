@@ -6077,6 +6077,5 @@ async fn a_users_turn_that_a_schedule_joined_stays_theirs_after_a_compaction_and
     session.settled().await;
 
     assert_eq!(provider.remaining(), 0);
-    let last = session.take_turn_ends_asked_by_user().pop().unwrap();
-    assert_eq!(last.end.answer.as_deref(), Some("done"));
+    assert_asked_answer(&session, &store, "done");
 }

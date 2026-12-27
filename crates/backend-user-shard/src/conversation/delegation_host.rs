@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use jush_agent_server::{Tree, WakeReceipt};
-use jush_agent_session::{AgentSession, Notice, Settle};
+use jush_agent_session::{AgentSession, Notice};
 use jush_backend_database::StorageError;
 use jush_backend_database::delegation::{Assignments, Roster};
 use jush_backend_database::subagent_conversations::{SubagentConversationRecord as Member, SubagentOutcome};
@@ -227,10 +227,9 @@ pub(super) struct Pending(AgentSession);
 
 impl Pending {
     pub(super) async fn saved(self, host: &Host) -> Result<bool, String> {
-        let mut status = self.0.status_watch();
         tokio::select! {
             _ = host.shutdown() => return Ok(false),
-            _ = status.wait_for(|s| !s.input || s.settle == Settle::Closed) => {}
+            _ = self.0.inputs_taken() => {}
         }
         self.0.flush().await.map_err(text)?;
         Ok(true)

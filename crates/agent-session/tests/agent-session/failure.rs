@@ -140,8 +140,7 @@ async fn a_users_turn_that_a_schedule_joined_stays_theirs_when_it_resumes_after_
     let (restored, _) = restore_session(checkpoint, &store, &provider, test_runtime(Vec::new()), clock).await;
     restored.resume(Some("Jush resumed this turn.")).unwrap().await.unwrap();
 
-    let last = restored.take_turn_ends_asked_by_user().pop().unwrap();
-    assert_eq!(last.end.answer.as_deref(), Some("done"));
+    assert_asked_answer(&restored, &store, "done");
 }
 
 /// An interrupted turn holds command reports and agent messages on restore

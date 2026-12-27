@@ -140,6 +140,9 @@ pub(crate) struct SessionCore {
     /// or the user chose its model; a subagent's session never does.
     prepares_ahead: bool,
     pub(super) persist: PersistMarks,
+    /// The last execution that ended since the tree rested. Selecting a
+    /// different history can expose a terminal block but cannot produce one.
+    pub(super) execution_end: Option<BlockId>,
     /// Events of the current change, delivered once it is complete.
     pub(super) outbox: Vec<SessionEvent>,
     /// When the node began to wait for the model's answer, while it waits: from
@@ -289,8 +292,8 @@ pub(super) enum Activity {
     Idle,
     Running(ActionRun),
     /// The action ended and its closing save is in progress. The save
-    /// records the session idle, while clients see it running until that
-    /// save has committed; `idle_compaction` is the action's.
+    /// records the session idle. Clients see it running until the save
+    /// attempt returns; `idle_compaction` is the action's.
     Finishing {
         idle_compaction: bool,
     },
@@ -336,6 +339,8 @@ pub(super) struct ActionRun {
     queued_ms: u64,
     /// When the user stopped the action, until it records the stop.
     stop_at: Option<Timestamp>,
+    /// Set only when this action writes a terminal block, never on restore.
+    terminal: Option<BlockId>,
     /// What the action's turn did, which its end's line counts.
     tally: TurnTally,
 }
@@ -758,6 +763,7 @@ impl SessionCore {
             ahead: None,
             prepares_ahead: false,
             persist: PersistMarks::default(),
+            execution_end: None,
             outbox: Vec::new(),
             waiting_since: None,
             output: None,
@@ -1229,6 +1235,7 @@ impl SessionCore {
             contexts: Vec::new(),
             queued_ms,
             stop_at: None,
+            terminal: None,
             tally: TurnTally::default(),
             start: Some(StartedAction { kind, cancel, reply }),
         });
@@ -1411,6 +1418,7 @@ impl SessionCore {
     pub(super) fn count_request(&mut self) -> u32 {
         match &mut self.activity {
             Activity::Running(run) => {
+                run.terminal = None;
                 run.tally.requests += 1;
                 run.tally.requests
             }
@@ -1544,10 +1552,23 @@ impl SessionCore {
         }
     }
 
+    /// Called at the append, not when an action inspects the path it left.
+    fn wrote_terminal(&mut self, id: BlockId) {
+        if let Activity::Running(run) = &mut self.activity {
+            run.terminal = Some(id);
+        }
+    }
+
     /// The action ended; its checkpoint is saved next. The human steers
     /// still pending open the next turn (`start_next`).
     pub(super) fn end_action(&mut self) {
         let idle_compaction = matches!(&self.activity, Activity::Running(run) if matches!(run.kind.as_ref(), ActionKind::Compact { idle: true }));
+        if let Activity::Running(run) = &mut self.activity && run.kind.runs_turn()
+            && let Some(id) = run.terminal.take()
+        {
+            self.transcript.note_end(&id);
+            self.execution_end = Some(id);
+        }
         self.activity = Activity::Finishing { idle_compaction };
         self.state_cause = "action_ended";
         // The closing save records the session idle, also after an action
@@ -1765,7 +1786,8 @@ impl SessionCore {
         let marker_written = match reason {
             CancelReason::Stop if giving_back => false,
             CancelReason::Stop | CancelReason::Hold(_) if self.action_began() => {
-                self.transcript.push_abort(&self.model);
+                let id = self.transcript.push_abort(&self.model);
+                self.wrote_terminal(id);
                 true
             }
             CancelReason::Stop | CancelReason::Hold(_) => false,
@@ -2111,7 +2133,14 @@ impl SessionCore {
             comments: steer.comments,
             schedule: steer.schedule,
         });
-        steers.chain(self.queued_messages()).collect()
+        // A schedule can have a delivery to acknowledge before the worker
+        // writes its user block. Keep it first until that block replaces it.
+        self.starting_schedule().cloned().into_iter().chain(steers).chain(self.queued_messages()).collect()
+    }
+
+    fn starting_schedule(&self) -> Option<&QueuedMessage> {
+        let Activity::Running(run) = &self.activity else { return None };
+        run.unwritten.as_ref().filter(|message| message.schedule.is_some())
     }
 
     // Steers and agent messages.
@@ -2346,8 +2375,8 @@ impl SessionCore {
     /// order.
     ///
     /// The command reports among it are one `wakeup` block, one paragraph each,
-    /// where the first of them arrived. Returns whether an agent message was
-    /// written, which is saved at once.
+    /// where the first of them arrived. Agent messages and schedule inputs
+    /// must be saved before the request that reads them.
     pub(super) fn write_inputs(&mut self, take: Take, boundary: &'static str) -> bool {
         let turn = self.turn();
         self.write_inputs_into(turn, take, boundary)
@@ -2367,10 +2396,11 @@ impl SessionCore {
                 _ => None,
             })
             .collect();
-        let mut agent_message = false;
+        let mut save = false;
         for input in inputs {
             match input {
                 Input::Steer(steer) => {
+                    save |= steer.schedule.is_some();
                     self.log_written(&turn, steer.id.as_str(), "steer", boundary);
                     self.transcript
                         .push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments, steer.schedule);
@@ -2381,7 +2411,7 @@ impl SessionCore {
                     self.push_reports(turn.clone(), WakeupPlacement::Steer, reports, boundary);
                 }
                 Input::Agent(input) => {
-                    agent_message = true;
+                    save = true;
                     self.log_written(&turn, input.message.id.as_str(), "agent_message", boundary);
                     // A message no agent sent is the user's or Jush's,
                     // which ends a run wherever it stands.
@@ -2400,7 +2430,7 @@ impl SessionCore {
             }
         }
         self.commit();
-        agent_message
+        save
     }
 
     /// A steer or an agent message is written into `turn` at `boundary`.
@@ -2825,11 +2855,12 @@ impl SessionCore {
         self.commit();
     }
 
-    /// Applies one provider event.
-    pub(super) fn apply_event(&mut self, event: ProviderEvent) {
+    /// Applies one provider event. Only a response with no tools left
+    /// could end the turn. Its last events wait for that decision.
+    pub(super) fn apply_event(&mut self, event: ProviderEvent) -> bool {
         if let ProviderEvent::Entries { of, entries } = event {
             self.keep_entries(of, entries);
-            return;
+            return false;
         }
         // The wait for the model ends with its first output:
         //
@@ -2850,7 +2881,7 @@ impl SessionCore {
             && !matches!(&event, ProviderEvent::Opaque(step) if self.transcript.updates_ended_opaque(step));
         self.count_output(&event);
         let before = self.transcript.len();
-        self.apply_event_to_transcript(event);
+        let response = self.apply_event_to_transcript(event);
         if shows {
             self.stop_waiting(WaitEnd::FirstOutput);
         } else if self.writing.iter().any(|writing| writing.call.description.is_some()) {
@@ -2869,6 +2900,11 @@ impl SessionCore {
             .map(|block| block.id().clone());
         self.request_blocks.written.extend(written);
         self.commit();
+        if let Some(id) = response && self.transcript.pending_tool_calls().is_empty() {
+            self.wrote_terminal(id);
+            return true;
+        }
+        false
     }
 
     /// Keeps a run's entries on the block they belong to: one that gives an
@@ -3074,7 +3110,7 @@ impl SessionCore {
         })
     }
 
-    fn apply_event_to_transcript(&mut self, event: ProviderEvent) {
+    fn apply_event_to_transcript(&mut self, event: ProviderEvent) -> Option<BlockId> {
         match event {
             ProviderEvent::ThinkingStart => {
                 self.transcript.open_thinking(&self.model, String::new());
@@ -3145,7 +3181,7 @@ impl SessionCore {
                         first_output_at: None,
                     },
                 };
-                self.transcript.push_response(&self.model, usage, times)
+                return Some(self.transcript.push_response(&self.model, usage, times));
             }
             ProviderEvent::Error(failure) => self.push_failure(&(&failure).into()),
             ProviderEvent::Account(account) => self.take_account(account),
@@ -3160,6 +3196,7 @@ impl SessionCore {
             // cache's lifetime is the request's output's.
             ProviderEvent::Call(_) | ProviderEvent::CacheLifetime(_) => {}
         }
+        None
     }
 
     /// Keeps the account the agent uses from now on with the session's
@@ -3237,7 +3274,7 @@ impl SessionCore {
     /// so.
     fn push_failure(&mut self, failure: &ErrorReport) {
         let outside_turn = !self.action_began();
-        self.transcript.push_error(
+        let id = self.transcript.push_error(
             &self.model,
             failure.message.clone(),
             failure.code.clone(),
@@ -3247,6 +3284,9 @@ impl SessionCore {
                 .as_ref()
                 .map(|account| account.credential_id.clone()),
         );
+        if !outside_turn {
+            self.wrote_terminal(id);
+        }
     }
 
     /// Marks the answer text at the end complete, and answers whether it
@@ -3930,6 +3970,7 @@ impl SessionCore {
             // Recording an interruption here would hold that very input on
             // restore, even though no request had started.
             (Activity::Running(run), _) if matches!(run.kind.as_ref(), ActionKind::Continue) && !self.action_began() => SessionPhase::Idle,
+            _ if self.starting_schedule().is_some() => SessionPhase::Idle,
             (_, phase) => phase,
         }
     }
@@ -4034,6 +4075,9 @@ impl SessionCore {
         }
         let starting = self.starting();
         if starting != self.published.starting {
+            if starting.iter().chain(&self.published.starting).any(|message| message.schedule.is_some()) {
+                self.mark_state_changed();
+            }
             self.published.starting = starting.clone();
             events.push(SessionEvent::StartingChanged { starting });
         }

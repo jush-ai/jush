@@ -38,7 +38,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::message::{CUT_BYTES, Output, last_bytes};
-use super::runs::{Fired, Payload, Unrunnable};
+use super::runs::{Fired, Unrunnable};
 use crate::shard::Shard;
 
 /// How long a watch's command may run.
@@ -302,19 +302,8 @@ impl Shard {
             return Ok(());
         }
         control.set_watch_output(schedule.id.clone(), Some(record)).await?;
-        let fired = Fired {
-            cause: RunCause::Change,
-            task: None,
-            at: now,
-            payload: Payload::Change {
-                before: Output {
-                    stdout: before.stdout.clone(),
-                    exit: before.exit,
-                },
-                now: output,
-            },
-        };
-        self.fire(schedule, fired).await;
+        let before = Output { stdout: before.stdout.clone(), exit: before.exit };
+        self.fire(schedule, now, Fired::Change { before, now: output }).await;
         Ok(())
     }
 

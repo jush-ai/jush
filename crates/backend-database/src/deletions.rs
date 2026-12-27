@@ -62,6 +62,7 @@ pub struct Deleted {
     pub id: ConversationId,
     pub subagents: Vec<(ConversationId, Vec<DeviceId>)>,
     pub released: HashSet<ConversationId>,
+    pub wakes: Vec<super::wakes::PendingWake>,
 }
 
 impl ControlService {
@@ -154,6 +155,9 @@ impl ControlService {
                 [root_id.as_str()],
             )?;
             super::delegation::deleting(&transaction, &root_id, &mut released)?;
+            // A notice can finish saving or reach its sender while the
+            // root stops. Only the requests this delete removes count.
+            let wakes = super::wakes::conversation_wakes(&transaction, &root_id)?;
             transaction.execute("DELETE FROM conversations WHERE id = ?1", [root_id.as_str()])?;
             transaction.execute(
                 "INSERT INTO conversation_deletions (id, user_id, deleted_at) VALUES (?1, ?2, ?3)",
@@ -164,7 +168,7 @@ impl ControlService {
             for (id, _) in &deleted_subagents {
                 released.remove(id);
             }
-            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released }))
+            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released, wakes }))
         })
         .await
     }

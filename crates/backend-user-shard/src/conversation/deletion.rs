@@ -98,7 +98,7 @@ impl Shard {
         // A sender waiting for work here hears how it ended, or that the
         // conversation was deleted, once it is: read before the stop below
         // ends the work, delivered after the commit, on their own.
-        let wakes = self.wakes_of_deleted(&record.id).await;
+        let round = self.prepare_wakes_for_deletion(&record.id, record.title.as_deref()).await;
         // The root stops first so it cannot spawn any further children while
         // deletion proceeds, and its commands end so its file gate comes free.
         let mut stopped = match self.agent().tree(&root) {
@@ -136,7 +136,7 @@ impl Shard {
             }
         }
         let lifecycle = self.lifecycle().acquire().await;
-        let Some(Deleted { id, subagents: deleted_subagents, released }) = services
+        let Some(Deleted { id, subagents: deleted_subagents, released, wakes }) = services
             .control
             .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned())
             .await?
@@ -165,14 +165,7 @@ impl Shard {
                 self.mark_project_pool_metadata_async(pid);
             }
         }
-        if !wakes.is_empty() {
-            let shard = self.this();
-            self.tasks().spawn_local(async move {
-                for (wake, notice) in wakes {
-                    shard.deliver_wake(&wake, notice).await;
-                }
-            });
-        }
+        for wake in wakes { self.wake_after_deletion(wake, record.title.as_deref(), round) }
         // What the shard holds of its schedules stops.
         self.conversation_deleted_schedules(&schedules);
         self.conversation_deleted_schedules(&sub_schedules);

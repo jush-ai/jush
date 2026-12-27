@@ -48,13 +48,10 @@
 //!
 //! # Telling turns apart
 //!
-//! A turn's end is told apart from the turns that ended before by the turn that
-//! had ended last when the tree started to work, which the shard keeps while it
-//! works. The session keeps the ends of turns the user is to hear of, judged as
-//! each turn's inputs and end arrived, and the shard takes them at each rest:
-//! the latest of those it took at the rest after work that no ACP client
-//! shows is the one notified of, so a turn that starts after it never stands
-//! in for it, and a compaction or a retry since changes nothing.
+//! Each execution records its terminal block ID if the user is to hear of
+//! it. At rest the shard takes those IDs and notifies for the last one no
+//! ACP client shows, reading that very block from the saved path. A later
+//! turn never stands in for it.
 //!
 //! - A turn that starts and ends between two status changes still notifies.
 //! - Work that ends no turn, such as a compaction or a retry the user stopped,
@@ -65,7 +62,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_agent_session::{EndedTurn, TurnOutcome};
+use jush_agent_transcript::AskedEnd;
+use jush_backend_database::tree::{EndedTurn, Terminal};
+use jush_shared_types::BlockId;
 use jush_backend_database::push::StoredPushSubscription;
 use jush_backend_database::{StorageError, tree};
 use jush_backend_page_sync::Part;
@@ -211,20 +210,20 @@ impl Shard {
     }
 
     pub(super) fn unshown_end(
-        &self, conversation: &ConversationId, ends: Vec<jush_agent_session::AskedTurnEnd>,
-    ) -> Option<EndedTurn> {
+        &self, conversation: &ConversationId, ends: Vec<AskedEnd>,
+    ) -> Option<BlockId> {
         let taken = ends.len();
         let asked = self.shown_turns().unshown(conversation, ends);
         if taken > 0 && asked.is_none() {
             tracing::info!(event = "conversation.turn_end_shown", %conversation, "an ACP client shows the ends of the turns it asked for");
         }
-        asked.map(|asked| asked.end)
+        asked.map(|asked| asked.id)
     }
 
-    pub(super) fn announce_end(&self, conversation: ConversationId, ended: EndedTurn) {
+    pub(super) fn announce_end(&self, conversation: ConversationId, ended: EndedTurn, revision: u64) {
         let this = self.this();
         self.tasks().spawn_local(async move {
-            this.mark_asked_end(&conversation, &ended).await;
+            this.mark_asked_end(&conversation, &ended, revision).await;
             this.notify_turn_end(conversation, ended).await;
         });
     }
@@ -232,9 +231,8 @@ impl Shard {
     /// Keeps `ended` on the conversation's row, which marks it unread until
     /// the user reads it: the output revision at this rest holds the turn's
     /// end.
-    async fn mark_asked_end(&self, conversation: &ConversationId, ended: &EndedTurn) {
-        let output = self.summary_facts(conversation).await.revision;
-        let failed = ended.outcome == TurnOutcome::Failed;
+    async fn mark_asked_end(&self, conversation: &ConversationId, ended: &EndedTurn, output: u64) {
+        let failed = ended.outcome == Terminal::Error;
         match self.services().control.mark_ended(conversation.clone(), output, failed).await {
             Ok(true) => self.mark(Part::Conversation(conversation.clone())),
             Ok(false) => {}
@@ -280,7 +278,7 @@ impl Shard {
         };
         let turn = ended.id.as_str().to_owned();
         let message = match ended.outcome {
-            TurnOutcome::Answered => PushMessage::TurnFinished {
+            Terminal::Response => PushMessage::TurnFinished {
                 conversation_id: conversation,
                 title,
                 turn,
@@ -288,12 +286,12 @@ impl Shard {
                     .answer
                     .map(|answer| answer.chars().take(ANSWER_START_CHARS).collect()),
             },
-            TurnOutcome::Failed => PushMessage::TurnFailed {
+            Terminal::Error => PushMessage::TurnFailed {
                 conversation_id: conversation,
                 title,
                 turn,
             },
-            TurnOutcome::Stopped => return,
+            Terminal::Abort => return,
         };
         self.push(message, None);
     }

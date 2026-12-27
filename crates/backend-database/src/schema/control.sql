@@ -494,6 +494,17 @@ CREATE TABLE schedule_runs (
   agent_id    TEXT
 ) STRICT;
 CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
+-- One observed rest per active subscription until the run is skipped or
+-- its input is saved. The run ID also identifies that input on recovery.
+CREATE TABLE pending_finishes (
+  run_id      TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
+  since       INTEGER NOT NULL,
+  source_id   TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  end_id      TEXT NOT NULL,
+  at          INTEGER NOT NULL,
+  UNIQUE (schedule_id, source_id, end_id)
+) STRICT;
 -- The wakes a message to another conversation asked for (`jush conversation
 -- send --wake-when-done`), each kept until its sender is woken: the
 -- recipient and the message's block there, the sending conversation and
@@ -513,6 +524,8 @@ CREATE TABLE pending_wakes (
   sender_round INTEGER CHECK (sender_round >= 1),
   report TEXT CHECK (report IN ('prepare', 'ready', 'unproven')),
   dispatch_site TEXT,
+  -- A requested wake can know the end before it has copied attachments.
+  end_id TEXT,
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);

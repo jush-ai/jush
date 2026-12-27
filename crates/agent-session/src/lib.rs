@@ -1095,30 +1095,10 @@ impl AgentSession {
             .read(|core| last_failure(core.transcript.blocks()).map(|error| error.id.clone()))
     }
 
-    /// The block that ended the latest ended turn, the one a conversation's
-    /// summary names: what a turn that ends later is told apart from.
-    pub fn ended_turn(&self) -> Option<BlockId> {
-        self.shared
-            .read(|core| jush_agent_transcript::ended_turn(core.transcript.blocks()).map(|block| block.id().clone()))
-    }
-
-    /// The latest ended turn as it ended: the block that ended it, how, and
-    /// the Markdown of its last text that is not blank.
-    pub fn ended_turn_result(&self) -> Option<EndedTurn> {
-        self.shared.read(|core| {
-            let (end, answer) = jush_agent_transcript::ended_turn_answer(core.transcript.blocks())?;
-            let outcome = match end {
-                Block::Response(_) => TurnOutcome::Answered,
-                Block::Error(_) => TurnOutcome::Failed,
-                _ => TurnOutcome::Stopped,
-            };
-            Some(EndedTurn {
-                id: end.id().clone(),
-                at: end.created_at(),
-                outcome,
-                answer: answer.map(|text| text.text.clone()),
-            })
-        })
+    /// Takes the terminal block the last execution wrote since the previous
+    /// rest. This identifies what to look up, not evidence of a saved answer.
+    pub fn take_execution_end(&self) -> Option<BlockId> {
+        self.shared.update(|core| core.execution_end.take())
     }
 
     /// Takes the turns the user is to hear of that ended with an answer or an
@@ -1131,19 +1111,8 @@ impl AgentSession {
     /// ([`jush_agent_store::work_of`]). Each turn is judged as its
     /// inputs and its end arrive, so a compaction or a retry since changes
     /// nothing.
-    pub fn take_turn_ends_asked_by_user(&self) -> Vec<AskedTurnEnd> {
-        let ends = self.shared.update(|core| core.transcript.take_asked_ends());
-        ends.into_iter()
-            .map(|end| AskedTurnEnd {
-                request: end.request,
-                end: EndedTurn {
-                    id: end.id,
-                    at: end.at,
-                    outcome: if end.failed { TurnOutcome::Failed } else { TurnOutcome::Answered },
-                    answer: end.answer,
-                },
-            })
-            .collect()
+    pub fn take_turn_ends_asked_by_user(&self) -> Vec<jush_agent_transcript::AskedEnd> {
+        self.shared.update(|core| core.transcript.take_asked_ends())
     }
 
     /// The record of the last turn when it failed: the `error` block that
@@ -1461,69 +1430,6 @@ impl AgentSession {
         self.shared.read(|core| core.transcript.holds_call(id))
     }
 
-    /// The blocks that tell how `turn` ended.
-    ///
-    /// These are the `text`, `error`, `response` and `user` blocks after the
-    /// message that opened `turn`, or after the steer of that id, which joined
-    /// a turn that ran, through the next message, which tells the turn ended,
-    /// or to the transcript's end. A turn whose message is before the window,
-    /// as when a compaction ran inside it or later turns went on and
-    /// compacted, is read from the store up to the window, through the index
-    /// of block types. None when the path holds neither.
-    pub async fn turn_blocks(&self, turn: &TurnId) -> Result<Option<Vec<Block>>, StoreError> {
-        let kinds = [Kind::Text, Kind::Error, Kind::Response, Kind::User];
-        let of_kinds = |block: &Block| kinds.iter().any(|kind| kind.holds(block));
-        let steer = BlockId::try_from(turn.as_str().to_owned()).expect("a turn id is not empty");
-        let opens = |block: &Block| match block {
-            Block::User(user) => &user.turn_id == turn,
-            Block::Steer(block) => block.id == steer,
-            _ => false,
-        };
-        let (start, held, known) = self.shared.read(|core| {
-            let transcript = &core.transcript;
-            let known = transcript.has_user_turn(turn) || transcript.holds_steer(&steer);
-            (transcript.start(), transcript.blocks().iter().position(opens), known)
-        });
-        let window_from = |from: usize| {
-            self.shared.read(|core| {
-                let blocks = core.transcript.blocks();
-                let end = blocks[from..]
-                    .iter()
-                    .position(|block| matches!(block, Block::User(_)))
-                    .map_or(blocks.len(), |next| from + next + 1);
-                blocks[from..end].iter().filter(|block| of_kinds(block)).cloned().collect::<Vec<_>>()
-            })
-        };
-        if let Some(at) = held {
-            return Ok(Some(window_from(at + 1)));
-        }
-        if !known {
-            return Ok(None);
-        }
-        let store = &self.shared.store;
-        let at = match store.turn_position(turn).await? {
-            Some(at) => Some(at),
-            None => store.position(&steer).await?,
-        };
-        let Some(at) = at else {
-            return Ok(None);
-        };
-        let next = store.next_of(Kind::User, at + 1).await?;
-        let end = next.map_or(start, |next| (next + 1).min(start));
-        let read = store.blocks_of(kinds.to_vec(), at + 1..end).await?;
-        let mut blocks: Vec<Block> = read.into_iter().map(|(_, block)| block).collect();
-        // The turn goes on into the window when no message of the store
-        // follows it there; the window may have let go of more meanwhile,
-        // and starts where it does now.
-        if next.is_none_or(|next| next >= start) {
-            let now = self.shared.read(|core| core.transcript.start());
-            if now == start {
-                blocks.extend(window_from(0));
-            }
-        }
-        Ok(Some(blocks))
-    }
-
     /// The position of the block `id` on the current path, held or before
     /// the window; none when the path holds none.
     pub async fn position(&self, id: &BlockId) -> Result<Option<usize>, StoreError> {
@@ -1815,6 +1721,14 @@ impl AgentSession {
         self.shared.bus.delivered().await;
     }
 
+    /// An admission saved in the queue can still need a wake after a
+    /// restart. Keep the sender's obligation until the session takes its
+    /// inputs and saves again, or closes for recovery to take over.
+    pub async fn inputs_taken(&self) {
+        let mut status = self.status_watch();
+        let _ = status.wait_for(|s| !s.input || s.settle == Settle::Closed).await;
+    }
+
     pub fn status_watch(&self) -> watch::Receiver<Status> {
         self.shared.status.subscribe()
     }
@@ -1867,35 +1781,4 @@ fn check_restored_input(
         }
     }
     Ok(())
-}
-
-/// How a turn ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TurnOutcome {
-    /// With an answer.
-    Answered,
-    /// With an error.
-    Failed,
-    /// The user stopped it.
-    Stopped,
-}
-
-/// A turn that ended, as [`Session::ended_turn_result`] reads it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EndedTurn {
-    /// The block that ended it, and when.
-    pub id: BlockId,
-    pub at: Timestamp,
-    pub outcome: TurnOutcome,
-    /// The Markdown of its last text that is not blank.
-    pub answer: Option<String>,
-}
-
-/// The end of a turn the user is to hear of, as
-/// [`AgentSession::take_turn_ends_asked_by_user`] takes it: the request it
-/// answers, which the latest message before it names, and how it ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskedTurnEnd {
-    pub request: Option<TurnId>,
-    pub end: EndedTurn,
 }

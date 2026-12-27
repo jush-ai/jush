@@ -3,8 +3,8 @@
 //! is woken, so a restart of the backend loses none
 //! (`crates/backend-user-shard/src/conversation/wakes.rs`).
 //!
-//! A wake is first open: the work the message started runs. Once it ends,
-//! the wake holds the notice to deliver, which a failed delivery keeps, so
+//! Bind a waiting message to its saved end before preparing attachments.
+//! Only a stored notice can be delivered. A failed delivery keeps it, so
 //! the next try sends the same message, which the sender's agent takes once.
 //! Either conversation's deletion drops it.
 //!
@@ -22,7 +22,7 @@ use super::delegation::Assignments;
 
 const TABLE: &str = "pending_wakes";
 
-const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node";
+const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, notice, recipient_node, end_id";
 
 // A report belongs to one assignment even while its member is on loan.
 // A legacy report with an unproven address is never deliverable.
@@ -52,8 +52,14 @@ pub struct PendingWake {
     /// The conversation that sent it, and its agent that the end wakes.
     pub sender: ConversationId,
     pub sender_node: NodeId,
-    /// The notice to deliver, once the work the message started ended.
-    pub notice: Option<AgentMessage>,
+    pub state: WakeState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeState {
+    Waiting,
+    Bound(BlockId),
+    Ready(AgentMessage),
 }
 
 /// Only the address travels with a close or a restart. Read the payload by
@@ -178,25 +184,16 @@ impl ControlService {
     /// The wakes the messages `recipient` took asked for, in the order they
     /// were kept.
     pub async fn conversation_wakes(&self, recipient: ConversationId) -> Result<Vec<PendingWake>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection
-                .prepare_cached(&format!("SELECT {COLUMNS} FROM pending_wakes WHERE recipient_id = ?1 AND wake_kind = 'conversation' ORDER BY rowid"))?;
-            let mut rows = statement.query(params![recipient.as_str()])?;
-            let mut wakes = Vec::new();
-            while let Some(row) = rows.next()? {
-                wakes.push(wake(row)?);
-            }
-            Ok(wakes)
-        })
-        .await
+        self.call(move |db, _| conversation_wakes(db, &recipient)).await
     }
 
-    /// The wakes of `user`'s conversations whose notice waits for delivery.
-    pub async fn undelivered_wakes(&self, user: UserId) -> Result<Vec<PendingWake>, StorageError> {
+    /// The requests to check at startup, including those still waiting for
+    /// the first write of their notice.
+    pub async fn pending_wakes(&self, user: UserId) -> Result<Vec<PendingWake>, StorageError> {
         self.call(move |connection, _| {
             let mut statement = connection.prepare_cached(&format!(
                 "SELECT {COLUMNS} FROM pending_wakes
-                 WHERE notice IS NOT NULL AND wake_kind = 'conversation'
+                 WHERE wake_kind = 'conversation'
                    AND sender_id IN (SELECT id FROM conversations WHERE user_id = ?1)
                  ORDER BY rowid"
             ))?;
@@ -210,22 +207,36 @@ impl ControlService {
         .await
     }
 
-    /// Gives the wake of `recipient`'s message `message` the notice to
-    /// deliver.
-    pub async fn settle_wake(
-        &self,
-        recipient: ConversationId,
-        message: BlockId,
-        notice: AgentMessage,
-    ) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                "UPDATE pending_wakes SET notice = ?3 WHERE recipient_id = ?1 AND message_id = ?2 AND wake_kind = 'conversation'",
-                params![recipient.as_str(), message.as_str(), to_json(&notice)],
-            )?;
-            Ok(())
-        })
-        .await
+    /// The first qualifying rest wins, even if a later answer arrives
+    /// before this one's notice can be saved.
+    pub async fn bind_wake(&self, wake: &PendingWake, end: &super::tree::EndedTurn) -> Result<bool, StorageError> {
+        let (recipient, message, end) = (wake.recipient.clone(), wake.message.clone(), end.id.clone());
+        self.call(move |db, _| {
+            Ok(db.execute(
+                "UPDATE pending_wakes SET end_id = ?3 WHERE recipient_id = ?1 AND message_id = ?2
+                   AND wake_kind = 'conversation' AND end_id IS NULL AND notice IS NULL",
+                params![recipient.as_str(), message.as_str(), end.as_str()],
+            )? == 1)
+        }).await
+    }
+
+    /// A removed message has no terminal block. In either case, only the
+    /// writer that stored this exact notice may start its delivery.
+    pub async fn settle_wake(&self, wake: &PendingWake, notice: &AgentMessage) -> Result<bool, StorageError> {
+        let (recipient, message) = (wake.recipient.clone(), wake.message.clone());
+        let end = match &wake.state {
+            WakeState::Waiting => None,
+            WakeState::Bound(end) => Some(end.clone()),
+            WakeState::Ready(_) => return Ok(false),
+        };
+        let notice = to_json(notice);
+        self.call(move |db, _| {
+            Ok(db.execute(
+                "UPDATE pending_wakes SET notice = ?3, end_id = NULL WHERE recipient_id = ?1 AND message_id = ?2
+                   AND wake_kind = 'conversation' AND notice IS NULL AND end_id IS ?4",
+                params![recipient.as_str(), message.as_str(), notice, end.as_ref().map(BlockId::as_str)],
+            )? == 1)
+        }).await
     }
 
     /// Drops the wake of `recipient`'s message `message`, once its sender
@@ -233,13 +244,23 @@ impl ControlService {
     pub async fn forget_wake(&self, recipient: ConversationId, message: BlockId) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
-                "DELETE FROM pending_wakes WHERE recipient_id = ?1 AND message_id = ?2 AND wake_kind = 'conversation'",
+                "DELETE FROM pending_wakes WHERE recipient_id = ?1 AND message_id = ?2 AND wake_kind = 'conversation' AND notice IS NOT NULL",
                 params![recipient.as_str(), message.as_str()],
             )?;
             Ok(())
         })
         .await
     }
+}
+
+pub(crate) fn conversation_wakes(db: &rusqlite::Connection, recipient: &ConversationId) -> Result<Vec<PendingWake>, StorageError> {
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM pending_wakes WHERE recipient_id = ?1 AND wake_kind = 'conversation' ORDER BY rowid"
+    ))?;
+    let mut rows = statement.query([recipient.as_str()])?;
+    let mut wakes = Vec::new();
+    while let Some(row) = rows.next()? { wakes.push(wake(row)?) }
+    Ok(wakes)
 }
 
 fn wake(row: &Row<'_>) -> Result<PendingWake, StorageError> {
@@ -252,9 +273,10 @@ fn wake(row: &Row<'_>) -> Result<PendingWake, StorageError> {
             .transpose()?,
         sender: decode(TABLE, "sender_id", ConversationId::try_from(row.get::<_, String>("sender_id")?))?,
         sender_node: decode(TABLE, "sender_node", NodeId::try_from(row.get::<_, String>("sender_node")?))?,
-        notice: row
-            .get::<_, Option<String>>("notice")?
-            .map(|text| json(TABLE, "notice", &text))
-            .transpose()?,
+        state: match (row.get::<_, Option<String>>("notice")?, row.get::<_, Option<String>>("end_id")?) {
+            (Some(text), _) => WakeState::Ready(json(TABLE, "notice", &text)?),
+            (None, Some(end)) => WakeState::Bound(decode(TABLE, "end_id", BlockId::try_from(end))?),
+            (None, None) => WakeState::Waiting,
+        },
     })
 }

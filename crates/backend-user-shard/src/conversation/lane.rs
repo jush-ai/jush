@@ -87,7 +87,8 @@
 use std::rc::{Rc, Weak};
 
 use axum::extract::ws::close_code;
-use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles};
+use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, RestoreError};
+use jush_agent_store::StoreError;
 use jush_agent_store::media::HeldMedia;
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::ConversationRecord;
@@ -122,6 +123,17 @@ use jush_backend_device_access::DeviceShard;
 /// The close code of a lane whose page fell a full outbox behind; the page
 /// reconnects and adopts the running tree.
 const LAGGED: u16 = 4001;
+
+/// An unavailable store can be tried again. A refused open cannot.
+#[derive(Debug, thiserror::Error)]
+enum OpenFailure {
+    #[error(transparent)]
+    Database(#[from] StorageError),
+    #[error(transparent)]
+    Agent(#[from] RestoreError),
+    #[error("{0}")]
+    Refused(String),
+}
 
 /// How a conversation lane ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,6 +505,23 @@ impl Shard {
     /// model its record holds, and only when the backend would deliver an `open`.
     /// A tree that is live already is left as it is.
     pub(crate) async fn restore_tree(&self, conversation: &ConversationId) -> Result<(), String> {
+        self.open_tree(conversation).await.map_err(|error| error.to_string())
+    }
+
+    /// Retry only the open, releasing the file and settings gates between
+    /// attempts. The schedule's message has not been sent yet.
+    pub(crate) async fn restore_for_run(&self, conversation: &ConversationId) -> Result<(), String> {
+        self.retry_handoff("open schedule target", conversation, || async {
+            match self.open_tree(conversation).await {
+                Err(error @ OpenFailure::Database(_))
+                | Err(error @ OpenFailure::Agent(RestoreError::Read(StoreError::Failed(_))
+                    | RestoreError::Continue(StoreError::Failed(_)))) => Err(error),
+                result => Ok(result.map_err(|error| error.to_string())),
+            }
+        }).await.unwrap_or_else(|| Err("the backend is shutting down".to_owned()))
+    }
+
+    async fn open_tree(&self, conversation: &ConversationId) -> Result<(), OpenFailure> {
         let slot = self.conversations().slot(conversation);
         let files = slot.file_gate().enter(Purpose::Demand).await;
         self.restore_tree_under_gate(conversation, files).await
@@ -532,7 +561,7 @@ impl Shard {
         let conversation = conversation.clone();
         self.tree_openers().spawn_local(async move {
             let result = shard.restore_tree_under_gate(&conversation, files).await;
-            let _ = tx.send(result);
+            let _ = tx.send(result.map_err(|error| error.to_string()));
         });
         tokio::select! {
             restored = rx => restored.unwrap_or_else(|_| Err("the backend is shutting down".to_owned())),
@@ -544,15 +573,7 @@ impl Shard {
         &self,
         conversation: &ConversationId,
         _files: GateLease,
-    ) -> Result<(), String> {
-        let services = self.services();
-        services
-            .control
-            .conversation(conversation.clone())
-            .await
-            .map_err(|error| error.to_string())?
-            .filter(|record| record.owner == *self.user())
-            .ok_or("the conversation is gone")?;
+    ) -> Result<(), OpenFailure> {
         let slot = self.conversations().slot(conversation);
         let _settings = slot.settings.acquire().await;
         match self
@@ -560,16 +581,13 @@ impl Shard {
                 conversation,
                 &ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() },
             )
-            .await
+            .await?
         {
-            Ok(Prepared::Deliver) => {}
-            Ok(Prepared::Refused(code, message)) => return Err(format!("{code}: {message}")),
-            Err(error) => return Err(error.to_string()),
+            Prepared::Deliver => {}
+            Prepared::Refused(code, message) => return Err(OpenFailure::Refused(format!("{code}: {message}"))),
         }
-        self.agent()
-            .restore(&root_of(conversation))
-            .await
-            .map_err(|error| error.to_string())
+        self.agent().restore(&root_of(conversation)).await?;
+        Ok(())
     }
 
     /// Restores the conversation's tree for a read that names its version,

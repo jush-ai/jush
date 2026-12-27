@@ -47,6 +47,7 @@ pub use tree::{AskError, KeptAgents, Limits, Setup, SetupFor, SideCard, Tree, Wa
 use tree::OpenError;
 
 use crate::Node;
+use crate::node::AssembleError;
 
 /// Where the agent gets a conversation's model selection and the provider
 /// runtimes its sessions infer with.
@@ -125,6 +126,8 @@ pub enum RestoreError {
     /// The tree did not open, with why.
     #[error("the tree did not open: {0}")]
     Open(String),
+    #[error("the tree did not open: {0}")]
+    Read(StoreError),
     #[error("the restored tree did not continue: {0}")]
     Continue(#[from] StoreError),
 }
@@ -516,10 +519,11 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// rule evicts it. A tree that is live already is left as it is.
     pub async fn restore(self: &Rc<Self>, root: &NodeId) -> Result<(), RestoreError> {
         let _turn = self.opening.acquire(root.clone()).await;
-        let (tree, continuation) = self
-            .live_or_open(root)
-            .await
-            .map_err(|error| RestoreError::Open(error.to_string()))?;
+        let (tree, continuation) = self.live_or_open(root).await.map_err(|error| match error {
+            OpenError::Assemble(AssembleError::Store(error)
+                | AssembleError::Restore(jush_agent_session::RestoreError::Store(error))) => RestoreError::Read(error),
+            other => RestoreError::Open(other.to_string()),
+        })?;
         if let Some(continuation) = continuation {
             tree.continue_restored(continuation).await?;
         }

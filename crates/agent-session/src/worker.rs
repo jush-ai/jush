@@ -1,8 +1,8 @@
 //! The action worker: one task per session runs one action at a time.
 //!
 //! An action holds the tree's admission while it runs, records how it ended,
-//! saves its checkpoint, and then starts the next waiting action. The session
-//! shows idle only once that save has committed and nothing waits.
+//! attempts its closing save, and then starts the next waiting action.
+//! A failed save leaves the checkpoint dirty. Idle is not a save receipt.
 
 use std::rc::{Rc, Weak};
 
@@ -138,9 +138,8 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     cancel.acknowledge(s.read(|core| core.can_abort_again()));
     s.update(|core| core.end_action());
     // The closing save records the session idle, so a checkpoint that says
-    // an action was running is one the process died in; clients see the
-    // phase go idle only once it has committed, when the next action starts
-    // or the session settles.
+    // an action was running is one the process died in. Stop doesn't wait
+    // for this save or for anyone who needs to read the saved answer.
     let outcome = match (outcome, persist::flush(s).await) {
         (outcome, Ok(())) => outcome,
         (Outcome::Completed, Err(error)) => {
@@ -212,7 +211,7 @@ async fn execute(
                 let turn = core.turn();
                 core.push_user(turn, content.clone(), comments.clone(), preamble, prompt.schedule());
             });
-            if save {
+            if save || matches!(prompt, super::core::Prompt::Schedule(_)) {
                 persist::save_input(s, cancel).await?;
             }
             turn::apply_switch(s, cancel).await?;

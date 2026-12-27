@@ -11,7 +11,7 @@ use jush_backend_device_access::round_jobs::{Check, Evidence};
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use tokio::sync::Notify;
 
-use super::{Delegation, Member, retry, saved_terminal, text};
+use super::{Delegation, Member, retry, text};
 
 /// Only an active pool can address work across private roots.
 #[derive(Hash, PartialEq, Eq)]
@@ -136,7 +136,7 @@ impl Delegation {
             // final answer. Nor is the dispatch record proof of unsent input.
             if keep.contains(&member.id()) { continue }
             if !jobs_settled || state.as_ref().is_some_and(|state| state.facts.has_pending_work
-                    || !waiting.contains(&member.id()) && saved_terminal(state))
+                    || !waiting.contains(&member.id()) && state.facts.saved_end().is_some())
                 || !state.is_some_and(|state| state.started)
                     && control.pending_prompt(member.id()).await.map_err(text)?.is_some()
             {

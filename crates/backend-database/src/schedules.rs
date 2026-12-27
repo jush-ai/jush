@@ -7,7 +7,9 @@
 //! conversation. The backend's scheduler reads what it needs of these when it
 //! starts and when one changes; nothing here polls.
 
-use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
+use std::ops::Range;
+
+use jush_shared_types::{BlockId, NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -21,6 +23,11 @@ use super::subagent_conversations::OWN_SUBAGENTS;
 const TABLE: &str = "schedules";
 const RUNS: &str = "schedule_runs";
 const CALLS: &str = "schedule_calls";
+const FINISHES: &str = "pending_finishes";
+
+pub fn new_run_id() -> ScheduleRunId {
+    ScheduleRunId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty")
+}
 
 /// The columns of a [`StoredSchedule`].
 fn columns() -> String {
@@ -194,6 +201,35 @@ pub struct StoredRun {
     pub notified: bool,
 }
 
+/// A caller can finish a running run, not replace its state or decide
+/// whether an answer notified. That fact belongs to `notify_run`.
+#[derive(Clone)]
+pub enum RunEnd {
+    Turn(super::tree::EndedTurn),
+    Skipped(Option<RunNote>),
+    Failed(RunNote),
+}
+
+/// One subscription that was active at a particular rest. Its ID is the
+/// run's, even before insertion into `schedule_runs` succeeds.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct PendingFinish {
+    pub run: ScheduleRunId,
+    pub schedule: ScheduleId,
+    pub since: Timestamp,
+    pub source: ConversationId,
+    pub end: BlockId,
+    pub at: Timestamp,
+}
+
+impl PendingFinish {
+    pub fn applies(&self, schedule: &StoredSchedule) -> bool {
+        schedule.id == self.schedule && schedule.on() && schedule.since == self.since
+            && matches!(&schedule.trigger, Trigger::Done { conversation } if conversation == &self.source)
+    }
+}
+
 fn state_str(state: RunState) -> &'static str {
     match state {
         RunState::Running => "running",
@@ -299,6 +335,41 @@ fn select_schedule(connection: &Connection, id: &ScheduleId) -> Result<Option<St
         .transpose()
 }
 
+fn forget_finish(db: &Connection, id: &ScheduleRunId) -> Result<(), StorageError> {
+    db.execute("DELETE FROM pending_finishes WHERE run_id = ?1", [id.as_str()])?;
+    Ok(())
+}
+
+fn insert_run(db: &Connection, run: &StoredRun) -> Result<(), StorageError> {
+    db.execute(
+        &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        params![
+            run.id.as_str(), run.schedule.as_str(), run.cause.as_str(), run.at.as_millisecond(),
+            state_str(run.state), note_text(&run.note), run.line, run.turn.as_ref().map(TurnId::as_str),
+            run.notified, run.task, run.agent.as_ref().map(NodeId::as_str),
+        ],
+    )?;
+    Ok(())
+}
+
+fn hold_back(
+    db: &Connection, mut run: StoredRun, day: Range<Timestamp>, limit: u32, calls: u32,
+) -> Result<(), StorageError> {
+    let changed = db.execute(
+        "UPDATE schedule_runs SET note = json_set(note, '$.calls', json_extract(note, '$.calls') + ?4)
+         WHERE id = (SELECT id FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND at < ?3
+                       AND state = 'skipped' AND json_extract(note, '$.kind') = 'limit' ORDER BY at DESC LIMIT 1)",
+        params![run.schedule.as_str(), day.start.as_millisecond(), day.end.as_millisecond(), calls],
+    )?;
+    if changed == 0 {
+        run.state = RunState::Skipped;
+        run.turn = None;
+        run.note = Some(RunNote::Limit { limit, calls });
+        insert_run(db, &run)?;
+    }
+    Ok(())
+}
+
 impl ControlService {
     /// The user's schedules, newest first: every conversation's.
     pub async fn schedules(&self, user: UserId) -> Result<Vec<StoredSchedule>, StorageError> {
@@ -397,14 +468,14 @@ impl ControlService {
         .await
     }
 
-    /// Every user whose conversations have a schedule, whose scheduler the
-    /// start opens.
-    pub async fn users_with_schedules(&self) -> Result<Vec<UserId>, StorageError> {
+    /// A pending wake needs recovery even when neither party has a schedule.
+    pub async fn users_with_schedules_or_wakes(&self) -> Result<Vec<UserId>, StorageError> {
         self.call(move |connection, _| {
             connection
                 .prepare(
-                    "SELECT DISTINCT c.user_id FROM schedules s JOIN conversations c ON c.id = s.conversation_id
-                     ORDER BY c.user_id",
+                    "SELECT c.user_id FROM schedules s JOIN conversations c ON c.id = s.conversation_id
+                     UNION SELECT c.user_id FROM pending_wakes w JOIN conversations c ON c.id = w.sender_id
+                     WHERE w.wake_kind = 'conversation' ORDER BY 1",
                 )?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .map(|user| decode(TABLE, "user_id", UserId::try_from(user?)))
@@ -558,50 +629,136 @@ impl ControlService {
         .await
     }
 
-    /// Records a run, as it starts or as it is skipped.
-    pub async fn insert_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
-                params![
-                    run.id.as_str(),
-                    run.schedule.as_str(),
-                    run.cause.as_str(),
-                    run.at.as_millisecond(),
-                    state_str(run.state),
-                    note_text(&run.note),
-                    run.line,
-                    run.turn.as_ref().map(|id| id.as_str()),
-                    run.notified,
-                    run.task,
-                    run.agent.as_ref().map(|id| id.as_str()),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
+    /// Accept only active subscriptions that already existed at rest. A
+    /// failed run insert cannot erase these obligations or add listeners.
+    pub async fn accept_finishes(
+        &self, user: UserId, source: ConversationId, end: &super::tree::EndedTurn, at: Timestamp,
+    ) -> Result<Vec<PendingFinish>, StorageError> {
+        let end = end.id.clone();
+        self.call(move |db, _| {
+            let tx = db.transaction()?;
+            let schedules = tx.prepare_cached(&format!(
+                "SELECT {} FROM schedules WHERE paused = 0 AND since <= ?1
+                 AND json_extract(trigger, '$.kind') = 'done' AND json_extract(trigger, '$.conversation') = ?2
+                 AND conversation_id IN (SELECT id FROM conversations WHERE user_id = ?3)
+                 AND EXISTS (SELECT 1 FROM conversations WHERE user_id = ?3 AND id = ?2)", columns(),
+            ))?.query_map(params![at.as_millisecond(), source.as_str(), user.as_str()], |row| Ok(schedule_row(row)))?
+                .map(|row| row?).collect::<Result<Vec<_>, _>>()?;
+            let mut accepted = Vec::new();
+            for schedule in schedules.into_iter().filter(StoredSchedule::on) {
+                let run = new_run_id();
+                if tx.execute(
+                    "INSERT INTO pending_finishes (run_id, schedule_id, since, source_id, end_id, at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (schedule_id, source_id, end_id) DO NOTHING",
+                    params![run.as_str(), schedule.id.as_str(), schedule.since.as_millisecond(),
+                            source.as_str(), end.as_str(), at.as_millisecond()],
+                )? == 1 {
+                    accepted.push(PendingFinish {
+                        run, schedule: schedule.id, since: schedule.since, source: source.clone(), end: end.clone(), at,
+                    });
+                }
+            }
+            tx.commit()?;
+            Ok(accepted)
+        }).await
     }
 
-    /// Writes a run's state, note, line, turn and agent as `run` holds them.
-    pub async fn update_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                "UPDATE schedule_runs SET state = ?2, note = ?3, line = ?4, turn_id = ?5, notified = ?6,
-                   agent_id = ?7
-                 WHERE id = ?1",
-                params![
-                    run.id.as_str(),
-                    state_str(run.state),
-                    note_text(&run.note),
-                    run.line,
-                    run.turn.as_ref().map(|id| id.as_str()),
-                    run.notified,
-                    run.agent.as_ref().map(|id| id.as_str()),
-                ],
+    pub async fn pending_finishes(&self, user: UserId) -> Result<Vec<PendingFinish>, StorageError> {
+        self.call(move |db, _| {
+            let mut statement = db.prepare_cached(
+                "SELECT * FROM pending_finishes WHERE source_id IN (SELECT id FROM conversations WHERE user_id = ?1)
+                 ORDER BY at, rowid",
             )?;
-            Ok(())
-        })
-        .await
+            let mut rows = statement.query([user.as_str()])?;
+            let mut finishes = Vec::new();
+            while let Some(row) = rows.next()? {
+                finishes.push(PendingFinish {
+                    run: decode(FINISHES, "run_id", ScheduleRunId::try_from(row.get::<_, String>("run_id")?))?,
+                    schedule: decode(FINISHES, "schedule_id", ScheduleId::try_from(row.get::<_, String>("schedule_id")?))?,
+                    since: instant(row, FINISHES, "since")?,
+                    source: decode(FINISHES, "source_id", ConversationId::try_from(row.get::<_, String>("source_id")?))?,
+                    end: decode(FINISHES, "end_id", BlockId::try_from(row.get::<_, String>("end_id")?))?,
+                    at: instant(row, FINISHES, "at")?,
+                });
+            }
+            Ok(finishes)
+        }).await
+    }
+
+    /// Checking the daily limit, counting a held occurrence and recording
+    /// a run must see the same day, even when several rests recover at once.
+    pub async fn register_finish(
+        &self, finish: PendingFinish, run: StoredRun, day: Option<Range<Timestamp>>,
+    ) -> Result<bool, StorageError> {
+        self.call(move |db, _| {
+            let tx = db.transaction()?;
+            let pending: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_finishes WHERE run_id = ?1 AND schedule_id = ?2)",
+                params![run.id.as_str(), run.schedule.as_str()], |row| row.get(0),
+            )?;
+            if !pending { return Ok(false) }
+            let Some(schedule) = select_schedule(&tx, &run.schedule)?.filter(|s| finish.applies(s)) else {
+                forget_finish(&tx, &finish.run)?;
+                tx.commit()?;
+                return Ok(false);
+            };
+            if let (Some(limit), Some(day)) = (schedule.max_runs_per_day, day) {
+                let ran: u32 = tx.query_row(
+                    "SELECT count(*) FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND at < ?3 AND state != 'skipped'",
+                    params![run.schedule.as_str(), day.start.as_millisecond(), day.end.as_millisecond()], |r| r.get(0),
+                )?;
+                if ran >= limit {
+                    hold_back(&tx, run, day, limit, 1)?;
+                    forget_finish(&tx, &finish.run)?;
+                    tx.commit()?;
+                    return Ok(false);
+                }
+            }
+            insert_run(&tx, &run)?;
+            if run.state == RunState::Skipped { forget_finish(&tx, &run.id)?; }
+            tx.commit()?;
+            Ok(true)
+        }).await
+    }
+
+    pub async fn forget_finish(&self, id: ScheduleRunId) -> Result<(), StorageError> {
+        self.call(move |db, _| forget_finish(db, &id)).await
+    }
+
+    /// Records a run, as it starts or as it is skipped.
+    pub async fn insert_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
+        self.call(move |db, _| insert_run(db, &run)).await
+    }
+
+    /// Only the writer that moved the run out of `running` gets an end
+    /// to publish. A stale read cannot erase a concurrent notification.
+    pub async fn end_schedule_run(&self, id: ScheduleRunId, end: RunEnd) -> Result<Option<RunState>, StorageError> {
+        self.call(move |db, _| {
+            let (state, note, line) = match end {
+                RunEnd::Turn(turn) if turn.outcome == super::tree::Terminal::Error => {
+                    let note = RunNote::TurnFailed { message: turn.error_message.unwrap_or_default(), code: turn.error_code };
+                    (RunState::Failed, Some(note), None)
+                }
+                RunEnd::Turn(turn) => {
+                    let line = turn.answer.map(|text| {
+                        text.chars().take(jush_web_api_protocol::push::ANSWER_START_CHARS).collect::<String>()
+                    });
+                    (RunState::Done, None, line)
+                }
+                RunEnd::Skipped(note) => (RunState::Skipped, note, None),
+                RunEnd::Failed(note) => (RunState::Failed, Some(note), None),
+            };
+            let tx = db.transaction()?;
+            let saved: Option<String> = tx.query_row(
+                "UPDATE schedule_runs SET state = CASE WHEN ?2 = 'done' AND notified THEN 'notified' ELSE ?2 END,
+                    note = ?3, line = ?4, turn_id = CASE WHEN ?2 != 'skipped' THEN turn_id END
+                 WHERE id = ?1 AND state = 'running' RETURNING state",
+                params![id.as_str(), state_str(state), note_text(&note), line], |row| row.get(0),
+            ).optional()?;
+            if saved.is_some() { forget_finish(&tx, &id)?; }
+            tx.commit()?;
+            saved.as_deref().map(state_of).transpose()
+        }).await
     }
 
     /// Keeps a call of the schedule `id`'s URL as `state` holds it, and
@@ -746,25 +903,15 @@ impl ControlService {
         .await
     }
 
-    /// The skipped run since `since` that says the schedule's limit was
-    /// reached, whose count of calls grows.
-    pub async fn schedule_limit_run(
-        &self,
-        id: ScheduleId,
-        since: Timestamp,
-    ) -> Result<Option<StoredRun>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare_cached(&format!(
-                    "SELECT {RUN_COLUMNS} FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2
-                       AND state = 'skipped' AND json_extract(note, '$.kind') = 'limit'
-                     ORDER BY at DESC LIMIT 1"
-                ))?
-                .query_row(params![id.as_str(), since.as_millisecond()], |row| Ok(run_row(row)))
-                .optional()?
-                .transpose()
-        })
-        .await
+    /// Adds to the day's skipped count without replacing the run's state.
+    pub async fn hold_schedule_run(
+        &self, run: StoredRun, day: Range<Timestamp>, limit: u32, calls: u32,
+    ) -> Result<(), StorageError> {
+        self.call(move |db, _| {
+            let tx = db.transaction()?;
+            hold_back(&tx, run, day, limit, calls)?;
+            Ok(tx.commit()?)
+        }).await
     }
 
     /// When a time trigger of the schedule `id` last fired.
@@ -787,7 +934,7 @@ impl ControlService {
             connection
                 .prepare_cached(&format!(
                     "SELECT {RUN_COLUMNS} FROM schedule_runs
-                     WHERE state = 'running'
+                     WHERE state = 'running' AND id NOT IN (SELECT run_id FROM pending_finishes)
                        AND schedule_id IN (SELECT id FROM schedules WHERE conversation_id = ?1)
                      ORDER BY at"
                 ))?
@@ -798,27 +945,16 @@ impl ControlService {
         .await
     }
 
-    /// The running runs of the user's schedules, with the conversation each
-    /// woke, which a start settles.
-    pub async fn running_runs(&self, user: UserId) -> Result<Vec<(StoredRun, ConversationId)>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare(
-                    "SELECT r.id, r.schedule_id, r.cause, r.at, r.state, r.note, r.line, r.turn_id, r.notified,
-                            r.task_id, r.agent_id, s.conversation_id
-                     FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
-                     JOIN conversations c ON c.id = s.conversation_id
-                     WHERE c.user_id = ?1 AND r.state = 'running' ORDER BY r.at",
-                )?
-                .query_map([user.as_str()], |row| {
-                    Ok((run_row(row), row.get::<_, String>("conversation_id")?))
-                })?
-                .map(|row| {
-                    let (run, conversation) = row?;
-                    Ok((run?, decode(RUNS, "conversation_id", ConversationId::try_from(conversation))?))
-                })
+    /// Restore each conversation that owes a run an outcome once, even
+    /// when several messages joined its turn or are still in its queue.
+    pub async fn conversations_with_runs(&self, user: UserId) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |db, _| {
+            db.prepare(
+                "SELECT DISTINCT s.conversation_id FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
+                 JOIN conversations c ON c.id = s.conversation_id WHERE c.user_id = ?1 AND r.state = 'running'",
+            )?.query_map([user.as_str()], |row| row.get::<_, String>(0))?
+                .map(|id| decode(TABLE, "conversation_id", ConversationId::try_from(id?)))
                 .collect()
-        })
-        .await
+        }).await
     }
 }
