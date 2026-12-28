@@ -8,12 +8,16 @@
 //! the next try sends the same message, which the sender's agent takes once.
 //! Either conversation's deletion drops it.
 //!
-//! Automatic reports share the table, not the admission rules. Only
-//! `Assignments` can prepare and acknowledge an addressed handoff.
+//! Automatic reports share the table, not the admission or retirement
+//! rules. An address alone can't release the wait for a report.
+
+mod reports;
+
+pub use reports::{Handoff, PendingReport, ReportAction, ReportInbox, ReportInput};
 
 use jush_agent_store::ReplyAddress;
 use jush_shared_types::{AgentMessage, BlockId, NodeId};
-use jush_web_api_protocol::ids::{ConversationId, ProjectId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, UserId};
 use rusqlite::{Row, params};
 
 use super::StorageError;
@@ -24,23 +28,6 @@ use super::delegation::{Assignments, can_request_reply};
 const TABLE: &str = "pending_wakes";
 
 const COLUMNS: &str = "recipient_id, message_id, sender_id, sender_node, sender_round, reply_generation, notice, recipient_node, end_id";
-
-// A report belongs to one assignment even while its member is on loan.
-// A legacy report with an unproven address is never deliverable.
-const ADDRESSED: &str = "wake_kind = 'subagent' AND recipient_id = ?1 AND message_id = ?2
-    AND sender_id = ?3 AND sender_round IS ?4 AND report IN ('prepare', 'ready')";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReportPhase {
-    Prepare,
-    Ready,
-}
-
-pub struct PendingReport {
-    pub notice: AgentMessage,
-    pub site: Option<BlockId>,
-    pub phase: ReportPhase,
-}
 
 /// A wake a message asked for, until its sender is woken.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,23 +52,6 @@ pub enum WakeState {
     Ready(AgentMessage),
 }
 
-/// Only the address travels with a close or a restart. Read the payload by
-/// key when the receiving conversation is ready, not once per sibling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handoff {
-    pub child: ConversationId,
-    pub message: BlockId,
-    pub to: ConversationId,
-    pub round: Option<u64>,
-    pub pool: Option<(ProjectId, String)>,
-}
-
-impl Handoff {
-    fn key(&self) -> impl rusqlite::Params + '_ {
-        (self.child.as_str(), self.message.as_str(), self.to.as_str(), self.round.map(integer))
-    }
-}
-
 impl Assignments<'_> {
     /// A user can stop just the current turn. The assignment can still
     /// have children, so it may have no terminal outcome for some time.
@@ -93,92 +63,6 @@ impl Assignments<'_> {
             revoke_replies(&tx, &sender, "turn_stopped")?;
             tx.commit()?;
             Ok(())
-        }).await
-    }
-
-    pub async fn handoffs(&self, user: UserId) -> Result<Vec<Handoff>, StorageError> {
-        self.0.call(move |db, _| {
-            let mut query = db.prepare_cached(
-                "SELECT w.recipient_id, w.message_id, w.sender_id, w.sender_round, w.report, sc.project_id, sc.workflow_id
-                   FROM pending_wakes w JOIN conversations c ON c.id = w.sender_id
-                   JOIN subagent_conversations sc ON sc.conversation_id = w.recipient_id
-                  WHERE c.user_id = ?1 AND w.wake_kind = 'subagent' ORDER BY w.rowid")?;
-            let mut rows = query.query([user.as_str()])?;
-            let mut result = Vec::new();
-            while let Some(row) = rows.next()? {
-                let child = decode(TABLE, "recipient_id", ConversationId::try_from(row.get::<_, String>(0)?))?;
-                let message = decode(TABLE, "message_id", BlockId::try_from(row.get::<_, String>(1)?))?;
-                if !matches!(row.get::<_, Option<String>>(4)?.as_deref(), Some("prepare" | "ready")) {
-                    tracing::warn!(event = "delegation.report_unproven", %child, %message, "the receiving round cannot be proven");
-                    continue;
-                }
-                let project = row.get::<_, Option<String>>(5)?
-                    .map(|id| decode("subagent_conversations", "project_id", ProjectId::try_from(id))).transpose()?;
-                result.push(Handoff {
-                    child, message,
-                    to: decode(TABLE, "sender_id", ConversationId::try_from(row.get::<_, String>(2)?))?,
-                    round: row.get::<_, Option<i64>>(3)?.map(|round| decode(TABLE, "sender_round", u64::try_from(round))).transpose()?,
-                    pool: project.zip(row.get(6)?),
-                });
-            }
-            Ok(result)
-        }).await
-    }
-
-    pub async fn pending_report(&self, handoff: &Handoff) -> Result<Option<PendingReport>, StorageError> {
-        let address = handoff.clone();
-        self.0.call(move |db, _| {
-            let mut statement = db.prepare_cached(&format!(
-                "SELECT notice, dispatch_site, report FROM pending_wakes WHERE {ADDRESSED}"))?;
-            let mut rows = statement.query(address.key())?;
-            let Some(row) = rows.next()? else { return Ok(None) };
-            let notice = json(TABLE, "notice", &row.get::<_, String>(0)?)?;
-            let site = row.get::<_, Option<String>>(1)?
-                .map(|site| decode(TABLE, "dispatch_site", BlockId::try_from(site))).transpose()?;
-            let phase = match row.get::<_, String>(2)?.as_str() {
-                "prepare" => ReportPhase::Prepare,
-                "ready" => ReportPhase::Ready,
-                _ => return Err(StorageError::Corrupt {
-                    table: TABLE, column: "report", reason: "unknown report phase".to_owned(),
-                }),
-            };
-            Ok(Some(PendingReport { notice, site, phase }))
-        }).await
-    }
-
-    pub async fn acknowledge(&self, handoff: &Handoff) -> Result<(), StorageError> {
-        let address = handoff.clone();
-        self.0.call(move |db, _| {
-            db.execute(&format!("DELETE FROM pending_wakes WHERE {ADDRESSED}"), address.key())?;
-            Ok(())
-        }).await
-    }
-
-    /// Fix the attachment numbers before delivery. A scope change can
-    /// withdraw this report while the attachments are being copied.
-    pub async fn prepare_report(&self, handoff: &Handoff, notice: &AgentMessage) -> Result<bool, StorageError> {
-        let address = handoff.clone();
-        let notice = to_json(notice);
-        self.0.call(move |db, _| {
-            Ok(db.execute(&format!(
-                "UPDATE pending_wakes SET notice = ?5, report = 'ready' WHERE {ADDRESSED} AND report = 'prepare'"),
-                params![address.child.as_str(), address.message.as_str(), address.to.as_str(), address.round.map(integer), notice],
-            )? == 1)
-        }).await
-    }
-
-    /// A snapshot is not permission to deliver. Recheck a report after
-    /// opening the receiving tree and acquiring its admission gate.
-    pub async fn report_waiting(&self, handoff: &Handoff) -> Result<bool, StorageError> {
-        let address = handoff.clone();
-        self.0.call(move |db, _| {
-            Ok(db.query_row(&format!(
-                "SELECT EXISTS(SELECT 1 FROM pending_wakes w
-                   JOIN conversations c ON c.id = w.sender_id
-                   LEFT JOIN subagent_conversations sc ON sc.conversation_id = w.sender_id
-                  WHERE {ADDRESSED} AND c.archived_at IS NULL AND sc.round IS w.sender_round AND sc.ended_at IS NULL)"),
-                address.key(), |row| row.get(0),
-            )?)
         }).await
     }
 }

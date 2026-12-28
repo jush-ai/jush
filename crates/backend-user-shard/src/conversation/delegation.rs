@@ -28,7 +28,7 @@ use jush_web_api_protocol::ids::ConversationId;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
 
-use super::delegation_host::{Host, Pending};
+use super::delegation_host::Host;
 pub(super) use admission::Destination;
 
 #[derive(Default)]

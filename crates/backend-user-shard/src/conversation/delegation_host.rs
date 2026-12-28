@@ -10,7 +10,7 @@ use jush_backend_database::StorageError;
 use jush_backend_database::delegation::{Assignments, Roster};
 use jush_backend_database::subagent_conversations::{SubagentConversationRecord as Member, SubagentOutcome};
 use jush_backend_database::tree::{self, Delivery};
-use jush_backend_database::wakes::Handoff;
+use jush_backend_database::wakes::{Handoff, PendingReport, ReportAction, ReportInbox, ReportInput};
 use jush_backend_device_access::root_of;
 use jush_backend_device_access::job_evidence::Evidence;
 use jush_shared_gates::GateLease;
@@ -71,6 +71,10 @@ impl Host {
         let root = root_of(id);
         Ok(self.0.services().conversations.read(id, move |db| tree::delivery(db, &root, &message, report.as_ref()))
             .await.map_err(text)?.unwrap_or(Delivery::Absent))
+    }
+
+    pub(super) async fn confirm_report(&self, input: ReportInput) -> Result<&'static str, String> {
+        self.control().confirm_report(input, &self.0.services().conversations).await
     }
 
     pub(super) fn pooled(&self, member: &Member) -> bool {
@@ -203,7 +207,18 @@ impl Target {
         Ok(())
     }
 
-    pub(super) async fn recipient(&self) -> Result<Recipient<'_>, String> {
+    pub(super) async fn receive(self, report: PendingReport) -> Result<Option<ReportAction<Pending>>, String> {
+        let host = self.host();
+        host.control().receive_report(report, &host.0.services().conversations, self.recipient()).await
+    }
+
+    pub(super) async fn for_reply(&self) -> Result<ReplyRecipient<'_>, String> {
+        let recipient = self.recipient().await?;
+        recipient.release_failure().await;
+        Ok(ReplyRecipient(recipient))
+    }
+
+    async fn recipient(&self) -> Result<Recipient<'_>, String> {
         self.open().await?;
         let tree = self.tree().ok_or_else(|| "the recipient closed".to_owned())?;
         let path = tree.root().hold_path().ok_or_else(|| "the recipient is changing versions".to_owned())?;
@@ -213,27 +228,37 @@ impl Target {
 
 /// The selected path cannot change between checking the call and
 /// accepting the report. Only the saved-input wait can leave this scope.
-pub(super) struct Recipient<'a> {
+struct Recipient<'a> {
     target: &'a Target,
     tree: Rc<Tree<ShardDevices>>,
     path: GateLease,
 }
 
-impl Recipient<'_> {
-    pub(super) async fn contains(&self, site: &BlockId) -> Result<bool, String> {
+impl ReportInbox for Recipient<'_> {
+    type Pending = Pending;
+
+    fn recipient(&self) -> &jush_shared_types::NodeId { self.target.turn().key() }
+
+    fn pending(&self) -> Pending { Pending(self.tree.root().session().clone()) }
+
+    async fn contains(&self, site: &BlockId) -> Result<bool, String> {
         Ok(self.tree.root().session().position(site).await.map_err(text)?.is_some())
     }
 
-    pub(super) async fn release_failure(&self) {
-        self.target.host().0.settle_failure_hold(&self.target.id()).await;
+    async fn carry(&self, from: &ConversationId, content: &str) -> Result<String, String> {
+        self.target.carry(from, content).await
     }
 
-    pub(super) async fn accept_reply(self, notice: AgentMessage, asked: Option<jush_agent_store::ReplyAddress>) -> Result<Pending, String> {
-        self.accept(Notice::Requested(self.target.turn(), asked), notice).await
-    }
+    async fn before_admission(&self) { self.release_failure().await }
 
-    pub(super) async fn accept_report(self, notice: AgentMessage) -> Result<Pending, String> {
+    async fn admit(self, notice: AgentMessage) -> Result<Pending, String> {
         self.accept(Notice::Report(self.target.turn(), &self.path), notice).await
+    }
+}
+
+impl Recipient<'_> {
+    async fn release_failure(&self) {
+        self.target.host().0.settle_failure_hold(&self.target.id()).await;
     }
 
     async fn accept(&self, kind: Notice<'_>, notice: AgentMessage) -> Result<Pending, String> {
@@ -241,8 +266,15 @@ impl Recipient<'_> {
         self.tree.root().session().accept_agent_message(kind, notice).await.map_err(text)?;
         Ok(self.pending())
     }
+}
 
-    pub(super) fn pending(&self) -> Pending { Pending(self.tree.root().session().clone()) }
+// A caller rechecking a requested reply must not get the report inbox.
+pub(super) struct ReplyRecipient<'a>(Recipient<'a>);
+
+impl ReplyRecipient<'_> {
+    pub(super) async fn accept(self, notice: AgentMessage, asked: Option<jush_agent_store::ReplyAddress>) -> Result<Pending, String> {
+        self.0.accept(Notice::Requested(self.0.target.turn(), asked), notice).await
+    }
 }
 
 pub(super) struct Pending(AgentSession);

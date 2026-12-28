@@ -1715,17 +1715,22 @@ pub enum Delivery {
 pub fn delivery(
     db: &Connection, node: &NodeId, message: &BlockId, report: Option<&AgentMessage>,
 ) -> Result<Delivery, StorageError> {
-    let receipt = |mut saved: AgentMessage, delivery| {
-        if let Some(expected) = report {
-            // Old receipts kept the dispatch site. New ones omit it: the
-            // block belongs to the caller, not the author of the report.
-            if saved.origin.is_none() {
-                saved.origin.clone_from(&expected.origin);
-            }
-            if saved != *expected { return Delivery::Conflict }
-        }
-        delivery
-    };
+    checked_delivery(db, node, message, |saved| report.is_none_or(|expected| same_message(saved, expected)))
+}
+
+pub(crate) fn same_message(mut saved: AgentMessage, expected: &AgentMessage) -> bool {
+    // Old receipts kept the dispatch site. New ones omit it: the
+    // block belongs to the caller, not the author of the report.
+    if saved.origin.is_none() {
+        saved.origin.clone_from(&expected.origin);
+    }
+    saved == *expected
+}
+
+pub(crate) fn checked_delivery(
+    db: &Connection, node: &NodeId, message: &BlockId, matches: impl FnOnce(AgentMessage) -> bool,
+) -> Result<Delivery, StorageError> {
+    let receipt = |saved, delivery| if matches(saved) { delivery } else { Delivery::Conflict };
     let stored = db.query_row(
         "SELECT format, dictionary, body FROM blocks WHERE node_id = ?1 AND id = ?2 LIMIT 1",
         params![node.as_str(), message.as_str()], |row| Stored::of(row, 0),

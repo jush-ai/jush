@@ -5,11 +5,11 @@
 use std::time::Duration;
 
 use jush_backend_database::{StorageError, tree::Delivery};
-use jush_backend_database::wakes::{Handoff, PendingReport, PendingWake, ReportPhase};
+use jush_backend_database::wakes::{Handoff, PendingWake, ReportAction};
 use jush_backend_device_access::root_of;
 use jush_shared_types::AgentMessage;
 
-use super::{Delegation, Pending, Target, retry, text};
+use super::{Delegation, retry, text};
 
 impl Delegation {
     pub(in crate::conversation) async fn may_reply(&self, wake: &PendingWake) -> Result<bool, StorageError> {
@@ -37,10 +37,9 @@ impl Delegation {
                 }
                 Delivery::Queued | Delivery::Absent => {}
             }
-            let recipient = target.recipient().await?;
-            recipient.release_failure().await;
+            let recipient = target.for_reply().await?;
             if !self.may_reply(wake).await.map_err(text)? { return Ok(false) }
-            recipient.accept_reply(notice.clone(), wake.reply_to).await?
+            recipient.accept(notice.clone(), wake.reply_to).await?
         };
         // The session can need the very same turn to open the continuation.
         if !pending.saved(&self.host).await? { return Err("the backend is shutting down".to_owned()) }
@@ -82,68 +81,17 @@ impl Delegation {
         let Some(payload) = control.pending_report(report).await.map_err(text)? else { return Ok(()) };
         let to = &report.to;
         let target = self.target(to).await;
-        let Some((result, pending)) = target.receive(report, payload).await? else { return Ok(()) };
-        // A top-level recipient can have no other reason to be opened at
-        // startup. Keep the report discoverable until the session has saved
-        // the block. The session itself may need the gate to take the input.
-        if let Some(pending) = pending {
-            if !pending.saved(&self.host).await? { return Ok(()) }
-            if self.host.delivery(to, report.message.clone(), None).await? != Delivery::Written {
-                return Err("the recipient closed before saving the report".to_owned());
-            }
-        }
-        control.acknowledge(report).await.map_err(text)?;
-        tracing::info!(event = "delegation.handoff", child = %report.child, message = %report.message, %to, result);
-        Ok(())
-    }
-}
-
-impl Target {
-    async fn receive(
-        self, report: &Handoff, payload: PendingReport,
-    ) -> Result<Option<(&'static str, Option<Pending>)>, String> {
-        let host = self.host();
-        let control = host.control();
-        let PendingReport { mut notice, site, phase } = payload;
-        let to = self.id();
-        let received = host.delivery(&to, report.message.clone(), Some(notice.clone())).await?;
-        if received == Delivery::Conflict {
-            tracing::error!(event = "delegation.receipt_conflict", child = %report.child, message = %report.message, %to,
-                "the saved input differs from the report; keeping both for inspection");
-            return Err("a conflicting receipt prevents delivery".to_owned());
-        }
-        let mut pending = None;
-        let result = if received == Delivery::Written {
-            "already_received"
-        } else if !control.report_waiting(report).await.map_err(text)? {
-            "recipient_changed"
-        } else {
-            let recipient = self.recipient().await?;
-            if received == Delivery::Queued {
-                // Restoring the tree continues its checkpoint. Do not
-                // offer the message again or start a second turn.
-                pending = Some(recipient.pending());
-                "already_received"
-            } else if let Some(origin) = &site && !recipient.contains(origin).await? {
-                "branch_changed"
-            } else {
-                if phase == ReportPhase::Prepare {
-                    notice.content = self.carry(&report.child, &notice.content).await?;
-                    if !control.prepare_report(report, &notice).await.map_err(text)? {
-                        return Ok(None);
-                    }
-                }
-                recipient.release_failure().await;
-                if !control.report_waiting(report).await.map_err(text)? {
-                    "recipient_changed"
-                } else {
-                    // A legacy notice still carries the original call site.
-                    notice.origin = None;
-                    pending = Some(recipient.accept_report(notice).await?);
-                    "received"
-                }
+        let Some(received) = target.receive(payload).await? else { return Ok(()) };
+        // Taking the input may itself need the recipient's turn. Neither
+        // the turn nor the selected path can escape receive().
+        let result = match received {
+            ReportAction::Done(result) => result,
+            ReportAction::Wait(input, pending) => {
+                if !pending.saved(&self.host).await? { return Ok(()) }
+                self.host.confirm_report(input).await?
             }
         };
-        Ok(Some((result, pending)))
+        tracing::info!(event = "delegation.handoff", child = %report.child, message = %report.message, %to, result);
+        Ok(())
     }
 }
