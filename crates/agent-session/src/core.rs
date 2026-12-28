@@ -8,8 +8,10 @@
 //! module can take input. `SessionShared` waits between changes, never in one.
 
 mod intake;
+mod publication;
 
 pub(crate) use intake::{Conclusion, InputBoundary};
+use publication::Observed;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -63,7 +65,7 @@ use super::{
 pub(crate) struct SessionCore {
     /// The calls of the running request that the model is writing, live
     /// only.
-    pub(super) writing: Vec<WritingCall>,
+    writing: Observed<Vec<WritingCall>>,
     /// The blocks the running request's entries name (`EntriesOf`), live
     /// only.
     request_blocks: RequestBlocks,
@@ -101,10 +103,10 @@ pub(crate) struct SessionCore {
     /// The tools its requests declare, which replay reads.
     pub(super) tools: Arc<[ToolDefinition]>,
     /// The actions waiting, in the order they run; the queue is its sends.
-    pub(super) pending: VecDeque<PendingAction>,
-    inputs: InputQueue,
+    pending: Observed<VecDeque<PendingAction>>,
+    inputs: Observed<InputQueue>,
     /// The commands the session's calls left running, which report to it.
-    pub(super) watched: Watched,
+    pub(super) watched: Observed<Watched>,
     /// The command each running call started, by the call's id, which the
     /// call's result names when something other than its tool ends it.
     pub(super) calls: HashMap<String, CallCommand>,
@@ -606,6 +608,7 @@ struct Published {
     reports: Vec<CommandReport>,
     next_turn_reports: Vec<CommandReport>,
     watches: Vec<CommandWatch>,
+    awaited: bool,
     edits: usize,
     waiting_since: Option<Timestamp>,
     output: Option<StreamedOutput>,
@@ -750,7 +753,7 @@ pub(super) struct CoreParts {
 impl SessionCore {
     pub(super) fn new(parts: CoreParts) -> Self {
         let mut core = Self {
-            writing: Vec::new(),
+            writing: Observed::new(Vec::new()),
             request_blocks: RequestBlocks::default(),
             id: parts.id,
             span: parts.runtime.log_span(),
@@ -765,10 +768,10 @@ impl SessionCore {
             retire_all_reasoning: false,
             last_failure_retry_after: None,
             tools: parts.tools,
-            pending: VecDeque::new(),
-            inputs: parts.inputs,
+            pending: Observed::new(VecDeque::new()),
+            inputs: Observed::new(parts.inputs),
             runtime: parts.runtime,
-            watched: parts.watched,
+            watched: Observed::new(parts.watched),
             calls: HashMap::new(),
             edits: parts.edits,
             account: parts.account,
@@ -801,6 +804,7 @@ impl SessionCore {
                 reports: Vec::new(),
                 next_turn_reports: Vec::new(),
                 watches: Vec::new(),
+                awaited: false,
                 edits: 0,
                 waiting_since: None,
                 output: None,
@@ -809,13 +813,7 @@ impl SessionCore {
             },
             state_cause: "",
         };
-        // What the checkpoint holds counts as published: only later changes
-        // make a save due.
-        core.published.agent_inputs = core.agent_input_ids();
-        core.published.reports = core.inputs.reports(Opens::Turn);
-        core.published.next_turn_reports = core.inputs.reports(Opens::Nothing);
-        core.published.watches = core.watched.watches();
-        core.published.edits = core.edits.len();
+        core.seed_publication();
         core
     }
 
@@ -898,7 +896,7 @@ impl SessionCore {
         };
         let waiting = self.inputs.has_agent_input()
             || self.inputs.has_report()
-            || !self.inputs.pending_steers().is_empty()
+            || self.inputs.has_any_steer()
             || !self.pending.is_empty()
             || self.editing.as_ref().is_some_and(|edit| !edit.accepted);
         if run.cancel.is_cancelled() || waiting {
@@ -958,7 +956,7 @@ impl SessionCore {
         }
         let waiting = self.inputs.has_agent_input()
             || self.inputs.has_report()
-            || !self.inputs.pending_steers().is_empty();
+            || self.inputs.has_any_steer();
         if self.settle() != Settle::Settled || self.editing.is_some() || waiting {
             return Err(EditError::Busy);
         }
@@ -1479,7 +1477,7 @@ impl SessionCore {
             event = "wakeup.opened_turn",
             node = %self.id,
             cause,
-            reports = self.inputs.reports(Opens::Turn).len(),
+            reports = self.inputs.reports(Opens::Turn).count(),
             held = self.held,
             "waiting input opened a turn"
         );
@@ -1718,7 +1716,7 @@ impl SessionCore {
                 turn = %turn,
                 stage,
                 target = %target,
-                commands_running = self.watched.commands().len(),
+                commands_running = self.watched.watches().len(),
                 pending_calls = self.transcript.pending_tool_calls().len(),
                 "the user stopped the running action"
             );
@@ -1737,7 +1735,7 @@ impl SessionCore {
                 node = %self.id,
                 stage = "pending",
                 target = %target,
-                commands_running = self.watched.commands().len(),
+                commands_running = self.watched.watches().len(),
                 "the user stopped a waiting action"
             );
             return AbortStep::Removed(target);
@@ -1748,7 +1746,7 @@ impl SessionCore {
             event = "stop.requested",
             node = %self.id,
             stage = "idle",
-            commands_running = self.watched.commands().len(),
+            commands_running = self.watched.watches().len(),
             "the user stopped a session with nothing to stop"
         );
         AbortStep::Nothing
@@ -1854,7 +1852,7 @@ impl SessionCore {
             },
             ms = stopped_ms,
             calls_aborted,
-            commands_left_running = self.watched.commands().len(),
+            commands_left_running = self.watched.watches().len(),
             marker_written,
             given_back = giving_back,
             "a stopped action recorded its stop"
@@ -1874,7 +1872,7 @@ impl SessionCore {
         // Giving it back would also erase the receipt recovery looks for.
         // A call the model is writing shows as the answer before its block.
         if !matches!(run.kind.as_ref(), ActionKind::Send { prompt: Prompt::User, .. }) || run.cancel.is_cancelled()
-            || !self.inputs.pending_steers().is_empty() || !self.writing.is_empty()
+            || self.inputs.has_any_steer() || !self.writing.is_empty()
         {
             return false;
         }
@@ -2027,7 +2025,7 @@ impl SessionCore {
         // A closing session can't admit reports. Keep the watches in its
         // final checkpoint instead of consuming an end it would drop.
         self.watched.stop_watching();
-        for action in &mut self.pending {
+        for action in self.pending.iter_mut() {
             action.end(ActionEnd::Detached);
         }
         // Only queued messages are the checkpoint's; other waiting actions
@@ -2164,11 +2162,11 @@ impl SessionCore {
     /// queue, as a session that closes moves them there
     /// ([`queue_steers`](Self::queue_steers)).
     fn kept_messages(&self) -> Vec<QueuedMessage> {
-        let steers = self.inputs.pending_steers().into_iter().map(|steer| QueuedMessage {
-            id: TurnId::try_from(steer.id.into_string()).expect("a block id is not empty"),
-            content: steer.content,
-            comments: steer.comments,
-            schedule: steer.schedule,
+        let steers = self.inputs.pending_steers().map(|steer| QueuedMessage {
+            id: TurnId::try_from(steer.id.as_str()).expect("a block id is not empty"),
+            content: steer.content.clone(),
+            comments: steer.comments.clone(),
+            schedule: steer.schedule.clone(),
         });
         // A schedule can have a delivery to acknowledge before the worker
         // writes its user block. Keep it first until that block replaces it.
@@ -2195,7 +2193,7 @@ impl SessionCore {
     /// again: it is accepted once.
     pub(super) fn steer(&mut self, message: QueuedMessage) -> Result<(), SteerError> {
         let id = BlockId::try_from(message.id.as_str().to_owned()).expect("a turn id is not empty");
-        if self.inputs.pending_steers().iter().any(|steer| steer.id == id)
+        if self.inputs.has_steer(&id)
             || self.transcript.holds_steer(&id)
             || self.knows_turn(&message.id)
         {
@@ -2245,7 +2243,7 @@ impl SessionCore {
             input = %id,
             kind = "steer",
             path = "pending_for_boundary",
-            pending = self.inputs.pending_steers().len() + 1,
+            pending = self.inputs.pending_steers().count() + 1,
             "a steer was admitted for the turn's next boundary"
         );
         self.inputs.note_admitted(id.as_str(), self.clock.now());
@@ -2261,8 +2259,9 @@ impl SessionCore {
     }
 
     pub(super) fn clear_steers(&mut self) {
-        for steer in self.inputs.pending_steers() {
-            self.cancel_steer(&steer.id);
+        let ids: Vec<_> = self.inputs.pending_steers().map(|steer| steer.id.clone()).collect();
+        for id in ids {
+            self.cancel_steer(&id);
         }
     }
 
@@ -2576,13 +2575,6 @@ impl SessionCore {
     }
 
     // Command reports.
-
-    /// Watches `command`, which a call left running, so that its end wakes
-    /// the node, and its silence once unless it is a `service`. A
-    /// Stop of the action leaves it running.
-    pub(super) fn watch_command(&mut self, command: CommandId, service: bool) {
-        self.watched.add(command, Watch::started(service));
-    }
 
     /// Admits a command's report for the next boundary.
     ///
@@ -3757,7 +3749,7 @@ impl SessionCore {
             .flat_map(media::references)
             .cloned()
             .collect();
-        for action in &self.pending {
+        for action in self.pending.iter() {
             if let ActionKind::Send { content, comments, .. } = &action.kind {
                 referenced.extend(media::content_references(content).cloned());
                 referenced.extend(media::comment_references(comments).cloned());
@@ -3984,23 +3976,15 @@ impl SessionCore {
         CheckpointState {
             phase: self.recorded_phase(),
             queue: self.kept_messages(),
-            agent_inputs: self.inputs.agent_inputs(),
-            reports: self.inputs.reports(Opens::Turn),
-            next_turn_reports: self.inputs.reports(Opens::Nothing),
-            watches: self.watched.watches(),
+            agent_inputs: self.inputs.agent_inputs().cloned().collect(),
+            reports: self.inputs.reports(Opens::Turn).cloned().collect(),
+            next_turn_reports: self.inputs.reports(Opens::Nothing).cloned().collect(),
+            watches: self.watched.watches().cloned().collect(),
             model: self.model.clone(),
             edits: self.edits.clone(),
             account: self.account.clone(),
             turn_speed: self.turn_speed,
         }
-    }
-
-    fn agent_input_ids(&self) -> Vec<BlockId> {
-        self.inputs
-            .agent_inputs()
-            .into_iter()
-            .map(|input| input.message.id)
-            .collect()
     }
 
     // What clients see, derived from the one status.
@@ -4070,25 +4054,25 @@ impl SessionCore {
         }
     }
 
-    pub(super) fn status(&self) -> Status {
+    pub(super) fn published_status(&self) -> Status {
         Status {
             settle: self.settle(),
-            input: self.inputs.has_agent_input() || self.inputs.has_report(),
-            commands: !self.watched.is_empty(),
-            awaited: self.watched.awaits(),
+            input: !self.published.agent_inputs.is_empty() || !self.published.reports.is_empty(),
+            commands: !self.published.watches.is_empty(),
+            awaited: self.published.awaited,
             turn_goes_on: self.active_turn().is_some(),
         }
     }
 
     pub(super) fn pending_steers(&self) -> Vec<PendingSteer> {
-        self.inputs.pending_steers()
+        self.inputs.pending_steers().cloned().collect()
     }
 
     /// The message the running turn started with, until its `user` block is
     /// written.
-    pub(super) fn starting(&self) -> Option<QueuedMessage> {
+    pub(super) fn starting(&self) -> Option<&QueuedMessage> {
         match &self.activity {
-            Activity::Running(run) => run.unwritten.clone(),
+            Activity::Running(run) => run.unwritten.as_ref(),
             _ => None,
         }
     }
@@ -4101,63 +4085,7 @@ impl SessionCore {
     /// a save.
     pub(super) fn take_effects(&mut self) -> Effects {
         let mut events = mem::take(&mut self.outbox);
-        let queue: Vec<TurnId> = self
-            .pending
-            .iter()
-            .filter(|action| action.is_send())
-            .map(|action| action.turn.clone())
-            .collect();
-        if queue != self.published.queue {
-            self.published.queue = queue;
-            self.mark_state_changed();
-            events.push(SessionEvent::QueueChanged {
-                queue: self.queued_messages(),
-            });
-        }
-        let agent_inputs = self.agent_input_ids();
-        if agent_inputs != self.published.agent_inputs {
-            self.published.agent_inputs = agent_inputs;
-            self.mark_state_changed();
-        }
-        let reports = self.inputs.reports(Opens::Turn);
-        if reports != self.published.reports {
-            self.published.reports = reports;
-            self.mark_state_changed();
-        }
-        let next_turn_reports = self.inputs.reports(Opens::Nothing);
-        if next_turn_reports != self.published.next_turn_reports {
-            self.published.next_turn_reports = next_turn_reports;
-            self.mark_state_changed();
-        }
-        let watches = self.watched.watches();
-        if watches != self.published.watches {
-            self.published.watches = watches;
-            self.mark_state_changed();
-        }
-        if self.edits.len() != self.published.edits {
-            self.published.edits = self.edits.len();
-            self.mark_state_changed();
-        }
-
-        let pending_steers = self.pending_steers();
-        if pending_steers != self.published.pending_steers {
-            self.published.pending_steers = pending_steers.clone();
-            self.mark_state_changed();
-            events.push(SessionEvent::PendingSteersChanged { pending_steers });
-        }
-        let starting = self.starting();
-        if starting != self.published.starting {
-            if starting.iter().chain(&self.published.starting).any(|message| message.schedule.is_some()) {
-                self.mark_state_changed();
-            }
-            self.published.starting = starting.clone();
-            events.push(SessionEvent::StartingChanged { starting });
-        }
-        let pending_calls = self.pending_calls();
-        if pending_calls != self.published.pending_calls {
-            self.published.pending_calls = pending_calls.clone();
-            events.push(SessionEvent::PendingCallsChanged { pending_calls });
-        }
+        self.publish_waiting(&mut events);
         let execution = self.execution();
         if execution != self.published.execution {
             let ms_in_from = self.published.execution_at.map(|at| self.ms_since(at));
@@ -4199,7 +4127,7 @@ impl SessionCore {
             events,
             wake_worker: requests.wake_worker,
             save: requests.save,
-            status: self.status(),
+            status: self.published_status(),
         }
     }
 

@@ -8,6 +8,8 @@
 //!
 //! The closure it takes is synchronous and ends before any await. Each
 //! change's events reach the listeners after the state is released.
+//! The core compares each waiting collection only after mutable access.
+//! Streaming more text doesn't walk the queues or copy waiting input.
 //!
 //! ```text
 //!   connection
@@ -110,7 +112,7 @@ use std::{
 };
 
 use jush_agent_store::{
-    Checkpoint, CheckpointUpdate, Kind, RunningCommand, SessionStore, StoreError, Watch, media::HeldMedia,
+    Checkpoint, CheckpointUpdate, Kind, RunningCommand, SessionStore, StoreError, media::HeldMedia,
 };
 use jush_agent_transcript::{
     Earlier, ForkEnd, IdSource, TranscriptLog, last_answer, last_failure, nothing_to_clear,
@@ -838,21 +840,13 @@ impl AgentSession {
             .starting_at(start, earlier);
         // Every row it holds is stored.
         transcript.release_before(transcript.replay_start());
-        let mut watched = Watched::default();
-        for watch in &state.watches {
-            watched.add(watch.command_id.clone(), watch.watch);
-        }
-        for call in transcript.pending_tool_calls() {
+        let interrupted_calls = transcript.pending_tool_calls();
+        let watched = Watched::restored(&state.watches, &interrupted_calls);
+        for call in interrupted_calls {
             let command = call.command.as_ref();
             core::log_interrupted(&deps.runtime.log_span(), &id, None, &call, &core::CallEnd::Crashed, command);
             let text = core::interrupted_text(&core::CallEnd::Crashed, command);
             let view = call.command.map(|command| {
-                if watched.get(&command).is_none() {
-                    // A lost service opens no turn, even when its result
-                    // replaced the running command before the crash.
-                    let service = jush_shared_types::ShellCommand::starts_service(&call.input);
-                    watched.add(command.clone(), Watch::started(service));
-                }
                 ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running))
             });
             transcript.complete_tool_call(
@@ -902,7 +896,7 @@ impl AgentSession {
 
     fn start(core: SessionCore, deps: SessionDeps) -> Self {
         let span = core.span.clone();
-        let status = core.status();
+        let status = core.published_status();
         let send_now = core.send_now_pending();
         let arrivals = core.arrivals();
         let shared = Rc::new(SessionShared {
@@ -1077,7 +1071,7 @@ impl AgentSession {
     /// The message the running turn started with, until its `user` block is
     /// written.
     pub fn starting(&self) -> Option<QueuedMessage> {
-        self.shared.read(SessionCore::starting)
+        self.shared.read(|core| core.starting().cloned())
     }
 
     /// The calls the model is writing.
@@ -1534,9 +1528,7 @@ impl AgentSession {
     /// Only after the node took up the commands and said which ones end
     /// with earlier work: a watch must not race to adopt the same job.
     pub fn wake(&self) {
-        for command in self.shared.read(|core| core.watched.commands()) {
-            reports::start_watch(&self.shared, &command);
-        }
+        reports::resume_watches(&self.shared);
         self.shared.update(SessionCore::wake);
     }
 

@@ -1206,14 +1206,11 @@ async fn record_result(
     // A checkpoint must see either the executing call or its watch.
     s.update(|core| {
         core.media.absorb(held);
-        if let Some(ToolEffect::Running { command, service }) = &outcome.effect {
-            core.watch_command(command.clone(), *service);
+        if let Some(ToolEffect::Running { command, service }) = outcome.effect {
+            reports::watch_running(s, core, command, service);
         }
         core.complete_tool_call(&call.tool_use_id, output, outcome.is_error, view);
     });
-    if let Some(ToolEffect::Running { command, .. }) = outcome.effect {
-        reports::start_watch(s, &command);
-    }
     if ran {
         relist_later_calls(s, &call.tool_use_id).await;
     }

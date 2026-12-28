@@ -221,16 +221,12 @@ impl InputQueue {
 
     /// Whether the human steer `id` is pending.
     pub(super) fn has_steer(&self, id: &BlockId) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Steer(steer) if &steer.id == id))
+        self.pending_steers().any(|steer| &steer.id == id)
     }
 
     /// Whether any human steer waits to open the next turn.
     pub(super) fn has_any_steer(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Steer(_)))
+        self.pending_steers().next().is_some()
     }
 
     /// Withdraws the pending human steer `id`.
@@ -243,38 +239,29 @@ impl InputQueue {
     }
 
     /// The human steers, as the pending steers list shows them.
-    pub(super) fn pending_steers(&self) -> Vec<PendingSteer> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Steer(steer) => Some(steer.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn pending_steers(&self) -> impl Iterator<Item = &PendingSteer> + Clone {
+        self.entries.iter().filter_map(|input| match input {
+            Input::Steer(steer) => Some(steer),
+            _ => None,
+        })
     }
 
     /// The agent messages waiting, as the checkpoint keeps them.
-    pub(super) fn agent_inputs(&self) -> Vec<PendingAgentInput> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Agent(input) => Some(input.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn agent_inputs(&self) -> impl Iterator<Item = &PendingAgentInput> + Clone {
+        self.entries.iter().filter_map(|input| match input {
+            Input::Agent(input) => Some(input),
+            _ => None,
+        })
     }
 
     /// The command reports waiting that open a turn, or with
     /// [`Opens::Nothing`] those that wait for the next, as the checkpoint
     /// keeps them.
-    pub(super) fn reports(&self, which: Opens) -> Vec<CommandReport> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Report(report, opens) if *opens == which => Some(report.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn reports(&self, which: Opens) -> impl Iterator<Item = &CommandReport> + Clone {
+        self.entries.iter().filter_map(move |input| match input {
+            Input::Report(report, opens) if *opens == which => Some(report),
+            _ => None,
+        })
     }
 
     /// The first wakeable message determines which work a continuation
@@ -317,9 +304,7 @@ impl InputQueue {
     }
 
     pub(super) fn has_agent_input(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Agent(_)))
+        self.agent_inputs().next().is_some()
     }
 
     /// Whether a command report waits that opens a turn of its own: one
@@ -329,10 +314,7 @@ impl InputQueue {
     }
 
     pub(super) fn report_commands(&self) -> impl Iterator<Item = &CommandId> {
-        self.entries.iter().filter_map(|input| match input {
-            Input::Report(report, Opens::Turn) => Some(&report.command_id),
-            _ => None,
-        })
+        self.reports(Opens::Turn).map(|report| &report.command_id)
     }
 
     /// Whether any input waits under `id`.
