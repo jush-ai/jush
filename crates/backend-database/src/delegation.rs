@@ -4,6 +4,8 @@
 //! its replay key until that job ends. A saved session
 //! input takes over from the initial prompt; a receipt takes over from an
 //! addressed report. Neither transfer needs a transaction across two files.
+//! A stop keeps the invocation with the job that authorized it. Only the
+//! named target earns a receipt, never a descendant stopped along with it.
 //!
 //!     member -> current round -> caller's original round -> ...
 //!                 |                       ^
@@ -611,12 +613,12 @@ impl Assignments<'_> {
     pub async fn stop_rounds(&self, stop: Stop) -> Result<Vec<Closed>, StorageError> {
         self.0.call(move |db, now| {
             let tx = db.transaction()?;
-            let (targets, job) = match &stop {
-                Stop::User { targets, .. } => (targets.as_slice(), None),
-                Stop::Command { target, caller, invocation, .. } => {
+            let (scope, targets, command) = match &stop {
+                Stop::User { scope, targets } => (scope, targets.as_slice(), None),
+                Stop::Command { scope, target, caller, invocation } => {
                     // A move can change the caller's scope without ending its job.
                     let Some(job) = current_job(&tx, caller, &invocation.job, None)? else { return Ok(Vec::new()) };
-                    (std::slice::from_ref(target), Some(job))
+                    (scope, std::slice::from_ref(target), Some((invocation, caller, job)))
                 }
             };
             let mut work = Vec::new();
@@ -624,15 +626,19 @@ impl Assignments<'_> {
                 let Some(member) = subagent_by_id_in(&tx, &id.conversation)? else { continue };
                 if member.round != id.round || !member.is_running() { continue }
                 let active = active_pool(&tx, &member)?;
-                if let Some(end) = stop.conclude(&member, active.as_deref(), job.as_ref()) {
-                    work.push(end);
-                }
+                if !scope.active_for(&member, active.as_deref()) { continue }
+                let report = match &command {
+                    None => Report::Caller,
+                    Some((_, caller, job)) if job.can_direct(scope, caller, &member) => Report::Silent,
+                    Some(_) => continue,
+                };
+                work.push(Conclusion::abort(member.id(), report));
             }
-            if matches!(stop.scope(), Membership::Private) {
+            if matches!(scope, Membership::Private) {
                 include_descendants(&tx, &mut work)?;
             }
             let ended = close_in(&tx, work, now)?;
-            if let Stop::Command { invocation, .. } = &stop && let Some(named) = ended.first() {
+            if let Some((invocation, ..)) = command && let Some(named) = ended.first() {
                 remember(&tx, invocation, &named.member.conversation_id, named.member.number, "abort")?;
             }
             tx.commit()?;

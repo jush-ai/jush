@@ -146,26 +146,6 @@ pub(super) enum Report {
     Silent,
 }
 
-impl Stop {
-    pub(super) fn scope(&self) -> &Membership {
-        match self {
-            Self::User { scope, .. } | Self::Command { scope, .. } => scope,
-        }
-    }
-
-    pub(super) fn conclude(&self, member: &Member, active: Option<&str>, job: Option<&Authority>) -> Option<Conclusion> {
-        if !self.scope().active_for(member, active) { return None }
-        let report = match self {
-            Self::User { .. } => Report::Caller,
-            Self::Command { scope, caller, .. } => {
-                if !job?.can_direct(scope, caller, member) { return None }
-                Report::Silent
-            }
-        };
-        Some(Conclusion::abort(member.id(), report))
-    }
-}
-
 /// Only a normal finish must still prove that no child or report is due.
 /// Recovery has classified the whole batch; a stop has its own admission.
 pub(super) struct Conclusion {

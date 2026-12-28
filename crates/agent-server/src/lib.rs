@@ -43,9 +43,9 @@
 //! is `Send`, and shared state sits in `Rc` and `RefCell` behind synchronous
 //! methods, so no borrow crosses an await.
 //!
-//! The node assembly is the one place that creates a node's session; the
-//! supervisor asks it for a child and never builds one. A session stores and
-//! reads media only through its tree store: the product's store decides where
+//! Node assembly creates sessions. The product's coordinator owns subagent
+//! assignments, including which ones a command can stop. A session stores
+//! and reads media through its tree store: the product's store decides where
 //! media bytes go, and `AgentServer` never sees a blob store.
 //!
 //! The crate:
