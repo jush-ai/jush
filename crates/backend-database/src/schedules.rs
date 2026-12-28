@@ -629,11 +629,13 @@ impl ControlService {
         let end = end.id.clone();
         self.call(move |db, _| {
             let tx = db.transaction()?;
+            // The empty key keeps a malformed trigger visible to schedule_row.
+            // Check both owners by ID, not by listing every conversation of the user.
             let schedules = tx.prepare_cached(&format!(
-                "SELECT {} FROM schedules WHERE paused = 0 AND since <= ?1
-                 AND json_extract(trigger, '$.kind') = 'done' AND json_extract(trigger, '$.conversation') = ?2
-                 AND conversation_id IN (SELECT id FROM conversations WHERE user_id = ?3)
-                 AND EXISTS (SELECT 1 FROM conversations WHERE user_id = ?3 AND id = ?2)", columns(),
+                "SELECT {} FROM schedules INDEXED BY schedules_by_finish
+                 WHERE paused = 0 AND finish_source IN (?2, '') AND since <= ?1
+                   AND EXISTS (SELECT 1 FROM conversations WHERE id = schedules.conversation_id AND user_id = ?3)
+                   AND EXISTS (SELECT 1 FROM conversations WHERE id = ?2 AND user_id = ?3)", columns(),
             ))?.query_map(params![at.as_millisecond(), source.as_str(), user.as_str()], |row| Ok(schedule_row(row)))?
                 .map(|row| row?).collect::<Result<Vec<_>, _>>()?;
             let mut accepted = Vec::new();

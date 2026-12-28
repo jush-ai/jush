@@ -471,9 +471,18 @@ CREATE TABLE schedules (
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   agent_id         TEXT,
-  unread           INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1))
+  unread           INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
+  -- Match json_extract's syntax and exact ID comparison. Reserve the empty
+  -- key for unreadable JSON so the schedule reader can report it without
+  -- blocking the upgrade. An empty source never matched a conversation.
+  finish_source TEXT GENERATED ALWAYS AS (
+    CASE WHEN json_error_position(trigger) <> 0 THEN ''
+         WHEN json_extract(trigger, '$.kind') = 'done' THEN nullif(json_extract(trigger, '$.conversation'), '') END
+  ) VIRTUAL
 ) STRICT;
 CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
+CREATE INDEX schedules_by_finish ON schedules (finish_source, since)
+  WHERE paused = 0 AND finish_source IS NOT NULL;
 -- Each schedule's runs: what fired it, when, its state with a note as JSON,
 -- schedule run note format 1, the `RunNote` of the web contract, the start
 -- of its answer, the input ID that opens or joins a turn, whether its
@@ -648,6 +657,8 @@ CREATE TABLE conversations (
 CREATE INDEX conversations_sidebar ON conversations (user_id, archived_at, pinned, sort_order);
 CREATE INDEX conversations_project ON conversations (target_project_id);
 CREATE INDEX conversations_of_workspace ON conversations (workspace_id);
+CREATE INDEX conversations_workspace_device ON conversations (workspace_id, target_device_id)
+  WHERE archived_at IS NULL;
 
 -- Each job of a command that runs, with its device, whose runner's hello
 -- names the job, and its conversation, whose tree takes the command up

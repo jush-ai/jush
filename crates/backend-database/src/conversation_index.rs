@@ -320,17 +320,22 @@ pub enum Creation {
 /// at one moment, a project's conversations, keeps that order too.
 const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.pinned DESC, conversations.sort_order, conversations.id";
 
-///
 /// `root` is the conversation a subagent is archived with ([`ARCHIVED_AT`]):
 /// none for a worker of its project's active worker pool, which belongs to the
 /// project ([`OWN_SUBAGENTS`](super::subagent_conversations::OWN_SUBAGENTS)).
-pub(crate) const CONVERSATION_FROM: &str = "conversations
+macro_rules! conversation_from {
+    ($source:literal) => {
+        concat!($source, "
      LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
      LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
        AND p_pool.deleted_at IS NULL
        AND p_pool.pool_workflow_id = sc.workflow_id
      LEFT JOIN conversations root ON root.id = sc.root_conversation_id
-       AND p_pool.id IS NULL";
+       AND p_pool.id IS NULL")
+    };
+}
+
+pub(crate) const CONVERSATION_FROM: &str = conversation_from!("conversations");
 
 /// [`ARCHIVED_AT`] as a literal, for the constants made of it.
 macro_rules! archived_at {
@@ -1425,17 +1430,31 @@ impl ControlService {
     /// conversation runs nowhere.
     pub async fn device_workspaces(&self, device: DeviceId) -> Result<Vec<WorkspaceId>, StorageError> {
         self.call(move |connection, _| {
+            // One live target suffices per workspace. With many conversations
+            // on one device, stale statistics can otherwise choose a full
+            // scan for each workspace. Read the attachment list at most once.
+            // Only a Cloud target has a null device ID.
+            let by_target = conversation_from!("conversations INDEXED BY conversations_workspace_device");
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT DISTINCT conversations.workspace_id FROM {CONVERSATION_FROM}
-                 WHERE conversations.user_id = (SELECT user_id FROM devices WHERE id = ?1)
-                   AND {ARCHIVED_AT} IS NULL
-                   AND (conversations.target_device_id = ?1
-                        OR conversations.id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
-                        OR (conversations.target_kind = 'cloud' AND EXISTS (
-                              SELECT 1 FROM devices
-                              WHERE devices.id = ?1 AND devices.user_id = conversations.user_id
-                                AND devices.kind = 'managed' AND devices.machine = 'cloud')))
-                 ORDER BY conversations.workspace_id"
+                "WITH device AS (SELECT user_id, kind, machine FROM devices WHERE id = ?1),
+                 targets(id) AS (
+                   SELECT ?1 UNION ALL SELECT NULL FROM device WHERE kind = 'managed' AND machine = 'cloud'
+                 )
+                 SELECT w.id FROM workspaces w INDEXED BY workspaces_order
+                 WHERE w.user_id = (SELECT user_id FROM device) AND (
+                   EXISTS (
+                     SELECT 1 FROM targets CROSS JOIN {by_target}
+                     WHERE conversations.workspace_id = w.id AND conversations.target_device_id IS targets.id
+                       AND conversations.user_id = w.user_id
+                       AND conversations.archived_at IS NULL AND {ARCHIVED_AT} IS NULL
+                   ) OR w.id IN (
+                     SELECT conversations.workspace_id FROM conversation_devices d INDEXED BY conversation_devices_device
+                     CROSS JOIN {CONVERSATION_FROM}
+                     WHERE d.device_id = ?1 AND conversations.id = d.conversation_id
+                       AND conversations.user_id = (SELECT user_id FROM device)
+                       AND conversations.archived_at IS NULL AND {ARCHIVED_AT} IS NULL
+                   )
+                 ) ORDER BY w.id"
             ))?;
             let mut rows = statement.query(params![device.as_str()])?;
             let mut workspaces = Vec::new();
