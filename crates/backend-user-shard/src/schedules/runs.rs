@@ -11,16 +11,18 @@
 //! share one turn; each is settled by its own input. An archived conversation
 //! can owe a result without being eligible to start work.
 
-use jush_agent_server::Wake;
+use std::rc::Rc;
+
+use jush_agent_server::{Tree, Wake};
 use jush_backend_database::StorageError;
 use jush_backend_database::schedules::{
-    Body, Hold, Occurrence, RunCause, RunEnd, RunInput, StoredRun, StoredSchedule,
+    ActiveRun, Body, Hold, Occurrence, PendingRun, RunCause, RunEnd, RunReceipt, ScheduleInbox, StoredSchedule,
 };
 use jush_backend_database::tree::{self, InputResult};
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
 use jush_shared_types::{
-    NodeId, QueuedMessage, ScheduleId, ScheduleMark, SessionPhase, Timestamp, UserContentBlock,
+    NodeId, QueuedMessage, ScheduleId, ScheduleMark, ScheduleRunId, SessionPhase, Timestamp,
 };
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -28,6 +30,7 @@ use jush_web_api_protocol::schedules::{RunNote, RunState, Task, Timing, Trigger}
 
 use super::hooks::Call;
 use super::message;
+use crate::conversation::ShardDevices;
 use crate::shard::Shard;
 
 /// A repeat's tasks; none for a single trigger.
@@ -52,6 +55,24 @@ pub(super) enum Check {
 pub(super) enum Unrunnable {
     Gone,
     Offline { device: DeviceId, name: String },
+}
+
+struct Inbox<'a>(&'a Shard);
+
+impl ScheduleInbox for Inbox<'_> {
+    type Session = Rc<Tree<ShardDevices>>;
+
+    async fn enqueue(&self, to: &ConversationId, message: QueuedMessage) -> Result<Option<Self::Session>, String> {
+        let Some(_sending) = self.0.use_trees() else { return Ok(None) };
+        let root = root_of(to);
+        let tree = self.0.agent().tree(&root).ok_or_else(|| "the conversation's tree closed".to_owned())?;
+        self.0.agent().wake(&root, Wake::Message(message)).await?;
+        Ok(Some(tree))
+    }
+
+    async fn save(&self, id: &ScheduleRunId, tree: Self::Session) -> Option<()> {
+        self.0.save_session("save schedule input", id, tree.root().session()).await
+    }
 }
 
 impl Shard {
@@ -161,13 +182,7 @@ impl Shard {
     pub(super) async fn register(
         &self, schedule: &StoredSchedule, occurrence: Occurrence,
     ) -> Result<bool, StorageError> {
-        let day = match &occurrence {
-            Occurrence::Time { .. } | Occurrence::Now(_) | Occurrence::WatchError { .. } => None,
-            Occurrence::Watch { output, .. } => super::schedule_day(schedule, output.checked_at),
-            Occurrence::WatchLimit { at } | Occurrence::Calls { at, .. } => super::schedule_day(schedule, *at),
-            Occurrence::Finish(finish) => super::schedule_day(schedule, finish.at),
-        };
-        let Some(runs) = self.services().control.register_runs(schedule, occurrence, day).await? else {
+        let Some(runs) = self.services().control.register_runs(schedule, occurrence).await? else {
             return Ok(false);
         };
         self.mark(Part::Metadata(schedule.conversation.clone()));
@@ -203,37 +218,35 @@ impl Shard {
 
     async fn deliver_inputs(&self, id: &ScheduleId) {
         let control = &self.services().control;
-        while let Some(Some((schedule, run, input))) = self.retry_handoff("read schedule input", id, || {
+        while let Some(Some((pending, body))) = self.retry_handoff("read schedule input", id, || {
             control.next_run_input(id.clone())
         }).await {
-            match self.deliver(&schedule, &run, input).await {
-                Ok(false) => continue,
-                Ok(true) => {
-                    self.retry_handoff("acknowledge schedule input", &run.id, || {
-                        control.acknowledge_run(&run)
+            let conversation = &pending.schedule().conversation;
+            let active = pending.active();
+            match self.deliver(&pending, body).await {
+                Ok(None) => continue,
+                Ok(Some(receipt)) => {
+                    self.retry_handoff("acknowledge schedule input", &active.record().id, || {
+                        control.acknowledge_run(&receipt)
                     }).await;
-                    self.follow_runs(&schedule.conversation);
+                    self.follow_runs(conversation);
                 }
-                Err(end) => self.end_run(&run, &schedule.conversation, end).await,
+                Err(end) => self.end_run(active, conversation, end).await,
             }
         }
     }
 
-    /// A receipt takes precedence over a later pause, edit or offline
-    /// device. None of those can take back work the session already owns.
-    /// If the session closes before confirming the save, check the
-    /// receipt again rather than acknowledging an input it may not hold.
-    async fn deliver(&self, schedule: &StoredSchedule, run: &StoredRun, input: RunInput) -> Result<bool, RunEnd> {
+    /// If the session closes before confirming the save, check the saved
+    /// conversation again rather than assuming the message is missing.
+    async fn deliver<'a>(&self, pending: &'a PendingRun, body: Body) -> Result<Option<RunReceipt<'a>>, RunEnd> {
+        let schedule = pending.schedule();
         let conversation = &schedule.conversation;
-        let turn = run.turn.as_ref().expect("a pending input has an ID");
-        let received = self.retry_handoff("check schedule receipt", &run.id, || {
-            let (root, turn) = (root_of(conversation), turn.clone());
-            self.services().conversations.read(conversation, move |db| tree::received_schedule(db, &root, &turn))
-        }).await;
-        let Some(received) = received else { return Ok(false) };
-        if received == Some(true) { return Ok(true) }
-        let applies = |s: &StoredSchedule| run.cause == RunCause::Now || (s.on() && s.since == input.since);
-        if !applies(schedule) { return Err(RunEnd::Skipped(None)) }
+        let run = pending.active().record();
+        let Some(receipt) = self.retry_handoff("check schedule receipt", &run.id, || {
+            pending.receipt(&self.services().conversations)
+        }).await else { return Ok(None) };
+        if receipt.is_some() { return Ok(receipt) }
+        if !pending.applies(schedule) { return Err(RunEnd::Skipped(None)) }
         if let Err(why) = self.runnable_after_return(schedule).await {
             let note = match why {
                 Unrunnable::Gone => None,
@@ -246,59 +259,49 @@ impl Shard {
         let root = root_of(conversation);
         self.mark(Part::Conversation(conversation.clone()));
         self.restore_for_work(conversation, "open schedule target").await.map_err(failed)?;
-        let text = match input.body {
+        let text = match body {
             Body::Text { text } => text,
             Body::Calls { prompt, zone } => {
                 let Some(calls) = self.retry_handoff("read schedule calls", &run.id, || control.run_calls(run.id.clone())).await
-                    else { return Ok(false) };
+                    else { return Ok(None) };
                 if calls.is_empty() { return Err(RunEnd::Skipped(None)) }
                 let calls: Vec<_> = calls.into_iter().map(Call::from).collect();
                 let written = self.write_bodies(conversation, &root, &run.id, &calls).await.map_err(failed)?;
-                message::text(&input.name, &zone, &prompt, run.cause, run.at, &message::Extra::Calls { calls, written })
+                message::text(pending.name(), &zone, &prompt, run.cause, run.at, &message::Extra::Calls { calls, written })
             }
             Body::Finish { prompt, zone, source, end } => {
                 let saved = self.retry_handoff("read subscription answer", &run.id, || {
                     let (root, id) = (root_of(&source), end.clone());
                     self.services().conversations.read(&source, move |db| tree::saved_turn(db, &root, &id))
                 }).await;
-                let Some(saved) = saved else { return Ok(false) };
+                let Some(saved) = saved else { return Ok(None) };
                 let Some(end) = saved.flatten() else { return Err(RunEnd::Skipped(None)) };
                 let record = self.retry_handoff("read subscription source", &run.id, || control.conversation(source.clone())).await;
-                let Some(record) = record else { return Ok(false) };
+                let Some(record) = record else { return Ok(None) };
                 let Some(record) = record else { return Err(RunEnd::Skipped(None)) };
                 let mut finished = message::Finished { conversation: source, title: record.title, end };
                 if let Some(answer) = finished.end.answer.take() {
                     let carried = self.carry_attachments_of_notice(&finished.conversation, conversation, answer).await;
                     finished.end.answer = Some(carried);
                 }
-                message::text(&input.name, &zone, &prompt, run.cause, run.at, &message::Extra::Done(finished))
+                message::text(pending.name(), &zone, &prompt, run.cause, run.at, &message::Extra::Done(finished))
             }
         };
-        let message = QueuedMessage {
-            comments: Vec::new(), id: turn.clone(), content: vec![UserContentBlock::Text { text }],
-            schedule: Some(ScheduleMark {
-                schedule_id: schedule.id.clone(), run_id: run.id.clone(), name: input.name, at: run.at, unread: input.unread,
-            }),
-        };
         let Some(stored) = self.retry_handoff("check schedule", &run.id, || control.schedule(schedule.id.clone())).await
-            else { return Ok(false) };
-        if !stored.as_ref().is_some_and(applies) { return Err(RunEnd::Skipped(None)) }
-        let Some(sending) = self.use_trees() else { return Ok(false) };
-        let tree = self.agent().tree(&root).ok_or_else(|| failed("the conversation's tree closed".to_owned()))?;
-        self.agent().wake(&root, Wake::Message(message)).await.map_err(failed)?;
-        drop(sending);
-        let session = tree.root().session();
-        Ok(self.save_session("save schedule input", &run.id, session).await.is_some())
+            else { return Ok(None) };
+        if !stored.as_ref().is_some_and(|current| pending.applies(current)) { return Err(RunEnd::Skipped(None)) }
+        pending.send_to(&Inbox(self), text).await.map_err(failed)
     }
 
     /// Records the run's end, which woke `conversation`, and tells the
     /// pages; a once schedule whose time woke the conversation is deleted, and
     /// a URL's calls that came while it worked start the next run.
-    async fn end_run(&self, run: &StoredRun, conversation: &ConversationId, end: RunEnd) {
+    async fn end_run(&self, active: &ActiveRun, conversation: &ConversationId, end: RunEnd) {
+        let run = active.record();
         let schedule = &run.schedule;
         let id = &run.id;
         let saved = self.retry_handoff("end schedule run", id, || {
-            self.services().control.end_schedule_run(run, end.clone())
+            self.services().control.end_schedule_run(active, end.clone())
         }).await;
         let Some(Some((state, deleted))) = saved else { return };
         let ms = u64::try_from(self.services().control.now().as_millisecond() - run.at.as_millisecond()).unwrap_or(0);
@@ -332,10 +335,11 @@ impl Shard {
         let control = &self.services().control;
         let runs = self.retry_handoff("read runs", conversation, || control.running_runs_in(conversation.clone())).await;
         let Some(runs) = runs else { return };
-        for run in runs {
+        for active in runs {
+            let run = active.record();
             let Some(turn) = &run.turn else {
                 // A run from an older backend, recorded before it chose the input.
-                self.end_run(&run, conversation, RunEnd::Skipped(None)).await;
+                self.end_run(&active, conversation, RunEnd::Skipped(None)).await;
                 continue;
             };
             let root = root_of(conversation);
@@ -376,7 +380,7 @@ impl Shard {
                 Some(None | Some(InputResult::Missing)) => RunEnd::Skipped(None),
                 Some(Some(InputResult::Ended(turn))) => RunEnd::Turn(turn),
             };
-            self.end_run(&run, conversation, end).await;
+            self.end_run(&active, conversation, end).await;
         }
     }
 }

@@ -188,7 +188,7 @@ impl Shard {
             headers: call.headers.into_iter().filter(|(name, _)| shown_header(name)).collect(),
             body: call.body.to_vec(),
         };
-        match control.accept_call(id.clone(), sealed, kept, since, super::schedule_day).await? {
+        match control.accept_call(id.clone(), sealed, kept, since).await? {
             CallStatus::Refused => return Ok(HookAnswer::Refused),
             CallStatus::Gather => self.rearm_schedules(),
             CallStatus::Held(conversation) => self.mark(jush_backend_page_sync::Part::Metadata(conversation)),

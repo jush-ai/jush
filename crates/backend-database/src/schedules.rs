@@ -7,11 +7,12 @@
 //! conversation. The backend's scheduler reads what it needs of these when it
 //! starts and when one changes; nothing here polls.
 
+mod delivery;
 mod starts;
 
-pub use starts::{Body, Due, Occurrence, RunInput};
-
-use std::ops::Range;
+pub use delivery::{ActiveRun, PendingRun, RunReceipt, ScheduleInbox};
+pub use starts::{Body, Due, Occurrence, WatchSample};
+use starts::RunInput;
 
 use jush_shared_types::{BlockId, NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
@@ -699,34 +700,11 @@ impl ControlService {
         }).await
     }
 
-    /// Equal times keep the order in which the clock recorded the tasks.
-    pub async fn next_run_input(&self, id: ScheduleId) -> Result<Option<(StoredSchedule, StoredRun, RunInput)>, StorageError> {
-        self.read(move |db, _| {
-            let record = db.query_row(
-                &format!("SELECT {RUN_COLUMNS}, input FROM schedule_runs
-                          WHERE schedule_id = ?1 AND state = 'running' AND input IS NOT NULL ORDER BY at, rowid LIMIT 1"),
-                [id.as_str()], |row| Ok((run_row(row), row.get::<_, String>("input")?)),
-            ).optional()?;
-            let Some((run, text)) = record else { return Ok(None) };
-            let run = run?;
-            let input = json(RUNS, "input", &text)?;
-            Ok(select_schedule(db, &run.schedule)?.map(|schedule| (schedule, run, input)))
-        }).await
-    }
-
-    pub async fn acknowledge_run(&self, run: &StoredRun) -> Result<(), StorageError> {
-        let (id, cause) = (run.id.clone(), run.cause);
-        self.call(move |db, _| {
-            let tx = db.transaction()?;
-            tx.execute("UPDATE schedule_runs SET input = NULL WHERE id = ?1 AND input IS NOT NULL", [id.as_str()])?;
-            if cause == RunCause::Url { release_calls(&tx, &id)?; }
-            Ok(tx.commit()?)
-        }).await
-    }
-
     /// Only the writer that moved the run out of `running` gets an end
     /// to publish. A stale read cannot erase a concurrent notification.
-    pub async fn end_schedule_run(&self, run: &StoredRun, end: RunEnd) -> Result<Option<(RunState, bool)>, StorageError> {
+    /// Failure or a skip can end an undelivered run, but an answer can't.
+    pub async fn end_schedule_run(&self, active: &ActiveRun, end: RunEnd) -> Result<Option<(RunState, bool)>, StorageError> {
+        let run = active.record();
         let received = matches!(end, RunEnd::Turn(_));
         let release = !received && run.cause == RunCause::Url;
         let (id, schedule) = (run.id.clone(), run.schedule.clone());
@@ -749,7 +727,7 @@ impl ControlService {
             let saved: Option<String> = tx.query_row(
                 "UPDATE schedule_runs SET state = CASE WHEN ?2 = 'done' AND notified THEN 'notified' ELSE ?2 END,
                     note = ?3, line = ?4, input = NULL, turn_id = CASE WHEN ?5 THEN turn_id END
-                 WHERE id = ?1 AND state = 'running' RETURNING state",
+                 WHERE id = ?1 AND state = 'running' AND (NOT ?5 OR input IS NULL) RETURNING state",
                 params![id.as_str(), state_str(state), note_text(&note), line, received], |row| row.get(0),
             ).optional()?;
             let Some(saved) = saved else { return Ok(None) };
@@ -764,7 +742,6 @@ impl ControlService {
     /// and whether to start a burst are decided against one schedule.
     pub async fn accept_call(
         &self, id: ScheduleId, sealed: Vec<u8>, call: NewCall, since: Timestamp,
-        day: fn(&StoredSchedule, Timestamp) -> Option<Range<Timestamp>>,
     ) -> Result<CallStatus, StorageError> {
         self.call(move |db, _| {
             let tx = db.transaction()?;
@@ -789,7 +766,7 @@ impl ControlService {
                 )?;
                 if seen { return Ok(CallStatus::Taken) }
             }
-            let held = !current.on() || starts::held(&tx, &current, day(&current, call.at).as_ref(), RunCause::Url, call.at, 1)?;
+            let held = !current.on() || starts::held(&tx, &current, RunCause::Url, call.at, 1)?;
             let (state, method, headers, body) = if held {
                 ("held", None, None, None)
             } else {
@@ -840,32 +817,8 @@ impl ControlService {
         }).await
     }
 
-    pub async fn schedule_limited(
-        &self, id: ScheduleId, day: Range<Timestamp>, limit: u32,
-    ) -> Result<bool, StorageError> {
-        self.call(move |db, _| starts::limited(db, &id, &day, limit)).await
-    }
-
     pub async fn schedule_last_fired(&self, id: ScheduleId) -> Result<Option<Timestamp>, StorageError> {
         self.call(move |db, _| starts::last_time(db, &id)).await
-    }
-
-    /// The running runs of the conversation `id`'s schedules, whose message
-    /// went to it.
-    pub async fn running_runs_in(&self, id: ConversationId) -> Result<Vec<StoredRun>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare_cached(&format!(
-                    "SELECT {RUN_COLUMNS} FROM schedule_runs
-                     WHERE state = 'running' AND input IS NULL
-                       AND schedule_id IN (SELECT id FROM schedules WHERE conversation_id = ?1)
-                     ORDER BY at"
-                ))?
-                .query_map([id.as_str()], |row| Ok(run_row(row)))?
-                .map(|row| row?)
-                .collect()
-        })
-        .await
     }
 
     /// Each conversation that owes an outcome, not those still awaiting

@@ -354,7 +354,7 @@ impl Shard {
             Trigger::Change { every_minutes, .. } => {
                 let due = Timestamp::truncate(self.watch_due(schedule, *every_minutes));
                 // At its limit it waits for the next day.
-                Some(match self.limit_reached(schedule, now).await? {
+                Some(match self.services().control.schedule_limit_reached(schedule, now).await? {
                     Some(tomorrow) => tomorrow.max(due),
                     None => due,
                 })
@@ -786,7 +786,7 @@ impl Shard {
                 }
                 let due = Timestamp::truncate(self.watch_due(schedule, *every_minutes));
                 if due > now { return Ok(Some(deadline(due))) }
-                if let Some(tomorrow) = self.limit_reached(schedule, now).await? {
+                if let Some(tomorrow) = self.services().control.schedule_limit_reached(schedule, now).await? {
                     self.register(schedule, Occurrence::WatchLimit { at: now }).await?;
                     return Ok(Some(deadline(tomorrow)));
                 }
@@ -855,28 +855,6 @@ impl Shard {
             None => schedule.since.to_jiff(),
         }
     }
-
-    /// When the schedule's daily limit is reached, the start of the next
-    /// day, from which it runs again; none while runs are left today or it
-    /// has no limit.
-    async fn limit_reached(
-        &self,
-        schedule: &StoredSchedule,
-        now: Timestamp,
-    ) -> Result<Option<Timestamp>, StorageError> {
-        let Some(limit) = schedule.max_runs_per_day else {
-            return Ok(None);
-        };
-        let Some(day) = schedule_day(schedule, now) else { return Ok(None) };
-        let limited = self.services().control.schedule_limited(schedule.id.clone(), day.clone(), limit).await?;
-        Ok(limited.then_some(day.end))
-    }
-}
-
-fn schedule_day(schedule: &StoredSchedule, at: Timestamp) -> Option<std::ops::Range<Timestamp>> {
-    let zone = plan::zone(&schedule.time_zone).ok()?;
-    let (today, tomorrow) = plan::day_bounds(at.to_jiff(), &zone);
-    Some(Timestamp::truncate(today)..Timestamp::truncate(tomorrow))
 }
 
 /// Open users with schedules or outstanding requests for a reply. Neither

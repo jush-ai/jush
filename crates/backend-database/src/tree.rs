@@ -1541,7 +1541,7 @@ pub fn message_result(
 
 /// A schedule's message may open a turn or join one as a steer. A block
 /// on a replaced branch is still a receipt, never permission to redeliver.
-pub fn received_schedule(db: &Connection, node: &NodeId, input: &TurnId) -> Result<bool, StorageError> {
+pub(crate) fn received_schedule(db: &Connection, node: &NodeId, input: &TurnId) -> Result<bool, StorageError> {
     let written: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'user' AND turn_id = ?2)
              OR EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'steer' AND id = ?2)

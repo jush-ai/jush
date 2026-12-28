@@ -17,7 +17,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_backend_database::schedules::{Occurrence, RunCause, StoredSchedule, WatchOutput};
+use jush_backend_database::schedules::{Occurrence, RunCause, StoredSchedule, WatchOutput, WatchSample};
 use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_device_access::root_of;
 use jush_backend_device_access::shells::agent_env_number;
@@ -28,7 +28,7 @@ use jush_device_interface::{
     CommandRecord, Device as _, Ending, ExecRequest, DeviceError, JobCaller, Numbers, OutputRecord, PageFeed,
     ShellEnvironment,
 };
-use jush_shared_types::{NodeId, Sequence, StreamKind};
+use jush_shared_types::{NodeId, Sequence, StreamKind, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{RunNote, Trigger};
 use futures_util::future::LocalBoxFuture;
@@ -51,6 +51,29 @@ enum Checked {
     Unrunnable(Unrunnable),
     TimedOut,
     Failed(String),
+}
+
+impl Checked {
+    fn sample(self, schedule: &StoredSchedule, at: Timestamp) -> Option<WatchSample> {
+        let error = |note| WatchSample::Error { at, note };
+        Some(match self {
+            Checked::Output(now, digest) => {
+                let change = schedule.watch.as_ref()
+                    .filter(|before| before.digest != digest || before.exit != now.exit)
+                    .map(|before| {
+                        let before = Output { stdout: before.stdout.clone(), exit: before.exit };
+                        let extra = super::message::Extra::Change { before, now: now.clone() };
+                        super::message::text(&schedule.name, &schedule.time_zone, &schedule.prompt, RunCause::Change, at, &extra)
+                    });
+                let output = WatchOutput { stdout: now.stdout, digest, exit: now.exit, checked_at: at };
+                WatchSample::Output { output, change }
+            }
+            Checked::Unrunnable(Unrunnable::Gone) => return None,
+            Checked::Unrunnable(Unrunnable::Offline { name, .. }) => error(RunNote::Offline { device: name }),
+            Checked::TimedOut => error(RunNote::CommandTimedOut),
+            Checked::Failed(message) => error(RunNote::CommandFailed { message }),
+        })
+    }
 }
 
 /// A watch's jobs have no page that follows them.
@@ -209,27 +232,10 @@ impl Shard {
         let checked = self.run_watch_command(schedule, command.clone(), stop).await;
         if stop.is_cancelled() { return }
         let at = self.services().control.now();
-        let error = |note| Occurrence::WatchError { at, note };
-        let observation = match checked {
-            Checked::Output(now, digest) => {
-                let change = schedule.watch.as_ref()
-                    .filter(|before| before.digest != digest || before.exit != now.exit)
-                    .map(|before| {
-                        let before = Output { stdout: before.stdout.clone(), exit: before.exit };
-                        let extra = super::message::Extra::Change { before, now: now.clone() };
-                        super::message::text(&schedule.name, &schedule.time_zone, &schedule.prompt, RunCause::Change, at, &extra)
-                    });
-                let output = WatchOutput { stdout: now.stdout, digest, exit: now.exit, checked_at: at };
-                Occurrence::Watch { output, change }
-            }
-            Checked::Unrunnable(Unrunnable::Gone) => return,
-            Checked::Unrunnable(Unrunnable::Offline { name, .. }) => error(RunNote::Offline { device: name }),
-            Checked::TimedOut => error(RunNote::CommandTimedOut),
-            Checked::Failed(message) => error(RunNote::CommandFailed { message }),
-        };
+        let Some(sample) = checked.sample(schedule, at) else { return };
         // The command may no longer give this answer. Retry only the save,
         // until a pause, edit or shutdown stops this check.
-        jush_agent_store::retry_handoff(stop.cancelled(), || self.register(schedule, observation.clone()), |error| {
+        jush_agent_store::retry_handoff(stop.cancelled(), || self.register(schedule, Occurrence::Watch(sample.clone())), |error| {
             tracing::warn!(event = "schedule_watch.record_failed", schedule = %schedule.id, %error, "a sample waits to be recorded");
         }).await;
     }

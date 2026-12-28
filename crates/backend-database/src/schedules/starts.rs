@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 
+use jiff::civil::{Date, Time};
+use jiff::tz::TimeZone;
 use jush_shared_types::{BlockId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
@@ -27,11 +29,16 @@ pub struct Due {
 pub enum Occurrence {
     Time { after: Timestamp, due: Vec<Due> },
     Now(Due),
-    Watch { output: WatchOutput, change: Option<String> },
-    WatchError { at: Timestamp, note: RunNote },
+    Watch(WatchSample),
     WatchLimit { at: Timestamp },
     Calls { at: Timestamp, through: i64 },
     Finish(PendingFinish),
+}
+
+#[derive(Clone)]
+pub enum WatchSample {
+    Output { output: WatchOutput, change: Option<String> },
+    Error { at: Timestamp, note: RunNote },
 }
 
 /// The immutable part of the message that isn't already in the run. A
@@ -39,7 +46,7 @@ pub enum Occurrence {
 #[derive(serde::Serialize, serde::Deserialize, garde::Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct RunInput {
+pub(super) struct RunInput {
     pub since: Timestamp,
     pub name: String,
     pub unread: bool,
@@ -72,7 +79,7 @@ pub(super) fn last_time(db: &Connection, id: &ScheduleId) -> Result<Option<Times
     at.map(|at| super::decode(super::RUNS, "at", Timestamp::from_millisecond(at))).transpose()
 }
 
-pub(super) fn limited(
+fn limited(
     db: &Connection, id: &ScheduleId, day: &Range<Timestamp>, limit: u32,
 ) -> Result<bool, StorageError> {
     Ok(db.query_row(
@@ -84,11 +91,14 @@ pub(super) fn limited(
 /// Count every held call once, including calls that arrived before the
 /// last place was taken. A watch at its limit leaves the baseline alone.
 pub(super) fn held(
-    db: &Connection, schedule: &StoredSchedule, day: Option<&Range<Timestamp>>,
+    db: &Connection, schedule: &StoredSchedule,
     cause: RunCause, at: Timestamp, calls: u32,
 ) -> Result<bool, StorageError> {
-    let (Some(limit), Some(day)) = (schedule.max_runs_per_day, day) else { return Ok(false) };
-    if !limited(db, &schedule.id, day, limit)? { return Ok(false) }
+    // Both the limit and its time zone belong to the row read in this
+    // transaction, not the snapshot the trigger saw.
+    let Some(limit) = schedule.max_runs_per_day else { return Ok(false) };
+    let Some(day) = schedule.day(at) else { return Ok(false) };
+    if !limited(db, &schedule.id, &day, limit)? { return Ok(false) }
     let previous: Option<String> = db.query_row(
         "SELECT id FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND at < ?3
            AND state = 'skipped' AND json_extract(note, '$.kind') = 'limit' ORDER BY at DESC LIMIT 1",
@@ -118,11 +128,38 @@ pub(super) fn working(db: &Connection, id: &ScheduleId) -> Result<bool, StorageE
     )?)
 }
 
+impl StoredSchedule {
+    /// Count between local midnights. A change of offset can make the day
+    /// shorter or longer than 24 hours.
+    fn day(&self, at: Timestamp) -> Option<Range<Timestamp>> {
+        let zone = TimeZone::get(&self.time_zone).ok()?;
+        let today = at.to_jiff().to_zoned(zone.clone()).date();
+        let start = |date: Date| {
+            zone.to_ambiguous_zoned(date.to_datetime(Time::midnight()))
+                .compatible()
+                .map(|zoned| Timestamp::truncate(zoned.timestamp()))
+                .unwrap_or(at)
+        };
+        Some(start(today)..start(today.tomorrow().unwrap_or(today)))
+    }
+}
+
 impl ControlService {
+    /// A preview for the next check. Registration enforces the limit in
+    /// the transaction that counts the new occurrence.
+    pub async fn schedule_limit_reached(
+        &self, schedule: &StoredSchedule, now: Timestamp,
+    ) -> Result<Option<Timestamp>, StorageError> {
+        let Some(limit) = schedule.max_runs_per_day else { return Ok(None) };
+        let Some(day) = schedule.day(now) else { return Ok(None) };
+        let id = schedule.id.clone();
+        self.call(move |db, _| Ok(limited(db, &id, &day, limit)?.then_some(day.end))).await
+    }
+
     /// None if the schedule no longer takes this occurrence. Only a
     /// committed running row can start delivery, including after a restart.
     pub async fn register_runs(
-        &self, schedule: &StoredSchedule, occurrence: Occurrence, day: Option<Range<Timestamp>>,
+        &self, schedule: &StoredSchedule, occurrence: Occurrence,
     ) -> Result<Option<Vec<StoredRun>>, StorageError> {
         let original = schedule.clone();
         self.call(move |db, _| {
@@ -132,7 +169,7 @@ impl ControlService {
             if !active && !matches!(occurrence, Occurrence::Now(_) | Occurrence::Finish(_)) {
                 return Ok(None);
             }
-            let runs = register(&tx, &original, &current, occurrence, day.as_ref())?;
+            let runs = register(&tx, &original, &current, occurrence)?;
             tx.commit()?;
             Ok(Some(runs))
         }).await
@@ -141,7 +178,7 @@ impl ControlService {
 
 fn register(
     db: &Connection, original: &StoredSchedule, current: &StoredSchedule,
-    occurrence: Occurrence, day: Option<&Range<Timestamp>>,
+    occurrence: Occurrence,
 ) -> Result<Vec<StoredRun>, StorageError> {
     let mut runs = Vec::new();
     let input = |body| RunInput {
@@ -160,11 +197,11 @@ fn register(
             for task in due { timed(task, RunCause::Time)? }
         }
         Occurrence::Now(due) => timed(due, RunCause::Now)?,
-        Occurrence::Watch { output, change } => {
+        Occurrence::Watch(WatchSample::Output { output, change }) => {
             if original.watch != current.watch { return Ok(runs) }
             if let Some(text) = change {
                 let at = output.checked_at;
-                if held(db, current, day, RunCause::Change, at, 1)? { return Ok(runs) }
+                if held(db, current, RunCause::Change, at, 1)? { return Ok(runs) }
                 timed(Due { at, task: None, text }, RunCause::Change)?;
             }
             db.execute(
@@ -173,8 +210,8 @@ fn register(
                 params![current.id.as_str(), output.stdout, output.digest, output.exit, output.checked_at.as_millisecond()],
             )?;
         }
-        Occurrence::WatchLimit { at } => { held(db, current, day, RunCause::Change, at, 0)?; }
-        Occurrence::WatchError { at, note } => {
+        Occurrence::WatchLimit { at } => { held(db, current, RunCause::Change, at, 0)?; }
+        Occurrence::Watch(WatchSample::Error { at, note }) => {
             let mut run = StoredRun::new(current, RunCause::Change, at, new_run_id());
             run.state = if matches!(note, RunNote::Offline { .. }) { RunState::Skipped } else { RunState::Failed };
             run.turn = None;
@@ -188,7 +225,7 @@ fn register(
                 params![current.id.as_str(), through], |row| row.get(0),
             )?;
             if count == 0 { return Ok(runs) }
-            if held(db, current, day, RunCause::Url, at, count)? {
+            if held(db, current, RunCause::Url, at, count)? {
                 db.execute(
                     "UPDATE schedule_calls SET state = 'held', method = NULL, headers = NULL, body = NULL
                      WHERE schedule_id = ?1 AND state = 'pending' AND run_id IS NULL AND id <= ?2",
@@ -209,7 +246,7 @@ fn register(
             if db.execute("DELETE FROM pending_finishes WHERE run_id = ?1", [finish.run.as_str()])? == 0 {
                 return Ok(runs);
             }
-            if !finish.applies(current) || held(db, current, day, RunCause::Done, finish.at, 1)? {
+            if !finish.applies(current) || held(db, current, RunCause::Done, finish.at, 1)? {
                 return Ok(runs);
             }
             let run = StoredRun::new(current, RunCause::Done, finish.at, finish.run);
