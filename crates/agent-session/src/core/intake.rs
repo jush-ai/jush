@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Activity, Prompt, SessionCore, Written};
 use crate::{
     ActionEnd, ActionResult, SessionShared, TurnAdmission, TurnError, TurnSource,
-    cancel::{CancelReason, TurnCancel}, editing::EditError, input::Take, persist,
+    cancel::{CancelReason, TurnCancel}, editing::EditError, input::Take, persist, turn::Turn,
 };
 
 pub(crate) enum InputBoundary {
@@ -38,38 +38,39 @@ impl TurnAdmission {
     }
 }
 
-impl SessionShared {
+impl Turn<'_> {
     /// Write the opening before a model switch. If the switch fails or is
     /// stopped, the turn that ends must already contain the message.
     pub(crate) async fn open_message(
         &self,
-        cancel: &TurnCancel,
         content: &[UserContentBlock],
         comments: &[MessageComment],
         prompt: &Prompt,
     ) -> Result<(), TurnError> {
-        let admission = self.begin_turn(cancel, prompt.source()).await?;
-        let preamble = cancel.guard(self.runtime.preamble()).await?;
+        let (s, cancel) = self.parts();
+        let admission = self.begin_turn(prompt.source()).await?;
+        let preamble = cancel.guard(s.runtime.preamble()).await?;
         let schedule = prompt.schedule();
         let save = admission.needs_opening_save() || schedule.is_some();
-        self.update(|core| {
+        s.update(|core| {
             core.push_user(core.turn(), content.to_vec(), comments.to_vec(), preamble, schedule);
         });
         if save {
-            persist::save_input(self, cancel).await?;
+            persist::save_input(s, cancel).await?;
         }
         Ok(())
     }
 
     /// False if the input that woke the worker no longer opens a turn.
-    pub(crate) async fn open_continuation(&self, cancel: &TurnCancel) -> Result<bool, TurnError> {
-        let Some(source) = self.update(SessionCore::continuation_source) else { return Ok(false) };
+    pub(crate) async fn open_continuation(&self) -> Result<bool, TurnError> {
+        let (s, cancel) = self.parts();
+        let Some(source) = s.update(SessionCore::continuation_source) else { return Ok(false) };
         if let TurnSource::Reply(asked) = source {
-            if !self.begin_reply(cancel, asked).await? { return Ok(false) }
+            if !s.begin_reply(cancel, asked).await? { return Ok(false) }
         } else {
-            self.begin_turn(cancel, source).await?;
+            self.begin_turn(source).await?;
         }
-        self.take_checked(cancel, |core| {
+        s.take_checked(cancel, |core| {
             if matches!(source, TurnSource::Reply(_)) && core.inputs.opening().is_none() {
                 return Written::Nothing;
             }
@@ -77,8 +78,9 @@ impl SessionShared {
         }).await
     }
 
-    pub(crate) async fn take_input(&self, cancel: &TurnCancel, at: InputBoundary) -> Result<(), TurnError> {
-        self.take_checked(cancel, |core| match at {
+    pub(crate) async fn take_input(&self, at: InputBoundary) -> Result<(), TurnError> {
+        let (s, cancel) = self.parts();
+        s.take_checked(cancel, |core| match at {
             InputBoundary::BeforeRequest => core.write_inputs(Take::Everything, "before_request"),
             InputBoundary::AfterStream => core.write_inputs(Take::AgentMessages, "after_stream"),
             InputBoundary::AfterStep => core.write_inputs(Take::AllButSteers, "after_step"),
@@ -87,6 +89,15 @@ impl SessionShared {
         Ok(())
     }
 
+    pub(crate) async fn begin_turn(&self, source: TurnSource) -> Result<TurnAdmission, TurnError> {
+        let (s, cancel) = self.parts();
+        let turn = s.read(SessionCore::turn);
+        cancel.guard(s.runtime.begin_turn(turn, source)).await?
+            .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))
+    }
+}
+
+impl SessionShared {
     async fn take_checked(
         &self,
         cancel: &TurnCancel,
@@ -212,13 +223,5 @@ impl SessionShared {
         }, |error: &String| tracing::warn!(event = "wake.admission_failed", %turn, %error)).await;
         cancel.check()?;
         Ok(result.unwrap_or(false))
-    }
-
-    pub(crate) async fn begin_turn(
-        &self, cancel: &TurnCancel, source: TurnSource,
-    ) -> Result<TurnAdmission, TurnError> {
-        let turn = self.read(SessionCore::turn);
-        cancel.guard(self.runtime.begin_turn(turn, source)).await?
-            .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))
     }
 }

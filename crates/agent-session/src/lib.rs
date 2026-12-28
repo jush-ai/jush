@@ -48,9 +48,10 @@
 //!
 //! # Taking input
 //!
-//! The worker opens a message or a continuation. The turn loop names the
-//! boundary it reached. Neither drains a queue or decides when to save
-//! new input.
+//! The worker asks `turn::opening` to send, continue, retry, resume, or
+//! edit. Only the turn module can enter its request loop. A new action
+//! must account for work already in the history, not just what the loop
+//! takes from the queue. The loop names the boundary it reached.
 //! `core::intake` requires assignment admission for a member's requested
 //! reply, checks the address again after admission, takes input in one
 //! state change and saves what must survive before the model sees it.

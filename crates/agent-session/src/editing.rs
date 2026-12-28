@@ -54,7 +54,7 @@ use tokio::sync::watch;
 
 use super::{
     ErrorReport,
-    SessionShared, TurnError, cancel::TurnCancel, compaction, core::SessionCore, persist, turn, window,
+    SessionShared, TurnError, cancel::TurnCancel, core::SessionCore, persist, turn::Turn, window,
 };
 
 /// One part of an edit's content as the session receives it, the message's
@@ -222,13 +222,10 @@ pub fn regenerate_digest(request: &RegenerateRequest) -> String {
     canonical_digest(request).expect("a regenerate request serializes")
 }
 
-/// The edit action.
-///
-/// It prepares the replacement turn beside the accepted history, commits it
-/// with its receipt in one save, adopts it, closes the runtimes it discarded,
-/// and runs the replacement's turn on a runtime fork. Until the save commits,
-/// nothing of the history changes.
-pub(super) async fn run(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
+/// Commits the replacement and its receipt before the turn opens. Until
+/// the save commits, nothing of the accepted history changes.
+pub(super) async fn replace(turn: &Turn<'_>) -> Result<(), TurnError> {
+    let (s, cancel) = turn.parts();
     // Held until the edit is accepted or rejected: the replacement's turn
     // may start and close children again.
     let reservation = cancel
@@ -295,12 +292,7 @@ pub(super) async fn run(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<()
         runtime.close().await;
     }
     drop(reservation);
-    s.begin_turn(cancel, super::TurnSource::User).await?;
-    // The replacement's first request lands no switch, so its facts are
-    // brought up to date here, before its preflight reads them.
-    turn::refresh_facts(s, cancel).await?;
-    compaction::preflight(s, cancel).await?;
-    turn::run_replacement(s, cancel).await
+    Ok(())
 }
 
 /// What the edited message, a `user` or a `steer` block, holds.

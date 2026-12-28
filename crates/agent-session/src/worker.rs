@@ -6,20 +6,16 @@
 
 use std::rc::{Rc, Weak};
 
-use jush_agent_transcript::{opens_input_turn, resume_point, resume_point_within, rewind, turn_of, unwind};
-use jush_provider_common::{Ahead, ErrorCode};
-use jush_shared_types::{Block, TurnId};
+use jush_provider_common::Ahead;
 use tokio::sync::Notify;
 use tracing::Instrument as _;
-
-use jush_conversation_lane_protocol::AgentCode;
 
 use super::{
     ActionEnd, ActionReply, ErrorReport, SessionEvent, SessionShared, Settle, TurnError, ahead,
     cancel::TurnCancel,
     compaction,
     core::{ActionKind, Conclusion, SessionCore, StartedAction},
-    editing, persist, turn, window,
+    editing, persist, turn::opening,
 };
 
 /// Delivers the events a turn's end held when the action ends, on every
@@ -157,16 +153,12 @@ async fn execute(
 ) -> Result<(), TurnError> {
     match kind {
         ActionKind::Send { content, comments, prompt } => {
-            s.open_message(cancel, content, comments, prompt).await?;
-            run_opened(s, cancel).await
+            opening::send(s, cancel, content, comments, prompt).await
         }
-        ActionKind::Continue | ActionKind::OpenReply => {
-            if !s.open_continuation(cancel).await? { return Ok(()) }
-            run_opened(s, cancel).await
-        }
-        ActionKind::Retry => retry(s, cancel).await,
-        ActionKind::Resume { reason, source } => resume(s, cancel, reason.clone(), *source).await,
-        ActionKind::Edit => editing::run(s, cancel).await,
+        ActionKind::Continue | ActionKind::OpenReply => opening::continue_queued(s, cancel).await,
+        ActionKind::Retry => opening::retry(s, cancel).await,
+        ActionKind::Resume { reason, source } => opening::resume(s, cancel, reason.clone(), *source).await,
+        ActionKind::Edit => opening::edit(s, cancel).await,
         ActionKind::Switch { target, to } => editing::switch(s, cancel, target, *to).await,
         ActionKind::Clear => {
             clear(s);
@@ -218,129 +210,6 @@ fn clear(s: &SessionShared) {
         // The media before the clear are no longer replayed.
         core.release_media();
     });
-}
-
-/// Discards the last input turn and runs it again from its input: the block
-/// that opened it stays, with the turn's steers and every agent message after
-/// it.
-async fn retry(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
-    let turn = {
-        let _turn = s.persist_gate.acquire().await;
-        // The input turn may have begun before the window, as when a
-        // compaction ran inside it: the window then holds no block that
-        // opens it, or only an agent message of a turn that began before.
-        // A turn before the last clear is given up, never retried; one after
-        // it began after it, since the user clears only while nothing runs.
-        let rewind = loop {
-            let (found, cleared) = s.read(|core| {
-                let blocks = core.transcript.blocks();
-                let clear = blocks.iter().rposition(|block| matches!(block, Block::Clear(_)));
-                let found = rewind(blocks).filter(|rewind| match clear {
-                    Some(clear) => rewind.input > clear,
-                    None => core.transcript.start() == 0 || opens_input_turn(&blocks[rewind.input]),
-                });
-                (found, clear.is_some())
-            });
-            if let Some(found) = found {
-                break found;
-            }
-            if cleared || !window::reach_further(s).await? {
-                return Err(TurnError::refused(AgentCode::NothingToRetry, "There is no input turn to retry"));
-            }
-        };
-        persist::commit_rewrite_held(s, rewind.retained).await?;
-        s.update(SessionCore::reset_audio_eviction);
-        rewind.turn
-    };
-    rerun(s, cancel, turn, super::TurnSource::User).await
-}
-
-/// Runs `turn` again from its input, which is the history's last turn.
-async fn rerun(s: &Rc<SessionShared>, cancel: &TurnCancel, turn: TurnId, source: super::TurnSource) -> Result<(), TurnError> {
-    s.update(|core| core.take_over_turn(turn));
-    s.begin_turn(cancel, source).await?;
-    run_opened(s, cancel).await
-}
-
-async fn run_opened(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
-    turn::apply_switch(s, cancel).await?;
-    compaction::preflight(s, cancel).await?;
-    turn::run(s, cancel).await
-}
-
-/// Finishes an unfinished turn.
-///
-/// It unwinds the turn to its resume point, keeping the compactions after it,
-/// marks the stop it continues as resumed, appends a `resume` block and infers
-/// again. A turn that left nothing but leftovers runs again from its input, as
-/// a retry does. A turn a filtered reply ended tells the model so, as one
-/// that goes on after a filtered reply does.
-async fn resume(
-    s: &Rc<SessionShared>,
-    cancel: &TurnCancel,
-    mut reason: Option<String>,
-    source: super::TurnSource,
-) -> Result<(), TurnError> {
-    let (point, resumed_turn_started_at) = {
-        let _turn = s.persist_gate.acquire().await;
-        // The scan may pass the whole window, as one that holds a
-        // compaction and leftovers: it goes on before it.
-        let point = loop {
-            let found = s.read(|core| {
-                let blocks = core.transcript.blocks();
-                resume_point_within(blocks).or_else(|| (core.transcript.start() == 0).then(|| resume_point(blocks)))
-            });
-            if let Some(found) = found {
-                break found;
-            }
-            window::reach_further(s).await?;
-        };
-        // The unwind comes before a pending switch lands: a switch that
-        // compacts would move the cut.
-        let (kept, filtered, started_at) = s.read(|core| {
-            let blocks = core.transcript.blocks();
-            let filtered = blocks[point.cut..].iter().any(|block| {
-                matches!(block, Block::Error(error) if error.code.as_deref() == Some(ErrorCode::Filtered.as_str()))
-            });
-            let started_at = blocks[..point.cut]
-                .iter()
-                .rev()
-                .find_map(turn_of)
-                .and_then(|resumed_turn| {
-                    blocks
-                        .iter()
-                        .find(|block| turn_of(block) == Some(resumed_turn))
-                        .map(Block::created_at)
-                });
-            (unwind(blocks, point.cut), filtered, started_at)
-        });
-        persist::commit_rewrite_held(s, kept).await?;
-        s.update(SessionCore::reset_audio_eviction);
-        if filtered {
-            reason.get_or_insert_with(|| turn::FILTERED_REASON.to_owned());
-        }
-        (point, started_at)
-    };
-    if let Some(turn) = point.rerun {
-        return rerun(s, cancel, turn, source).await;
-    }
-    let admission = s.begin_turn(cancel, source).await?;
-    // A stop that came during the save is recorded after the published
-    // rewrite, and no `resume` block without a turn is left.
-    cancel.check()?;
-    s.update(|core| {
-        if let Some(at) = resumed_turn_started_at {
-            core.latch_turn_started_at(at);
-        }
-        core.mark_abort_resumed();
-    });
-    turn::apply_switch(s, cancel).await?;
-    s.update(|core| core.push_resume(reason));
-    if admission.needs_opening_save() {
-        persist::save_input(s, cancel).await?;
-    }
-    compaction::preflight(s, cancel).await?;
-    turn::run(s, cancel).await
 }
 
 /// Ends a switch of versions, unless dispose stopped it.
