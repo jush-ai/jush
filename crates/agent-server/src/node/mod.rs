@@ -162,13 +162,14 @@ impl<H: DeviceResolver> Node<H> {
     /// The node's commands are `commands`, `inherited` with the node's
     /// `jush agent` group grafted for `subagent_capability`, from now on: its
     /// shells' jobs offer them as they start, and its jobs' calls run in them.
-    /// Its static capability index stays.
+    /// Its static capability index stays. Returns whether every existing
+    /// shell took the commands as well.
     pub(crate) fn replace_commands(
         &self,
         inherited: Rc<CommandSet>,
         commands: Rc<CommandSet>,
         subagent_capability: SubagentCapability,
-    ) {
+    ) -> bool {
         self.runtime.inherited.replace(inherited);
         self.runtime.commands.replace(commands.clone());
         self.runtime.subagent_capability.set(subagent_capability);
@@ -182,7 +183,9 @@ impl<H: DeviceResolver> Node<H> {
                 %error,
                 "a shell refused the node's new commands"
             );
+            return false;
         }
+        true
     }
 
     /// Stops a running command through the node's environment that runs it,

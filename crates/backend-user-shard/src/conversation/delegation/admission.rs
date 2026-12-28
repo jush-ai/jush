@@ -11,7 +11,7 @@ use jush_backend_database::subagent_conversations::{
 };
 use jush_backend_database::tree::Delivery;
 use jush_shared_gates::KeyedPermit;
-use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, ModelSelection, QueuedMessage, Sender, TurnId, UserContentBlock};
+use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, QueuedMessage, Sender, TurnId, UserContentBlock};
 use jush_web_api_protocol::ids::ConversationId;
 
 use super::{Delegation, Member, Target, text};
@@ -143,13 +143,13 @@ impl Delegation {
 
     /// Keep the saved change and the live model on the same assignment.
     pub(in crate::conversation) async fn refresh_setup(
-        &self, observed: RoundId, previous: Option<&ModelSelection>, update: SubagentSetupUpdate,
+        &self, observed: RoundId, update: SubagentSetupUpdate,
     ) -> Result<(), String> {
         let target = self.target(&observed.conversation).await;
-        let model = update.model.as_ref().filter(|m| Some(*m) != previous).cloned();
         self.run(async move {
             if target.host().control().refresh_setup(observed, update).await.map_err(text)? {
-                target.refresh(model).await;
+                // An opening tree also needs the new command revision.
+                target.adopt_commands().await?;
             }
             Ok(())
         }).await
@@ -251,7 +251,6 @@ impl Reopen {
         if self.target.host().assigned(&id) || self.target.turn_goes_on() {
             return Err(changed(number));
         }
-        let model = update.model.clone();
         let reopened = match control.reopen_subagent_conversation(
             self.previous.id(), Opening::Dispatch { request, max_live, update },
         ).await.map_err(text)? {
@@ -271,7 +270,9 @@ impl Reopen {
         };
         self.target.profile_resolved();
         self.target.started(&reopened);
-        self.target.refresh(model).await;
+        if let Err(error) = self.target.adopt_commands().await {
+            tracing::warn!(event = "subagent.profile_refresh_failed", subagent = %id, %error);
+        }
         self.target.start_assignment(reopened.round, reopened.caller_id()).await;
         let owner = self.target.owner.clone();
         drop(self.target);

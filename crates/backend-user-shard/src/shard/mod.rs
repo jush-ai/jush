@@ -185,6 +185,7 @@ pub struct Shard {
     restart_resumes: RestartResumes,
     /// Runtime state for independent subagent conversations.
     subagents: crate::conversation::agents::SubagentRuntime,
+    profile_updates: subagents::ProfileUpdates,
     idle_compactions: IdleCompactions,
     /// The turns its conversations' trees work on, and the agents' own
     /// notifications, for the user's push notifications.
@@ -301,6 +302,7 @@ impl Shard {
             retry_resumes: RetryResumes::default(),
             restart_resumes: RestartResumes::default(),
             subagents: crate::conversation::agents::SubagentRuntime::default(),
+            profile_updates: subagents::ProfileUpdates::default(),
             idle_compactions: IdleCompactions::default(),
             notifications: Notifications::default(),
             rest: Default::default(),

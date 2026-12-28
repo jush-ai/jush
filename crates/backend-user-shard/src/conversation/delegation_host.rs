@@ -14,7 +14,7 @@ use jush_backend_database::wakes::Handoff;
 use jush_backend_device_access::root_of;
 use jush_backend_device_access::job_evidence::Evidence;
 use jush_shared_gates::GateLease;
-use jush_shared_types::{AgentMessage, BlockId, ModelSelection, QueuedMessage};
+use jush_shared_types::{AgentMessage, BlockId, QueuedMessage};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use tokio::task::JoinHandle;
 
@@ -149,16 +149,6 @@ impl Target {
 
     pub(super) fn profile_resolved(&self) {
         self.host().0.subagents().set_profile_unavailable(&self.id(), false);
-    }
-
-    pub(super) async fn refresh(&self, model: Option<ModelSelection>) {
-        let agent = self.host().0.agent();
-        let root = self.turn().key();
-        if agent.tree(root).is_none() { return }
-        if let Some(model) = model && let Ok(Some(switch)) = agent.prepare_switch(root, model).await {
-            agent.switch_model(root, switch).await;
-        }
-        let _ = self.adopt_commands().await;
     }
 
     pub(super) async fn carry(&self, from: &ConversationId, text: &str) -> Result<String, String> {

@@ -42,7 +42,7 @@ use jush_device_interface::{PageState, PageView, RegisterError, ShellEnvironment
 use jush_shared_gates::{ActivityGate, KeyedSerialGate, Reservation};
 use jush_shared_types::{
     Timestamp,
-    AgentMessage, Clock, CommandId, NodeId, QueuedMessage, SessionPhase, TurnId, UserContentBlock,
+    AgentMessage, Clock, CommandId, ModelSelection, NodeId, QueuedMessage, SessionPhase, TurnId, UserContentBlock,
 };
 use futures_util::future::join_all;
 use tokio::sync::watch;
@@ -453,7 +453,7 @@ impl<H: DeviceResolver> Tree<H> {
         role: NodeRole,
         node_can_spawn: bool,
     ) -> super::commands::SubagentCapability {
-        let spawning = server.spawning_allowed(self.root.id()).await;
+        let spawning = server.spawning_allowed(self.root.id()).await.unwrap_or(false);
         let has_subagents = server.has_subagents(self.root.id()).await;
         let in_pool = server.is_pool_mode(self.root.id()).await;
         super::commands::SubagentCapability::for_node(
@@ -474,13 +474,65 @@ impl<H: DeviceResolver> Tree<H> {
         server: &Rc<AgentServer<H>>,
     ) -> Result<(), String> {
         let _guard = self.commands_refresh.lock().await;
+        let result = self.install_commands(server).await;
+        let root = self.root.id();
+        if self.listed(server) {
+            let mut incomplete = server.incomplete_commands.borrow_mut();
+            if matches!(result, Ok(true)) {
+                incomplete.remove(root);
+            } else {
+                incomplete.insert(root.clone());
+            }
+        }
+        result.map(|_| ())
+    }
+
+    /// A tree can be evicted and replaced while a settings read awaits.
+    fn listed(&self, server: &AgentServer<H>) -> bool {
+        server.trees.borrow().get(self.root.id()).is_some_and(|tree| std::ptr::eq(&**tree, self))
+    }
+
+    /// An edit can commit before an opening tree is listed. Reconcile
+    /// the member's model with its settings even on that first refresh.
+    async fn follow_model(&self, server: &AgentServer<H>, model: &ModelSelection) -> bool {
+        if *model == self.root.session().latest_model() {
+            return true;
+        }
+        let root = self.root.id();
+        match server.prepare_switch(root, model.clone()).await {
+            Ok(Some(switch)) => {
+                if self.listed(server) {
+                    server.switch_model(root, switch).await;
+                } else {
+                    switch.discard().await;
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(
+                    event = "subagent.model_switch_failed", conversation = %root, %error,
+                    "could not prepare the subagent's model"
+                );
+                false
+            }
+        }
+    }
+
+    /// A partial read still installs the commands safe to offer now.
+    async fn install_commands(&self, server: &Rc<AgentServer<H>>) -> Result<bool, String> {
+        let mut complete = true;
         if let Some(coordinator) = server.coordinator() {
             match coordinator.root_setup(self.root.id()).await {
                 Ok(setup) => {
+                    if let Some(model) = setup.as_ref().and_then(|setup| setup.model.as_ref()) {
+                        complete = self.follow_model(server, model).await;
+                    }
                     self.is_subagent.set(setup.is_some());
                     self.root.apply_root_setup(setup);
                 }
                 Err(error) => {
+                    complete = false;
                     tracing::warn!(
                         event = "subagent.root_setup_failed",
                         conversation = %self.root.id(),
@@ -512,16 +564,16 @@ impl<H: DeviceResolver> Tree<H> {
                 role,
                 self.is_subagent.get(),
                 can_spawn,
-                spawning,
+                spawning.unwrap_or(false),
                 has_subagents,
                 in_pool,
             );
             let commands = server
                 .runtime_commands(&inherited, capability)
                 .map_err(|error| error.to_string())?;
-            node.replace_commands(inherited.clone(), commands, capability);
+            complete &= node.replace_commands(inherited.clone(), commands, capability);
         }
-        Ok(())
+        Ok(complete && spawning.is_some())
     }
 
     /// Opens the conversation's tree from its store, or creates it, with the
@@ -568,7 +620,7 @@ impl<H: DeviceResolver> Tree<H> {
             NodeRole::Root,
             is_subagent,
             root_can_spawn,
-            spawning,
+            spawning.unwrap_or(false),
             has_subagents,
             in_pool,
         );
@@ -769,6 +821,9 @@ impl<H: DeviceResolver> Tree<H> {
             }
         });
         server.trees.borrow_mut().insert(root.clone(), tree.clone());
+        if spawning.is_none() {
+            server.incomplete_commands.borrow_mut().insert(root.clone());
+        }
         if server.commands_epoch() != commands_epoch
             && let Err(error) = tree.refresh_commands(server).await
         {

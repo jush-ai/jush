@@ -15,7 +15,7 @@ mod workflow_commands;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -270,6 +270,9 @@ pub struct AgentServer<H: DeviceResolver> {
     /// affects node commands changes, so trees/children/sides assembling in
     /// flight reconcile once attached.
     commands_epoch: Cell<u64>,
+    /// Live roots whose last command refresh was incomplete. A later
+    /// settings save retries just these, not every idle conversation.
+    incomplete_commands: RefCell<HashSet<NodeId>>,
 }
 
 impl<H: DeviceResolver> AgentServer<H> {
@@ -282,6 +285,7 @@ impl<H: DeviceResolver> AgentServer<H> {
             next_connection: Cell::new(0),
             command_sets: commands::NodeCommandSets::default(),
             commands_epoch: Cell::new(0),
+            incomplete_commands: RefCell::default(),
         })
     }
 
@@ -306,26 +310,34 @@ impl<H: DeviceResolver> AgentServer<H> {
     }
 
     /// Refreshes every live tree's commands from the latest product toolset
-    /// and subagent state, as a plugin or feature switch asks
-    /// (`crates/plugin-host/src/lib.rs`).
+    /// and subagent state. Queue one tree's reads at a time so a change
+    /// can't put every idle conversation ahead of a foreground request.
     pub async fn adopt_toolset(self: &Rc<Self>) -> Result<(), String> {
-        self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            tree.refresh_commands(self).await?;
-        }
-        Ok(())
+        self.refresh_roots(self.live_roots()).await
     }
 
-    /// Re-evaluates commands on every live tree after the user's Subagents
-    /// settings change.
-    pub async fn adopt_subagents(self: &Rc<Self>) -> Result<(), String> {
+    /// Whether a settings save has an incomplete command pass to retry.
+    pub fn commands_need_retry(&self) -> bool {
+        !self.incomplete_commands.borrow().is_empty()
+    }
+
+    /// Retries the live trees that could not read or install their commands.
+    pub async fn retry_commands(self: &Rc<Self>) -> Result<(), String> {
+        let roots = self.incomplete_commands.borrow().iter().cloned().collect();
+        self.refresh_roots(roots).await
+    }
+
+    async fn refresh_roots(self: &Rc<Self>, roots: Vec<NodeId>) -> Result<(), String> {
         self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            tree.refresh_commands(self).await?;
+        let mut result = Ok(());
+        for root in roots {
+            if let Some(tree) = self.tree(&root)
+                && let Err(error) = tree.refresh_commands(self).await
+            {
+                result = Err(format!("{root}: {error}"));
+            }
         }
-        Ok(())
+        result
     }
 
     /// Re-evaluates commands on `root`'s live tree after its workflow, target,
@@ -404,24 +416,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         .await
     }
 
-    /// Whether new subagents may be spawned in `root`'s conversation now.
-    pub(crate) async fn spawning_allowed(&self, root: &NodeId) -> bool {
-        let Ok(settings) = self.deps.subagents.current().await else {
-            return false;
-        };
-        let Ok(profiles) = self.deps.subagents.conversation_profiles(root).await else {
-            return false;
-        };
-        match profiles {
-            jush_agent_tools::ConversationProfiles::Off
-            | jush_agent_tools::ConversationProfiles::Unavailable { .. } => false,
-            jush_agent_tools::ConversationProfiles::Settings => settings.enabled,
-            jush_agent_tools::ConversationProfiles::Workflow(workflow) => {
+    /// A missing answer withholds spawning, like Off, but needs another
+    /// read when settings are saved again.
+    async fn spawning_allowed(&self, root: &NodeId) -> Option<bool> {
+        use jush_agent_tools::ConversationProfiles;
+        let settings = self.deps.subagents.current().await.ok()?;
+        match self.deps.subagents.conversation_profiles(root).await.ok()? {
+            ConversationProfiles::Unavailable { .. } => None,
+            ConversationProfiles::Off => Some(false),
+            ConversationProfiles::Settings => Some(settings.enabled),
+            ConversationProfiles::Workflow(workflow) => Some(
                 !workflow.profiles.is_empty()
                     || (workflow.user_profiles
                         && settings.enabled
-                        && settings.profiles.iter().any(|profile| profile.enabled))
-            }
+                        && settings.profiles.iter().any(|profile| profile.enabled)),
+            ),
         }
     }
 
@@ -641,27 +650,6 @@ impl<H: DeviceResolver> AgentServer<H> {
         }
     }
 
-    /// The user saved, deleted or renamed one of their subagent profiles:
-    /// each open tree refreshes its root setup and commands in case an active
-    /// workflow or profile changed.
-    pub fn profiles_changed(self: &Rc<Self>) {
-        self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            let server = self.clone();
-            tokio::task::spawn_local(async move {
-                if let Err(error) = tree.refresh_commands(&server).await {
-                    tracing::error!(
-                        event = "subagent_commands.profiles_refresh_failed",
-                        conversation = %tree.root().id(),
-                        %error,
-                        "the open conversation could not refresh its subagent commands after a profile change"
-                    );
-                }
-            });
-        }
-    }
-
     /// Gives `wake` to the root session of the conversation `root`'s open tree.
     pub async fn wake(&self, root: &NodeId, wake: Wake<'_>) -> Result<WakeReceipt, String> {
         let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
@@ -711,7 +699,7 @@ impl<H: DeviceResolver> AgentServer<H> {
             return Ok(live.commands());
         }
         let toolset = self.toolset().await?;
-        let spawning = self.spawning_allowed(root).await;
+        let spawning = self.spawning_allowed(root).await.unwrap_or(false);
         let role = if node == root {
             crate::node::NodeRole::Root
         } else {
@@ -891,6 +879,7 @@ impl<H: DeviceResolver> AgentServer<H> {
             let live = trees.get(root).is_some_and(|live| Rc::ptr_eq(live, tree));
             if live {
                 trees.remove(root);
+                self.incomplete_commands.borrow_mut().remove(root);
             }
             live
         };

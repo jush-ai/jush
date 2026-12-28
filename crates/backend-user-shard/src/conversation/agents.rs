@@ -1691,7 +1691,7 @@ impl Shard {
     /// Re-evaluates all running subagents under `root_id` after a workflow
     /// switch, workflow file change, or user profile change, updating their
     /// stored setup, live model, commands, and `profile_unavailable` state.
-    pub(crate) async fn refresh_live_subagent_profiles(&self, root_id: &ConversationId) {
+    pub(crate) async fn read_live_subagent_profiles(&self, root_id: &ConversationId) {
         let control = &self.services().control;
         // A rootless pool worker whose own conversation received a workflow
         // watch event refreshes itself directly.
@@ -1828,34 +1828,6 @@ impl Shard {
         }
     }
 
-    /// Re-evaluates all running subagents across all roots (and any rootless
-    /// pool workers whose originating root was deleted) for this user when
-    /// user-level profiles or project workflows change.
-    pub(crate) async fn refresh_all_live_subagent_profiles(&self) {
-        let control = &self.services().control;
-        let Ok(live) = control
-            .live_subagents_for_user(self.user().clone())
-            .await
-        else {
-            return;
-        };
-        let mut roots: HashSet<ConversationId> = HashSet::new();
-        let mut rootless: Vec<SubagentConversationRecord> = Vec::new();
-        for sub in live {
-            if let Some(root_id) = sub.root_conversation_id {
-                roots.insert(root_id);
-            } else {
-                rootless.push(sub);
-            }
-        }
-        for root_id in roots {
-            self.refresh_live_subagent_profiles(&root_id).await;
-        }
-        for sub in rootless {
-            self.refresh_rootless_pool_worker(&sub).await;
-        }
-    }
-
     async fn refresh_rootless_pool_worker(&self, sub: &SubagentConversationRecord) {
         let control = &self.services().control;
         let Ok(Some(conv)) = control.conversation(sub.conversation_id.clone()).await else {
@@ -1891,7 +1863,7 @@ impl Shard {
                 || model != Some(&child.model);
             if changed {
                 let update = setup_update(sub.profile.as_deref(), setup);
-                if let Err(error) = self.delegation().refresh_setup(sub.id(), model, update).await {
+                if let Err(error) = self.delegation().refresh_setup(sub.id(), update).await {
                     tracing::warn!(event = "subagent.profile_refresh_failed", subagent = %sub.conversation_id, %error);
                 }
             } else if sub.root_conversation_id.is_none() {
