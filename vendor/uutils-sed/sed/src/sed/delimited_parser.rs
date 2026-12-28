@@ -132,10 +132,8 @@ pub fn parse_char_escape(line: &mut ScriptCharProvider) -> Option<char> {
             line.advance();
             Some('\x07')
         }
-        'b' => {
-            line.advance();
-            Some('\x08')
-        }
+        // `\b` is no backspace, as in GNU sed: it is the edge of a word in a
+        // pattern, and the letter elsewhere.
         'f' => {
             line.advance();
             Some('\x0c')
@@ -424,9 +422,19 @@ pub fn parse_regex_for_mode(
                 if let Some(decoded) = parse_char_escape(line) {
                     push_script_char(&mut result, decoded, character_mode);
                 } else {
-                    // Pass through \<any> to RE engine for further treatment
-                    result.push(b'\\');
-                    result.push(line.current_byte());
+                    // Pass through \<any> to RE engine for further treatment;
+                    // it spells the buffer's edges, \` and \', another way. A
+                    // letter with no meaning in GNU sed is the letter, which
+                    // the engine would refuse or give one of its own.
+                    let c = line.current();
+                    if !c.is_ascii_alphabetic() || matches!(c, 'w' | 'W' | 's' | 'S' | 'b' | 'B') {
+                        result.push(b'\\');
+                    }
+                    result.push(match line.current_byte() {
+                        b'`' => b'A',
+                        b'\'' => b'z',
+                        byte => byte,
+                    });
                     line.advance();
                 }
                 continue;
@@ -639,8 +647,7 @@ fn parse_transliteration_bytes(
                 if let Some(decoded) = parse_char_escape(line) {
                     push_script_char(&mut result, decoded, character_mode);
                 } else {
-                    // Pass through \<any> to tr for literal use
-                    result.push(b'\\');
+                    // \<any> is the character, as in GNU sed.
                     result.push(line.current_byte());
                     line.advance();
                 }

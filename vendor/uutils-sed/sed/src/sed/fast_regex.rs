@@ -69,7 +69,7 @@ pub(crate) static NEEDS_RE: LazyLock<ByteRegex> = LazyLock::new(|| {
                                  # BOL but they should error there,
                                  # not use them as literals.
              | \\[WwDdSsPp]      # Unicode classes
-             | \\[AzBb]          # Empty matches
+             | \\[AzBb<>]        # Empty matches
              | \\[0-9]           # Back-references
              | \\[$^]            # Escaped anchors, which the literal path would read as anchors
            )
