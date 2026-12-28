@@ -961,6 +961,8 @@
       "active": "有効",
       "limitReached": "上限に達しました",
       "signInAgain": "もう一度サインイン",
+      "signInAgainTitle": "{account} にもう一度サインインしますか？",
+      "signInLosesSessions": "アカウントには新しいマシンが割り当てられますが、{name} の会話は以前のマシンに保存されています。会話は引き続き読めますが、続けるには別のプロバイダーのモデルが必要です。",
       "activate": "有効にする",
       "refreshUsage": "使用量を更新",
       "test": "接続をテスト",

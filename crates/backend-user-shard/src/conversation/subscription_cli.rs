@@ -47,6 +47,22 @@
 //! removes a machine that no account names and no sign-in holds, with its
 //! storage: when a hold ends, after a sign-in, after an account or an entry
 //! goes, and as the backend starts.
+//!
+//! # Kept sessions
+//!
+//! A CLI that keeps its own sessions keeps them beside its account's
+//! directory, in the home of the machine the account runs on:
+//!
+//! ```text
+//! <home>/accounts/<account>/     the sign-in and the processes' directories
+//! <home>/sessions/<account>/
+//!     <what the CLI keeps>/      shared by the account's processes
+//!     of/<conversation>/<id>     the ids of the sessions a conversation made
+//! ```
+//!
+//! They stay when a process ends, the machine stops or the account signs in
+//! again there. They go with the account, with its own machine, and, once the
+//! machine next starts a process, with their conversation.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -81,7 +97,7 @@ use jush_device_interface::{
 use jush_provider_common::credentials::{AccountMachineRef, LoginPlace};
 use jush_provider_subscription_cli::{
     AccountMachine, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, IdleProcesses, MachineTarget, Placed, Placement, ReleaseError, StartError, StartStage,
+    ConfigDir, IdleProcesses, MachineTarget, Placed, Placement, ReleaseError, SESSIONS_OF, StartError, StartStage,
     StartSteps, Tail, WorkLease, close_process,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, ProxyId, UserId};
@@ -672,6 +688,13 @@ impl Placement for CrossPlacement {
         })
     }
 
+    fn conversation(&self) -> Option<&str> {
+        match &self.work {
+            ProcessWork::Conversation(id) => Some(id.as_str()),
+            ProcessWork::Account(_) => None,
+        }
+    }
+
     fn work(&self) -> WorkLease {
         let (held, released) = oneshot::channel::<()>();
         let machines = self.machines.clone();
@@ -1206,9 +1229,12 @@ impl AccountGates {
             recursive: true,
             force: true,
         };
-        access.remote.fs().rm(&directory, options).await.map_err(|error| {
-            StartError(format!("The account's directory could not be deleted on the Subscriptions machine: {error}"))
-        })?;
+        let sessions = format!("{}/{account}", sessions_root(&access.home));
+        for directory in [&sessions, &directory] {
+            access.remote.fs().rm(directory, options).await.map_err(|error| {
+                StartError(format!("The account's directory could not be deleted on the Subscriptions machine: {error}"))
+            })?;
+        }
         gate.removed.set(true);
         Ok(())
     }
@@ -1387,9 +1413,11 @@ impl MachinePlacement {
                 .map_err(|error| made("directory of accounts", error))?;
             // Dropping the directory's handle before the process started,
             // as when the start is given up, removes what it made.
+            let mut sessions_dir = None;
             let (config_dir, process_dir, mut dir, hold) = match work {
                 CliWork::Account { account, handover } => {
                     let account_dir = account_dir(&accounts, &account)?;
+                    sessions_dir = Some(format!("{}/{account}", sessions_root(&access.home)));
                     // A change of the account under way or waiting goes
                     // first; this start then finds its directory as the
                     // change left it.
@@ -1473,8 +1501,19 @@ impl MachinePlacement {
                 spawn,
                 companion,
                 files,
-                links,
+                mut links,
+                kept,
             } = start(&site);
+            for (link, name) in kept {
+                let sessions = sessions_dir
+                    .as_ref()
+                    .ok_or_else(|| StartError(format!("{cli}'s sign-in keeps no sessions")))?;
+                let kept_dir = format!("{sessions}/{name}");
+                fs.mkdir(&kept_dir, MkdirOptions { recursive: true })
+                    .await
+                    .map_err(|error| made("directory of sessions", error))?;
+                links.push((link, kept_dir));
+            }
             steps.file_bytes = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
             dir.write(files).await.map_err(|error| {
                 StartError(format!(
@@ -1604,6 +1643,14 @@ fn account_dir(accounts: &str, account: &str) -> Result<String, StartError> {
         return Err(StartError(format!("The account id {account} names no directory")));
     }
     Ok(format!("{accounts}/{account}"))
+}
+
+/// The directory, in the home `home`, that holds each account's kept
+/// sessions by the account's id: what the starts of its processes keep
+/// (`CliStart::kept`), with the sessions each conversation made
+/// ([`SESSIONS_OF`]).
+fn sessions_root(home: &str) -> String {
+    format!("{home}/sessions")
 }
 
 /// Writes the sign-in an earlier release kept, as the CLI's `files`, into the
@@ -2117,10 +2164,11 @@ impl Shard {
                 // A machine that connected anew is cleaned of what earlier
                 // runs of the backend left.
                 if access.device.machine == Some(ManagedMachine::Subscriptions) {
-                    let accounts = format!("{}/accounts", access.home);
-                    let cleaning = self.this().clean_shared_accounts(access.device.id.clone(), access.remote.clone(), accounts);
+                    let cleaning = self.this().clean_shared_accounts(access.device.id.clone(), access.remote.clone(), access.home.clone());
                     self.tasks().spawn_local(cleaning);
                 }
+                let cleaning = self.this().clean_sessions(access.device.id.clone(), access.remote.clone(), access.home.clone());
+                self.tasks().spawn_local(cleaning);
                 path
             }
         };
@@ -2445,13 +2493,14 @@ impl Shard {
             .map_err(|error| error.0)?
     }
 
-    /// Deletes the directories in `accounts` on the Subscriptions machine
-    /// `machine` of accounts that no longer run there: a removal that raced
+    /// Deletes the directories in `home` on the Subscriptions machine
+    /// `machine`, the sign-in's and the sessions', of accounts that no longer run there: a removal that raced
     /// another entry's, or an account a sign-in moved to a machine of its
     /// own. An account the shard started or changed since the backend started
     /// keeps its directory, since one adopted a moment ago may not be recorded
     /// yet; the next start of the backend cleans it.
-    async fn clean_shared_accounts(self: Rc<Self>, machine: DeviceId, remote: RemoteDevice, accounts: String) {
+    async fn clean_shared_accounts(self: Rc<Self>, machine: DeviceId, remote: RemoteDevice, home: String) {
+        let accounts = format!("{home}/accounts");
         let fs = remote.fs();
         let listed = match fs.read_dir(&accounts).await {
             Ok(listed) => listed,
@@ -2486,11 +2535,77 @@ impl Shard {
             // adopting this id must wait until the runner finishes deleting
             // the old directory before it puts the new one in its place.
             let (_, _whole) = gates.whole(&machine, &account).await;
-            match fs.rm(&directory, options).await {
+            let sessions = format!("{}/{account}", sessions_root(&home));
+            let deleted = async {
+                fs.rm(&sessions, options).await?;
+                fs.rm(&directory, options).await
+            };
+            match deleted.await {
                 Ok(()) => tracing::info!(event = "subscription_cli_account.directory_cleaned", device_id = %machine, account, "an account directory no account names was deleted from the Subscriptions machine"),
                 Err(error) => tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %machine, account, %error, "an account directory no account names was not deleted"),
             }
             gates.forget_cleanup_gate(&machine, &account);
+        }
+    }
+
+    /// Deletes the kept sessions of deleted conversations on `machine`, whose
+    /// home is `home`: a deletion wakes no machine, so they go when the
+    /// machine next starts a process.
+    ///
+    /// The sessions a conversation made are the names in its directory
+    /// ([`SESSIONS_OF`]), and what a CLI keeps of one is named by it: a file
+    /// or a directory of that name, whatever its extension. A conversation of
+    /// another server has no directory of its own, so its sessions go with
+    /// the account.
+    async fn clean_sessions(self: Rc<Self>, machine: DeviceId, remote: RemoteDevice, home: String) {
+        let cleaned = async {
+            let fs = remote.fs();
+            let root = sessions_root(&home);
+            if !fs.exists(&root).await? {
+                return Ok(());
+            }
+            let options = RmOptions {
+                recursive: true,
+                force: true,
+            };
+            for account in fs.read_dir(&root).await? {
+                let account = format!("{root}/{}", account.name);
+                let of = format!("{account}/{SESSIONS_OF}");
+                if !fs.exists(&of).await? {
+                    continue;
+                }
+                let named = fs.read_dir(&of).await?.into_iter().filter_map(|of| ConversationId::try_from(of.name).ok());
+                let gone = match self.services().control.absent_conversations(named.collect()).await {
+                    Ok(gone) => gone,
+                    Err(error) => {
+                        tracing::warn!(event = "subscription_cli_sessions.clean_failed", device_id = %machine, %error, "the conversations of the kept sessions could not be read");
+                        return Ok(());
+                    }
+                };
+                for conversation in gone {
+                    let made = format!("{of}/{conversation}");
+                    let sessions: HashSet<String> = fs.read_dir(&made).await?.into_iter().map(|session| session.name).collect();
+                    for kind in fs.read_dir(&account).await? {
+                        if kind.name == SESSIONS_OF {
+                            continue;
+                        }
+                        let kind = format!("{account}/{}", kind.name);
+                        for kept in fs.read_dir(&kind).await? {
+                            let session = kept.name.split_once('.').map_or(kept.name.as_str(), |(session, _)| session);
+                            if sessions.contains(session) {
+                                fs.rm(&format!("{kind}/{}", kept.name), options).await?;
+                            }
+                        }
+                    }
+                    // Last, so a deletion cut short is taken up again.
+                    fs.rm(&made, options).await?;
+                    tracing::info!(event = "subscription_cli_sessions.cleaned", device_id = %machine, conversation = %conversation, sessions = sessions.len(), "a deleted conversation's kept sessions were deleted");
+                }
+            }
+            Ok::<_, DeviceError>(())
+        };
+        if let Err(error) = cleaned.await {
+            tracing::warn!(event = "subscription_cli_sessions.clean_failed", device_id = %machine, %error, "the kept sessions of deleted conversations were not deleted");
         }
     }
 

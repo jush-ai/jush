@@ -681,6 +681,7 @@ impl ProviderRegistry {
             self.vendor_headers(entry),
             self.families.connects_through(&entry.family),
             self.families.forbids_third_party(&entry.family),
+            self.families.keeps_sessions(&entry.family),
             self.families.keeps_cli_system_prompt(&entry.family),
         );
         // An entry whose models its provider's directory lists, as a

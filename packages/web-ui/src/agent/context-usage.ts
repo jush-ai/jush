@@ -40,10 +40,14 @@ export function compactAfterTurn(): string {
  * Why the user may not compact at `usage`, or null when they may. Compact is
  * refused below the estimate the backend takes a `compact` frame from, unless
  * the unfinished turn failed for its size (`sizeRefused`, `refusedForSize`),
- * which the backend compacts at any share. A model without a window, and a
- * usage not known yet, leave the decision to the backend.
+ * which the backend compacts at any share. Where the provider keeps the
+ * context, it compacts by itself and the user never does. A model without a
+ * window, and a usage not known yet, leave the decision to the backend.
  */
 export function compactionRefusal(usage: ContextUsage | null, sizeRefused = false): string | null {
+  if (usage?.keptByVendor) {
+    return t('context.compactedByProvider')
+  }
   if (sizeRefused || !usage?.window || usage.compactFrom == null || usage.tokens >= usage.compactFrom) {
     return null
   }
@@ -112,10 +116,10 @@ export function contextCardRows(usage: ContextUsage): ContextCardRow[] {
 /**
  * The room before compaction runs: the threshold, the window less the
  * compaction buffer, less the estimate, never below zero; null without a
- * window.
+ * window, and where the provider compacts at a moment of its own.
  */
 export function untilCompaction(usage: ContextUsage): number | null {
-  if (!usage.window) {
+  if (!usage.window || usage.keptByVendor) {
     return null
   }
   const buffer = usage.rows.find((row) => row.kind === 'compactionBuffer')?.tokens ?? 0

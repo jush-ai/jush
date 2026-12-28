@@ -70,6 +70,10 @@ pub enum ProviderRefusal {
     /// Sharing an entry another server shares; it names the entry.
     #[error("{0} is shared by another server; it can’t be shared again.")]
     Borrowed(String),
+    /// Sharing an entry whose CLI keeps the conversations' sessions; it names
+    /// the entry.
+    #[error("{0} keeps its conversations with its account; it can’t be shared with another server.")]
+    KeepsSessions(String),
     /// Sharing while the server cannot say where it is reached.
     #[error("{0}")]
     Unlendable(String),
@@ -118,6 +122,10 @@ pub enum ProviderRefusal {
     /// accounts.
     #[error("Rotation needs at least two accounts")]
     RotationNeedsAccounts,
+    /// A rotation other than manual for an entry whose CLI keeps the
+    /// conversations' sessions; it names the entry.
+    #[error("{0} keeps each conversation with its account; its accounts can’t rotate.")]
+    NeverRotates(String),
     /// A switch of a kind for an entry that makes none of it; it names the
     /// entry and the kind.
     #[error("{0} doesn’t make {1}.")]
@@ -532,6 +540,9 @@ impl Services {
         if let Some(rotation) = patch.rotation
             && rotation != Rotation::Manual
         {
+            if self.provider_registry.families().keeps_sessions(&entry.family) {
+                return Err(ProviderRefusal::NeverRotates(entry.label.clone()));
+            }
             let accounts = match &entry.credential {
                 EntryCredential::Subscription { .. } => {
                     self.vault.accounts(entry.id.clone()).await?.len()

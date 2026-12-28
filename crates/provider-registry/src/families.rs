@@ -26,7 +26,6 @@
 //! An entry's configuration is decoded strictly, so a misspelled setting is
 //! reported instead of silently doing nothing.
 
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -75,6 +74,15 @@ pub trait ProviderFamily: Send + Sync + 'static {
     /// through third-party software, which Settings says before an account
     /// is added.
     fn forbids_third_party(&self) -> bool {
+        false
+    }
+
+    /// Whether the vendor's CLI keeps the conversations' sessions, each with
+    /// the account that made it. Such an entry's accounts never rotate, since
+    /// another one could not go on in a conversation, and it isn't lent, since
+    /// a borrower's conversations would depend on this server's machine, which
+    /// cannot tell when one is gone.
+    fn keeps_sessions(&self) -> bool {
         false
     }
 
@@ -308,6 +316,7 @@ pub fn family_name(family: &str) -> &str {
         "claude-code" => "Claude Code",
         "grok-build" => "Grok Build",
         "antigravity" => "Antigravity",
+        "antigravity-compat" => "Antigravity Compat",
         other => other,
     }
 }
@@ -327,10 +336,11 @@ pub fn api_vendor(family: &str) -> Option<&'static str> {
     }
 }
 
-/// The families of a backend by name.
+/// The families of a backend by name, in the order they were registered, in
+/// which Settings lists the subscriptions nobody signed in to.
 #[derive(Clone, Default)]
 pub struct FamilyRegistry {
-    families: BTreeMap<String, Arc<dyn ProviderFamily>>,
+    families: Vec<(String, Arc<dyn ProviderFamily>)>,
     compatible_audio: Option<CompatibleAudio>,
 }
 
@@ -338,12 +348,19 @@ impl FamilyRegistry {
     /// The registry with `family` under `name`, in place of any family of
     /// that name.
     pub fn with(mut self, name: impl Into<String>, family: impl ProviderFamily) -> Self {
-        self.families.insert(name.into(), Arc::new(family));
+        let name = name.into();
+        let family: Arc<dyn ProviderFamily> = Arc::new(family);
+        match self.families.iter_mut().find(|(registered, _)| *registered == name) {
+            Some((_, replaced)) => *replaced = family,
+            None => self.families.push((name, family)),
+        }
         self
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn ProviderFamily>> {
-        self.families.get(name)
+        self.families
+            .iter()
+            .find_map(|(registered, family)| (registered == name).then_some(family))
     }
 
     /// Whether an entry of the family `name` may connect through a device
@@ -358,6 +375,13 @@ impl FamilyRegistry {
     /// false for a family not registered.
     pub fn forbids_third_party(&self, name: &str) -> bool {
         self.get(name).is_some_and(|family| family.forbids_third_party())
+    }
+
+    /// Whether the CLI of the family `name` keeps the conversations' sessions
+    /// ([`ProviderFamily::keeps_sessions`]); false for a family not
+    /// registered.
+    pub fn keeps_sessions(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|family| family.keeps_sessions())
     }
 
     /// Whether an entry of the family `name` may keep its CLI's own system
@@ -385,7 +409,8 @@ impl FamilyRegistry {
         self.compatible_audio.as_ref()
     }
 
-    /// The names of the subscription families, in order.
+    /// The names of the subscription families, in the order they were
+    /// registered.
     pub fn subscriptions(&self) -> impl Iterator<Item = &str> {
         self.families
             .iter()
@@ -399,14 +424,14 @@ impl FamilyRegistry {
     pub fn vendor_reading(&self) -> VendorReading {
         let named = |vendors: fn(&dyn ProviderFamily) -> &'static [&'static str]| {
             self.families
-                .values()
-                .flat_map(|family| vendors(family.as_ref()).iter().map(|vendor| (*vendor).to_owned()))
+                .iter()
+                .flat_map(|(_, family)| vendors(family.as_ref()).iter().map(|vendor| (*vendor).to_owned()))
                 .collect()
         };
         let audio_extensions = self
             .families
-            .values()
-            .flat_map(|family| {
+            .iter()
+            .flat_map(|(_, family)| {
                 family
                     .vendor_audio_extensions()
                     .iter()

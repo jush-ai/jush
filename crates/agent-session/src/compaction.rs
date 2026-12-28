@@ -14,6 +14,12 @@
 //! or combined audio fails the turn with `request_too_large` or
 //! `audio_too_large`, which the user's `compact` continues by summarizing the
 //! media away.
+//!
+//! Where the vendor's harness keeps the context
+//! (`jush_provider_common::ContextKeeper`), it compacts by itself and nothing
+//! here does, the user's `compact` included. Only a switch to a model whose
+//! context Jush keeps still compacts first, when the history is too long for
+//! it.
 
 use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration};
 
@@ -28,7 +34,7 @@ use jush_agent_transcript::{
 };
 use jush_conversation_lane_protocol::{AgentCode, Refusal};
 use jush_provider_common::{
-    ErrorCode, InferenceItem, ReasoningReplay, RequestLimits, ToolDefinition, UserPart,
+    ContextKeeper, ErrorCode, InferenceItem, ReasoningReplay, RequestLimits, ToolDefinition, UserPart,
 };
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{Timestamp, 
@@ -217,6 +223,15 @@ impl CompactionConfig {
     }
 }
 
+/// When the session compacts with its current model: never without being
+/// asked where the model's vendor keeps the context.
+pub(super) fn config_in_use(s: &SessionShared) -> CompactionConfig {
+    let config = s.config.compaction;
+    CompactionConfig {
+        automatic: config.automatic && s.read(SessionCore::context_keeper) == ContextKeeper::Jush,
+    }
+}
+
 /// What one response's usage said about the active compaction threshold.
 pub(crate) enum ThresholdCheck {
     /// No active threshold was checked, or a final answer ended over it.
@@ -375,7 +390,7 @@ fn over_token_threshold(
 
 /// The trigger of a pass before a switch to `model`, whose vendor takes
 /// requests within `limits`, when the history's estimate for it is at or
-/// over its token threshold.
+/// over its token threshold; none for a model whose vendor keeps the context.
 async fn over_threshold_of(
     s: &SessionShared,
     model: &ModelSelection,
@@ -383,6 +398,9 @@ async fn over_threshold_of(
     reasoning_replay: &ReasoningReplay,
     cancel: &TurnCancel,
 ) -> Result<Option<Trigger>, TurnError> {
+    if s.read(SessionCore::landing_context_keeper) == ContextKeeper::Vendor {
+        return Ok(None);
+    }
     let window = cancel.guard(window_in_use(s, model)).await?;
     let view = model_view(s, cancel).await?;
     let tools = s.runtime.tools();
@@ -494,6 +512,7 @@ fn usage_at(
         tokens,
         window,
         compact_from: window.map(|window| share(window, MANUAL_COMPACTION_PERCENT)),
+        kept_by_vendor: core.context_keeper() == ContextKeeper::Vendor,
         rows: breakdown::rows(core, prompt, &text, tokens, window),
         account: core
             .account
@@ -516,10 +535,19 @@ pub(super) async fn report_context_usage(s: &SessionShared, cancel: &TurnCancel)
 
 /// Why a `compact` frame is refused at `usage`, or none when it is taken.
 ///
+/// Where the vendor keeps the context, none is taken: the model reads the
+/// vendor's history, which a summary in Jush's would not change.
+///
 /// A history whose unfinished turn failed for its size (`size_refused`) takes
 /// it at any share: its media, not its tokens, are what the vendor refused, and
 /// summarizing them away is how the user continues it.
 pub fn compaction_refusal(usage: &ContextUsage, size_refused: bool) -> Option<Refusal> {
+    if usage.kept_by_vendor {
+        return Some(Refusal::new(
+            AgentCode::CompactedByVendor,
+            "The provider compacts this conversation itself",
+        ));
+    }
     if size_refused || usage.admits_compaction() {
         return None;
     }
@@ -552,8 +580,12 @@ pub(super) fn size_refused(transcript: &TranscriptLog) -> bool {
 /// Before a turn: compacts while the history stays over the current model's
 /// token threshold and each pass reduces the estimate (for example when a
 /// halved pass cleared only the first part of an oversized history). A
-/// request's size never starts a pass.
+/// request's size never starts a pass, and nothing does where the vendor keeps
+/// the context.
 pub(super) async fn preflight(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
+    if !config_in_use(s).automatic() {
+        return Ok(());
+    }
     let model = s.read(|core| core.model.clone());
     let window = cancel.guard(window_in_use(s, &model)).await?;
     let system_prompt = turn::system_prompt(s, &model, cancel).await?.text();

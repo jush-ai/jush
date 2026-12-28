@@ -32,7 +32,7 @@ use jush_agent_transcript::{
 };
 use jush_conversation_lane_protocol::{AbortTarget, RequestOutput, TurnSpeed};
 use jush_provider_common::{
-    Ahead, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure,
+    Ahead, ContextKeeper, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure,
     ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits, RequestPurpose, ToolDefinition,
 };
 use jush_shared_types::{
@@ -669,7 +669,11 @@ pub(super) struct Effects {
 /// not change while the runtime is out.
 pub(super) enum ProviderSlot {
     Held(Box<dyn ProviderRuntime>),
-    Out(RequestLimits, ReasoningReplay),
+    Out {
+        limits: RequestLimits,
+        replay: ReasoningReplay,
+        keeper: ContextKeeper,
+    },
 }
 
 impl ProviderSlot {
@@ -677,7 +681,7 @@ impl ProviderSlot {
     pub(super) fn held(&self) -> Option<&dyn ProviderRuntime> {
         match self {
             Self::Held(runtime) => Some(runtime.as_ref()),
-            Self::Out(_, _) => None,
+            Self::Out { .. } => None,
         }
     }
 
@@ -685,7 +689,7 @@ impl ProviderSlot {
     pub(super) fn held_mut(&mut self) -> Option<&mut (dyn ProviderRuntime + 'static)> {
         match self {
             Self::Held(runtime) => Some(runtime.as_mut()),
-            Self::Out(_, _) => None,
+            Self::Out { .. } => None,
         }
     }
 }
@@ -1110,9 +1114,13 @@ impl SessionCore {
     }
 
     /// Admits a compaction while the session is idle: only while nothing
-    /// runs, waits or would open a turn. Returns whether it was admitted.
+    /// runs, waits or would open a turn, and where Jush keeps the context.
+    /// Returns whether it was admitted.
     pub(super) fn admit_idle_compaction(&mut self) -> bool {
-        let idle = matches!(self.activity, Activity::Idle) && self.pending.is_empty() && !self.wants_continuation();
+        let idle = matches!(self.activity, Activity::Idle)
+            && self.pending.is_empty()
+            && !self.wants_continuation()
+            && self.context_keeper() == ContextKeeper::Jush;
         if !idle || self.refuse_admission().is_err() {
             return false;
         }
@@ -2632,6 +2640,15 @@ impl SessionCore {
         Ok(())
     }
 
+    /// Who keeps what the model of the recorded switch reads, from the runtime
+    /// it lands on; the current model's without a switch.
+    pub(super) fn landing_context_keeper(&self) -> ContextKeeper {
+        self.switch
+            .as_ref()
+            .and_then(|switch| switch.runtime.as_deref())
+            .map_or_else(|| self.context_keeper(), |runtime| runtime.context_keeper())
+    }
+
     /// The model the recorded switch lands with at the next provider
     /// request, and what its vendor takes in one request, from the runtime
     /// it lands on.
@@ -2962,10 +2979,13 @@ impl SessionCore {
     /// When the latest request's conversation compacts while idle, by the
     /// conditions the request decides: a window in use of `window`, a
     /// context the user's minimum could take, and a cache lifetime its
-    /// provider said. None when any fails, or before the request was
-    /// answered. The product compares the lifetime and the context with the
-    /// user's minimums when the time comes.
+    /// provider said. None when any fails, before the request was answered,
+    /// or where the vendor keeps the context. The product compares the
+    /// lifetime and the context with the user's minimums when the time comes.
     pub(super) fn idle_compaction_due(&self, window: Option<u64>) -> Option<IdleCompactionDue> {
+        if self.context_keeper() == ContextKeeper::Vendor {
+            return None;
+        }
         let output = self.output.as_ref()?;
         let lifetime = output.cache_lifetime?;
         let carried = output.carried?;
@@ -3587,7 +3607,7 @@ impl SessionCore {
     pub(super) fn request_limits(&self) -> RequestLimits {
         match &self.provider {
             ProviderSlot::Held(runtime) => runtime.request_limits(&self.model.model),
-            ProviderSlot::Out(limits, _) => *limits,
+            ProviderSlot::Out { limits, .. } => *limits,
         }
     }
 
@@ -3596,7 +3616,15 @@ impl SessionCore {
     pub(super) fn reasoning_replay(&self) -> ReasoningReplay {
         match &self.provider {
             ProviderSlot::Held(runtime) => runtime.reasoning_replay(),
-            ProviderSlot::Out(_, replay) => replay.clone(),
+            ProviderSlot::Out { replay, .. } => replay.clone(),
+        }
+    }
+
+    /// Who keeps what the current model reads.
+    pub(super) fn context_keeper(&self) -> ContextKeeper {
+        match &self.provider {
+            ProviderSlot::Held(runtime) => runtime.context_keeper(),
+            ProviderSlot::Out { keeper, .. } => *keeper,
         }
     }
 
@@ -3606,9 +3634,10 @@ impl SessionCore {
     pub(super) fn take_runtime(&mut self) -> Option<Box<dyn ProviderRuntime>> {
         let limits = self.request_limits();
         let replay = self.reasoning_replay();
-        match mem::replace(&mut self.provider, ProviderSlot::Out(limits, replay)) {
+        let keeper = self.context_keeper();
+        match mem::replace(&mut self.provider, ProviderSlot::Out { limits, replay, keeper }) {
             ProviderSlot::Held(runtime) => Some(runtime),
-            ProviderSlot::Out(_, _) => None,
+            ProviderSlot::Out { .. } => None,
         }
     }
 
@@ -3616,7 +3645,7 @@ impl SessionCore {
     fn place_runtime(&mut self, runtime: Box<dyn ProviderRuntime>) -> Option<Box<dyn ProviderRuntime>> {
         match mem::replace(&mut self.provider, ProviderSlot::Held(runtime)) {
             ProviderSlot::Held(replaced) => Some(replaced),
-            ProviderSlot::Out(_, _) => None,
+            ProviderSlot::Out { .. } => None,
         }
     }
 

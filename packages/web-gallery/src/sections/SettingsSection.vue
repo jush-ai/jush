@@ -182,6 +182,10 @@ sharedKeys.providerDetailOpen = true
 const connecting = createSettingsState()
 connecting.selectedProviderId = 'claude-code'
 connecting.providerDetailOpen = true
+/** Antigravity Compat, whose CLI keeps the conversations with each account. */
+const keeping = createSettingsState()
+keeping.selectedProviderId = 'antigravity-compat'
+keeping.providerDetailOpen = true
 const incomplete = createSettingsState()
 incomplete.providers = incompleteProviders()
 incomplete.selectedProviderId = 'google'
@@ -477,6 +481,15 @@ const noCredentials = createCredentialState([])
       >
         <div class="h-[640px] w-full max-w-4xl @container rounded-xl border border-line bg-surface-dialog p-6">
           <GallerySettingsProviders :state="connecting" />
+        </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Providers · Conversations Kept by the CLI"
+        note="Antigravity Compat’s CLI keeps each conversation with the account that started it, so its page has no Rotation for its two accounts and no Share. alex@family.example, on a machine of its own, is signed out: Sign In Again asks first, saying a new machine leaves its conversations behind. alex@example.com is on the shared Subscriptions machine: a proxy chosen for it says the same before it signs in again. Unlike Antigravity’s, its Add Account warns of no terms."
+      >
+        <div class="h-[640px] w-full max-w-4xl @container rounded-xl border border-line bg-surface-dialog p-6">
+          <GallerySettingsProviders :state="keeping" />
         </div>
       </GallerySection>
 

@@ -961,6 +961,8 @@
       "active": "활성",
       "limitReached": "한도에 도달함",
       "signInAgain": "다시 로그인",
+      "signInAgainTitle": "{account}에 다시 로그인하시겠습니까?",
+      "signInLosesSessions": "계정에 새 머신이 할당되지만 {name}의 대화는 이전 머신에 보관되어 있습니다. 대화는 계속 읽을 수 있지만 다른 제공업체의 모델로만 이어 갈 수 있습니다.",
       "activate": "활성화",
       "refreshUsage": "사용량 새로 고침",
       "test": "연결 테스트",

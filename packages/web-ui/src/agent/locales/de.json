@@ -400,6 +400,7 @@
     "untilCompaction": "{tokens} bis zur Komprimierung",
     "afterTurn": "Nach Ende der Runde verfügbar",
     "availableFrom": "Verfügbar ab {from} Kontext (jetzt {now})",
+    "compactedByProvider": "Der Anbieter komprimiert automatisch",
     "nothingToClear": "Nichts zu leeren",
     "usageLimits": "Nutzungslimits",
     "refreshUsage": "Nutzung aktualisieren",

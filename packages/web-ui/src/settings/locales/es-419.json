@@ -961,6 +961,8 @@
       "active": "Activa",
       "limitReached": "Límite alcanzado",
       "signInAgain": "Volver a iniciar sesión",
+      "signInAgainTitle": "¿Volver a iniciar sesión en {account}?",
+      "signInLosesSessions": "La cuenta recibe una máquina nueva, y {name} guarda sus conversaciones en la anterior. Se podrán leer, pero solo podrán continuar con el modelo de otro proveedor.",
       "activate": "Activar",
       "refreshUsage": "Actualizar uso",
       "test": "Probar conexión",

@@ -249,6 +249,7 @@ function gallerySearch(family: string): MockProvider['search'] {
     case 'grok-build':
       return { web: true, x: false, images: true, videos: true }
     case 'antigravity':
+    case 'antigravity-compat':
     case 'codex':
     case 'claude-code':
       return { web: true, x: null, images: null, videos: null }
@@ -278,11 +279,13 @@ export function provider(
     cliSystemPrompt: partial.family === 'claude-code' ? false : null,
     logo: providerLogo({ kind: partial.kind, providerType: partial.family, vendorId: partial.vendorId ?? null }),
     // As the backend's families say: Claude Code's and Antigravity's CLIs make their requests
-    // on another machine, and Antigravity's terms forbid it through third-party software.
+    // on another machine, Antigravity's terms forbid it through third-party software, and
+    // Antigravity Compat's CLI keeps the conversations.
     ...(partial.kind === 'subscription'
       ? {
-          connectsThrough: partial.family !== 'claude-code' && partial.family !== 'antigravity',
+          connectsThrough: !['claude-code', 'antigravity', 'antigravity-compat'].includes(partial.family),
           forbidsThirdParty: partial.family === 'antigravity',
+          keepsSessions: partial.family === 'antigravity-compat',
         }
       : {}),
     ...partial,
@@ -861,6 +864,45 @@ export function mockProviders(): MockProvider[] {
         }),
         model({
           id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5', contextWindow: 200_000, outputLimit: 64_000, tools: true,
+          extensions: ['.png', '.jpg', '.jpeg', '.gif', '.webp'], efforts: ['low', 'medium', 'high'],
+        }),
+      ],
+    }),
+    provider({
+      id: 'antigravity-compat', name: 'Antigravity Compat', kind: 'subscription', family: 'antigravity-compat',
+      // Google's models alone.
+      catalogFetched: ago(6 * MINUTE),
+      accounts: [
+        {
+          id: 'an1',
+          label: 'alex@example.com',
+          plan: 'Google AI Pro',
+          active: true,
+          place: { through: { kind: 'server' }, ownMachine: false },
+          quotaAt: ago(3 * MINUTE),
+          quota: [
+            { id: 'gemini-weekly', name: windowNamed('limit', WEEK_SECONDS, 'Gemini'), used: 9, max: 100, resetsAt: ahead(4 * DAY) },
+            { id: 'gemini-5h', name: windowNamed('limit', 5 * HOUR_SECONDS, 'Gemini'), used: 18, max: 100, resetsAt: ahead(2 * HOUR + 10 * MINUTE) },
+          ],
+        },
+        // Sign In Again asks first: a new machine leaves its conversations behind.
+        {
+          id: 'an2',
+          label: 'alex@family.example',
+          plan: 'Google AI Pro',
+          active: false,
+          signedOut: true,
+          place: { through: { kind: 'proxy', id: 'tokyo' }, ownMachine: true },
+          quota: [],
+        },
+      ],
+      models: [
+        model({
+          id: 'gemini-4-neon', name: 'Gemini 4 Neon', contextWindow: 1_048_576, outputLimit: 65_536, tools: true,
+          extensions: ['.png', '.jpg', '.jpeg', '.gif', '.webp'], efforts: ['low', 'medium', 'high', 'xhigh'],
+        }),
+        model({
+          id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', contextWindow: 1_048_576, outputLimit: 65_536, tools: true,
           extensions: ['.png', '.jpg', '.jpeg', '.gif', '.webp'], efforts: ['low', 'medium', 'high'],
         }),
       ],

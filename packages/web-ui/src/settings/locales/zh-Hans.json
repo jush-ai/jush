@@ -961,6 +961,8 @@
       "active": "当前",
       "limitReached": "已达限额",
       "signInAgain": "重新登录",
+      "signInAgainTitle": "重新登录 {account}？",
+      "signInLosesSessions": "该账户会换到一台新机器，而 {name} 的对话保存在旧机器上。这些对话仍可查看，但只能换用其他供应商的模型继续。",
       "activate": "设为当前",
       "refreshUsage": "刷新用量",
       "test": "测试连接",

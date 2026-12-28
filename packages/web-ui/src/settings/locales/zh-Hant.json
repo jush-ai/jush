@@ -961,6 +961,8 @@
       "active": "使用中",
       "limitReached": "已達上限",
       "signInAgain": "重新登入",
+      "signInAgainTitle": "重新登入 {account}？",
+      "signInLosesSessions": "該帳號會換到一台新機器，而 {name} 的對話保存在舊機器上。這些對話仍可檢視，但只能換用其他供應商的模型繼續。",
       "activate": "設為使用中",
       "refreshUsage": "重新整理用量",
       "test": "測試連線",

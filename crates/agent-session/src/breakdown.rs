@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use jush_agent_store::media::{ModelView, references};
 use jush_agent_transcript::estimate::{block_tokens, prompt_tokens, text_tokens};
+use jush_provider_common::ContextKeeper;
 use jush_shared_types::{
     Block, CAPABILITIES_SOURCE, ContextRow, ContextRowKind, INSTRUCTIONS_SOURCE,
     NODE_CAPABILITIES_SOURCE, SKILLS_SOURCE,
@@ -50,7 +51,14 @@ pub(super) fn rows(
     for block in &view.blocks {
         fill.add(block, block_tokens(block, &request));
     }
-    fill.rows(estimate, window.map(|window| (window, core.model.model.output_limit)))
+    let buffered = core.context_keeper() == ContextKeeper::Jush;
+    fill.rows(
+        estimate,
+        window.map(|window| {
+            let threshold = if buffered { token_threshold(window, core.model.model.output_limit) } else { window };
+            (window, threshold)
+        }),
+    )
 }
 
 /// The view of the replayed blocks the session can weigh: all of them, or
@@ -112,8 +120,9 @@ impl Fill {
     }
 
     /// The rows for an estimate of `estimate`, in a window in use with the
-    /// output limit of its model, when it has one.
-    fn rows(self, estimate: u64, window: Option<(u64, Option<u32>)>) -> Vec<ContextRow> {
+    /// token threshold in it: the window itself where the vendor keeps the
+    /// context, which then has no buffer.
+    fn rows(self, estimate: u64, window: Option<(u64, u64)>) -> Vec<ContextRow> {
         let carried = [
             (
                 ContextRowKind::SystemPrompt,
@@ -137,8 +146,8 @@ impl Fill {
         };
         let mut rows = vec![row(ContextRowKind::Messages, messages, true)];
         rows.extend(carried.map(|(kind, tokens)| row(kind, tokens, true)));
-        if let Some((window, output_limit)) = window {
-            let buffer = window - token_threshold(window, output_limit);
+        if let Some((window, threshold)) = window {
+            let buffer = window - threshold;
             let filled = above + messages;
             rows.push(row(ContextRowKind::CompactionBuffer, buffer, false));
             rows.push(row(

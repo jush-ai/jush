@@ -142,7 +142,9 @@ import type { TitleText } from '../ui/ui-text'
  * account is marked active nor offered to become it. Adding its second account and choosing In Order or
  * Smart first warn, once, that several accounts or their rotation may
  * violate the provider's terms, at the user's own risk
- * (`crates/provider-registry/src/rotation.rs`).
+ * (`crates/provider-registry/src/rotation.rs`). One whose CLI keeps the
+ * conversations' sessions has no rotation: a conversation goes on only with
+ * the account it started with.
  *
  * An account whose CLI runs on the server's machines has its own Connect
  * Through once the server has a complete proxy: the server, or one of the
@@ -498,6 +500,26 @@ function continuePastWarning(): void {
   then?.()
 }
 
+/**
+ * Signs an account the vendor signed out in again, through what it connects
+ * through. An account on a machine of its own gets a new one, so a provider
+ * whose CLI keeps the conversations' sessions there asks first.
+ */
+function signInAgain(provider: SettingsProviderEntry, account: SettingsProviderAccount): void {
+  const signIn = () => emit('signIn', provider, account.place?.through)
+  if (!provider.keepsSessions || !account.place?.ownMachine) {
+    signIn()
+    return
+  }
+  ask({
+    title: t('providers.account.signInAgainTitle', { account: account.label }),
+    action: t('providers.account.signInAgain'),
+    body: [t('providers.account.signInLosesSessions', { name: provider.name })],
+    operation: providerOperation(provider.id, { kind: 'account', accountId: account.id, action: 'through' }),
+    run: signIn,
+  })
+}
+
 function addAccount(provider: SettingsProviderEntry): void {
   afterTermsNotice(provider, () => {
     if (provider.accounts.length === 0) {
@@ -686,8 +708,9 @@ function select(id: string) {
 // Adding happens in its own dialog; the host appends the entry and selects it.
 const addOpen = ref(false)
 const share = useProviderShare(() => props.shareService)
-/** Whether the entry has Share: one another server shares is not shared again. */
-const sharable = (provider: SettingsProviderEntry) => props.shareService !== undefined && provider.lender === undefined
+/** Whether the entry has Share: one another server shares is not shared again, nor one whose CLI keeps the conversations. */
+const sharable = (provider: SettingsProviderEntry) =>
+  props.shareService !== undefined && provider.lender === undefined && !provider.keepsSessions
 
 // The name edits in place (`TitleInput`).
 const renaming = ref(false)
@@ -1120,7 +1143,10 @@ function chooseAccountThrough(provider: SettingsProviderEntry, account: Settings
     ask({
       title: t('providers.place.signIn.title', { proxy }),
       action: t('providers.account.signInAgain'),
-      body: [t('providers.place.signIn.body', { account: account.label, proxy })],
+      body: [
+        t('providers.place.signIn.body', { account: account.label, proxy }),
+        ...(provider.keepsSessions ? [t('providers.account.signInLosesSessions', { name: provider.name })] : []),
+      ],
       operation,
       run: () => emit('signIn', provider, through),
     })
@@ -1497,7 +1523,7 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                     size="sm"
                     v-if="account.signedOut"
                     :disabled="busy(selected.id)"
-                    @click="emit('signIn', selected, account.place?.through)"
+                    @click="signInAgain(selected, account)"
                     >{{ t('providers.account.signInAgain') }}</Button
                   >
                   <Button
@@ -1556,7 +1582,7 @@ function endpointDescription(provider: SettingsProviderEntry): string | undefine
                      follows it across the card's hairline, as a setting follows its list in
                      macOS Settings, at the list's inset. -->
                 <SettingsRow
-                  v-if="selected.accounts.length >= 2"
+                  v-if="selected.accounts.length >= 2 && !selected.keepsSessions"
                   :label="t('providers.rotation.title')"
                   :description="ROTATION_HINTS[selected.rotation ?? 'manual']"
                   compact

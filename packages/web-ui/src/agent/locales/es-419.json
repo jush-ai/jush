@@ -400,6 +400,7 @@
     "untilCompaction": "{tokens} hasta la compactación",
     "afterTurn": "Disponible cuando termine el turno",
     "availableFrom": "Disponible a partir de {from} de contexto (ahora {now})",
+    "compactedByProvider": "El proveedor compacta automáticamente",
     "nothingToClear": "No hay nada que borrar",
     "usageLimits": "Límites de uso",
     "refreshUsage": "Actualizar uso",

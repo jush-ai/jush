@@ -961,6 +961,8 @@
       "active": "Active",
       "limitReached": "Limit reached",
       "signInAgain": "Sign In Again",
+      "signInAgainTitle": "Sign in to {account} again?",
+      "signInLosesSessions": "The account gets a new machine, and {name} keeps its conversations on the old one. They stay readable, but can go on only with another provider’s model.",
       "activate": "Activate",
       "refreshUsage": "Refresh usage",
       "test": "Test connection",

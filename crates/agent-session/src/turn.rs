@@ -459,7 +459,7 @@ async fn stream(
                 s.emit(SessionEvent::IdleCompactionDue { due });
                 compaction::report_context_usage(s, cancel).await;
                 if !matches!(reached, ThresholdCheck::Reached(_))
-                    && let Some(threshold) = s.config.compaction.threshold(window, &model.model)
+                    && let Some(threshold) = compaction::config_in_use(s).threshold(window, &model.model)
                 {
                     let encrypted = s.read(SessionCore::active_encrypted_reasoning_tokens);
                     if encrypted >= threshold {
@@ -530,7 +530,7 @@ async fn stream(
         if too_long
             && unwindable
             && refusal_passes < compaction::MAX_FIT_PASSES
-            && s.config.compaction.automatic()
+            && compaction::config_in_use(s).automatic()
         {
             drop_attempt(s, start).await?;
             let trigger = Trigger::TokenRefusal {
@@ -810,7 +810,7 @@ fn log_built(s: &SessionShared, request: &InferenceRequest, view: &ModelView, wi
             replayed_blocks = request.blocks.len(),
             items = request.items.len(),
             window,
-            threshold = s.config.compaction.threshold(window, &core.model.model),
+            threshold = compaction::config_in_use(s).threshold(window, &core.model.model),
             system_prompt_hash,
             tools_hash,
             instructions_bytes = request.system_prompt.len(),
@@ -914,7 +914,7 @@ async fn read(
                 // (for pending tools or arrived input), leaving a finishing
                 // answer to preflight compaction on the next turn.
                 if let ProviderEvent::Response(Some(usage)) = &event {
-                    match s.config.compaction.check(window, model, usage) {
+                    match compaction::config_in_use(s).check(window, model, usage) {
                         ThresholdCheck::Reached(trigger) => {
                             threshold = ThresholdCheck::Reached(trigger);
                         }

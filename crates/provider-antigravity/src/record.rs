@@ -521,7 +521,7 @@ impl Recorder {
 }
 
 /// First item index of the `ToolCall` block for `tool_use_id` in `request`.
-fn tool_block_item(request: &InferenceRequest, tool_use_id: &str) -> Option<usize> {
+pub(crate) fn tool_block_item(request: &InferenceRequest, tool_use_id: &str) -> Option<usize> {
     request.items.iter().position(|item| match item {
         InferenceItem::ToolUse {
             tool_use_id: id, ..

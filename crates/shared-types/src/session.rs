@@ -44,6 +44,10 @@ pub struct ContextUsage {
     #[schemars(with = "Nullable<u64>")]
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub compact_from: Option<u64>,
+    /// Whether the vendor's harness keeps the context and compacts it
+    /// itself, so no `compact` frame is taken at any estimate.
+    #[garde(skip)]
+    pub kept_by_vendor: bool,
     /// What fills the context, one figure each in the order of
     /// `ContextRowKind`, which the card sorts largest first, a row with no
     /// tokens left out. The rows before the compaction buffer add up to
@@ -104,7 +108,7 @@ pub enum ContextRowKind {
 impl ContextUsage {
     /// Whether the user may compact now.
     pub fn admits_compaction(&self) -> bool {
-        self.compact_from.is_none_or(|from| self.tokens >= from)
+        !self.kept_by_vendor && self.compact_from.is_none_or(|from| self.tokens >= from)
     }
 }
 

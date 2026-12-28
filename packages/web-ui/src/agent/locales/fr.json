@@ -400,6 +400,7 @@
     "untilCompaction": "{tokens} avant le compactage",
     "afterTurn": "Disponible à la fin du tour",
     "availableFrom": "Disponible à partir de {from} de contexte (actuellement {now})",
+    "compactedByProvider": "Compactage automatique par le fournisseur",
     "nothingToClear": "Rien à effacer",
     "usageLimits": "Limites d’utilisation",
     "refreshUsage": "Actualiser l’utilisation",

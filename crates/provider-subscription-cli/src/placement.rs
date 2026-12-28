@@ -90,6 +90,12 @@ pub struct CliSystem {
     pub working_directory: String,
 }
 
+/// The directory among an account's kept sessions that holds, for each
+/// conversation, an empty file named by the id of each session it made, by
+/// which they go with the conversation. Its own directory is
+/// `of/<conversation>`.
+pub const SESSIONS_OF: &str = "of";
+
 /// What a start puts on the machine: the process, and the files its own
 /// directory holds before it starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +114,12 @@ pub struct CliStart {
     /// and the absolute path on the machine it links to, such as a file of
     /// the account's directory.
     pub links: Vec<(String, String)>,
+    /// Each directory of the process that outlives it: its path relative to
+    /// the process's own directory, and the path of the directory it is among
+    /// the account's kept sessions, which the placement makes and links. They
+    /// stand beside the account's directory, so signing in again, which
+    /// replaces that one, leaves them.
+    pub kept: Vec<(String, String)>,
 }
 
 /// What a start is for: a process of an account, in the account's
@@ -213,6 +225,12 @@ pub trait Placement {
     /// The idle processes of the placement's machine, which every placement
     /// of that machine shares, of every CLI.
     fn idle(&self) -> Arc<IdleProcesses>;
+
+    /// The conversation the placement's processes serve; none for work of no
+    /// conversation of this server, such as one another server lends for.
+    fn conversation(&self) -> Option<&str> {
+        None
+    }
 
     /// The machine of the account's own a sign-in's placement made for it,
     /// with the hold that keeps it until the account names it; none on the

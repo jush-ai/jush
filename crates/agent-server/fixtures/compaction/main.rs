@@ -341,6 +341,10 @@ impl ProviderRuntime for Recorded {
     fn request_limits(&self, model: &Model) -> RequestLimits {
         self.inner.request_limits(model)
     }
+
+    fn context_keeper(&self) -> jush_provider_common::ContextKeeper {
+        self.inner.context_keeper()
+    }
 }
 
 /// The fixture's agents: no device, so no shell tool runs.

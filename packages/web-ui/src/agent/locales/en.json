@@ -400,6 +400,7 @@
     "untilCompaction": "{tokens} until compaction",
     "afterTurn": "Available after the turn ends",
     "availableFrom": "Available from {from} context (now {now})",
+    "compactedByProvider": "The provider compacts automatically",
     "nothingToClear": "Nothing to clear",
     "usageLimits": "Usage limits",
     "refreshUsage": "Refresh usage",

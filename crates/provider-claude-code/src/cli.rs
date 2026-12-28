@@ -109,6 +109,7 @@ pub(crate) fn start(
         companion: None,
         files: vec![(session.path(), session.bytes(&site.system))],
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -150,6 +151,7 @@ pub(crate) fn probe(site: &CliSite, entrypoint: Option<&str>) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -182,6 +184,7 @@ pub(crate) fn login_request(site: &CliSite) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 

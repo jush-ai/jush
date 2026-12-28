@@ -482,6 +482,10 @@ impl ProviderRuntime for MeteredRuntime {
         self.inner.request_limits(model)
     }
 
+    fn context_keeper(&self) -> jush_provider_common::ContextKeeper {
+        self.inner.context_keeper()
+    }
+
     fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {
         self.inner.reasoning_replay()
     }

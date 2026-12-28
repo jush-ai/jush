@@ -252,6 +252,11 @@ pub trait ProviderRuntime {
     /// it holds.
     fn request_limits(&self, model: &Model) -> RequestLimits;
 
+    /// Who keeps what the model reads within its window.
+    fn context_keeper(&self) -> ContextKeeper {
+        ContextKeeper::Jush
+    }
+
     /// Which recorded reasoning signatures or entries this runtime actually
     /// replays on its wire, shared with transcript estimation and compaction
     /// recovery so both use the runtime's exact replay rule.
@@ -1188,6 +1193,20 @@ pub struct AccountSwitch {
     pub to: String,
     pub window: Option<QuotaWindowName>,
     pub resets_at: Option<Timestamp>,
+}
+
+/// Who keeps what the model reads within the model's window.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKeeper {
+    /// Jush sends the history, and compacts it.
+    #[default]
+    Jush,
+    /// The vendor's harness holds the history, and compacts it: Jush never
+    /// does, but to leave for a model of a smaller window.
+    Vendor,
 }
 
 /// The block entries belong to.

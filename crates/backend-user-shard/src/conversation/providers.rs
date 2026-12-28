@@ -24,7 +24,7 @@ use jush_backend_device_access::transition::ChangeRefusal;
 use jush_backend_providers::usage::meter::{Ledger, MeteredRuntime, ModelPrices, RetireModel};
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
 use jush_provider_common::{
-    AccountSwitch, Ahead, ErrorCode, InferenceRequest, Provider, ProviderEvent, ProviderFailure, ProviderRun,
+    AccountSwitch, Ahead, ContextKeeper, ErrorCode, InferenceRequest, Provider, ProviderEvent, ProviderFailure, ProviderRun,
     ProviderRuntime, RequestLimits, RuntimeEnv,
 };
 use jush_provider_registry::rotation::{Candidate, Choice, ReadAgain, Running, USED_UP_FOR_MS, window_used_up};
@@ -151,6 +151,7 @@ impl ProviderResolver for ConversationProviders {
                 wire: ModelWire::default(),
                 current: None,
                 prepares_ahead: false,
+                keeper: ContextKeeper::Jush,
                 account: None,
                 running: None,
             };
@@ -385,6 +386,7 @@ pub(crate) fn lent_runtime(
         wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
+        keeper: ContextKeeper::Jush,
         account: None,
         running: None,
     })
@@ -417,6 +419,7 @@ pub(crate) async fn lent_limits(
         wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
+        keeper: ContextKeeper::Jush,
         account: None,
         running: None,
     };
@@ -445,6 +448,9 @@ struct ConversationRuntime {
     /// Whether the entry's provider runs a process it prepares ahead; its
     /// family, and so this, never changes.
     prepares_ahead: bool,
+    /// Who keeps the context of the entry's models, as the runtime last
+    /// built says; its family, and so this, never changes.
+    keeper: ContextKeeper,
     /// The account the agent took under the entry's rotation, which it
     /// keeps while idle; none under Manual (`crates/provider-registry/src/rotation.rs`).
     account: Option<CredentialId>,
@@ -895,6 +901,7 @@ impl ConversationRuntime {
                 }
                 Work::Lent { .. } => runtime,
             };
+            self.keeper = runtime.context_keeper();
             self.close_current().await;
             self.current = Some(Current {
                 provider,
@@ -1150,6 +1157,7 @@ impl ProviderRuntime for ConversationRuntime {
                 runtime: current.runtime.fresh(),
             }),
             prepares_ahead: self.prepares_ahead,
+            keeper: self.keeper,
             account: None,
             running: None,
         })
@@ -1169,6 +1177,7 @@ impl ProviderRuntime for ConversationRuntime {
                 runtime: current.runtime.for_compaction(),
             }),
             prepares_ahead: self.prepares_ahead,
+            keeper: self.keeper,
             account: None,
             running: None,
         })
@@ -1264,6 +1273,10 @@ impl ProviderRuntime for ConversationRuntime {
             Some(current) => current.runtime.request_limits(model),
             None => RequestLimits::default(),
         }
+    }
+
+    fn context_keeper(&self) -> ContextKeeper {
+        self.keeper
     }
 
     fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {

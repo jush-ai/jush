@@ -81,7 +81,7 @@ pub use client::{
 pub use contract::{
     AccountSwitch, Ahead, AudioLimits, CallEvent, CallOutcome, CatalogError, ContextAuthor, EntriesOf, InferenceItem, InferenceRequest,
     OutputBlocks,
-    MediaBytes, Medium, OfferedModel, OpaqueStep, PromptCache, Provider, ProviderEvent, ProviderRun, ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits,
+    ContextKeeper, MediaBytes, Medium, OfferedModel, OpaqueStep, PromptCache, Provider, ProviderEvent, ProviderRun, ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits,
     RequestPurpose, ResultPart, RuntimeEnv, Searches, RuntimeError, ToolCall, ToolDefinition, MediaKinds, UserPart, VendorCall,
     offers,
 };

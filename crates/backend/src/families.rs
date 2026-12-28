@@ -14,7 +14,7 @@ use jush_provider_registry::families::{
 };
 use jush_provider_anthropic_api::{AnthropicConfig, AnthropicProvider};
 use jush_backend_user_shard::conversation::subscription_cli::MachineSlot;
-use jush_provider_antigravity::{AntigravityConfig, AntigravityProvider};
+use jush_provider_antigravity::{AntigravityConfig, AntigravityProvider, Sessions};
 use jush_provider_claude_code::{ClaudeCodeConfig, ClaudeCodeProvider, MachineState};
 use jush_provider_subscription_cli::{Cli, Placement};
 use jush_provider_codex::{CodexConfig, CodexProvider, CodexReleases};
@@ -50,14 +50,27 @@ pub(crate) fn builtin_with_claude_code_entrypoint(
             jush_provider_openai_api::compatible_audio(args.name, args.key, &args.base, args.models, args.clock)
         }))
         .with("anthropic", AnthropicFamily)
-        .with("antigravity", AntigravityFamily(machine.clone()))
+        .with(
+            "antigravity",
+            AntigravityFamily {
+                machine: machine.clone(),
+                sessions: Sessions::Written,
+            },
+        )
         .with(
             "claude-code",
-            ClaudeCodeFamily::new(machine, claude_code_entrypoint),
+            ClaudeCodeFamily::new(machine.clone(), claude_code_entrypoint),
         )
         .with("codex", CodexFamily::default())
         .with("google", GoogleFamily)
         .with("grok-build", GrokBuildFamily::new())
+        .with(
+            "antigravity-compat",
+            AntigravityFamily {
+                machine,
+                sessions: Sessions::Kept,
+            },
+        )
         .with(MEDIA_FAMILY, MediaFamily)
         .with("openai", OpenAiFamily)
 }
@@ -609,7 +622,14 @@ impl ProviderFamily for ClaudeCodeFamily {
 /// The `antigravity` family: Google accounts signed in by `agy`'s own login,
 /// whose requests run `agy` on the Subscriptions machine. It holds the
 /// machine a sign-in and a probe run on, once the backend's shards started.
-pub struct AntigravityFamily(MachineSlot);
+///
+/// `antigravity-compat` is the same with sessions `agy` keeps, a use of `agy`
+/// its terms name as permitted, so Settings warns of nothing before an account
+/// is added.
+pub struct AntigravityFamily {
+    machine: MachineSlot,
+    sessions: Sessions,
+}
 
 impl AntigravityFamily {
     fn build(&self, args: FamilyArgs) -> Result<AntigravityProvider, FamilyError> {
@@ -621,8 +641,9 @@ impl AntigravityFamily {
             id: args.entry_id,
             display_name: args.label,
             account,
-            machine: self.0.account_machine(),
+            machine: self.machine.account_machine(),
             searches: args.searches,
+            sessions: self.sessions,
         };
         Ok(AntigravityProvider::new(
             config,
@@ -655,13 +676,21 @@ impl ProviderFamily for AntigravityFamily {
     /// Antigravity's terms call using it through third-party software a
     /// breach that may suspend the account.
     fn forbids_third_party(&self) -> bool {
-        true
+        self.sessions == Sessions::Written
+    }
+
+    fn keeps_sessions(&self) -> bool {
+        self.sessions == Sessions::Kept
     }
 
     /// `agy` also signs in with a refresh token another Antigravity app
-    /// holds (`crates/provider-antigravity/src/login.rs`).
+    /// holds (`crates/provider-antigravity/src/login.rs`), which is no way of
+    /// its own.
     fn login_methods(&self) -> &'static [LoginMethod] {
-        &[LoginMethod::Browser, LoginMethod::RefreshToken]
+        match self.sessions {
+            Sessions::Written => &[LoginMethod::Browser, LoginMethod::RefreshToken],
+            Sessions::Kept => &[LoginMethod::Browser],
+        }
     }
 
     fn cli(&self) -> Option<&'static Cli> {
@@ -682,7 +711,7 @@ impl ProviderFamily for AntigravityFamily {
         &self,
         args: FamilyArgs,
     ) -> Option<Result<Box<dyn SubscriptionAccounts>, FamilyError>> {
-        let machine = self.0.account_machine()?;
+        let machine = self.machine.account_machine()?;
         Some(
             self.build(args)
                 .map(|provider| provider.login_accounts(machine)),

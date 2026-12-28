@@ -400,6 +400,7 @@
     "untilCompaction": "距離壓縮還有 {tokens}",
     "afterTurn": "輪次結束後可用",
     "availableFrom": "上下文達到 {from} 後可用（目前 {now}）",
+    "compactedByProvider": "由供應商自動壓縮",
     "nothingToClear": "沒有可清空的內容",
     "usageLimits": "使用上限",
     "refreshUsage": "重新整理用量",

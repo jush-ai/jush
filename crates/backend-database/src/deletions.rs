@@ -199,6 +199,25 @@ impl ControlService {
         .await
     }
 
+    /// Those of `conversations` that do not exist, or no longer do.
+    pub async fn absent_conversations(
+        &self,
+        conversations: Vec<ConversationId>,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let mut exists =
+                connection.prepare_cached("SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ?1)")?;
+            let mut absent = Vec::new();
+            for conversation in conversations {
+                if !exists.query_row([conversation.as_str()], |row| row.get::<_, bool>(0))? {
+                    absent.push(conversation);
+                }
+            }
+            Ok(absent)
+        })
+        .await
+    }
+
     /// The deletions not finished, oldest first.
     pub async fn pending_deletions(&self) -> Result<Vec<PendingDeletion>, StorageError> {
         self.call(|connection, _| {

@@ -440,6 +440,9 @@ pub enum AgentCode {
     /// A `compact` of a context that is not full enough yet, below
     /// `thresholdPercent` of its window with `usedPercent` used.
     CompactionUnavailable,
+    /// A `compact` of a context the vendor's harness keeps, and compacts
+    /// itself.
+    CompactedByVendor,
     /// The session is closed.
     SessionClosed,
     /// A message edit is being prepared.

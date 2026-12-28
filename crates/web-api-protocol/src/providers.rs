@@ -552,6 +552,10 @@ pub struct ProviderDto {
     /// Whether its vendor's terms forbid its subscription through
     /// third-party software, which Settings says before an account is added.
     pub forbids_third_party: bool,
+    /// Whether its CLI keeps the conversations' sessions with the account
+    /// that made them: Settings then offers neither rotation nor Share, and
+    /// warns before a sign-in that leaves them behind.
+    pub keeps_sessions: bool,
     /// Whether its models read its CLI's own system prompt before Jush's;
     /// null for an entry whose family has no such choice, which shows no
     /// such setting.
@@ -806,6 +810,9 @@ pub struct SubscriptionFamily {
     /// Whether its vendor's terms forbid it through third-party software,
     /// which Settings says before an account is added.
     pub forbids_third_party: bool,
+    /// Whether its CLI keeps the conversations' sessions, as an entry's
+    /// `keeps_sessions` says.
+    pub keeps_sessions: bool,
     /// The ways its accounts sign in, the first the one a sign-in starts
     /// with; a family with more lets the user choose.
     pub login_methods: Vec<LoginMethod>,

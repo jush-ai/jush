@@ -22,6 +22,7 @@ const MARKS = import.meta.glob<string>('./logos/*.svg', {
  */
 const WORN: Record<string, string> = {
   antigravity: 'google',
+  'antigravity-compat': 'google',
   'claude-code': 'claude',
   codex: 'openai',
   'grok-build': 'xai',

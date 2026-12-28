@@ -21,6 +21,7 @@ use jush_provider_common::CatalogError;
 use jush_provider_common::models_dev::{ModelsDevMatch, ModelsDevSnapshot};
 use jush_shared_types::{IMAGE_FILE_EXTENSIONS, ProviderModel, ProviderModelList, ThinkingForm};
 
+use crate::Sessions;
 use crate::acp::NewSession;
 
 /// The session setting that names the thinking levels.
@@ -57,10 +58,14 @@ pub(crate) struct Offered {
     levels: Vec<String>,
 }
 
-/// The catalog of the models `session` offers, with `snapshot`'s facts.
+/// The catalog of the models `session` offers, with `snapshot`'s facts; only
+/// Google's own where `agy` keeps the `sessions`: `agy` drops the signatures
+/// of Claude's reasoning as it loads a session, which Claude then refuses
+/// (<https://github.com/google-antigravity/antigravity-cli/issues/1281>).
 pub(crate) fn catalog(
     session: &NewSession,
     snapshot: &ModelsDevSnapshot,
+    sessions: Sessions,
 ) -> Result<ProviderModelList, CatalogError> {
     let Some(offer) = &session.models else {
         return Err(CatalogError::Invalid(
@@ -70,6 +75,7 @@ pub(crate) fn catalog(
     let levels = levels(session);
     let models: Vec<ProviderModel> = offered(session)
         .into_iter()
+        .filter(|model| sessions == Sessions::Written || model.id.starts_with("gemini-"))
         .filter_map(|model| {
             let listing = listing(snapshot, &model.id)?;
             Some(catalog_model(model, listing, &levels))

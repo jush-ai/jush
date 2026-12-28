@@ -521,6 +521,13 @@ export interface SettingsProviderEntry {
    */
   forbidsThirdParty?: boolean
   /**
+   * A subscription's: whether its CLI keeps the conversations' sessions with
+   * the account that made them. Its page then has no rotation and no Share,
+   * and a sign-in that moves an account to another machine says first that
+   * its conversations can't go on. Absent, Jush keeps them.
+   */
+  keepsSessions?: boolean
+  /**
    * The headers every request of an API key's entry carries. A compatible
    * API's are its user's, in their order, and `{conversation}` in a value is
    * the conversation's ID; a vendor's are each one its vendor documents, with

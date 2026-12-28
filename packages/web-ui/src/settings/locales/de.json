@@ -961,6 +961,8 @@
       "active": "Aktiv",
       "limitReached": "Limit erreicht",
       "signInAgain": "Erneut anmelden",
+      "signInAgainTitle": "Erneut bei {account} anmelden?",
+      "signInLosesSessions": "Das Konto erhält einen neuen Rechner, und {name} bewahrt seine Unterhaltungen auf dem alten auf. Sie bleiben lesbar, können aber nur mit dem Modell eines anderen Anbieters fortgesetzt werden.",
       "activate": "Aktivieren",
       "refreshUsage": "Nutzung aktualisieren",
       "test": "Verbindung testen",
