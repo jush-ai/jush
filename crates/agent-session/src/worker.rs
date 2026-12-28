@@ -15,13 +15,11 @@ use tracing::Instrument as _;
 use jush_conversation_lane_protocol::AgentCode;
 
 use super::{
-    ActionReply,
-    ActionEnd, ErrorReport, SessionEvent, SessionShared, Settle, TurnError, ahead,
-    cancel::{CancelReason, TurnCancel},
+    ActionEnd, ActionReply, ErrorReport, SessionEvent, SessionShared, Settle, TurnError, ahead,
+    cancel::TurnCancel,
     compaction,
-    core::{ActionKind, SessionCore, StartedAction},
-    editing::{self, EditError},
-    persist, turn, window,
+    core::{ActionKind, Conclusion, SessionCore, StartedAction},
+    editing, persist, turn, window,
 };
 
 /// Delivers the events a turn's end held when the action ends, on every
@@ -32,13 +30,6 @@ impl Drop for ReleaseEvents<'_> {
     fn drop(&mut self) {
         self.0.release_events();
     }
-}
-
-/// How an action's body ended.
-enum Outcome {
-    Completed,
-    Aborted,
-    Failed(ErrorReport),
 }
 
 /// The worker: waits for an action to start, runs every action that starts
@@ -91,48 +82,27 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
         s.update(|core| core.start_next());
         return;
     }
-    // A stop that came in while the body finished its last step still stops
-    // it: no action completes after its abort.
-    let body = if matches!(body, Err(TurnError::Failed(_))) {
-        check_replies(s, &cancel).await.and(body)
-    } else { body.and_then(|()| cancel.check()) };
-    if matches!(body, Err(TurnError::Cancelled)) && cancel.reason() == Some(CancelReason::Shutdown)
-    {
-        // Dispose writes the final checkpoint: it says the turn was running,
-        // or it holds the message again when its turn had not begun.
-        let interrupted = s.update(SessionCore::shut_down);
-        cancel.acknowledge(false);
-        if let Some(reply) = reply {
-            let end = if interrupted {
-                ActionEnd::Aborted
-            } else {
-                ActionEnd::Detached
-            };
-            // A caller that dropped its handle wants no answer.
-            let _ = reply.send(Ok(end));
+    let result = match s.conclude(&cancel, body).await {
+        Conclusion::Shutdown(end) => {
+            cancel.acknowledge(false);
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(end));
+            }
+            return;
         }
-        return;
-    }
-    if s.read(|core| core.preparing_edit()) {
-        // A rejected edit changed nothing: it leaves no stop marker and no
-        // failure record, and answers through its acceptance.
-        let error = match body {
-            Err(TurnError::Failed(report)) => EditError::Failed(report),
-            Err(TurnError::Cancelled) | Ok(()) => EditError::Stopped,
-        };
-        s.update(|core| core.reject_edit(error));
-        cancel.acknowledge(s.read(|core| core.can_abort_again()));
-        s.update(|core| core.end_action());
-        if let Some(reply) = reply {
-            // A caller that dropped its handle wants no answer.
-            let _ = reply.send(Ok(ActionEnd::Dropped));
+        Conclusion::RejectedEdit => {
+            cancel.acknowledge(s.read(|core| core.can_abort_again()));
+            s.update(|core| core.end_action());
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(ActionEnd::Dropped));
+            }
+            drop(lease);
+            s.update(|core| core.start_next());
+            return;
         }
-        drop(lease);
-        s.update(|core| core.start_next());
-        return;
-    }
-    let outcome = conclude(s, &cancel, body);
-    if matches!(outcome, Outcome::Aborted) {
+        Conclusion::Turn(result) => result,
+    };
+    if matches!(result, Ok(ActionEnd::Aborted)) {
         // A stop is answered once its record reached clients, and the
         // answer may go before the closing save ends.
         s.release_events();
@@ -142,36 +112,25 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     // The closing save records the session idle, so a checkpoint that says
     // an action was running is one the process died in. Stop doesn't wait
     // for this save or for anyone who needs to read the saved answer.
-    let outcome = match (outcome, persist::flush(s).await) {
-        (outcome, Ok(())) => outcome,
-        (Outcome::Completed, Err(error)) => {
+    let result = match (result, persist::flush(s).await) {
+        (result, Ok(())) => result,
+        (Ok(ActionEnd::Completed), Err(error)) => {
             let report = ErrorReport::from(error);
-            s.emit(SessionEvent::Error {
-                report: report.clone(),
-            });
-            Outcome::Failed(report)
+            s.emit(SessionEvent::Error { report: report.clone() });
+            Err(Box::new(report))
         }
-        (outcome, Err(error)) => {
-            s.emit(SessionEvent::Error {
-                report: error.into(),
-            });
-            outcome
+        (result, Err(error)) => {
+            s.emit(SessionEvent::Error { report: error.into() });
+            result
         }
     };
     // Clients see the usage the action left before the phase goes idle. A
     // stopped action's token is cancelled, so the estimate reads with one
     // nothing stops.
     compaction::report_context_usage(s, &TurnCancel::new()).await;
-    let result = match outcome {
-        Outcome::Completed => Ok(ActionEnd::Completed),
-        Outcome::Aborted => Ok(ActionEnd::Aborted),
-        Outcome::Failed(report) => {
-            s.emit(SessionEvent::ActionFailed {
-                report: report.clone(),
-            });
-            Err(Box::new(report))
-        }
-    };
+    if let Err(report) = &result {
+        s.emit(SessionEvent::ActionFailed { report: report.as_ref().clone() });
+    }
     if let Some(reply) = reply {
         // A caller that dropped its handle wants no answer.
         let _ = reply.send(result);
@@ -190,84 +149,19 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     });
 }
 
-/// A stop can commit while a response streams, before the session gets
-/// its cancellation. A failed read authorizes neither use nor withdrawal.
-pub(super) async fn check_replies(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
-    if !s.read(|core| core.inputs.has_scoped_reply()) { return Ok(()) }
-    let scope = jush_agent_store::retry_handoff(
-        cancel.child_token().cancelled_owned(), || s.runtime.reply_scope(),
-        |error| tracing::warn!(event = "wake.check_failed", %error),
-    ).await.ok_or(TurnError::Cancelled)?;
-    cancel.check()?;
-    s.update(|core| core.inputs.retain_replies(&scope));
-    Ok(())
-}
-
-/// A failed admission normally writes the waiting input into a failed
-/// turn. A requested reply must first have a turn of its own. Retry the
-/// admission, not the model, without holding the assignment between tries.
-async fn begin_reply(s: &SessionShared, cancel: &TurnCancel, asked: jush_agent_store::ReplyAddress) -> Result<bool, TurnError> {
-    let turn = s.read(SessionCore::turn);
-    let result = jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), || async {
-        let scope = s.runtime.reply_scope().await?;
-        s.update(|core| core.inputs.retain_replies(&scope));
-        if !scope.accepts(Some(asked)) { return Ok(false) }
-        // Stop can hold the assignment while it waits for this action to
-        // acknowledge cancellation. Don't wait for that same assignment.
-        let open = s.runtime.begin_turn(turn.clone(), super::TurnSource::Reply(asked));
-        let Ok(admitted) = cancel.guard(open).await else { return Ok(false) };
-        admitted
-    }, |error: &String| tracing::warn!(event = "wake.admission_failed", %turn, %error)).await;
-    cancel.check()?;
-    Ok(result.unwrap_or(false))
-}
-
-pub(super) async fn begin_turn(
-    s: &SessionShared, cancel: &TurnCancel, source: super::TurnSource,
-) -> Result<bool, TurnError> {
-    let turn = s.read(SessionCore::turn);
-    cancel.guard(s.runtime.begin_turn(turn, source)).await?
-        .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))
-}
-
 async fn execute(
     s: &Rc<SessionShared>,
     kind: &ActionKind,
     cancel: &TurnCancel,
 ) -> Result<(), TurnError> {
     match kind {
-        // The input is written before a recorded switch lands, so a switch
-        // that fails or is stopped ends a turn that holds it.
         ActionKind::Send { content, comments, prompt } => {
-            let save = begin_turn(s, cancel, prompt.source()).await?;
-            let preamble = cancel.guard(s.runtime.preamble()).await?;
-            s.update(|core| {
-                let turn = core.turn();
-                core.push_user(turn, content.clone(), comments.clone(), preamble, prompt.schedule());
-            });
-            if save || matches!(prompt, super::core::Prompt::Schedule(_)) {
-                persist::save_input(s, cancel).await?;
-            }
-            turn::apply_switch(s, cancel).await?;
-            compaction::preflight(s, cancel).await?;
-            turn::run(s, cancel).await
+            s.open_message(cancel, content, comments, prompt).await?;
+            run_opened(s, cancel).await
         }
         ActionKind::Continue => {
-            let Some(source) = s.update(SessionCore::continuation_source) else {
-                // What woke it was taken by an earlier action.
-                return Ok(());
-            };
-            if let super::TurnSource::Reply(asked) = source {
-                if !begin_reply(s, cancel, asked).await? { return Ok(()) }
-            } else {
-                begin_turn(s, cancel, source).await?;
-            }
-            check_replies(s, cancel).await?;
-            if !s.update(SessionCore::open_continuation) { return Ok(()) }
-            persist::save_input(s, cancel).await?;
-            turn::apply_switch(s, cancel).await?;
-            compaction::preflight(s, cancel).await?;
-            turn::run(s, cancel).await
+            if !s.open_continuation(cancel).await? { return Ok(()) }
+            run_opened(s, cancel).await
         }
         ActionKind::Retry => retry(s, cancel).await,
         ActionKind::Resume { reason, source } => resume(s, cancel, reason.clone(), *source).await,
@@ -363,7 +257,11 @@ async fn retry(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnErr
 /// Runs `turn` again from its input, which is the history's last turn.
 async fn rerun(s: &Rc<SessionShared>, cancel: &TurnCancel, turn: TurnId, source: super::TurnSource) -> Result<(), TurnError> {
     s.update(|core| core.take_over_turn(turn));
-    begin_turn(s, cancel, source).await?;
+    s.begin_turn(cancel, source).await?;
+    run_opened(s, cancel).await
+}
+
+async fn run_opened(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
     turn::apply_switch(s, cancel).await?;
     compaction::preflight(s, cancel).await?;
     turn::run(s, cancel).await
@@ -425,7 +323,7 @@ async fn resume(
     if let Some(turn) = point.rerun {
         return rerun(s, cancel, turn, source).await;
     }
-    let save = begin_turn(s, cancel, source).await?;
+    let save = s.begin_turn(cancel, source).await?;
     // A stop that came during the save is recorded after the published
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
@@ -472,27 +370,5 @@ async fn end_switch(
     if let Some(reply) = reply {
         // A caller that dropped its handle wants no answer.
         let _ = reply.send(result);
-    }
-}
-
-fn conclude(s: &SessionShared, cancel: &TurnCancel, body: Result<(), TurnError>) -> Outcome {
-    match body {
-        Ok(()) => {
-            s.read(|core| core.log_turn_ended("answered", None));
-            Outcome::Completed
-        }
-        Err(TurnError::Cancelled) => {
-            let reason = cancel
-                .reason()
-                .expect("a stopped action's token was cancelled with its reason");
-            s.update(|core| core.record_stop(reason));
-            s.read(|core| core.log_turn_ended("stopped", None));
-            Outcome::Aborted
-        }
-        Err(TurnError::Failed(report)) => {
-            s.update(|core| core.fail(&report));
-            s.read(|core| core.log_turn_ended("failed", report.code.as_deref()));
-            Outcome::Failed(*report)
-        }
     }
 }

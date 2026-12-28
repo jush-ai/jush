@@ -4,8 +4,12 @@
 //! boundary, the commands that report to it, the transcript, the model
 //! selection with its provider runtime, and what the next save writes.
 //!
-//! Every method here is synchronous; the worker and the turn loop await between
-//! calls, never inside one.
+//! Every method on `SessionCore` is synchronous. Only the core and its intake
+//! module can take input. `SessionShared` waits between changes, never in one.
+
+mod intake;
+
+pub(crate) use intake::{Conclusion, InputBoundary};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -98,7 +102,7 @@ pub(crate) struct SessionCore {
     pub(super) tools: Arc<[ToolDefinition]>,
     /// The actions waiting, in the order they run; the queue is its sends.
     pub(super) pending: VecDeque<PendingAction>,
-    pub(super) inputs: InputQueue,
+    inputs: InputQueue,
     /// The commands the session's calls left running, which report to it.
     pub(super) watched: Watched,
     /// The command each running call started, by the call's id, which the
@@ -478,7 +482,7 @@ impl Prompt {
         }
     }
 
-    pub(super) fn source(&self) -> super::TurnSource {
+    fn source(&self) -> super::TurnSource {
         match self {
             Self::User => super::TurnSource::User,
             Self::Dispatch => super::TurnSource::Dispatch,
@@ -486,12 +490,20 @@ impl Prompt {
         }
     }
 
-    pub(super) fn schedule(&self) -> Option<ScheduleMark> {
+    fn schedule(&self) -> Option<ScheduleMark> {
         match self {
             Self::Schedule(mark) => Some(mark.clone()),
             Self::User | Self::Dispatch => None,
         }
     }
+}
+
+/// Not every input needs a save before inference. Closing a turn includes
+/// any writes in the closing checkpoint instead.
+enum Written {
+    Nothing,
+    Buffered,
+    SaveBeforeUse,
 }
 
 pub(super) enum ActionKind {
@@ -829,7 +841,7 @@ impl SessionCore {
 
     /// Whether an edit is admitted and not yet accepted: while it is, the
     /// session refuses every other change of its history.
-    pub(super) fn preparing_edit(&self) -> bool {
+    fn preparing_edit(&self) -> bool {
         self.editing.as_ref().is_some_and(|edit| !edit.accepted)
     }
 
@@ -1068,7 +1080,7 @@ impl SessionCore {
 
     /// Rejects the edit being prepared: nothing of the history changed, and
     /// a switch that waited for the edit is recorded.
-    pub(super) fn reject_edit(&mut self, error: EditError) {
+    fn reject_edit(&mut self, error: EditError) {
         if let Some(edit) = self.editing.take() {
             edit.resolve(Err(error));
         }
@@ -1521,7 +1533,7 @@ impl SessionCore {
 
     /// The running action ends, as `outcome` says: one line with what its
     /// turn did.
-    pub(super) fn log_turn_ended(&self, outcome: &'static str, code: Option<&str>) {
+    fn log_turn_ended(&self, outcome: &'static str, code: Option<&str>) {
         let Activity::Running(run) = &self.activity else {
             return;
         };
@@ -1631,7 +1643,7 @@ impl SessionCore {
     ///   what waited there, so the checkpoint keeps them.
     ///
     /// Returns whether a turn was interrupted.
-    pub(super) fn shut_down(&mut self) -> bool {
+    fn shut_down(&mut self) -> bool {
         let began = self.action_began();
         self.reject_edit(EditError::Closed);
         let mut ahead = 0;
@@ -1779,7 +1791,7 @@ impl SessionCore {
     ///   counted, appends no marker: it began no turn.
     ///
     /// The Stop holds nothing afterwards.
-    pub(super) fn record_stop(&mut self, reason: CancelReason) {
+    fn record_stop(&mut self, reason: CancelReason) {
         let giving_back = reason == CancelReason::Stop
             && matches!(&self.activity, Activity::Running(run) if run.giving_back);
         if giving_back {
@@ -1921,7 +1933,7 @@ impl SessionCore {
     /// that wait, and completes the calls it did not run, then reports the
     /// failure. The human steers open the next turn: the user's own act ends
     /// the failure's hold, as a message sent then does.
-    pub(super) fn fail(&mut self, report: &ErrorReport) {
+    fn fail(&mut self, report: &ErrorReport) {
         self.write_inputs(Take::AllButSteers, "failure");
         self.abort_executing_calls(&CallEnd::Failed(&report.message));
         self.commit();
@@ -2408,23 +2420,36 @@ impl SessionCore {
         Ok(self.agent_message_delivery())
     }
 
+    pub(super) fn inputs(&self) -> &InputQueue {
+        &self.inputs
+    }
+
+    pub(super) fn retain_replies(&mut self, scope: &jush_agent_store::ReplyScope) {
+        self.inputs.retain_replies(scope);
+    }
+
+    pub(super) fn end_with_work(&mut self, commands: Vec<CommandId>) {
+        self.watched.end_with_work(commands);
+        self.inputs.end_with_work(|command| self.watched.is_ending(command));
+    }
+
     /// Writes the waiting input `take` names into the running turn, in arrival
     /// order.
     ///
     /// The command reports among it are one `wakeup` block, one paragraph each,
     /// where the first of them arrived. Save inputs from other work before
     /// the request that reads them.
-    pub(super) fn write_inputs(&mut self, take: Take, boundary: &'static str) -> bool {
+    fn write_inputs(&mut self, take: Take, boundary: &'static str) -> Written {
         let turn = self.turn();
         self.write_inputs_into(turn, take, boundary)
     }
 
     /// [`write_inputs`](Self::write_inputs) into `turn`.
-    fn write_inputs_into(&mut self, turn: TurnId, take: Take, boundary: &'static str) -> bool {
+    fn write_inputs_into(&mut self, turn: TurnId, take: Take, boundary: &'static str) -> Written {
         self.drop_seen_ends();
         let inputs = self.inputs.take(take);
         if inputs.is_empty() {
-            return false;
+            return Written::Nothing;
         }
         let mut reports: Vec<CommandReport> = inputs
             .iter()
@@ -2433,23 +2458,23 @@ impl SessionCore {
                 _ => None,
             })
             .collect();
-        let mut save = false;
+        let mut written = Written::Buffered;
         for input in inputs {
             match input {
                 Input::Steer(steer) => {
-                    save |= steer.schedule.is_some();
+                    if steer.schedule.is_some() { written = Written::SaveBeforeUse; }
                     self.log_written(&turn, steer.id.as_str(), "steer", boundary);
                     self.transcript
                         .push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments, steer.schedule);
                 }
                 Input::Report(..) if reports.is_empty() => {}
                 Input::Report(..) => {
-                    save = true;
+                    written = Written::SaveBeforeUse;
                     let reports = mem::take(&mut reports);
                     self.push_reports(turn.clone(), WakeupPlacement::Steer, reports, boundary);
                 }
                 Input::Agent(input) => {
-                    save = true;
+                    written = Written::SaveBeforeUse;
                     self.log_written(&turn, input.message.id.as_str(), "agent_message", boundary);
                     // A message no agent sent is the user's or Jush's,
                     // which ends a run wherever it stands.
@@ -2468,7 +2493,7 @@ impl SessionCore {
             }
         }
         self.commit();
-        save
+        written
     }
 
     /// A steer or an agent message is written into `turn` at `boundary`.
@@ -2490,24 +2515,22 @@ impl SessionCore {
 
     /// Writes what a continuation opens with: the command reports as one
     /// `wakeup` block that opens the turn, or else the waiting agent messages.
-    ///
-    /// False when nothing waits anymore. Otherwise the input must be
-    /// saved before the first request, just as when it joins a turn.
-    pub(super) fn open_continuation(&mut self) -> bool {
+    fn open_continuation(&mut self) -> Written {
         self.drop_seen_ends();
         let reports = self.inputs.take_reports();
         if !reports.is_empty() {
             let turn = self.turn();
             self.push_reports(turn, WakeupPlacement::NewTurn, reports, "continuation");
             self.commit();
-            return true;
+            return Written::SaveBeforeUse;
         }
-        self.inputs.has_agent_input() && self.write_inputs(Take::Everything, "continuation")
+        if !self.inputs.has_agent_input() { return Written::Nothing }
+        self.write_inputs(Take::Everything, "continuation")
     }
 
     /// The input a continuation would take. Reports belong to work already
     /// admitted; an explicit message can start work of its own.
-    pub(super) fn continuation_source(&mut self) -> Option<super::TurnSource> {
+    fn continuation_source(&mut self) -> Option<super::TurnSource> {
         self.drop_seen_ends();
         if self.inputs.has_report() {
             Some(super::TurnSource::Continuation)
@@ -2771,7 +2794,7 @@ impl SessionCore {
     // The transcript during a turn.
 
     /// Appends the message's `user` block.
-    pub(super) fn push_user(
+    fn push_user(
         &mut self,
         turn: TurnId,
         content: Vec<UserContentBlock>,

@@ -72,8 +72,7 @@ use super::{
     ErrorReport, SessionEvent, SessionShared, TurnError,
     cancel::{CancelReason, TurnCancel},
     compaction::{self, ThresholdCheck, Trigger},
-    core::{SendNow, SessionCore, TurnStage, WaitStart, with_request_id},
-    input::Take,
+    core::{InputBoundary, SendNow, SessionCore, TurnStage, WaitStart, with_request_id},
     media::model_view,
     persist, reports,
     runtime::{
@@ -145,8 +144,8 @@ async fn run_turn(
         if ends_for_message(s, cancel).await? {
             return Ok(());
         }
-        write_taken(s, cancel, Take::Everything, "before_request").await?;
-        let before = s.read(|core| core.inputs.arrivals());
+        s.take_input(cancel, InputBoundary::BeforeRequest).await?;
+        let before = s.read(SessionCore::arrivals);
         // A session copy sends one request, whose answer is its summary.
         let resumes = filtered < MAX_FILTERED_RESUMES && !s.read(|core| core.one_request);
         let streamed = stream(s, cancel, continues, resumes).await?;
@@ -206,7 +205,7 @@ async fn run_turn(
             // the boundary after them writes them. The human steers wait for
             // the next request, pending, so Steer and Recall still reach
             // them while the tools run.
-            write_taken(s, cancel, Take::AgentMessages, "after_stream").await?;
+            s.take_input(cancel, InputBoundary::AfterStream).await?;
         }
         let executed = run_tools(s, cancel, recover, before).await?;
         if ends_for_message(s, cancel).await? {
@@ -266,7 +265,7 @@ async fn run_turn(
         // Input that arrived during the round asks the provider once more;
         // the human steers among it are written before that request.
         if s.update(|core| core.arrived_since(before)) {
-            write_taken(s, cancel, Take::AllButSteers, "after_step").await?;
+            s.take_input(cancel, InputBoundary::AfterStep).await?;
             again = WaitStart::InputArrived;
             s.read(|core| core.log_continued("input_arrived"));
             continue;
@@ -325,16 +324,6 @@ pub(super) async fn apply_switch(
     Ok(compacted)
 }
 
-/// Writes the waiting input into the turn: human steers, command reports
-/// and agent messages. Save inputs from other work before using them.
-async fn write_taken(s: &SessionShared, cancel: &TurnCancel, take: Take, boundary: &'static str) -> Result<(), TurnError> {
-    super::worker::check_replies(s, cancel).await?;
-    if s.update(|core| core.write_inputs(take, boundary)) {
-        persist::save_input(s, cancel).await?;
-    }
-    Ok(())
-}
-
 /// Takes what the user sent now at this boundary: a queued message ends the
 /// turn here, once the waiting input but the human steers is written, and
 /// true says so; the steers join the message's turn. A steer goes on as any
@@ -343,7 +332,7 @@ async fn ends_for_message(s: &SessionShared, cancel: &TurnCancel) -> Result<bool
     match s.update(SessionCore::take_send_now) {
         Some(SendNow::Message) => {
             s.update(SessionCore::yield_turn);
-            write_taken(s, cancel, Take::AllButSteers, "yield").await?;
+            s.take_input(cancel, InputBoundary::Yield).await?;
             Ok(true)
         }
         Some(SendNow::Steer) | None => Ok(false),
@@ -363,7 +352,7 @@ async fn sent_now(s: &SessionShared) {
 /// `arrivals` was read: the boundary after a step of tool calls.
 async fn write_inputs_since(s: &SessionShared, cancel: &TurnCancel, arrivals: u64) -> Result<(), TurnError> {
     if s.update(|core| core.arrived_since(arrivals)) {
-        write_taken(s, cancel, Take::AllButSteers, "after_step").await?;
+        s.take_input(cancel, InputBoundary::AfterStep).await?;
     }
     Ok(())
 }
@@ -1003,7 +992,7 @@ async fn run_tools(
                 step.push(next);
             }
         }
-        let before = s.read(|core| core.inputs.arrivals());
+        let before = s.read(SessionCore::arrivals);
         let ran = if jush_provider_common::offers(&tools, &step[0].tool_name) {
             let (model, request_limits) =
                 s.read(|core| (core.model.clone(), core.request_limits()));

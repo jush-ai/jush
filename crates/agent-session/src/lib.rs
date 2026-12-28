@@ -44,6 +44,16 @@
 //! - A steer is never refused while the session is open: one no model's turn
 //!   takes opens the next turn.
 //!
+//! # Taking input
+//!
+//! The worker opens a message or a continuation. The turn loop names the
+//! boundary it reached. Neither drains a queue or decides when to save
+//! new input.
+//! `core::intake` checks queued replies after any admission wait, takes input
+//! in one state change and saves what must survive before the model sees it.
+//! Closing a turn can also record input, but starts no request. Stop needn't
+//! wait for that save.
+//!
 //! # Cancellation
 //!
 //! A turn races provider streams, tools, backoff sleeps and admission waits
@@ -1312,7 +1322,7 @@ impl AgentSession {
     /// An interrupted turn can take waiting input before its first model
     /// request. Check the member's address before releasing the checkpoint.
     pub async fn restore_replies(&self) -> Result<(), String> {
-        if self.shared.read(|core| core.inputs.has_requested_reply()) {
+        if self.shared.read(|core| core.inputs().has_requested_reply()) {
             self.retain_replies(&self.shared.runtime.reply_scope().await?);
         }
         Ok(())
@@ -1321,7 +1331,7 @@ impl AgentSession {
     /// Restore a committed opening before replaying later queued messages.
     /// An uncommitted reply still yields to the user's next message.
     pub fn restore_opening(&self, first: &TurnId) {
-        if self.shared.read(|core| matches!(core.inputs.wake_source(),
+        if self.shared.read(|core| matches!(core.inputs().wake_source(),
             Some((TurnSource::Reply(_), id)) if id.as_str() == first.as_str()))
         {
             self.shared.update(|core| core.restore_opening(first));
@@ -1331,7 +1341,7 @@ impl AgentSession {
     /// Retire unconsumed replies when the assignment changes. A saved
     /// transcript block is never withdrawn.
     pub fn retain_replies(&self, scope: &jush_agent_store::ReplyScope) {
-        self.shared.update(|core| core.inputs.retain_replies(scope));
+        self.shared.update(|core| core.retain_replies(scope));
     }
 
     /// Admits a message from another agent of the tree; it returns once the
@@ -1355,7 +1365,7 @@ impl AgentSession {
             let unheld = self.shared.read(|core| {
                 core.transcript.start() > 0
                     && core.transcript.position(&message.id).is_none()
-                    && !core.inputs.contains(message.id.as_str())
+                    && !core.inputs().contains(message.id.as_str())
             });
             let stored = match unheld {
                 true => match self.shared.store.position(&message.id).await? {
@@ -1458,7 +1468,7 @@ impl AgentSession {
 
     /// Whether the input `id` waits to be taken into a turn.
     pub fn waits(&self, id: &BlockId) -> bool {
-        self.shared.read(|core| core.transcript.position(id).is_none() && core.inputs.contains(id.as_str()))
+        self.shared.read(|core| core.transcript.position(id).is_none() && core.inputs().contains(id.as_str()))
     }
 
     /// The node's checkpoint store, where the blocks before the window
@@ -1543,10 +1553,7 @@ impl AgentSession {
     /// running, end with it: their ends wait for the node's next turn and open
     /// none (`crates/agent-session/src/reports.rs`).
     pub fn end_with_work(&self, commands: Vec<jush_shared_types::CommandId>) {
-        self.shared.update(|core| {
-            core.watched.end_with_work(commands);
-            core.inputs.end_with_work(|command| core.watched.is_ending(command));
-        });
+        self.shared.update(|core| core.end_with_work(commands));
     }
 
     /// The commands that end with work of the node that has ended.
@@ -1558,7 +1565,7 @@ impl AgentSession {
     pub fn pending_commands(&self) -> Vec<jush_shared_types::CommandId> {
         self.shared.read(|core| {
             let mut commands = core.watched.commands();
-            commands.extend(core.inputs.report_commands().cloned());
+            commands.extend(core.inputs().report_commands().cloned());
             commands
         })
     }

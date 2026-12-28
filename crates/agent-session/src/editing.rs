@@ -295,7 +295,7 @@ pub(super) async fn run(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<()
         runtime.close().await;
     }
     drop(reservation);
-    super::worker::begin_turn(s, cancel, super::TurnSource::User).await?;
+    s.begin_turn(cancel, super::TurnSource::User).await?;
     // The replacement's first request lands no switch, so its facts are
     // brought up to date here, before its preflight reads them.
     turn::refresh_facts(s, cancel).await?;
