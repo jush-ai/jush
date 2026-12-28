@@ -435,6 +435,22 @@ impl AgentCoordinator for ShardAgentCoordinator {
         self.shard.upgrade().is_some_and(|s| s.delegation.issued(turn))
     }
 
+    fn abort_turn<'a>(
+        &'a self, root: &'a NodeId, turn: jush_agent_session::ActiveTurn,
+    ) -> LocalBoxFuture<'a, Result<jush_conversation_lane_protocol::AbortResult, String>> {
+        Box::pin(async move { self.shard()?.delegation().abort_turn(conversation_of(root), turn).await })
+    }
+
+    fn reply_scope<'a>(
+        &'a self, root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyScope, String>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard.services().control.assignments().reply_scope(shard.user().clone(), conversation_of(root))
+                .await.map_err(|error| error.to_string())
+        })
+    }
+
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: TurnSource,
     ) -> LocalBoxFuture<'a, Result<(), String>> {
@@ -727,7 +743,10 @@ impl Shard {
         };
         self.subagents().remember_ancestry(&sub);
         let round = if sub.is_running() {
-            AgentRound::Running(control.round_jobs(sub.id(), sub.started_at).await.map_err(|error| error.to_string())?.0)
+            AgentRound::Running {
+                commands: control.round_jobs(sub.id(), sub.started_at).await.map_err(|error| error.to_string())?.0,
+                first_input: sub.first_input.clone(),
+            }
         } else if sub.outcome == Some(SubagentOutcome::Aborted) {
             AgentRound::Stopped
         } else {

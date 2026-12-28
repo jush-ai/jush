@@ -1,4 +1,4 @@
-//! A requested wake follows one message, not an assignment. At rest the
+//! A requested wake binds one message to the work that asked. At rest the
 //! saved path must hold that message before the execution's end. Check a
 //! late or recovered request in the same way, also requiring saved rest.
 //!
@@ -10,17 +10,23 @@
 //! that order. Never hold up the next rest for a slow recipient. Deletion
 //! reads the outstanding requests before removing them with the source.
 
-use jush_agent_session::Notice;
-use jush_backend_database::{StorageError, tree::{self, Delivery, EndedTurn, InputResult, Terminal}};
+use std::collections::HashMap;
+
+use jush_backend_database::{StorageError, tree::{self, EndedTurn, InputResult, Terminal}};
 use jush_backend_database::wakes::{PendingWake, WakeState};
 use jush_backend_device_access::root_of;
 use jush_shared_types::{
-    AgentMessage, AgentMessageEvent, BlockId, CompletionOutcome, NodeId, Sender, SenderConversation, Timestamp, done_id,
+    AgentMessage, AgentMessageEvent, BlockId, CompletionOutcome, Sender, SenderConversation, Timestamp, done_id,
 };
 use jush_web_api_protocol::ids::ConversationId;
 
 use crate::schedules::message::{Finished, turn_end};
 use crate::shard::Shard;
+
+pub(super) struct DeletionReplies {
+    round: u64,
+    answers: HashMap<BlockId, AgentMessage>,
+}
 
 enum Told {
     Ended(EndedTurn),
@@ -31,7 +37,7 @@ enum Told {
 impl Shard {
     pub(crate) async fn recover_wakes(&self) {
         let control = &self.services().control;
-        if let Some(wakes) = self.retry_handoff("recover wakes", self.user(), || control.pending_wakes(self.user().clone())).await {
+        if let Some(wakes) = self.retry_handoff("recover wakes", self.user(), || control.recover_wakes(self.user().clone())).await {
             for wake in wakes { self.check_kept_wake(wake) }
         }
     }
@@ -58,6 +64,13 @@ impl Shard {
         }
     }
 
+    async fn still_waiting(&self, wake: &PendingWake) -> bool {
+        let owner = self.delegation();
+        let allowed = self.retry_handoff("check return address", &wake.message, || owner.may_reply(wake)).await;
+        if allowed == Some(false) { self.settle_reply(wake, false).await; }
+        allowed == Some(true)
+    }
+
     async fn check_wake(&self, mut wake: PendingWake, end: Option<&BlockId>) {
         let control = &self.services().control;
         let read = self.retry_handoff("read wake input", &wake.message, || self.wake_result(&wake, end)).await;
@@ -72,6 +85,7 @@ impl Shard {
             let control = &shard.services().control;
             let source = shard.retry_handoff("read wake source", &wake.message, || control.conversation(wake.recipient.clone())).await;
             let Some(source) = source.flatten() else { return };
+            if !shard.still_waiting(&wake).await { return }
             let mut notice = notice(&wake, source.title.as_deref(), round, &told, control.now());
             notice.content = shard.carry_attachments_of_notice(&wake.recipient, &wake.sender, notice.content).await;
             let stored = shard.retry_handoff("save wake notice", &wake.message, || control.settle_wake(&wake, &notice)).await;
@@ -110,73 +124,56 @@ impl Shard {
         Ok(Some((round, told)))
     }
 
-    /// Save any qualifying answers before stopping the tree. The deletion
-    /// transaction decides which notices still need delivery, not this read.
-    pub(super) async fn prepare_wakes_for_deletion(&self, conversation: &ConversationId, title: Option<&str>) -> u64 {
+    /// Capture answers before stopping the tree without claiming delivery.
+    /// If preparation or deletion fails, the normal sender still owns them.
+    pub(super) async fn prepare_wakes_for_deletion(
+        &self, conversation: &ConversationId, title: Option<&str>,
+    ) -> Result<DeletionReplies, StorageError> {
         let control = &self.services().control;
         let round = self.agent().tree(&root_of(conversation)).map_or(1, |tree| tree.root().record().round);
-        let Ok(wakes) = control.conversation_wakes(conversation.clone()).await else { return round };
-        for wake in wakes {
-            if let Ok(Some((round, told @ Told::Ended(_)))) = self.wake_result(&wake, None).await {
+        let mut answers = HashMap::new();
+        for wake in control.conversation_wakes(conversation.clone()).await? {
+            if let Some((round, told @ Told::Ended(_))) = self.wake_result(&wake, None).await?
+                && self.delegation().may_reply(&wake).await?
+            {
                 let mut answer = notice(&wake, title, round, &told, control.now());
                 answer.content = self.carry_attachments_of_notice(conversation, &wake.sender, answer.content).await;
-                if let Err(error) = control.settle_wake(&wake, &answer).await {
-                    tracing::warn!(event = "wake.notice_unsaved", %conversation, %error);
-                }
+                answers.insert(wake.message, answer);
             }
         }
-        round
+        Ok(DeletionReplies { round, answers })
     }
 
-    pub(super) fn wake_after_deletion(&self, wake: PendingWake, title: Option<&str>, round: u64) {
+    pub(super) fn wake_after_deletion(&self, wake: PendingWake, title: Option<&str>, replies: &mut DeletionReplies) {
+        // Only requests removed by the transaction count. A notice or end
+        // saved while the tree stopped takes precedence over the preview.
         let outgoing = match &wake.state {
-            WakeState::Ready(notice) => notice.clone(),
-            _ => notice(&wake, title, round, &Told::Deleted, self.services().control.now()),
-        };
+            WakeState::Ready(notice) => Some(notice.clone()),
+            WakeState::Bound(end) => replies.answers.remove(&wake.message)
+                .filter(|answer| answer.id == done_id(&root_of(&wake.recipient), end, &wake.sender_node)),
+            WakeState::Waiting => replies.answers.remove(&wake.message),
+        }.unwrap_or_else(|| notice(&wake, title, replies.round, &Told::Deleted, self.services().control.now()));
         let shard = self.this();
         self.tasks().spawn_local(async move { shard.deliver_wake(&wake, outgoing).await });
     }
 
     async fn deliver_wake(&self, wake: &PendingWake, notice: AgentMessage) {
-        let control = &self.services().control;
-        let delivered = self.retry_handoff("deliver wake", &wake.message, || self.send_wake(wake, &notice)).await;
+        let owner = self.delegation();
+        let delivered = self.retry_handoff("deliver wake", &wake.message, || owner.send_reply(wake, &notice)).await;
         let Some(delivered) = delivered else { return };
-        let forgotten = self.retry_handoff("acknowledge wake", &wake.message, || {
-            control.forget_wake(wake.recipient.clone(), wake.message.clone())
-        }).await;
-        if delivered && forgotten.is_some() {
+        if self.settle_reply(wake, delivered).await && delivered {
             tracing::info!(event = "wake.delivered", conversation = %wake.recipient, to_conversation = %wake.sender,
                 message = %wake.message, notice = %notice.id, "a message's sender was woken");
         }
     }
 
-    async fn send_wake(&self, wake: &PendingWake, notice: &AgentMessage) -> Result<bool, String> {
-        let sender = self.services().control.conversation(wake.sender.clone()).await.map_err(|error| error.to_string())?;
-        if !sender.is_some_and(|record| record.owner == *self.user() && !record.archived()) { return Ok(false) }
-        let message = |recipient: &NodeId| AgentMessage { recipient_id: recipient.clone(), ..notice.clone() };
-        let root = root_of(&wake.sender);
-        let expected = message(&root);
-        let delivery = self.services().conversations.read(&wake.sender, move |db| {
-            tree::delivery(db, &root, &expected.id, Some(&expected))
-        }).await.map_err(|error| error.to_string())?.unwrap_or(Delivery::Absent);
-        match delivery {
-            Delivery::Written => {}
-            Delivery::Conflict => return Err("a different message has the wake's ID".to_owned()),
-            Delivery::Queued | Delivery::Absent => {
-                self.wake_agent(&wake.sender, Notice::Requested, &message).await?;
-                let tree = self.agent().tree(&root_of(&wake.sender)).ok_or("the sender closed")?;
-                let session = tree.root().session();
-                if session.waits(&notice.id) {
-                    tokio::select! {
-                        _ = self.closed() => return Ok(false),
-                        _ = session.inputs_taken() => {}
-                    }
-                    if session.waits(&notice.id) { return Err("the notice is still queued".to_owned()) }
-                }
-                session.flush().await.map_err(|error| error.to_string())?;
-            }
+    async fn settle_reply(&self, wake: &PendingWake, delivered: bool) -> bool {
+        if !delivered {
+            tracing::info!(event = "wake.revoked", sender = %wake.sender, message = %wake.message,
+                asked = ?wake.reply_to, reason = "return_address_unavailable");
         }
-        Ok(true)
+        let control = &self.services().control;
+        self.retry_handoff("acknowledge wake", &wake.message, || control.forget_wake(wake)).await.is_some()
     }
 }
 

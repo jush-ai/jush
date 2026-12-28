@@ -71,6 +71,7 @@ pub enum TurnSource {
     Dispatch,
     User,
     Wake,
+    Reply(jush_agent_store::ReplyAddress),
     Continuation,
 }
 
@@ -78,6 +79,11 @@ pub trait SessionRuntime {
     /// Only the coordinator's turn, and for a report this node's path
     /// lease, can authorize assignment input. A session copy has neither.
     fn holds_assignment(&self, _turn: &super::AssignmentPermit, _path: Option<&GateLease>) -> bool { false }
+
+    /// Only consulted at a boundary that has a member's queued replies.
+    fn reply_scope(&self) -> LocalBoxFuture<'_, Result<jush_agent_store::ReplyScope, String>> {
+        Box::pin(async { Ok(jush_agent_store::ReplyScope::Closed) })
+    }
 
     /// Enter the accepted turn before running it. True asks the session to
     /// save the opening input before the first inference.

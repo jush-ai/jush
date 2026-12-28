@@ -409,6 +409,7 @@ impl<H: DeviceResolver> Node<H> {
         let ending = session.ending_commands();
         let _ = adopt_all(self.runtime.shell_access(), &continuation.running,
             self.runtime.clock.now().as_millisecond(), |command| ending.contains(command)).await;
+        if let Some(first) = &continuation.first_input { session.restore_opening(first) }
         for message in continuation.queued {
             // A restored session is live and has run nothing, so it admits
             // them; the actions report their course as events.
@@ -704,6 +705,14 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         self.node == self.root && turn.key() == &self.root
             && path.is_none_or(|lease| self.lifecycle.issued(lease))
             && self.server.upgrade().and_then(|s| s.coordinator()).is_some_and(|c| c.issued(turn))
+    }
+
+    fn reply_scope(&self) -> LocalBoxFuture<'_, Result<jush_agent_store::ReplyScope, String>> {
+        Box::pin(async move {
+            let coordinator = self.server.upgrade().and_then(|server| server.coordinator())
+                .ok_or_else(|| "the coordinator is gone".to_owned())?;
+            coordinator.reply_scope(&self.root).await
+        })
     }
 
     fn begin_turn(
@@ -1462,6 +1471,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
             store.create_node(record.clone(), initial).await?;
             let continuation = first_message.map(|message| Continuation {
                 interrupted: false,
+                first_input: None,
                 queued: vec![message],
                 running: Vec::new(),
             });

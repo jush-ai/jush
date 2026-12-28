@@ -446,7 +446,7 @@ pub trait SubagentSource {
 /// its queue. A normal end leaves that queue intact.
 #[derive(Debug, Clone)]
 pub enum AgentRound {
-    Running(jush_agent_store::CommandScope),
+    Running { commands: jush_agent_store::CommandScope, first_input: Option<TurnId> },
     Ended,
     Stopped,
 }
@@ -558,6 +558,15 @@ pub struct AgentCall {
 pub trait AgentCoordinator {
     /// Whether the coordinator issued this turn for assignment input.
     fn issued(&self, turn: &jush_agent_session::AssignmentPermit) -> bool;
+
+    /// Stop one turn, not its children or the member's queued messages.
+    fn abort_turn<'a>(
+        &'a self, root: &'a NodeId, turn: jush_agent_session::ActiveTurn,
+    ) -> LocalBoxFuture<'a, Result<jush_conversation_lane_protocol::AbortResult, String>>;
+
+    fn reply_scope<'a>(
+        &'a self, root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyScope, String>>;
 
     /// Bind an accepted turn to the member's assignment before inference.
     fn begin_turn<'a>(

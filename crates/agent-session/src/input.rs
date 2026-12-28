@@ -33,16 +33,16 @@ use std::collections::HashMap;
 use jush_shared_gates::GateLease;
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandId, CommandReport, PendingSteer, Timestamp};
 
-use jush_agent_store::PendingAgentInput;
+use jush_agent_store::{PendingAgentInput, ReplyAddress, ReplyScope};
 
-use super::{AgentMessageError, AssignmentPermit};
+use super::{AgentMessageError, AssignmentPermit, TurnSource};
 
-/// A caller must hold the receiving assignment's turn for an append or
-/// a report. A report also relies on the call site on the selected path.
-/// Neither hold travels into the queue.
+/// A caller must hold the receiving assignment's turn for a requested
+/// reply, an append or a report. A report also relies on the call site on
+/// the selected path. Neither hold travels into the queue.
 pub enum Notice<'a> {
     Message,
-    Requested,
+    Requested(&'a AssignmentPermit, Option<ReplyAddress>),
     Append(&'a AssignmentPermit),
     Report(&'a AssignmentPermit, &'a GateLease),
 }
@@ -51,21 +51,26 @@ impl Notice<'_> {
     pub(super) fn admit(
         self, message: &AgentMessage,
         held: impl FnOnce(&AssignmentPermit, Option<&GateLease>) -> bool,
-    ) -> Result<(), AgentMessageError> {
+    ) -> Result<Option<ReplyAddress>, AgentMessageError> {
         let check = |turn: &AssignmentPermit, path: Option<&GateLease>| {
             if turn.key() == &message.recipient_id && held(turn, path) { Ok(()) }
             else { Err(AgentMessageError::Recipient) }
         };
+        let mut asked = None;
         let kind = match self {
             Self::Message => NoticeKind::Message,
-            Self::Requested => NoticeKind::Requested,
+            Self::Requested(turn, address) => {
+                check(turn, None)?;
+                asked = address;
+                NoticeKind::Requested
+            }
             Self::Append(turn) => { check(turn, None)?; NoticeKind::Append }
             Self::Report(turn, path) => { check(turn, Some(path))?; NoticeKind::Report }
         };
         if kind != NoticeKind::decoded(message) {
             return Err(AgentMessageError::Invalid("the notice would change meaning on restore".to_owned()));
         }
-        Ok(())
+        Ok(asked)
     }
 }
 
@@ -95,13 +100,6 @@ impl NoticeKind {
             AgentMessageEvent::Message {} | AgentMessageEvent::Permission { .. } |
             AgentMessageEvent::Moved { .. } | AgentMessageEvent::MoveFailed { .. } |
             AgentMessageEvent::Plugin { .. } => Self::Message,
-        }
-    }
-
-    fn can_wake(self) -> bool {
-        match self {
-            Self::Message | Self::Requested => true,
-            Self::Append | Self::Report => false,
         }
     }
 }
@@ -279,13 +277,43 @@ impl InputQueue {
             .collect()
     }
 
-    /// Any input that can wake the member suffices. A report at the front
-    /// of the queue doesn't change the meaning of a message behind it.
-    pub(super) fn has_wake(&self) -> bool {
-        self.entries.iter().any(|entry| match entry {
-            Input::Agent(input) => NoticeKind::decoded(&input.message).can_wake(),
-            Input::Steer(_) | Input::Report(..) => false,
+    /// The first wakeable message determines which work a continuation
+    /// belongs to. An append or automatic report can only join that work.
+    pub(super) fn wake_source(&self) -> Option<(TurnSource, &BlockId)> {
+        self.entries.iter().find_map(|entry| {
+            let Input::Agent(input) = entry else { return None };
+            let source = match NoticeKind::decoded(&input.message) {
+                NoticeKind::Requested => input.reply_to.map_or(TurnSource::Wake, TurnSource::Reply),
+                NoticeKind::Message => TurnSource::Wake,
+                NoticeKind::Append | NoticeKind::Report => return None,
+            };
+            Some((source, &input.message.id))
         })
+    }
+
+    pub(super) fn has_requested_reply(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry,
+            Input::Agent(input) if NoticeKind::decoded(&input.message) == NoticeKind::Requested))
+    }
+
+    pub(super) fn has_scoped_reply(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry, Input::Agent(input) if input.reply_to.is_some()))
+    }
+
+    /// Like a recalled steer, a withdrawn reply must not cause another
+    /// request just because it arrived while the model was answering.
+    pub(super) fn retain_replies(&mut self, scope: &ReplyScope) {
+        self.entries.retain(|entry| {
+            let Input::Agent(input) = entry else { return true };
+            if NoticeKind::decoded(&input.message) != NoticeKind::Requested || scope.accepts(input.reply_to) {
+                return true;
+            }
+            tracing::info!(event = "wake.discarded", node = %input.message.recipient_id,
+                notice = %input.message.id, asked = ?input.reply_to, reason = "assignment_changed");
+            self.admitted.remove(input.message.id.as_str());
+            self.arrivals = self.arrivals.saturating_sub(1);
+            false
+        });
     }
 
     pub(super) fn has_agent_input(&self) -> bool {

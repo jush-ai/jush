@@ -1201,9 +1201,16 @@ impl SessionCore {
                 (action.kind, action.turn, action.reply, queued_ms)
             }
             None if self.wants_continuation() => {
-                let cause = if self.inputs.has_report() { "report" } else { "agent_message" };
-                self.log_wakeup(cause);
-                (ActionKind::Continue, self.new_turn(), None, 0)
+                let report = self.inputs.has_report();
+                self.log_wakeup(if report { "report" } else { "agent_message" });
+                // An opening can commit before the first input reaches the
+                // transcript. Restoring that reply must start the same turn.
+                let turn = match self.inputs.wake_source() {
+                    Some((super::TurnSource::Reply(_), id)) if !report =>
+                        TurnId::try_from(id.as_str()).expect("a message id is never empty"),
+                    _ => self.new_turn(),
+                };
+                (ActionKind::Continue, turn, None, 0)
             }
             None => {
                 self.activity = Activity::Idle;
@@ -1377,6 +1384,16 @@ impl SessionCore {
     pub(super) fn wake(&mut self) {
         if matches!(self.activity, Activity::Idle) && self.pending.is_empty() {
             self.start_next();
+        }
+    }
+
+    /// The assignment already opened. Going through `wake` again could
+    /// write its first input into an older failed turn: the fact that the
+    /// failure passed doesn't survive a restart.
+    pub(super) fn restore_opening(&mut self, first: &TurnId) {
+        if matches!(self.activity, Activity::Idle) && self.pending.is_empty() && !self.disposing {
+            self.log_wakeup("agent_message");
+            self.start_action(ActionKind::Continue, first.clone(), None, 0);
         }
     }
 
@@ -2313,6 +2330,7 @@ impl SessionCore {
     pub(super) fn admit_agent_message(
         &mut self,
         message: AgentMessage,
+        reply_to: Option<jush_agent_store::ReplyAddress>,
         stored: Option<&Block>,
     ) -> Result<AgentMessageDelivery, AgentMessageError> {
         if message.recipient_id != self.id {
@@ -2378,6 +2396,7 @@ impl SessionCore {
         self.inputs.note_admitted(message.id.as_str(), self.clock.now());
         self.inputs.add(Input::Agent(PendingAgentInput {
             turn_id,
+            reply_to,
             model: self.model.clone(),
             message,
         }));
@@ -2492,8 +2511,8 @@ impl SessionCore {
         self.drop_seen_ends();
         if self.inputs.has_report() {
             Some(super::TurnSource::Continuation)
-        } else if self.inputs.has_wake() {
-            Some(super::TurnSource::Wake)
+        } else if let Some((wake, _)) = self.inputs.wake_source() {
+            Some(wake)
         } else if self.inputs.has_agent_input() {
             Some(super::TurnSource::Continuation)
         } else {
@@ -4021,13 +4040,20 @@ impl SessionCore {
         }
     }
 
+    pub(super) fn active_turn(&self) -> Option<&Rc<TurnCancel>> {
+        match &self.activity {
+            Activity::Running(run) if run.kind.runs_turn() && !run.cancel.is_cancelled() => Some(&run.cancel),
+            _ => None,
+        }
+    }
+
     pub(super) fn status(&self) -> Status {
         Status {
             settle: self.settle(),
             input: self.inputs.has_agent_input() || self.inputs.has_report(),
             commands: !self.watched.is_empty(),
             awaited: self.watched.awaits(),
-            turn_goes_on: matches!(&self.activity, Activity::Running(run) if run.kind.runs_turn() && !run.cancel.is_cancelled()),
+            turn_goes_on: self.active_turn().is_some(),
         }
     }
 

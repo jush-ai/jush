@@ -190,6 +190,8 @@ pub struct Continuation {
     /// The checkpoint says a turn was running: the process died in it, or
     /// dispose stopped it.
     pub interrupted: bool,
+    /// A member can already owe its first turn to a reply in the checkpoint.
+    pub first_input: Option<TurnId>,
     /// The messages queued in the checkpoint, in order.
     pub queued: Vec<QueuedMessage>,
     /// The same commands that matched the interrupted calls. The node
@@ -255,6 +257,14 @@ pub enum ActionEnd {
 pub(crate) type ActionResult = Result<ActionEnd, Box<ErrorReport>>;
 
 type ActionReply = oneshot::Sender<ActionResult>;
+
+/// Identifies one running action across a wait. A retry takes over the
+/// original turn ID after the rewind, but keeps its own cancellation.
+pub struct ActiveTurn(Rc<TurnCancel>);
+
+impl PartialEq for ActiveTurn {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+}
 
 /// Resolves when an admitted action ends. Dropping it does nothing.
 pub struct ActionHandle(oneshot::Receiver<ActionResult>);
@@ -862,7 +872,7 @@ impl AgentSession {
             clock: deps.clock.clone(),
             runtime: deps.runtime.clone(),
         };
-        let continuation = Continuation { interrupted, queued: state.queue, running };
+        let continuation = Continuation { interrupted, first_input: None, queued: state.queue, running };
         let user_recovers = deps.runtime.user_recovers_turns();
         let session = Self::start(SessionCore::new(parts), deps);
         // The rows the store holds are current; the completed calls mark
@@ -1299,6 +1309,31 @@ impl AgentSession {
         self.shared.update(|core| core.steer_now(id))
     }
 
+    /// An interrupted turn can take waiting input before its first model
+    /// request. Check the member's address before releasing the checkpoint.
+    pub async fn restore_replies(&self) -> Result<(), String> {
+        if self.shared.read(|core| core.inputs.has_requested_reply()) {
+            self.retain_replies(&self.shared.runtime.reply_scope().await?);
+        }
+        Ok(())
+    }
+
+    /// Restore a committed opening before replaying later queued messages.
+    /// An uncommitted reply still yields to the user's next message.
+    pub fn restore_opening(&self, first: &TurnId) {
+        if self.shared.read(|core| matches!(core.inputs.wake_source(),
+            Some((TurnSource::Reply(_), id)) if id.as_str() == first.as_str()))
+        {
+            self.shared.update(|core| core.restore_opening(first));
+        }
+    }
+
+    /// Retire unconsumed replies when the assignment changes. A saved
+    /// transcript block is never withdrawn.
+    pub fn retain_replies(&self, scope: &jush_agent_store::ReplyScope) {
+        self.shared.update(|core| core.inputs.retain_replies(scope));
+    }
+
     /// Admits a message from another agent of the tree; it returns once the
     /// admission is saved (`crates/agent-session/src/input.rs`).
     pub async fn accept_agent_message(
@@ -1309,12 +1344,12 @@ impl AgentSession {
         if let Err(report) = garde::Validate::validate(&message) {
             return Err(AgentMessageError::Invalid(report.to_string()));
         }
-        notice.admit(&message, |turn, path| self.shared.runtime.holds_assignment(turn, path))?;
+        let asked = notice.admit(&message, |turn, path| self.shared.runtime.holds_assignment(turn, path))?;
         // A message whose block is before the window is admitted once too:
         // its block is read from the store, while the save order keeps the
         // window where it is.
         let delivery = if self.shared.read(|core| core.transcript.start()) == 0 {
-            self.shared.update(|core| core.admit_agent_message(message, None))?
+            self.shared.update(|core| core.admit_agent_message(message, asked, None))?
         } else {
             let _turn = self.shared.persist_gate.acquire().await;
             let unheld = self.shared.read(|core| {
@@ -1330,7 +1365,7 @@ impl AgentSession {
                 false => None,
             };
             self.shared
-                .update(|core| core.admit_agent_message(message, stored.as_ref()))?
+                .update(|core| core.admit_agent_message(message, asked, stored.as_ref()))?
         };
         // A message admitted before is saved already, or its save is under
         // way ahead of this one; either way it is durable when this returns.
@@ -1539,6 +1574,12 @@ impl AgentSession {
     /// [`hold`](Self::hold), and opens one when nothing runs.
     pub fn release(&self) {
         self.shared.update(SessionCore::release);
+    }
+
+    /// A member's Stop must still refer to this turn after the coordinator
+    /// has waited for the assignment and closed its return address.
+    pub fn active_turn(&self) -> Option<ActiveTurn> {
+        self.shared.read(|core| core.active_turn().cloned().map(ActiveTurn))
     }
 
     /// Stops one thing: the running action, which has recorded the stop

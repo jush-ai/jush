@@ -86,6 +86,9 @@ impl Shard {
         let slot = self.conversations().slot(&record.id);
         let access = self.device_shard();
         let devices = access.release_devices(&record).await?;
+        // Prepare before releasing any jobs. A failed read must leave their
+        // file admissions intact. Only a committed deletion sends the replies.
+        let mut replies = self.prepare_wakes_for_deletion(&record.id, record.title.as_deref()).await?;
         // Commands running on a device whose runner is away are left to it: a
         // device that may never return holds no file gate, and the deletion
         // waits for no stop that only that runner could report. The runner
@@ -96,10 +99,6 @@ impl Shard {
                 slot.leave_jobs_on(device, Leaving::Every);
             }
         }
-        // A sender waiting for work here hears how it ended, or that the
-        // conversation was deleted, once it is: read before the stop below
-        // ends the work, delivered after the commit, on their own.
-        let round = self.prepare_wakes_for_deletion(&record.id, record.title.as_deref()).await;
         // The root stops first so it cannot spawn any further children while
         // deletion proceeds, and its commands end so its file gate comes free.
         let mut stopped = match self.agent().tree(&root) {
@@ -166,7 +165,7 @@ impl Shard {
                 self.mark_project_pool_metadata_async(pid);
             }
         }
-        for wake in wakes { self.wake_after_deletion(wake, record.title.as_deref(), round) }
+        for wake in wakes { self.wake_after_deletion(wake, record.title.as_deref(), &mut replies) }
         // What the shard holds of its schedules stops.
         self.conversation_deleted_schedules(&schedules);
         self.conversation_deleted_schedules(&sub_schedules);

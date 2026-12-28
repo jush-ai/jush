@@ -539,6 +539,7 @@ CREATE TABLE pending_wakes (
   dispatch_site TEXT,
   -- A requested wake can know the end before it has copied attachments.
   end_id TEXT,
+  reply_generation INTEGER CHECK (reply_generation >= 1 AND (reply_generation IS NULL) = (sender_round IS NULL OR wake_kind != 'conversation')),
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
@@ -672,7 +673,8 @@ CREATE TABLE running_jobs (
   delegation TEXT NOT NULL DEFAULT 'current' CHECK (delegation IN ('current', 'expired', 'unproven')),
   command_id TEXT,
   -- running_jobs.dispatch: job dispatch format 1
-  dispatch TEXT NOT NULL DEFAULT '{"kind":"sent"}'
+  dispatch TEXT NOT NULL DEFAULT '{"kind":"sent"}',
+  reply_generation INTEGER CHECK (reply_generation >= 1)
 ) STRICT;
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
 CREATE INDEX running_jobs_of_round ON running_jobs (conversation_id, round);
@@ -1275,6 +1277,9 @@ CREATE TABLE subagent_conversations (
   ended_at                INTEGER,
   outcome                 TEXT CHECK (outcome IN ('completed', 'aborted', 'error')),
   error                   TEXT,
+  -- A stopped turn can leave its round running, and several rounds can
+  -- continue the same requests. Only the same generation may answer.
+  reply_generation INTEGER NOT NULL DEFAULT 1 CHECK (reply_generation >= 1),
   CHECK ((ended_at IS NULL) = (outcome IS NULL)),
   CHECK (error IS NULL OR outcome = 'error')
 ) STRICT;

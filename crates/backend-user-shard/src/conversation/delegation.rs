@@ -96,6 +96,13 @@ impl Delegation {
         self.host.submit(work.in_current_span()).await.map_err(text)?
     }
 
+    pub(super) async fn abort_turn(
+        &self, id: ConversationId, turn: jush_agent_session::ActiveTurn,
+    ) -> Result<jush_conversation_lane_protocol::AbortResult, String> {
+        let target = self.target(&id).await;
+        self.run(async move { target.abort_turn(turn).await }).await
+    }
+
     pub(super) async fn stop(&self, targets: Vec<RoundId>, scope: Membership) -> Result<usize, StorageError> {
         let ended = self.host.control().stop_rounds(Stop::User { scope, targets }).await?;
         let stopped = ended.len();

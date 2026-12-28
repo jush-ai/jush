@@ -79,6 +79,7 @@ pub struct SubagentConversationRecord {
     pub caller: Option<Caller>,
     pub first_input: Option<jush_shared_types::TurnId>,
     pub unproven: bool,
+    pub reply_generation: u64,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
     pub number: u64,
@@ -98,6 +99,12 @@ pub struct SubagentConversationRecord {
 impl SubagentConversationRecord {
     pub fn id(&self) -> RoundId {
         RoundId { conversation: self.conversation_id.clone(), round: self.round }
+    }
+
+    pub fn replies(&self) -> jush_agent_store::ReplyScope {
+        use jush_agent_store::{ReplyAddress, ReplyScope};
+        if self.unproven || self.outcome == Some(SubagentOutcome::Aborted) { return ReplyScope::Closed }
+        ReplyScope::Assignment(ReplyAddress { round: self.round, generation: self.reply_generation })
     }
 
     pub fn caller_id(&self) -> Option<&ConversationId> {
@@ -244,6 +251,7 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .transpose()?,
         caller: delegation::caller(row)?,
         unproven: row.get::<_, String>("source")? == "unproven",
+        reply_generation: decode(TABLE, "reply_generation", u64::try_from(row.get::<_, i64>("reply_generation")?))?,
         first_input: row
             .get::<_, Option<String>>("first_input")?
             .map(|id| decode("subagent_rounds", "first_input", jush_shared_types::TurnId::try_from(id)))
@@ -1108,15 +1116,18 @@ impl Assignments<'_> {
             if previous.outcome == Some(SubagentOutcome::Aborted) {
                 count_from_now_in(&tx, &id, now)?;
             }
+            let new_work = !matches!(opening, Opening::Reply { .. });
             let changed = tx.execute(
                 "UPDATE subagent_conversations
-                    SET ended_at = NULL, outcome = NULL, error = NULL, round = round + 1, started_at = ?2
+                    SET ended_at = NULL, outcome = NULL, error = NULL, round = round + 1, started_at = ?2,
+                        reply_generation = reply_generation + ?3
                   WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
-                params![id.as_str(), now.as_millisecond()],
+                params![id.as_str(), now.as_millisecond(), new_work],
             )?;
             if changed == 0 {
                 return Ok(ReopenSubagent::NotEnded);
             }
+            if new_work { super::wakes::revoke_replies(&tx, &id, "new_assignment")?; }
             delegation::release_chain(&tx, previous.id())?;
             if let Opening::Dispatch { update, .. } = opening {
                 update_setup_in(&tx, &id, update, now)?;

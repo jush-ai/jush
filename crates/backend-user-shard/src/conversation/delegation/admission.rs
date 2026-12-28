@@ -290,6 +290,10 @@ impl Target {
         let id = self.id();
         let member = self.current().await?
             .ok_or_else(|| "the agent no longer exists".to_owned())?;
+        if let TurnSource::Reply(asked) = source && !member.replies().accepts(Some(asked)) {
+            self.retain_replies(&member);
+            return Err("the assignment that requested the reply ended".to_owned());
+        }
         if source == TurnSource::Dispatch && member.first_input.as_ref() != Some(&turn) {
             return Err("the original assignment has ended".to_owned());
         }
@@ -307,6 +311,7 @@ impl Target {
         let opening = match source {
             TurnSource::User => Opening::Direct(turn),
             TurnSource::Wake => Opening::Wake(turn),
+            TurnSource::Reply(asked) => Opening::Reply { input: turn, asked },
             TurnSource::Dispatch | TurnSource::Continuation => return Err("the assignment has ended".to_owned()),
         };
         let owner = self.owner.clone();

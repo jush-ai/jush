@@ -403,9 +403,9 @@ impl ControlService {
     ) -> Result<(), StorageError> {
         self.call(move |db, _| {
             db.execute(
-                "INSERT INTO running_jobs (job_id, device_id, conversation_id, dispatch, round, command_id)
-                 VALUES (?1, ?2, ?3, ?4, (SELECT round FROM subagent_conversations
-                                          WHERE conversation_id = ?3 AND ended_at IS NULL), ?5)",
+                "INSERT INTO running_jobs (job_id, device_id, conversation_id, dispatch, round, command_id, reply_generation)
+                 SELECT ?1, ?2, ?3, ?4, sc.round, ?5, sc.reply_generation FROM (SELECT 1)
+                   LEFT JOIN subagent_conversations sc ON sc.conversation_id = ?3 AND sc.ended_at IS NULL",
                 params![job, device.as_str(), conversation.as_str(), to_json(&dispatch), command.as_str()],
             )?;
             Ok(())

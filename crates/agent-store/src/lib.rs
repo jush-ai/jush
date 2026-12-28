@@ -762,6 +762,35 @@ impl Watch {
     }
 }
 
+/// The member's address when the sending command started. A stop can
+/// end the right to reply without ending the round, and a requested reply
+/// can continue the same work in a later round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyAddress {
+    #[garde(range(min = 1))]
+    pub round: u64,
+    #[garde(range(min = 1))]
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ReplyScope {
+    Conversation,
+    Assignment(ReplyAddress),
+    Closed,
+}
+
+impl ReplyScope {
+    pub fn accepts(&self, asked: Option<ReplyAddress>) -> bool {
+        match self {
+            Self::Conversation => asked.is_none(),
+            Self::Assignment(now) => asked.is_some_and(|then| then.generation == now.generation && then.round <= now.round),
+            Self::Closed => false,
+        }
+    }
+}
+
 /// An agent message the session admitted and has not yet written into its
 /// transcript (`crates/agent-session/src/input.rs`). Its id and
 /// body live only in the message.
@@ -776,6 +805,11 @@ pub struct PendingAgentInput {
     pub model: ModelSelection,
     #[garde(dive)]
     pub message: AgentMessage,
+    /// Only a member's requested reply needs this proof. Older checkpoints
+    /// have none, even for a member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(dive)]
+    pub reply_to: Option<ReplyAddress>,
 }
 
 /// The receipt of an accepted edit.

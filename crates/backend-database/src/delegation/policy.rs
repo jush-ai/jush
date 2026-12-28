@@ -81,6 +81,7 @@ pub(super) struct Authority {
     pub project: Option<ProjectId>,
     pub root: Option<ConversationId>,
     pub pool: Option<String>,
+    pub reply_generation: Option<u64>,
 }
 
 impl Authority {

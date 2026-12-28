@@ -4,12 +4,53 @@
 
 use std::time::Duration;
 
-use jush_backend_database::tree::Delivery;
-use jush_backend_database::wakes::{Handoff, PendingReport, ReportPhase};
+use jush_backend_database::{StorageError, tree::Delivery};
+use jush_backend_database::wakes::{Handoff, PendingReport, PendingWake, ReportPhase};
+use jush_backend_device_access::root_of;
+use jush_shared_types::AgentMessage;
 
 use super::{Delegation, Pending, Target, retry, text};
 
 impl Delegation {
+    pub(in crate::conversation) async fn may_reply(&self, wake: &PendingWake) -> Result<bool, StorageError> {
+        if wake.sender_node != root_of(&wake.sender) { return Ok(false) }
+        let scope = self.host.control().reply_scope(self.host.user().clone(), wake.sender.clone()).await?;
+        Ok(scope.accepts(wake.reply_to))
+    }
+
+    /// The saved notice can outlive both the source conversation and the
+    /// asking assignment. Never substitute the member's latest assignment.
+    pub(in crate::conversation) async fn send_reply(
+        &self, wake: &PendingWake, notice: &AgentMessage,
+    ) -> Result<bool, String> {
+        if notice.recipient_id != wake.sender_node { return Ok(false) }
+        let to = &wake.sender;
+        self.await_recovery(to).await;
+        let pending = {
+            let target = self.target(to).await;
+            if !self.may_reply(wake).await.map_err(text)? { return Ok(false) }
+            match self.host.delivery(to, notice.id.clone(), Some(notice.clone())).await? {
+                Delivery::Written => return Ok(true),
+                Delivery::Conflict => {
+                    tracing::error!(event = "wake.conflict", %to, notice = %notice.id);
+                    return Err("a different message has the wake's ID".to_owned());
+                }
+                Delivery::Queued | Delivery::Absent => {}
+            }
+            let recipient = target.recipient().await?;
+            recipient.release_failure().await;
+            if !self.may_reply(wake).await.map_err(text)? { return Ok(false) }
+            recipient.accept_reply(notice.clone(), wake.reply_to).await?
+        };
+        // The session can need the very same turn to open the continuation.
+        if !pending.saved(&self.host).await? { return Err("the backend is shutting down".to_owned()) }
+        if self.host.delivery(to, notice.id.clone(), Some(notice.clone())).await? == Delivery::Written {
+            return Ok(true);
+        }
+        if !self.may_reply(wake).await.map_err(text)? { return Ok(false) }
+        Err("the sender has not saved the reply".to_owned())
+    }
+
     /// Replace the live wait with a handoff before publishing the close.
     /// Read by key, including on retries: a reused member may have many
     /// outstanding reports, each addressed to a different assignment.
@@ -98,7 +139,7 @@ impl Target {
                 } else {
                     // A legacy notice still carries the original call site.
                     notice.origin = None;
-                    pending = Some(recipient.accept(notice).await?);
+                    pending = Some(recipient.accept_report(notice).await?);
                     "received"
                 }
             }

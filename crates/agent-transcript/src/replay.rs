@@ -1755,7 +1755,7 @@ fn subagent_origin(sender: &Sender, conversation: &SenderConversation) -> String
     };
     if conversation.wakes {
         format!(
-            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that agent; send to it with {answer} only what it needs before then."
+            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. When this work ends, the main agent\u{2019}s last answer goes back to the sender unless stopped or reassigned. Use {answer} only for earlier updates."
         )
     } else {
         format!(

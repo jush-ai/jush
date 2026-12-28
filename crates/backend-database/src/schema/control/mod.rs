@@ -121,6 +121,7 @@ mod from_0_3_6559_dev_delegation;
 mod from_0_3_6559_dev_saved_turn;
 mod from_0_3_6564_dev_jobs;
 mod from_0_3_6564_dev_finishes;
+mod from_0_3_6564_dev_lookups;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -569,5 +570,9 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_3_6564_dev_finishes.sql"),
         migration: from_0_3_6564_dev_finishes::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564_dev_lookups.sql"),
+        migration: from_0_3_6564_dev_lookups::MIGRATION,
     },
 ];

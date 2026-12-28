@@ -664,7 +664,20 @@ impl<H: DeviceResolver> Connection<H> {
                 session.clear_message_queue();
             }
             ClientFrame::Abort {} => {
-                let result = session.abort().await;
+                let result = if tree.is_subagent() && let Some(turn) = session.active_turn() {
+                    let stopped = match self.server.coordinator() {
+                        Some(owner) => owner.abort_turn(&self.root, turn).await,
+                        None => Err("the subagent coordinator is unavailable".to_owned()),
+                    };
+                    match stopped {
+                        Ok(result) => result,
+                        Err(error) => {
+                            tracing::warn!(event = "delegation.stop_failed", conversation = %self.root, %error);
+                            self.reject(kind, Refusal::new(AgentCode::SubagentFailed, "Could not stop the subagent's turn"));
+                            return false;
+                        }
+                    }
+                } else { session.abort().await };
                 // Every command of the conversation whose start waits for
                 // its device ends and never runs, whichever turn left it,
                 // though started commands run on (`crates/backend-device-access/src/access.rs`).

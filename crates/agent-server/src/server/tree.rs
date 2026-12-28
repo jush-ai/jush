@@ -655,7 +655,7 @@ impl<H: DeviceResolver> Tree<H> {
             .as_ref()
             .filter(|setup| !setup.preamble.is_empty())
             .map(|setup| setup.preamble.clone());
-        let assembled = node::assemble(NodeSpec {
+        let mut assembled = node::assemble(NodeSpec {
             origin,
             role: NodeRole::Root,
             root: root.clone(),
@@ -685,11 +685,15 @@ impl<H: DeviceResolver> Tree<H> {
         })
         .await?;
         let session = assembled.node.session().clone();
-        if let Some(setup) = &root_setup && let Some(continuation) = &assembled.continuation {
+        if let Some(setup) = &root_setup && let Some(continuation) = &mut assembled.continuation {
+            session.restore_replies().await.map_err(OpenError::Toolset)?;
             let running = continuation.running.iter();
             session.end_with_work(match &setup.round {
-                AgentRound::Running(scope) => running.filter(|command| !scope.includes(&command.job, command.started))
-                    .map(|command| command.command.clone()).chain(scope.previous().cloned()).collect(),
+                AgentRound::Running { commands, first_input } => {
+                    continuation.first_input = first_input.clone();
+                    running.filter(|command| !commands.includes(&command.job, command.started))
+                        .map(|command| command.command.clone()).chain(commands.previous().cloned()).collect()
+                }
                 AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command.clone())
                     .chain(session.pending_commands()).collect(),
             });
@@ -950,6 +954,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// Aborts the root session completely (clearing queued messages and stopping
     /// all running commands), used when stopping a subagent conversation.
     pub async fn abort_root_completely(&self) {
+        self.root.session().retain_replies(&jush_agent_store::ReplyScope::Closed);
         stop_all(self.root.session()).await;
         self.root.stop_waiting().await;
         self.end_commands_with_work();

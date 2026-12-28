@@ -93,7 +93,9 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     }
     // A stop that came in while the body finished its last step still stops
     // it: no action completes after its abort.
-    let body = body.and_then(|()| cancel.check());
+    let body = if matches!(body, Err(TurnError::Failed(_))) {
+        check_replies(s, &cancel).await.and(body)
+    } else { body.and_then(|()| cancel.check()) };
     if matches!(body, Err(TurnError::Cancelled)) && cancel.reason() == Some(CancelReason::Shutdown)
     {
         // Dispose writes the final checkpoint: it says the turn was running,
@@ -188,6 +190,38 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     });
 }
 
+/// A stop can commit while a response streams, before the session gets
+/// its cancellation. A failed read authorizes neither use nor withdrawal.
+pub(super) async fn check_replies(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
+    if !s.read(|core| core.inputs.has_scoped_reply()) { return Ok(()) }
+    let scope = jush_agent_store::retry_handoff(
+        cancel.child_token().cancelled_owned(), || s.runtime.reply_scope(),
+        |error| tracing::warn!(event = "wake.check_failed", %error),
+    ).await.ok_or(TurnError::Cancelled)?;
+    cancel.check()?;
+    s.update(|core| core.inputs.retain_replies(&scope));
+    Ok(())
+}
+
+/// A failed admission normally writes the waiting input into a failed
+/// turn. A requested reply must first have a turn of its own. Retry the
+/// admission, not the model, without holding the assignment between tries.
+async fn begin_reply(s: &SessionShared, cancel: &TurnCancel, asked: jush_agent_store::ReplyAddress) -> Result<bool, TurnError> {
+    let turn = s.read(SessionCore::turn);
+    let result = jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), || async {
+        let scope = s.runtime.reply_scope().await?;
+        s.update(|core| core.inputs.retain_replies(&scope));
+        if !scope.accepts(Some(asked)) { return Ok(false) }
+        // Stop can hold the assignment while it waits for this action to
+        // acknowledge cancellation. Don't wait for that same assignment.
+        let open = s.runtime.begin_turn(turn.clone(), super::TurnSource::Reply(asked));
+        let Ok(admitted) = cancel.guard(open).await else { return Ok(false) };
+        admitted
+    }, |error: &String| tracing::warn!(event = "wake.admission_failed", %turn, %error)).await;
+    cancel.check()?;
+    Ok(result.unwrap_or(false))
+}
+
 pub(super) async fn begin_turn(
     s: &SessionShared, cancel: &TurnCancel, source: super::TurnSource,
 ) -> Result<bool, TurnError> {
@@ -223,7 +257,12 @@ async fn execute(
                 // What woke it was taken by an earlier action.
                 return Ok(());
             };
-            begin_turn(s, cancel, source).await?;
+            if let super::TurnSource::Reply(asked) = source {
+                if !begin_reply(s, cancel, asked).await? { return Ok(()) }
+            } else {
+                begin_turn(s, cancel, source).await?;
+            }
+            check_replies(s, cancel).await?;
             if !s.update(SessionCore::open_continuation) { return Ok(()) }
             persist::save_input(s, cancel).await?;
             turn::apply_switch(s, cancel).await?;

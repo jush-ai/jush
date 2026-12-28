@@ -129,6 +129,21 @@ impl Target {
         Ok(())
     }
 
+    pub(super) async fn abort_turn(&self, turn: jush_agent_session::ActiveTurn) -> Result<jush_conversation_lane_protocol::AbortResult, String> {
+        let tree = self.tree().ok_or("the member closed")?;
+        let session = tree.root().session();
+        if session.active_turn().as_ref() == Some(&turn) {
+            self.host().control().stop_replies(self.id()).await.map_err(text)?;
+            session.retain_replies(&jush_agent_store::ReplyScope::Closed);
+            if session.active_turn().as_ref() == Some(&turn) {
+                return Ok(session.abort().await);
+            }
+        }
+        Ok(jush_conversation_lane_protocol::AbortResult {
+            target: None, can_abort_again: session.status().turn_goes_on, given_back: None,
+        })
+    }
+
     pub(super) async fn abort(&self) {
         self.host().0.agent().abort_root_completely(self.turn().key()).await;
     }
@@ -141,7 +156,14 @@ impl Target {
         self.host().0.agent().adopt_tree_commands(self.turn().key()).await
     }
 
+    pub(super) fn retain_replies(&self, member: &Member) {
+        if let Some(tree) = self.tree() {
+            tree.root().session().retain_replies(&member.replies());
+        }
+    }
+
     pub(super) fn started(&self, member: &Member) {
+        self.retain_replies(member);
         let shard = &self.host().0;
         shard.subagents().remember_subagent(member);
         if member.round > 1 { shard.schedules_changed(&self.id()) }
@@ -206,13 +228,21 @@ impl Recipient<'_> {
         self.target.host().0.settle_failure_hold(&self.target.id()).await;
     }
 
-    pub(super) async fn accept(self, notice: AgentMessage) -> Result<Pending, String> {
+    pub(super) async fn accept_reply(self, notice: AgentMessage, asked: Option<jush_agent_store::ReplyAddress>) -> Result<Pending, String> {
+        self.accept(Notice::Requested(self.target.turn(), asked), notice).await
+    }
+
+    pub(super) async fn accept_report(self, notice: AgentMessage) -> Result<Pending, String> {
+        self.accept(Notice::Report(self.target.turn(), &self.path), notice).await
+    }
+
+    async fn accept(&self, kind: Notice<'_>, notice: AgentMessage) -> Result<Pending, String> {
         let _sending = self.target.host().0.use_trees().ok_or("the backend is shutting down")?;
-        self.tree.root().session().accept_agent_message(Notice::Report(self.target.turn(), &self.path), notice).await.map_err(text)?;
+        self.tree.root().session().accept_agent_message(kind, notice).await.map_err(text)?;
         Ok(self.pending())
     }
 
-    pub(super) fn pending(self) -> Pending { Pending(self.tree.root().session().clone()) }
+    pub(super) fn pending(&self) -> Pending { Pending(self.tree.root().session().clone()) }
 }
 
 pub(super) struct Pending(AgentSession);
