@@ -10,6 +10,7 @@
 //! - Another conversation's finish adds how its last turn ended and its last
 //!   answer, worded as the notice of a wake words them ([`turn_end`]).
 
+use jush_backend_database::conversation_attachments::without_files;
 use jush_backend_database::tree::{EndedTurn, Terminal};
 use jush_backend_database::schedules::{Due, RunCause, StoredSchedule};
 use jush_shared_types::Timestamp;
@@ -63,7 +64,8 @@ impl Finished {
     /// quotes and its id, or its id alone while it has no title.
     pub(crate) fn name_of(conversation: &ConversationId, title: Option<&str>) -> String {
         match title {
-            Some(title) => format!("conversation \u{201c}{title}\u{201d} ({conversation})"),
+            // A quoted title is not an offer to send a file.
+            Some(title) => format!("conversation \u{201c}{}\u{201d} ({conversation})", without_files(title)),
             None => format!("conversation {conversation}"),
         }
     }
@@ -88,7 +90,7 @@ pub(crate) fn turn_end(conversation: &ConversationId, end: &EndedTurn) -> String
             }
             None => "ended without a written answer.".to_owned(),
         },
-        Terminal::Error => format!("failed: {}", end.error_message.as_deref().unwrap_or("no reason was recorded")),
+        Terminal::Error => format!("failed: {}", without_files(end.error_message.as_deref().unwrap_or("no reason was recorded"))),
         Terminal::Abort => "was stopped by the user.".to_owned(),
     }
 }

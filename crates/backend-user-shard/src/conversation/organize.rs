@@ -382,9 +382,8 @@ impl Shard {
             .map_err(|error| format!("the attachments the message names were not carried: {error}"))
     }
 
-    /// [`Self::carry_attachments`] for a report, a notice or the answer a
-    /// schedule's run brings, which has no caller to refuse and goes as it was
-    /// written when they are not carried.
+    /// A requested reply or a subscription answer still goes through when
+    /// copying fails. Unlike a report, it won't retry the copy.
     pub(crate) async fn carry_attachments_of_notice(
         &self,
         from: &ConversationId,
@@ -395,7 +394,7 @@ impl Shard {
             Ok(carried) => carried,
             Err(error) => {
                 tracing::warn!(event = "attachment.carry_failed", conversation = %from, to_conversation = %to, %error, "a notice goes without the attachments it names");
-                text
+                jush_backend_database::conversation_attachments::without_files(&text)
             }
         }
     }

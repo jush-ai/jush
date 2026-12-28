@@ -336,11 +336,10 @@ impl Target {
         // not an assignment the project already accepted.
         for block in &mut message.content {
             if let UserContentBlock::Text { text } = block {
-                if let Some(caller) = caller {
-                    *text = self.carry(caller, text).await?;
-                } else if !jush_backend_database::conversation_attachments::tagged(text).is_empty() {
-                    return Err("the dispatcher's attachments are no longer available".to_owned());
-                }
+                *text = match caller {
+                    Some(caller) => self.carry(caller, text).await?,
+                    None => jush_backend_database::conversation_attachments::without_files(text),
+                };
             }
         }
         self.submit_prompt(round, message).await?;
