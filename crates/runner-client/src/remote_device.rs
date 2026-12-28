@@ -1178,7 +1178,7 @@ impl RemoteJob {
 
     /// The connection that serves the job while it runs.
     fn live(&self) -> Option<Link> {
-        self.link().filter(|_| self.shared.ended().is_none())
+        self.link().filter(|_| !self.is_ended())
     }
 
     /// Lets go of the job, which runs on: the device keeps its end for the
@@ -1246,6 +1246,10 @@ impl RemoteJob {
     /// ended, by their command lines; empty while the script runs.
     pub fn outliving(&self) -> Vec<String> {
         self.shared.outliving()
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.shared.is_ended()
     }
 
     pub fn ended(&self) -> Option<JobEnd> {

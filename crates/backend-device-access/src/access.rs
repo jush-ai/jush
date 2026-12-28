@@ -65,6 +65,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::rc::Rc;
+use std::time::Duration;
 
 use jush_backend_blobs::ObjectError;
 use jush_backend_cloud::machine::{CloudAdmission, CloudError};
@@ -90,20 +91,14 @@ use tokio_util::sync::CancellationToken;
 use crate::DeviceShard;
 use crate::transfer::{OpenTransfer, TransferSet, TransfersClosed};
 
-/// Each conversation's slot, made on its first use and kept while the shard
-/// lives: a second slot for one conversation would be a second file gate.
-/// Slots are keyed by the id as the conversation's record spells it.
-#[derive(Default)]
+/// A slot has one file gate for as long as anyone can use it, keyed by
+/// the ID as the conversation's record spells it. Recent demand outlives
+/// its lease: the device idle clocks can still need its end time.
 pub struct Conversations {
     slots: RefCell<HashMap<ConversationId, Rc<ConversationSlot>>>,
+    idle_window: Duration,
     /// The shard stops taking work before the sessions save for the last time.
     pub(crate) checkpoints_finished: CancellationToken,
-    /// Orders the sends of each list of messages saved for later, by the
-    /// list's key: a conversation's own, or a project's, which all its
-    /// conversations show. One is read, handed to the session and taken off
-    /// the list before the next is read, so two pages, of one conversation or
-    /// of two that share the list, never send it twice.
-    saved_lists: RefCell<HashMap<String, Rc<SerialGate>>>,
 }
 
 /// One conversation's part of its user's shard.
@@ -144,8 +139,7 @@ pub struct ConversationSlot {
     /// The agent's jobs whose start waits for the conversation's primary
     /// device to come back (§ device operations).
     waiting: RefCell<Vec<Rc<WaitingJob>>>,
-    /// The directories each device's current connection created and named
-    /// for the conversation, so a connection is asked once.
+    /// Directory checks can be repeated after the slot is reclaimed.
     checked: RefCell<Vec<(DeviceId, String, WeakLink)>>,
 }
 
@@ -253,6 +247,16 @@ impl Drop for HeldJob {
 }
 
 impl ConversationSlot {
+    /// Jobs, waiters, and checkpoint retries hold the slot. A permit or a
+    /// transfer can outlive that reference and must not get a second gate.
+    fn in_use(self: &Rc<Self>, idle_window: Duration) -> bool {
+        let needed = |gate: &ActivityGate| gate.is_shared()
+            || gate.state().last_demand_end.is_some_and(|end| end.elapsed() < idle_window);
+        Rc::strong_count(self) > 1 || Rc::strong_count(&self.transfers) > 1
+            || needed(self.file_gate()) || needed(&self.streams)
+            || self.settings.is_shared() || self.bringing.is_shared() || self.registering.is_shared()
+    }
+
     /// Holds the job on `device` while it runs, with its `admitted` when it
     /// holds one: a job that runs inside an admission of its own holds none.
     /// A detach of `device` makes `withdrawal`'s request, as
@@ -388,10 +392,12 @@ impl ConversationSlot {
 }
 
 impl Conversations {
-    /// The gate of the list of saved messages `key` names
-    /// (`ControlService::saved_sharers`).
-    pub fn saved_list(&self, key: &str) -> Rc<SerialGate> {
-        self.saved_lists.borrow_mut().entry(key.to_owned()).or_default().clone()
+    pub fn new(idle_window: Duration) -> Self {
+        Self {
+            slots: RefCell::default(),
+            idle_window,
+            checkpoints_finished: CancellationToken::new(),
+        }
     }
 
     /// No more saves can accept a command's result. Check once more and
@@ -403,32 +409,46 @@ impl Conversations {
     /// A node saved, closed, or went away. A saved command's watch may
     /// no longer need its recovery index.
     pub fn checkpoint_changed(&self, id: &ConversationId) {
-        if let Some(slot) = self.slots.borrow().get(id) {
+        if let Some(slot) = self.existing(id) {
             slot.checkpoint.notify_waiters();
         }
     }
 
+    pub fn slot_count(&self) -> usize {
+        self.slots.borrow().len()
+    }
+
+    /// An activity check shouldn't allocate a slot for a cold conversation.
+    pub fn existing(&self, id: &ConversationId) -> Option<Rc<ConversationSlot>> {
+        self.slots.borrow().get(id).cloned()
+    }
+
     pub fn slot(&self, id: &ConversationId) -> Rc<ConversationSlot> {
-        self.slots
-            .borrow_mut()
-            .entry(id.clone())
-            .or_insert_with(|| {
-                Rc::new(ConversationSlot {
-                    files: FileGate::new(id.clone()),
-                    streams: ActivityGate::new(),
-                    transfers: TransferSet::new(),
-                    settings: SerialGate::new(),
-                    bringing: SerialGate::new(),
-                    registering: SerialGate::new(),
-                    retiring: RefCell::default(),
-                    checkpoint: Notify::new(),
-                    jobs: RefCell::default(),
-                    jobs_ended: Notify::new(),
-                    waiting: RefCell::default(),
-                    checked: RefCell::default(),
-                })
-            })
-            .clone()
+        let mut slots = self.slots.borrow_mut();
+        if let Some(slot) = slots.get(id) { return slot.clone() }
+        if slots.len() == slots.capacity() {
+            slots.retain(|_, slot| slot.in_use(self.idle_window));
+            // Leave room proportional to the live set. Reclaiming a single
+            // slot must not make each new conversation scan all the others.
+            let live = slots.len();
+            slots.reserve(live);
+        }
+        let slot = Rc::new(ConversationSlot {
+            files: FileGate::new(id.clone()),
+            streams: ActivityGate::new(),
+            transfers: TransferSet::new(),
+            settings: SerialGate::new(),
+            bringing: SerialGate::new(),
+            registering: SerialGate::new(),
+            retiring: RefCell::default(),
+            checkpoint: Notify::new(),
+            jobs: RefCell::default(),
+            jobs_ended: Notify::new(),
+            waiting: RefCell::default(),
+            checked: RefCell::default(),
+        });
+        slots.insert(id.clone(), slot.clone());
+        slot
     }
 
     /// Ends every conversation's open transfers and user streams, for the

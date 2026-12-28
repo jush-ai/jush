@@ -172,9 +172,7 @@ impl Shard {
         self.conversation_deleted_schedules(&sub_schedules);
         self.agent().close_tree(&root).await;
         drop(stopped);
-        self.titles().abort(&id);
-        self.suggested_replies().stop(&id);
-        self.stop_idle(&id);
+        self.forget_deleted(&id);
         // Step 3: its devices let go of what they hold for it, its Chrome with
         // its tabs among them; nothing waits for them.
         access.tell_release(&id, &devices, true);
@@ -189,9 +187,7 @@ impl Shard {
             let _sub_transfers = sub_slot.transfers.close().await;
             self.agent().close_tree(&sub_root).await;
             drop(sub_stopped);
-            self.titles().abort(sub_id);
-            self.suggested_replies().stop(sub_id);
-            self.stop_idle(sub_id);
+            self.forget_deleted(sub_id);
             access.tell_release(sub_id, sub_devices, true);
             if let Err(error) = self.finish_deletion(sub_id).await {
                 tracing::error!(
@@ -217,6 +213,16 @@ impl Shard {
         }
         self.collect_blobs();
         Ok(true)
+    }
+
+    /// Only after the deletion committed and the tree can no longer arm a
+    /// timer. A refused deletion still needs its original work.
+    fn forget_deleted(&self, id: &ConversationId) {
+        self.titles().abort(id);
+        self.suggested_replies().stop(id);
+        self.retry_resumes().forget(id);
+        self.idle_compactions().forget(id);
+        self.forget_idle(id);
     }
 
     /// Steps 3 and 4 of the deletion of `id`, whose records are gone: its

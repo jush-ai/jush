@@ -3882,11 +3882,16 @@ impl SessionCore {
 
     // Saving.
 
+    /// Transcript patches become dirty rows only when committed.
+    pub(super) fn checkpoint_due(&mut self) -> bool {
+        self.commit();
+        self.persist.dirty
+    }
+
     /// The next save, when one is due: the changed rows and the state row,
     /// with the rows it took, for putting back when it fails.
     pub(super) fn prepare_checkpoint(&mut self) -> Option<(CheckpointUpdate, DirtyRows)> {
-        self.commit();
-        if !self.persist.dirty {
+        if !self.checkpoint_due() {
             return None;
         }
         self.persist.dirty = false;
@@ -3960,7 +3965,7 @@ impl SessionCore {
 
     /// The phase clients see.
     ///
-    /// An action is running until its closing save has committed, and the next
+    /// An action is running until its closing save returns, and the next
     /// waiting action starts without the session going idle between them, so a
     /// client that sees `idle` can edit at once.
     pub(super) fn phase(&self) -> SessionPhase {

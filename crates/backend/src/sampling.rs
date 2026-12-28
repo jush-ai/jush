@@ -33,6 +33,8 @@ pub(crate) async fn sample(shards: Shards, log: ServerLog) {
             shards = census.shards,
             live_trees = census.live_trees,
             live_sessions = census.live_sessions,
+            held_blocks = census.held_blocks,
+            conversation_slots = census.conversation_slots,
             running_turns = census.running_turns,
             page_connections = open_connections(),
             lanes = open_lanes(),

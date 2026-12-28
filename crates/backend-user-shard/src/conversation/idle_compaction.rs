@@ -66,6 +66,10 @@ impl IdleCompactions {
         self.timers.borrow_mut().clear();
     }
 
+    pub(crate) fn forget(&self, conversation: &ConversationId) {
+        self.timers.borrow_mut().remove(conversation);
+    }
+
     /// Lets go of the timer `number` of `conversation` as it fires, so that it
     /// runs on: dropping its handle would abort it.
     fn release(&self, conversation: &ConversationId, number: u64) {
@@ -221,15 +225,8 @@ async fn idle_compaction_timer(
     let Some(live) = shard.upgrade() else {
         return;
     };
-    // Counted among the tree's openers before the timer lets go of its
-    // handle, which the shard's close no longer aborts: the close waits for
-    // it before the agent shuts down, and it opens nothing once the close
-    // began.
-    let _opening = live.tree_openers().token();
+    let Some(_opening) = live.use_trees() else { return };
     live.idle_compactions().release(&conversation, number);
-    if live.is_closing() {
-        return;
-    }
     let Some(due) = due else {
         return;
     };

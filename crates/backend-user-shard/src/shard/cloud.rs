@@ -106,7 +106,7 @@ impl CloudShard for Shard {
             .agent
             .tree(&root_of(conversation))
             .is_some_and(|tree| tree.admission().state().demand > 0);
-        turning || self.conversations.slot(conversation).transfers.any_open()
+        turning || self.conversations.existing(conversation).is_some_and(|slot| slot.transfers.any_open())
     }
 
     fn hold_for_idle(&self, conversation: &ConversationId) -> Option<Box<dyn ConversationHold>> {

@@ -32,9 +32,9 @@
 //! The phase, the visible queue and whether the session has settled are derived
 //! from one status and the waiting actions; no second flag records them.
 //!
-//! - The session is idle only once the save that ends an action has committed
-//!   and no other action starts. A client that sees `idle` can edit at once,
-//!   and what it then reads from the backend includes the finished turn.
+//! - Idle means the action's last save returned and no other action
+//!   started. A failed save leaves changes in the session. Only the save
+//!   order can say whether the store has caught up.
 //! - A send is never refused for being busy: it waits in the queue, and its
 //!   message id makes a repeated send harmless.
 //! - `retry`, `resume` and `compact` need an idle session.
@@ -89,7 +89,7 @@ pub mod testing {
 
 use tracing::Instrument as _;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashSet,
     future::Future,
     pin::Pin,
@@ -529,8 +529,8 @@ pub struct Status {
     pub settle: Settle,
     /// An agent message or a command report waits for a boundary.
     pub input: bool,
-    /// A command the session's calls left running still runs, and will
-    /// report to it (`crates/agent-session/src/reports.rs`).
+    /// The session still watches a command, including a service, for its
+    /// end report. The command may have exited before the result is readable.
     pub commands: bool,
     /// One of those commands is not a service: its end is what the session
     /// waits for, where one that runs until stopped is not waited for.
@@ -603,9 +603,6 @@ pub(crate) struct SessionShared {
     persist_wake: Rc<Notify>,
     /// Tells a waiting fork that the runtime is back in its slot.
     runtime_returned: Notify,
-    /// Whether a dispose saved, or is saving, the final checkpoint: only the
-    /// first does.
-    finalized: Cell<bool>,
     runtime: Rc<dyn SessionRuntime>,
     store: Rc<dyn SessionStore>,
     ids: Rc<dyn IdSource>,
@@ -898,7 +895,6 @@ impl AgentSession {
             work: Rc::new(Notify::new()),
             persist_wake: Rc::new(Notify::new()),
             runtime_returned: Notify::new(),
-            finalized: Cell::new(false),
             runtime: deps.runtime,
             store: deps.store,
             ids: deps.ids,
@@ -1338,7 +1334,7 @@ impl AgentSession {
         };
         // A message admitted before is saved already, or its save is under
         // way ahead of this one; either way it is durable when this returns.
-        persist::flush(&self.shared).await?;
+        self.flush().await?;
         Ok(delivery)
     }
 
@@ -1650,9 +1646,42 @@ impl AgentSession {
         }
     }
 
-    /// Saves now, after the saves ahead in the session's order.
+    /// Saves now, after the saves ahead in the session's order. A caller
+    /// behind the final save can't write to a later session's database.
     pub async fn flush(&self) -> Result<(), StoreError> {
-        persist::flush(&self.shared).await
+        persist::request(&self.shared).await
+    }
+
+    /// Tries to save until this session closes or `stop` ends the retries.
+    /// Keep a handle to the save order between attempts, not a permit:
+    /// another save can succeed in that interval. An idle unload mustn't
+    /// then cancel the caller before it can act on that success.
+    pub async fn flush_until(
+        &self, stop: impl Future<Output = ()>, failed: impl Fn(&StoreError),
+    ) -> Option<()> {
+        let _writer = self.shared.persist_gate.clone();
+        tokio::select! {
+            biased;
+            () = self.closed() => None,
+            saved = jush_agent_store::retry_handoff(stop, || self.flush(), failed) => saved,
+        }
+    }
+
+    /// Whether an idle tree can let go of this session now. The save
+    /// order's other handles include writes that already took the dirty
+    /// rows, queued callers, and callers waiting to retry.
+    pub fn prepare_unload(&self) -> bool {
+        if self.shared.persist_gate.is_shared() { return false }
+        if self.shared.update(SessionCore::checkpoint_due) {
+            self.shared.persist_wake.notify_one();
+            return false;
+        }
+        true
+    }
+
+    async fn closed(&self) {
+        let mut status = self.status_watch();
+        let _ = status.wait_for(|status| status.settle == Settle::Closed).await;
     }
 
     /// Stops the session for good, at once and without waiting: it refuses
@@ -1672,18 +1701,14 @@ impl AgentSession {
     /// The error is a final checkpoint that could not be saved.
     pub async fn dispose(&self) -> Result<(), StoreError> {
         self.stop();
-        let mut status = self.shared.status.subscribe();
-        // The sender lives in the session this handle keeps alive.
-        let _ = status
-            .wait_for(|status| status.settle == Settle::Closed)
-            .await;
-        if self.shared.finalized.replace(true) {
-            return Ok(());
-        }
+        self.closed().await;
         let saved = {
             let _turn = self.shared.persist_gate.acquire().await;
-            // With the order held, the persister is between saves.
-            self.shared.persister.borrow_mut().take();
+            // The persister is between saves. Only the caller that takes
+            // it can write the final checkpoint and close the runtimes.
+            if self.shared.persister.borrow_mut().take().is_none() {
+                return Ok(());
+            }
             persist::write_if_dirty(&self.shared).await
         };
         let runtimes = self.shared.update(SessionCore::take_runtimes);

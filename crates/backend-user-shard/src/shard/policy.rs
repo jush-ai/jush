@@ -56,7 +56,7 @@ use jush_web_api_protocol::devices::DeviceKind;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 
-use super::Shard;
+use super::{Shard, ShardUnavailable};
 
 /// The rules of one device's connection, in its user's shard.
 pub(crate) struct ShardPolicy {
@@ -143,6 +143,12 @@ impl LinkPolicy for ShardPolicy {
 
     fn admit_call<'a>(&'a self, job: &'a JobOrigin) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
+            // The link stays up for the work shutdown hands back to the
+            // runner. A new call could start another turn during the handoff.
+            let shard = self.shard()?;
+            if shard.is_closing() {
+                return Err(ShardUnavailable::Closing.to_string());
+            }
             let conversation = match conversation_of(&job.device) {
                 Some(conversation) if conversation == job.context.conversation => conversation,
                 Some(_) => return Err("rpc job belongs to another conversation".into()),
@@ -153,7 +159,6 @@ impl LinkPolicy for ShardPolicy {
             // goes on as after an ssh session ends, but its calls are
             // refused. A conversation that cannot be read is refused by what
             // the call then needs.
-            let shard = self.shard()?;
             if shard.devices().jobs(&self.device).is_restricted() {
                 return Err(jush_runner_client::RESTRICTED_RPC_REFUSAL.to_owned());
             }
@@ -228,12 +233,7 @@ impl LinkPolicy for ShardPolicy {
                 .find(|recorded| recorded.dispatch.sent() && recorded.job == job)
                 .map(|recorded| recorded.conversation)
                 .ok_or("rpc requires a live job dispatched to this device")?;
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = shard.tree_openers().token();
-            if shard.is_closing() {
-                return Err("the backend is shutting down".into());
-            }
+            let _opening = shard.use_trees().ok_or("the backend is shutting down")?;
             shard.restore_tree(&conversation).await?;
             shard.agent().take_up_job(&root_of(&conversation), &job).await
         })

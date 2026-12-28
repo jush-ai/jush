@@ -143,11 +143,16 @@ impl Shard {
             .into_iter()
             .filter_map(|root| {
                 let tree = agent.tree(&root)?;
-                let phase = tree.root().session().phase();
+                let session = tree.root().session();
+                let phase = session.phase();
                 let conv = conversation_of(&root);
                 let busy = phase != SessionPhase::Idle
                     || tree.agents_work()
                     || self.subagents().has_live_children_sync(&conv);
+                // An idle root gets no resume mark. Leave its watches for
+                // restart before a late report can open an unmarked turn.
+                // A running turn, in contrast, must be marked before Stop.
+                if phase == SessionPhase::Idle { session.stop() }
                 busy.then_some((conv, phase))
             })
             .collect();
@@ -286,10 +291,7 @@ impl Shard {
     /// settled: `restored`, `held` for the user's preference, `skipped` or
     /// `failed`.
     async fn restore_working_subagents(&self, conversation: ConversationId, on: bool) -> &'static str {
-        let _opening = self.tree_openers().token();
-        if self.is_closing() {
-            return "skipped";
-        }
+        let Some(_opening) = self.use_trees() else { return "skipped" };
         let settled = if !on {
             "held"
         } else if let Err(why) = self.restore_tree(&conversation).await {
@@ -320,13 +322,8 @@ impl Shard {
     /// preference off. Answers how it settled: `resumed`, `held` for that
     /// preference, `skipped` or `failed`.
     async fn resume_interrupted_turn(&self, conversation: ConversationId, resuming: Option<Resuming<'_>>) -> &'static str {
-        // Counted among the tree's openers, so the shard's close waits for
-        // it before the agent shuts down; it opens nothing once the close
-        // began, and the mark stays for the next start.
-        let _opening = self.tree_openers().token();
-        if self.is_closing() {
-            return "skipped";
-        }
+        // Don't consume a restart mark unless we can finish the attempt.
+        let Some(_opening) = self.use_trees() else { return "skipped" };
         match self.services().control.take_interrupted_turn(conversation.clone()).await {
             Ok(true) => {}
             Ok(false) => return "skipped",

@@ -479,7 +479,13 @@ impl<H: DeviceResolver> Connection<H> {
             return;
         }
         let asked = Instant::now();
-        let _turn = self.server.opening.acquire(self.root.clone()).await;
+        let _turn = match self.server.open_turn(&self.root).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.error(AgentCode::OpenFailed, error);
+                return;
+            }
+        };
         let lock_wait_ms = crate::millis(asked.elapsed());
         let opening = Instant::now();
         let was_live = self.server.tree(&self.root).is_some();

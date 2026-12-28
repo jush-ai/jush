@@ -330,9 +330,6 @@ impl Shard {
     pub(super) async fn open_for_input(&self, conversation: &ConversationId) -> Result<(), String> {
         let root = root_of(conversation);
         if self.agent().tree(&root).is_none() {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = self.tree_openers().token();
             if self.is_closing() {
                 return Err("the backend is shutting down".into());
             }
@@ -355,6 +352,9 @@ impl Shard {
         notice: Notice<'_>,
         message: &dyn Fn(&NodeId) -> AgentMessage,
     ) -> Result<WakeReceipt, String> {
+        // Even after opening, admission may have to look up a message
+        // before the current window. Shutdown must see the resulting turn.
+        let _sending = self.use_trees().ok_or("the backend is shutting down")?;
         self.open_for_input(conversation).await?;
         let root = root_of(conversation);
         let resuming = self.settle_failure_hold(conversation).await;

@@ -361,12 +361,7 @@ impl Shard {
         mut page: Lane,
         mut stream: LaneReader,
     ) {
-        // Counted before any wait, so the shard's close waits for this
-        // lane; one adopted as the close begins ends at once.
-        let _lane = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
+        let Some(_lane) = self.use_trees() else { return };
         let id = conversation.id;
         let watch = self
             .services()
@@ -535,7 +530,7 @@ impl Shard {
     ///
     /// Waits for any open or restore in flight before answering so concurrent
     /// calls never read a half-restored tree. When no tree is open, spawns the
-    /// restore on `tree_openers` so cancelling `port` never drops an open
+    /// restore on the shard so canceling `port` never drops an open
     /// mid-flight after publication, and refuses instead of blocking when a
     /// reservation waits on the file gate.
     pub(crate) async fn ensure_tree_for_call(
@@ -551,9 +546,7 @@ impl Shard {
         if ready.is_some() {
             return Ok(());
         }
-        if self.is_closing() {
-            return Err("the backend is shutting down".to_owned());
-        }
+        let opening = self.use_trees().ok_or("the backend is shutting down")?;
         let slot = self.conversations().slot(conversation);
         let Some(files) = slot.file_gate().try_enter(Purpose::Demand) else {
             return Err("the conversation is being closed".to_owned());
@@ -561,7 +554,8 @@ impl Shard {
         let (tx, rx) = oneshot::channel();
         let shard = self.this();
         let conversation = conversation.clone();
-        self.tree_openers().spawn_local(async move {
+        self.tasks().spawn_local(async move {
+            let _opening = opening;
             let result = shard.restore_tree_under_gate(&conversation, files).await;
             let _ = tx.send(result.map_err(|error| error.to_string()));
         });
@@ -619,6 +613,13 @@ impl Shard {
         conversation: &ConversationId,
         message: SendMessage,
     ) -> FirstMessageAnswer {
+        // The open and the send together are one use of the tree. Neither
+        // the page's later lane nor the HTTP caller owns that interval.
+        let Some(_sending) = self.use_trees() else {
+            return FirstMessageAnswer::Refused {
+                refusal: Refusal::new(ErrorCode::BackendClosing, "The backend is shutting down"),
+            };
+        };
         let resolver = Rc::new(ConversationFiles {
             shard: Rc::downgrade(self),
             conversation: conversation.clone(),
@@ -764,7 +765,7 @@ impl Shard {
                     Ok(sharers) => sharers.key,
                     Err(error) => return Handled::Replies(vec![send_failed(error.to_string())]),
                 };
-                let sending = self.conversations().saved_list(&list).acquire().await;
+                let sending = self.saved_lists.acquire(list).await;
                 match control.saved_message(conversation.clone(), id.clone()).await {
                     Ok(Some(message)) => {
                         let content = content.unwrap_or_else(|| saved_content(message));

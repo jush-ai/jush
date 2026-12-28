@@ -850,16 +850,15 @@ impl Shard {
     /// The tree takes up its own commands. Only the entries seen at
     /// hello need reconciliation. Revocation already removed its entries.
     fn take_up(self: &Rc<Self>, conversation: ConversationId, job: Option<RecordedJob>) {
-        if self.is_closing() { return }
+        let Some(permit) = self.use_trees() else { return };
         let mut openings = self.job_openings.borrow_mut();
         let opening = openings.contains_key(&conversation);
         let pending = openings.entry(conversation.clone()).or_default();
         if let Some(job) = job { pending.insert(job.job.clone(), job); }
         if opening { return }
         let shard = self.clone();
-        let opening = self.tree_openers().token();
         self.tasks().spawn_local(async move {
-            let _opening = opening;
+            let _permit = permit;
             while !shard.is_closing() {
                 let jobs: Vec<_> = shard.job_openings.borrow_mut().get_mut(&conversation)
                     .expect("the opener owns the entry").drain().map(|(_, job)| job).collect();

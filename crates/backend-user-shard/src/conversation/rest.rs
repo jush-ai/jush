@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt::Display;
 
+use jush_agent_session::AgentSession;
 use jush_backend_database::tree::{self, EndedTurn, Terminal};
 use jush_backend_device_access::root_of;
 use jush_shared_gates::KeyedSerialGate;
@@ -52,7 +53,7 @@ impl Shard {
             // Reserve the first qualifying rest for each wake, even if its
             // save needs a retry. No other channel needs to wait its turn.
             let saved = async {
-                shard.retry_handoff("save", &conversation, || session.flush()).await?;
+                shard.save_session("save", &conversation, &session).await?;
                 drop(session);
                 let (end, notify) = shard.saved_ends(&conversation, &id, asked).await?;
                 if let Some((asked, revision)) = notify { shard.announce_end(conversation.clone(), asked, revision) }
@@ -88,12 +89,21 @@ impl Shard {
         }).await??
     }
 
+    pub(crate) async fn save_session(
+        &self, operation: &'static str, id: &impl Display, session: &AgentSession,
+    ) -> Option<()> {
+        if self.is_closing() { return None }
+        session.flush_until(self.closed(), failed(operation, id)).await
+    }
+
     pub(crate) async fn retry_handoff<T, E: Display, F: Future<Output = Result<T, E>>>(
         &self, operation: &'static str, id: &impl Display, attempt: impl FnMut() -> F,
     ) -> Option<T> {
         if self.is_closing() { return None }
-        jush_agent_store::retry_handoff(self.closed(), attempt, |error| {
-            tracing::warn!(event = "rest.check_failed", operation, %id, %error);
-        }).await
+        jush_agent_store::retry_handoff(self.closed(), attempt, failed(operation, id)).await
     }
+}
+
+fn failed<E: Display>(operation: &'static str, id: &impl Display) -> impl Fn(&E) {
+    move |error| tracing::warn!(event = "rest.check_failed", operation, %id, %error)
 }

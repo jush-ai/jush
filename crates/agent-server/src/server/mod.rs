@@ -35,10 +35,10 @@ use jush_agent_transcript::{ForkEnd, IdSource};
 
 use jush_provider_common::{Ahead, ProviderRuntime};
 use jush_device_interface::{CommandSet, RegisterError};
-use jush_shared_gates::KeyedSerialGate;
+use jush_shared_gates::{KeyedPermit, KeyedSerialGate};
 use jush_shared_types::{BlockId, Clock, ModelSelection, NodeId, SessionPhase, UserContentBlock};
 use futures_util::future::{LocalBoxFuture, join_all};
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub use connection::{Connection, Follows, FrameRx, Outgoing};
 pub use content::{ContentError, ContentResolver, FileReference, ResolvedFiles, resolve_content};
@@ -260,8 +260,9 @@ pub struct AgentServer<H: DeviceResolver> {
     /// Serializes opening, closing and evicting a conversation's tree, so two
     /// opens of one conversation build one tree.
     opening: KeyedSerialGate<NodeId>,
-    /// The disposals of trees that stayed detached and quiescent.
-    evictions: TaskTracker,
+    /// The opens that must finish restoring their work before shutdown
+    /// can take a snapshot. Includes both connections and headless opens.
+    openings: TaskTracker,
     next_connection: Cell<u64>,
     /// The command sets the nodes of every tree share.
     command_sets: commands::NodeCommandSets,
@@ -277,7 +278,7 @@ impl<H: DeviceResolver> AgentServer<H> {
             deps,
             trees: RefCell::new(HashMap::new()),
             opening: KeyedSerialGate::new(),
-            evictions: TaskTracker::new(),
+            openings: TaskTracker::new(),
             next_connection: Cell::new(0),
             command_sets: commands::NodeCommandSets::default(),
             commands_epoch: Cell::new(0),
@@ -518,7 +519,7 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// It continues as a restored tree does, and once it is quiescent the idle
     /// rule evicts it. A tree that is live already is left as it is.
     pub async fn restore(self: &Rc<Self>, root: &NodeId) -> Result<(), RestoreError> {
-        let _turn = self.opening.acquire(root.clone()).await;
+        let _turn = self.open_turn(root).await.map_err(|error| RestoreError::Open(error.to_string()))?;
         let (tree, continuation) = self.live_or_open(root).await.map_err(|error| match error {
             OpenError::Assemble(AssembleError::Store(error)
                 | AssembleError::Restore(jush_agent_session::RestoreError::Store(error))) => RestoreError::Read(error),
@@ -544,6 +545,16 @@ impl<H: DeviceResolver> AgentServer<H> {
             }
         }
         Err(unknown())
+    }
+
+    /// No await separates checking admission from joining the openers on
+    /// this shard. Count the wait for the previous opener as well.
+    async fn open_turn(&self, root: &NodeId) -> Result<(TaskTrackerToken, KeyedPermit<NodeId>), OpenError> {
+        if self.openings.is_closed() {
+            return Err(OpenError::Closing);
+        }
+        let opening = self.openings.token();
+        Ok((opening, self.opening.acquire(root.clone()).await))
     }
 
     /// The conversation `root`'s live tree, or its tree opened from the store.
@@ -841,17 +852,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         self.trees.borrow().keys().cloned().collect()
     }
 
-    /// Stops every live tree at once, then disposes each and waits for the
-    /// evictions under way: no agent runs on while a close waits for another.
+    /// Seals the set of trees whose work the product marks for restart.
+    pub async fn close_openings(&self) {
+        self.openings.close();
+        self.openings.wait().await;
+    }
+
+    /// Stops all trees before waiting for any one. An eviction keeps its
+    /// tree listed and holds the same opening order until disposal ends.
     pub async fn shutdown(&self) {
-        let trees: Vec<Rc<Tree<H>>> = self.trees.borrow().values().cloned().collect();
-        for tree in &trees {
-            tree.stop();
+        self.close_openings().await;
+        let roots = self.live_roots();
+        for root in &roots {
+            if let Some(tree) = self.tree(root) { tree.stop() }
         }
-        let roots: Vec<NodeId> = self.trees.borrow().keys().cloned().collect();
         join_all(roots.iter().map(|root| self.close_tree(root))).await;
-        self.evictions.close();
-        self.evictions.wait().await;
     }
 
     /// Disposes the conversation's live tree, under its opening order, whatever
@@ -882,21 +897,5 @@ impl<H: DeviceResolver> AgentServer<H> {
         if removed {
             (self.deps.status_changed)(root);
         }
-    }
-
-    /// Disposes a tree whose idle time ran out, unless it was attached again
-    /// or became busy meanwhile.
-    fn evict(self: &Rc<Self>, root: NodeId) {
-        let server = self.clone();
-        self.evictions.spawn_local(async move {
-            let _turn = server.opening.acquire(root.clone()).await;
-            let Some(tree) = server.tree(&root) else {
-                return;
-            };
-            if tree.is_attached() || !tree.is_quiescent() {
-                return;
-            }
-            server.dispose_tree(&root, &tree).await;
-        });
     }
 }

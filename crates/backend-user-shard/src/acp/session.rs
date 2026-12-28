@@ -248,11 +248,7 @@ impl Shard {
         ended: CancellationToken,
         mut commands: mpsc::Receiver<Command>,
     ) {
-        // Counted before any wait, as a conversation lane is.
-        let _serving = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
+        let Some(_serving) = self.use_trees() else { return };
         let mut newest = latest.subscribe();
         let mut session = Session {
             root: root_of(&conversation),

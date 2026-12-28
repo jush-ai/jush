@@ -29,6 +29,11 @@ impl SerialGate {
         SerialPermit(permit)
     }
 
+    /// Whether another handle, permit, or waiter still needs this gate.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Holds the gate now, or none while someone holds or waits for it.
     pub fn try_acquire(&self) -> Option<SerialPermit> {
         self.0.clone().try_acquire_owned().ok().map(SerialPermit)

@@ -7,10 +7,10 @@
 //! `Tree`. Only side questions live beside the root inside one conversation's
 //! database because they share the root's `path_runs` zero-copy.
 //!
-//! A connection that closes only detaches. A tree detached and quiescent for
-//! `ServerConfig::idle_tree` is disposed, saving its checkpoints, and the next
-//! open restores it as after a restart. A running command or side question is
-//! not quiescent, so only an idle root is evicted.
+//! A connection that closes only detaches. After `ServerConfig::idle_tree`
+//! detached and quiescent, the tree can go only if no one holds admission
+//! and its checkpoint is on disk. The next open restores that checkpoint.
+//! A running command or side question is not quiescent.
 
 mod agents;
 mod following;
@@ -402,6 +402,8 @@ impl FrameSink {
 /// Why a conversation could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum OpenError {
+    #[error("The agent server is shutting down")]
+    Closing,
     #[error(transparent)]
     Resolve(#[from] ResolveError),
     #[error(transparent)]
@@ -1142,11 +1144,10 @@ impl<H: DeviceResolver> Tree<H> {
         self.live.runs_commands()
     }
 
-    /// Whether the tree does nothing by itself: it does not work, and no
-    /// command of it runs, which is the conversation's work as well
-    /// (`crates/backend-user-shard/src/lifecycle/mod.rs`).
+    /// A watch can still be retrying a result read after the process exits.
     pub fn is_quiescent(&self) -> bool {
-        !self.works() && self.sides_quiescent() && !self.live.runs_commands()
+        let status = self.root.session().status();
+        quiescent(&status) && !status.commands && self.sides_quiescent() && !self.live.runs_commands()
     }
 
     /// Attaches a connection beside the others and sends it `opened`, which
@@ -1424,8 +1425,8 @@ async fn report_working<H: DeviceResolver>(
     }
 }
 
-/// Waits until the tree has been detached and quiescent for `idle` without
-/// a break, then hands the tree to the server for disposal.
+/// The watch belongs to this tree, not to its ID. Losing the opening
+/// turn or finding work at the deadline must not end the watch.
 async fn evict_when_idle<H: DeviceResolver>(
     tree: Weak<Tree<H>>,
     idle: Duration,
@@ -1442,28 +1443,35 @@ async fn evict_when_idle<H: DeviceResolver>(
         let Some(live) = tree.upgrade() else {
             return;
         };
+        if live.disposing.get() { return }
         let idle_now = !live.is_attached() && live.is_quiescent();
         drop(live);
-        let timeout = async {
-            if idle_now {
-                tokio::time::sleep(idle).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
+        let since = tokio::time::Instant::now();
         tokio::select! {
-            () = timeout => break,
+            // Even a page that came and went in one step breaks the window.
+            biased;
             changed = attachments.changed() => if changed.is_err() { return },
             changed = status.changed() => if changed.is_err() { return },
             changed = changes.changed() => if changed.is_err() { return },
             changed = running.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(idle), if idle_now => {
+                let Some(live) = tree.upgrade() else { return };
+                let Some(server) = live.server.upgrade() else { return };
+                let root = live.root.id();
+                let Some(_turn) = server.opening.try_acquire(root.clone()) else { continue };
+                if !server.tree(root).is_some_and(|current| Rc::ptr_eq(&current, &live)) { return }
+                let Some(_alone) = live.admission.try_reserve() else { continue };
+                if live.admission.state().last_demand_end.is_some_and(|end| end > since)
+                    || live.is_attached() || !live.is_quiescent() || !live.lifecycle.is_empty()
+                    || !live.root.session().prepare_unload()
+                {
+                    continue;
+                }
+                // Disposal stops admission before its first await.
+                server.dispose_tree(root, &live).await;
+                return;
+            }
         }
-    }
-    let Some(live) = tree.upgrade() else {
-        return;
-    };
-    if let Some(server) = live.server.upgrade() {
-        server.evict(live.root.id().clone());
     }
 }
 

@@ -719,12 +719,15 @@ impl RemoteShellEnvironment {
             }
         }
         let end = job.end().await;
+        // Stop can now return even if fetching the result stalls. It
+        // mustn't keep a page lane waiting for the later detach.
+        self.0.transitions.send_replace(());
         let ended = EndedJob {
             job: &job,
             end,
             streams,
         };
-        Some(self.finish(command, running, record, ended).await)
+        self.finish(command, running, record, ended).await
     }
 
     /// Settles the record from the job's end: its edits and its whole
@@ -736,7 +739,7 @@ impl RemoteShellEnvironment {
         running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
         ended: EndedJob<'_>,
-    ) -> Settlement {
+    ) -> Option<Settlement> {
         let EndedJob { job, end, streams } = ended;
         // The reads the completion needs go out together (`crates/runner/src/environment.rs`): the edits' copies, the kept output and the
         // media.
@@ -777,7 +780,7 @@ impl RemoteShellEnvironment {
                     media: Vec::new(),
                     page,
                 };
-                return settlement;
+                return Some(settlement);
             }
             ProcessEnd::Lost(reason) => {
                 // What the device held beyond what the backend received went
@@ -812,7 +815,7 @@ impl RemoteShellEnvironment {
                     media,
                     page,
                 };
-                return settlement;
+                return Some(settlement);
             }
             // A stop may arrive while the runner is away and the script
             // has already exited. The stop cannot change that exit.
@@ -838,7 +841,18 @@ impl RemoteShellEnvironment {
                 Some(job.read_output().await)
             }
         };
-        let (files, kept_output, media) = tokio::join!(retained, kept_output, self.media(job));
+        // Exit doesn't mean we have the result. A stalled read must not
+        // keep disposal waiting for the link that shutdown closes next.
+        // The next owner can fetch the same job. Once we have its bytes,
+        // finish attaching and saving them before releasing it.
+        let (files, kept_output, media) = tokio::select! {
+            biased;
+            read = async { tokio::join!(retained, kept_output, self.media(job)) } => read,
+            () = self.0.detached.cancelled() => {
+                job.let_go();
+                return None;
+            }
+        };
         set_files(files);
         let (mut output, mut page, read) = match kept_output {
             None => (WholeOutput::new(received, None), String::new(), false),
@@ -902,7 +916,7 @@ impl RemoteShellEnvironment {
             record.grew(StreamKind::Stdout, lengths.stdout_bytes);
             record.grew(StreamKind::Stderr, lengths.stderr_bytes);
         }
-        Settlement { end, output, binary_stdout: binary, media, page }
+        Some(Settlement { end, output, binary_stdout: binary, media, page })
     }
 
     /// The media the job's commands returned
@@ -1243,6 +1257,7 @@ impl ShellEnvironment for RemoteShellEnvironment {
                         match &*running.progress.borrow() {
                             Progress::StopIfWaiting => true,
                             // A confirmed exit can't start over or take a signal.
+                            Progress::Following(job) if job.is_ended() => false,
                             Progress::Saving(Some(_)) | Progress::Done => false,
                             _ => running.stop.is_cancelled()
                                 && !state.records.get(id).is_some_and(|record| record.borrow().is_stopping()),

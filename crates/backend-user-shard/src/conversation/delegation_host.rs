@@ -176,6 +176,7 @@ impl Target {
     }
 
     pub(super) async fn submit_prompt(&self, round: u64, message: QueuedMessage) -> Result<(), String> {
+        let _sending = self.host().0.use_trees().ok_or("the backend is shutting down")?;
         self.open().await?;
         let tree = self.tree().ok_or_else(|| "the agent closed".to_owned())?;
         let session = tree.root().session();
@@ -216,6 +217,7 @@ impl Recipient<'_> {
     }
 
     pub(super) async fn accept(self, notice: AgentMessage) -> Result<Pending, String> {
+        let _sending = self.target.host().0.use_trees().ok_or("the backend is shutting down")?;
         self.tree.root().session().accept_agent_message(Notice::Report(self.target.turn(), &self.path), notice).await.map_err(text)?;
         Ok(self.pending())
     }

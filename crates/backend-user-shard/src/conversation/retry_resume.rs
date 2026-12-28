@@ -60,6 +60,10 @@ impl RetryResumes {
         self.0.borrow_mut().clear();
     }
 
+    pub(crate) fn forget(&self, conversation: &ConversationId) {
+        self.0.borrow_mut().remove(conversation);
+    }
+
     /// Takes the timer of `conversation` out when it is the one for
     /// `error`, so that it runs on as it fires: dropping its entry would
     /// abort it.
@@ -329,15 +333,8 @@ async fn resume_at_retry(shard: Weak<Shard>, conversation: ConversationId, error
     let Some(live) = shard.upgrade() else {
         return;
     };
-    // Counted among the tree's openers before the timer lets go of its
-    // handle, which the shard's close no longer aborts: the close waits for
-    // it before the agent shuts down, and it opens nothing once the close
-    // began.
-    let _opening = live.tree_openers().token();
+    let Some(_opening) = live.use_trees() else { return };
     live.retry_resumes().take(&conversation, &id);
-    if live.is_closing() {
-        return;
-    }
     live.failure_passed(&conversation, &id);
     live.resume_failed_turn(&conversation, &id).await;
 }
