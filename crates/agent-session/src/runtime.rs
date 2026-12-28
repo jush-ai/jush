@@ -75,20 +75,27 @@ pub enum TurnSource {
     Continuation,
 }
 
+/// Who admitted the turn. A local turn has no assignment to continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAdmission {
+    Local,
+    Assignment,
+}
+
 pub trait SessionRuntime {
     /// Only the coordinator's turn, and for a report this node's path
     /// lease, can authorize assignment input. A session copy has neither.
     fn holds_assignment(&self, _turn: &super::AssignmentPermit, _path: Option<&GateLease>) -> bool { false }
 
-    /// Only consulted at a boundary that has a member's queued replies.
+    /// A read, safe to abandon when the session no longer needs the answer.
     fn reply_scope(&self) -> LocalBoxFuture<'_, Result<jush_agent_store::ReplyScope, String>> {
         Box::pin(async { Ok(jush_agent_store::ReplyScope::Closed) })
     }
 
-    /// Enter the accepted turn before running it. True asks the session to
-    /// save the opening input before the first inference.
-    fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<bool, String>> {
-        Box::pin(async { Ok(false) })
+    /// Enter the turn before running it. Only the assignment owner can
+    /// admit a member's turn for a requested reply.
+    fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
+        Box::pin(async { Ok(TurnAdmission::Local) })
     }
 
     /// Waits for the tree's admission and holds it while one action runs.

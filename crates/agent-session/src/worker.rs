@@ -47,6 +47,7 @@ pub(crate) async fn run(session: Weak<SessionShared>, work: Rc<Notify>) {
                 let span = tracing::info_span!(parent: &s.span, "turn", turn = %s.read(SessionCore::turn));
                 run_action(&s, started).instrument(span).await;
             }
+            if s.recheck_held_replies().await { continue }
             // Idle now: what was asked to ready ahead is readied, unless an
             // action starts first.
             let Some(ahead) = s.update(SessionCore::take_ahead) else {
@@ -159,7 +160,7 @@ async fn execute(
             s.open_message(cancel, content, comments, prompt).await?;
             run_opened(s, cancel).await
         }
-        ActionKind::Continue => {
+        ActionKind::Continue | ActionKind::OpenReply => {
             if !s.open_continuation(cancel).await? { return Ok(()) }
             run_opened(s, cancel).await
         }
@@ -323,7 +324,7 @@ async fn resume(
     if let Some(turn) = point.rerun {
         return rerun(s, cancel, turn, source).await;
     }
-    let save = s.begin_turn(cancel, source).await?;
+    let admission = s.begin_turn(cancel, source).await?;
     // A stop that came during the save is recorded after the published
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
@@ -335,7 +336,7 @@ async fn resume(
     });
     turn::apply_switch(s, cancel).await?;
     s.update(|core| core.push_resume(reason));
-    if save {
+    if admission.needs_opening_save() {
         persist::save_input(s, cancel).await?;
     }
     compaction::preflight(s, cancel).await?;

@@ -121,7 +121,9 @@ pub(super) async fn write_if_dirty(s: &SessionShared) -> Result<(), StoreError> 
 
 /// Only retry the input save, never a request or a tool. Failing the action
 /// here would leave a received message after the last answer without any
-/// action to process it. Stop can interrupt the wait between attempts.
+/// action to process it. Even while waiting for the save order, the last
+/// checkpoint can still list this input as queued. Stop can interrupt the
+/// wait between attempts, not the attempt itself.
 pub(super) async fn save_input(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
     jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), || flush(s), |error| {
         tracing::warn!(event = "input.save_failed", %error, "the turn waits for its input to be saved");

@@ -6,10 +6,11 @@
 use jush_agent_store::{ReplyAddress, retry_handoff};
 use jush_conversation_lane_protocol::AgentCode;
 use jush_shared_types::{MessageComment, UserContentBlock};
+use tokio_util::sync::CancellationToken;
 
-use super::{Prompt, SessionCore, Written};
+use super::{Activity, Prompt, SessionCore, Written};
 use crate::{
-    ActionEnd, ActionResult, SessionShared, TurnError, TurnSource,
+    ActionEnd, ActionResult, SessionShared, TurnAdmission, TurnError, TurnSource,
     cancel::{CancelReason, TurnCancel}, editing::EditError, input::Take, persist,
 };
 
@@ -28,6 +29,15 @@ pub(crate) enum Conclusion {
     Turn(ActionResult),
 }
 
+impl TurnAdmission {
+    pub(crate) fn needs_opening_save(self) -> bool {
+        match self {
+            Self::Local => false,
+            Self::Assignment => true,
+        }
+    }
+}
+
 impl SessionShared {
     /// Write the opening before a model switch. If the switch fails or is
     /// stopped, the turn that ends must already contain the message.
@@ -38,10 +48,10 @@ impl SessionShared {
         comments: &[MessageComment],
         prompt: &Prompt,
     ) -> Result<(), TurnError> {
-        let save = self.begin_turn(cancel, prompt.source()).await?;
+        let admission = self.begin_turn(cancel, prompt.source()).await?;
         let preamble = cancel.guard(self.runtime.preamble()).await?;
         let schedule = prompt.schedule();
-        let save = save || schedule.is_some();
+        let save = admission.needs_opening_save() || schedule.is_some();
         self.update(|core| {
             core.push_user(core.turn(), content.to_vec(), comments.to_vec(), preamble, schedule);
         });
@@ -59,7 +69,12 @@ impl SessionShared {
         } else {
             self.begin_turn(cancel, source).await?;
         }
-        self.take_checked(cancel, SessionCore::open_continuation).await
+        self.take_checked(cancel, |core| {
+            if matches!(source, TurnSource::Reply(_)) && core.inputs.opening().is_none() {
+                return Written::Nothing;
+            }
+            core.open_continuation()
+        }).await
     }
 
     pub(crate) async fn take_input(&self, cancel: &TurnCancel, at: InputBoundary) -> Result<(), TurnError> {
@@ -115,7 +130,14 @@ impl SessionShared {
             }
             Err(TurnError::Cancelled) => {
                 let reason = cancel.reason().expect("a stopped action's token was cancelled with its reason");
-                self.update(|core| core.record_stop(reason));
+                // A hold can still have replies. A read started for the
+                // canceled action can't authorize the stop's own write.
+                let scope = if self.read(|core| core.inputs.has_scoped_reply()) {
+                    self.runtime.reply_scope().await.map_err(|error| {
+                        tracing::warn!(event = "wake.check_failed", %error);
+                    }).ok()
+                } else { None };
+                self.update(|core| core.record_stop(reason, scope.as_ref()));
                 self.read(|core| core.log_turn_ended("stopped", None));
                 Ok(ActionEnd::Aborted)
             }
@@ -127,15 +149,43 @@ impl SessionShared {
         })
     }
 
+    /// A failed turn takes waiting input without opening another action.
+    /// If a hold left the addresses unknown, wait for the hold to end and
+    /// check before letting the scheduler write. Reconsider any work that
+    /// arrived in the meantime. Canceling this read starts no cleanup turn.
+    pub(crate) async fn recheck_held_replies(&self) -> bool {
+        let Some(cancel) = self.read(|core| match &core.activity {
+            Activity::CheckingReplies(cancel) => Some(cancel.clone()),
+            _ => None,
+        }) else { return false };
+        let lease = cancel.run_until_cancelled(self.runtime.enter_action()).await;
+        if lease.is_some() { self.retry_check(&cancel).await }
+        self.update(SessionCore::start_next);
+        true
+    }
+
     /// A stop can commit while a response streams, before the session gets
     /// its cancellation. A failed read authorizes neither use nor withdrawal.
     async fn check_replies(&self, cancel: &TurnCancel) -> Result<(), TurnError> {
         if !self.read(|core| core.inputs.has_scoped_reply()) { return Ok(()) }
-        let scope = retry_handoff(
-            cancel.child_token().cancelled_owned(), || self.runtime.reply_scope(),
+        self.retry_check(&cancel.child_token()).await;
+        cancel.check()
+    }
+
+    async fn retry_check(&self, cancel: &CancellationToken) {
+        retry_handoff(
+            cancel.cancelled(), || self.refresh_replies(cancel),
             |error| tracing::warn!(event = "wake.check_failed", %error),
-        ).await.ok_or(TurnError::Cancelled)?;
-        cancel.check()?;
+        ).await;
+    }
+
+    /// Even when the read and cancellation are ready together, leave the
+    /// queue to the stop or to recovery. A read never owns a write.
+    async fn refresh_replies(&self, cancel: &CancellationToken) -> Result<(), String> {
+        if cancel.is_cancelled() { return Ok(()) }
+        let Some(result) = cancel.run_until_cancelled(self.runtime.reply_scope()).await else { return Ok(()) };
+        if cancel.is_cancelled() { return Ok(()) }
+        let scope = result?;
         self.update(|core| core.retain_replies(&scope));
         Ok(())
     }
@@ -145,15 +195,20 @@ impl SessionShared {
     /// admission, not the model, without holding the assignment between tries.
     async fn begin_reply(&self, cancel: &TurnCancel, asked: ReplyAddress) -> Result<bool, TurnError> {
         let turn = self.read(SessionCore::turn);
-        let result = retry_handoff(cancel.child_token().cancelled_owned(), || async {
-            let scope = self.runtime.reply_scope().await?;
-            self.update(|core| core.retain_replies(&scope));
-            if !scope.accepts(Some(asked)) { return Ok(false) }
+        let stop = cancel.child_token();
+        let result = retry_handoff(stop.cancelled(), || async {
+            self.refresh_replies(&stop).await?;
+            if stop.is_cancelled() || self.read(|core| core.inputs.reply_for(&turn)) != Some(asked) {
+                return Ok(false);
+            }
             // Stop can hold the assignment while it waits for this action to
             // acknowledge cancellation. Don't wait for that same assignment.
             let open = self.runtime.begin_turn(turn.clone(), TurnSource::Reply(asked));
-            let Ok(admitted) = cancel.guard(open).await else { return Ok(false) };
-            admitted
+            let Ok(admission) = cancel.guard(open).await else { return Ok(false) };
+            match admission? {
+                TurnAdmission::Assignment => Ok(self.update(|core| core.inputs.admit_opening(&turn))),
+                TurnAdmission::Local => Err("a member's reply needs assignment admission".to_owned()),
+            }
         }, |error: &String| tracing::warn!(event = "wake.admission_failed", %turn, %error)).await;
         cancel.check()?;
         Ok(result.unwrap_or(false))
@@ -161,7 +216,7 @@ impl SessionShared {
 
     pub(crate) async fn begin_turn(
         &self, cancel: &TurnCancel, source: TurnSource,
-    ) -> Result<bool, TurnError> {
+    ) -> Result<TurnAdmission, TurnError> {
         let turn = self.read(SessionCore::turn);
         cancel.guard(self.runtime.begin_turn(turn, source)).await?
             .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))

@@ -51,15 +51,21 @@
 //! The worker opens a message or a continuation. The turn loop names the
 //! boundary it reached. Neither drains a queue or decides when to save
 //! new input.
-//! `core::intake` checks queued replies after any admission wait, takes input
-//! in one state change and saves what must survive before the model sees it.
+//! `core::intake` requires assignment admission for a member's requested
+//! reply, checks the address again after admission, takes input in one
+//! state change and saves what must survive before the model sees it.
 //! Closing a turn can also record input, but starts no request. Stop needn't
 //! wait for that save.
 //!
 //! # Cancellation
 //!
 //! A turn races provider streams, tools, backoff sleeps and admission waits
-//! against its cancellation token and drops them. It never races a store save.
+//! against its cancellation token and drops them. Stop needn't wait for a
+//! reply check after withdrawal. A hold that can still record a reply
+//! checks its address at the stop. An unchecked reply waits even if an
+//! older failed turn could take it without running an action. Only its
+//! own admitted opening goes ahead of the queue on recovery. No
+//! cancellation races a store save.
 //!
 //! Work that must outlive its waiter is owned by a task of the session, never
 //! by the waiting future.
@@ -140,7 +146,7 @@ pub use editing::{
 pub use retry::RetryPolicy;
 pub use window::{LatestPage, latest_page};
 pub use runtime::{
-    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt, TurnSource,
+    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt, TurnAdmission, TurnSource,
     StepOutcomes, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
 };
 
@@ -1325,11 +1331,7 @@ impl AgentSession {
     /// Restore a committed opening before replaying later queued messages.
     /// An uncommitted reply still yields to the user's next message.
     pub fn restore_opening(&self, first: &TurnId) {
-        if self.shared.read(|core| matches!(core.inputs().wake_source(),
-            Some((TurnSource::Reply(_), id)) if id.as_str() == first.as_str()))
-        {
-            self.shared.update(|core| core.restore_opening(first));
-        }
+        self.shared.update(|core| core.restore_opening(first));
     }
 
     /// Retire unconsumed replies when the assignment changes. A saved

@@ -31,7 +31,7 @@
 use std::collections::HashMap;
 
 use jush_shared_gates::GateLease;
-use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandId, CommandReport, PendingSteer, Timestamp};
+use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandId, CommandReport, PendingSteer, Timestamp, TurnId};
 
 use jush_agent_store::{PendingAgentInput, ReplyAddress, ReplyScope};
 
@@ -117,6 +117,10 @@ pub(super) enum Input {
 }
 
 impl Input {
+    fn is_scoped_reply(&self) -> bool {
+        matches!(self, Self::Agent(input) if input.reply_to.is_some())
+    }
+
     /// The id it waits under; a report has none.
     fn id(&self) -> Option<&str> {
         match self {
@@ -151,9 +155,11 @@ pub(super) enum Take {
     AgentMessages,
     /// The boundary after a step of tool calls writes all but the human
     /// steers, which stay pending until the request that carries them. The
-    /// user's Stop, a failure and a queued message sent now write the same,
-    /// and the steers join the next turn.
+    /// same applies to a failure and a queued message sent now.
     AllButSteers,
+    /// Stop without a confirmed assignment. Keep each addressed reply in
+    /// the queue for the next check, not in the stopped turn's history.
+    Unscoped,
 }
 
 impl Take {
@@ -162,14 +168,27 @@ impl Take {
             Self::Everything => true,
             Self::AgentMessages => matches!(input, Input::Agent(_)),
             Self::AllButSteers => !matches!(input, Input::Steer(_)),
+            Self::Unscoped => Self::AllButSteers.takes(input) && !input.is_scoped_reply(),
         }
     }
+}
+
+/// Only the assignment knows that a reply already opened a turn. After
+/// a restart it identifies the opening again, after checking the queue.
+#[derive(Debug, Default)]
+enum Replies {
+    #[default]
+    Waiting,
+    Opening(TurnId),
+    /// A hold couldn't check these. A failed turn can't take them yet.
+    Unchecked,
 }
 
 /// The inputs waiting, in the order they arrived.
 #[derive(Debug, Default)]
 pub(super) struct InputQueue {
     entries: Vec<Input>,
+    replies: Replies,
     /// How many inputs arrived, less those withdrawn: a turn that sees it
     /// grow during a round asks the provider once more, and a withdrawn steer
     /// causes no request.
@@ -278,13 +297,41 @@ impl InputQueue {
         })
     }
 
+    pub(super) fn reply_for(&self, turn: &TurnId) -> Option<ReplyAddress> {
+        match self.wake_source() {
+            Some((TurnSource::Reply(asked), id)) if id.as_str() == turn.as_str() => Some(asked),
+            _ => None,
+        }
+    }
+
+    pub(super) fn admit_opening(&mut self, turn: &TurnId) -> bool {
+        if self.reply_for(turn).is_none() { return false }
+        self.replies = Replies::Opening(turn.clone());
+        true
+    }
+
+    pub(super) fn opening(&self) -> Option<&TurnId> {
+        match &self.replies {
+            Replies::Opening(turn) => Some(turn),
+            _ => None,
+        }
+    }
+
+    pub(super) fn unchecked_replies(&self) -> bool {
+        matches!(self.replies, Replies::Unchecked)
+    }
+
     pub(super) fn has_requested_reply(&self) -> bool {
         self.entries.iter().any(|entry| matches!(entry,
             Input::Agent(input) if NoticeKind::decoded(&input.message) == NoticeKind::Requested))
     }
 
+    pub(super) fn has_input_for(&self, take: Take) -> bool {
+        self.entries.iter().any(|entry| take.takes(entry))
+    }
+
     pub(super) fn has_scoped_reply(&self) -> bool {
-        self.entries.iter().any(|entry| matches!(entry, Input::Agent(input) if input.reply_to.is_some()))
+        self.entries.iter().any(Input::is_scoped_reply)
     }
 
     /// Like a recalled steer, a withdrawn reply must not cause another
@@ -301,6 +348,9 @@ impl InputQueue {
             self.arrivals = self.arrivals.saturating_sub(1);
             false
         });
+        if self.opening().is_none_or(|turn| self.reply_for(turn).is_none()) {
+            self.replies = Replies::Waiting;
+        }
     }
 
     pub(super) fn has_agent_input(&self) -> bool {
@@ -335,6 +385,11 @@ impl InputQueue {
             .into_iter()
             .partition(|input| take.takes(input));
         self.entries = kept;
+        if !matches!(take, Take::Unscoped) {
+            self.replies = Replies::Waiting;
+        } else if self.opening().is_none() && self.has_scoped_reply() {
+            self.replies = Replies::Unchecked;
+        }
         taken
     }
 

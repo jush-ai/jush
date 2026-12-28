@@ -303,6 +303,9 @@ pub(super) enum Activity {
     Finishing {
         idle_compaction: bool,
     },
+    /// Recheck what a hold couldn't verify before an older failure takes
+    /// it. This isn't a turn: canceling the check writes no stop marker.
+    CheckingReplies(CancellationToken),
     /// Dispose is complete but for the final save; `interrupted` when it
     /// stopped a running turn, whose final checkpoint says `running`.
     Closed {
@@ -519,6 +522,8 @@ pub(super) enum ActionKind {
     /// Input that arrived while nothing ran, command reports or agent
     /// messages: it opens a turn of its own, never shown in the queue.
     Continue,
+    /// Only the addressed reply with this turn's ID can open the turn.
+    OpenReply,
     Retry,
     /// Resumes the unfinished turn; `reason` says what made Jush resume it,
     /// none when the user did.
@@ -547,7 +552,7 @@ impl ActionKind {
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Send { .. } => "send",
-            Self::Continue => "continue",
+            Self::Continue | Self::OpenReply => "continue",
             Self::Retry => "retry",
             Self::Resume { .. } => "resume",
             Self::Compact { .. } => "compact",
@@ -1169,18 +1174,22 @@ impl SessionCore {
             || self.transcript.has_user_turn(id)
     }
 
-    /// Starts the next turn with the first human steer that waits, which no
-    /// model's turn took, unless a queued message is next; else the first
-    /// waiting action, or a continuation for input that waits; else settles:
-    /// idle, or closed once dispose began, with the steers kept in the queue.
-    /// The steers that wait join the turn that starts at its first boundary.
+    /// An admitted reply still waiting for its turn keeps that opening.
+    /// Otherwise a human steer opens the next turn unless a queued message
+    /// is next. The remaining steers join it at its first boundary.
     ///
-    /// A root whose last turn failed writes the input that waits into that turn
-    /// instead.
+    /// With no queued action, waiting input opens a continuation or joins
+    /// the failed turn that holds it. Disposal keeps the steers and starts
+    /// nothing.
     pub(super) fn start_next(&mut self) {
         if self.disposing {
             self.queue_steers(0);
             self.activity = Activity::Closed { interrupted: false };
+            return;
+        }
+        if let Some(first) = self.inputs.opening().cloned() {
+            self.log_wakeup("agent_message");
+            self.start_action(ActionKind::OpenReply, first, None, 0);
             return;
         }
         // A message that waits next opens the turn, and the steers join it.
@@ -1215,12 +1224,18 @@ impl SessionCore {
                 self.log_wakeup(if report { "report" } else { "agent_message" });
                 // An opening can commit before the first input reaches the
                 // transcript. Restoring that reply must start the same turn.
-                let turn = match self.inputs.wake_source() {
-                    Some((super::TurnSource::Reply(_), id)) if !report =>
-                        TurnId::try_from(id.as_str()).expect("a message id is never empty"),
-                    _ => self.new_turn(),
-                };
-                (ActionKind::Continue, turn, None, 0)
+                match self.inputs.wake_source() {
+                    Some((super::TurnSource::Reply(_), id)) if !report => {
+                        let turn = TurnId::try_from(id.as_str()).expect("a message id is never empty");
+                        (ActionKind::OpenReply, turn, None, 0)
+                    }
+                    _ => (ActionKind::Continue, self.new_turn(), None, 0),
+                }
+            }
+            None if self.needs_reply_check() => {
+                self.activity = Activity::CheckingReplies(CancellationToken::new());
+                self.requests.wake_worker = true;
+                return;
             }
             None => {
                 self.activity = Activity::Idle;
@@ -1313,7 +1328,7 @@ impl SessionCore {
     /// steer starts work of its own.
     fn no_turn_follows(&self) -> bool {
         let activity_starts_no_turn = match &self.activity {
-            Activity::Idle | Activity::Finishing { .. } => true,
+            Activity::Idle | Activity::Finishing { .. } | Activity::CheckingReplies(_) => true,
             Activity::Running(run) => matches!(run.kind.as_ref(), ActionKind::Compact { .. }),
             Activity::Closed { .. } => false,
         };
@@ -1360,6 +1375,14 @@ impl SessionCore {
         }
     }
 
+    /// Only a failed turn takes input without running an action that
+    /// checks the addresses itself. Stop waiting as soon as another action
+    /// would run, or an assignment change settles the queue.
+    fn needs_reply_check(&self) -> bool {
+        self.inputs.unchecked_replies() && !self.disposing && !self.held
+            && self.pending.is_empty() && !self.inputs.has_any_steer() && self.failed_turn_holds()
+    }
+
     /// Writes the agent messages and command reports that wait into the failed
     /// turn that holds them, where they show at once and the user's next action
     /// answers them.
@@ -1397,13 +1420,13 @@ impl SessionCore {
         }
     }
 
-    /// The assignment already opened. Going through `wake` again could
-    /// write its first input into an older failed turn: the fact that the
-    /// failure passed doesn't survive a restart.
+    /// Restore the opening, not the fact that an older failure passed.
+    /// If this reply expires, other input still belongs to that failure.
     pub(super) fn restore_opening(&mut self, first: &TurnId) {
-        if matches!(self.activity, Activity::Idle) && self.pending.is_empty() && !self.disposing {
-            self.log_wakeup("agent_message");
-            self.start_action(ActionKind::Continue, first.clone(), None, 0);
+        if matches!(self.activity, Activity::Idle) && self.pending.is_empty() && !self.disposing
+            && self.inputs.admit_opening(first)
+        {
+            self.start_next();
         }
     }
 
@@ -1646,7 +1669,7 @@ impl SessionCore {
         self.reject_edit(EditError::Closed);
         let mut ahead = 0;
         if began {
-            self.record_stop(CancelReason::Shutdown);
+            self.record_stop(CancelReason::Shutdown, None);
             self.log_turn_ended("interrupted", None);
         } else if let Activity::Running(run) = &mut self.activity
             && let Some(QueuedMessage { id, content, comments, schedule }) = run.unwritten.take()
@@ -1761,6 +1784,10 @@ impl SessionCore {
         }
         let cancel = match &self.activity {
             Activity::Running(run) if !run.cancel.is_cancelled() => run.cancel.clone(),
+            Activity::CheckingReplies(cancel) => {
+                cancel.cancel();
+                return None;
+            }
             _ => return None,
         };
         cancel.cancel(CancelReason::Hold(hold));
@@ -1789,7 +1816,7 @@ impl SessionCore {
     ///   counted, appends no marker: it began no turn.
     ///
     /// The Stop holds nothing afterwards.
-    fn record_stop(&mut self, reason: CancelReason) {
+    fn record_stop(&mut self, reason: CancelReason, scope: Option<&jush_agent_store::ReplyScope>) {
         let giving_back = reason == CancelReason::Stop
             && matches!(&self.activity, Activity::Running(run) if run.giving_back);
         if giving_back {
@@ -1813,7 +1840,23 @@ impl SessionCore {
             }
         }
         if !matches!(reason, CancelReason::Shutdown) {
-            self.write_inputs(Take::AllButSteers, "stop");
+            let take = match scope {
+                Some(scope) => {
+                    self.retain_replies(scope);
+                    Take::AllButSteers
+                }
+                None => Take::Unscoped,
+            };
+            // Other notices can still be recorded. Don't spend the
+            // reply's turn ID on them if the reply itself isn't taken.
+            if let Activity::Running(run) = &self.activity
+                && matches!(run.kind.as_ref(), ActionKind::OpenReply) && !self.action_began()
+                && (take == Take::Unscoped || self.inputs.reply_for(&run.turn).is_none())
+                && self.inputs.has_input_for(take)
+            {
+                self.take_over_turn(self.new_turn());
+            }
+            self.write_inputs(take, "stop");
         }
         let end = match &reason {
             CancelReason::Stop => CallEnd::Stopped,
@@ -2530,11 +2573,16 @@ impl SessionCore {
     /// The input a continuation would take. Reports belong to work already
     /// admitted; an explicit message can start work of its own.
     fn continuation_source(&mut self) -> Option<super::TurnSource> {
+        if let Activity::Running(run) = &self.activity && matches!(run.kind.as_ref(), ActionKind::OpenReply) {
+            return self.inputs.reply_for(&run.turn).map(super::TurnSource::Reply);
+        }
         self.drop_seen_ends();
         if self.inputs.has_report() {
             Some(super::TurnSource::Continuation)
         } else if let Some((wake, _)) = self.inputs.wake_source() {
-            Some(wake)
+            // The report that opened this action may have been withdrawn.
+            // Let the scheduler open a waiting reply under its own ID.
+            (!matches!(wake, super::TurnSource::Reply(_))).then_some(wake)
         } else if self.inputs.has_agent_input() {
             Some(super::TurnSource::Continuation)
         } else {
@@ -4001,7 +4049,7 @@ impl SessionCore {
             Activity::Running(run) if run.stage == TurnStage::Compacting => {
                 SessionPhase::Compacting
             }
-            Activity::Running(_) | Activity::Finishing { .. } => SessionPhase::Running,
+            Activity::Running(_) | Activity::Finishing { .. } | Activity::CheckingReplies(_) => SessionPhase::Running,
             Activity::Closed { interrupted: true } => SessionPhase::Running,
             Activity::Idle | Activity::Closed { interrupted: false } => SessionPhase::Idle,
         }
@@ -4014,11 +4062,12 @@ impl SessionCore {
     /// process that dies in it leaves no turn unfinished.
     fn recorded_phase(&self) -> SessionPhase {
         match (&self.activity, self.phase()) {
-            (Activity::Finishing { .. }, _) | (_, SessionPhase::CompactingIdle) => SessionPhase::Idle,
+            (Activity::Finishing { .. } | Activity::CheckingReplies(_), _) | (_, SessionPhase::CompactingIdle) => SessionPhase::Idle,
             // Admission saves a pending message before the worker takes it.
             // Recording an interruption here would hold that very input on
             // restore, even though no request had started.
-            (Activity::Running(run), _) if matches!(run.kind.as_ref(), ActionKind::Continue) && !self.action_began() => SessionPhase::Idle,
+            (Activity::Running(run), _) if matches!(run.kind.as_ref(),
+                ActionKind::Continue | ActionKind::OpenReply) && !self.action_began() => SessionPhase::Idle,
             _ if self.starting_schedule().is_some() => SessionPhase::Idle,
             (_, phase) => phase,
         }
@@ -4031,7 +4080,7 @@ impl SessionCore {
                 TurnStage::Tools => Execution::ToolExecuting,
                 TurnStage::Compacting => Execution::Compacting,
             },
-            Activity::Finishing { .. } => Execution::Finalizing,
+            Activity::Finishing { .. } | Activity::CheckingReplies(_) => Execution::Finalizing,
             Activity::Idle | Activity::Closed { .. } if !self.watched.is_empty() => {
                 Execution::Waiting
             }
@@ -4084,6 +4133,9 @@ impl SessionCore {
     /// reports, the commands that report or the edit receipts is also due for
     /// a save.
     pub(super) fn take_effects(&mut self) -> Effects {
+        if let Activity::CheckingReplies(cancel) = &self.activity && !self.needs_reply_check() {
+            cancel.cancel();
+        }
         let mut events = mem::take(&mut self.outbox);
         self.publish_waiting(&mut events);
         let execution = self.execution();

@@ -54,7 +54,7 @@ use std::{
 use jush_agent_session::{
     AgentSession, CommandLook, Continuation, ForkSeed, NewContext, RestoreError, RunningWork, SeenContext,
     SessionConfig, SessionDeps, SessionInit, SessionRuntime, StepOutcomes, SystemPrompt,
-    ToolInvocation,
+    ToolInvocation, TurnAdmission,
 };
 use jush_agent_store::{
     AgentTreeStore, Checkpoint, NodeRecord, Placement, RunningCommand, StoreError,
@@ -717,18 +717,18 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
 
     fn begin_turn(
         &self, turn: jush_shared_types::TurnId, source: jush_agent_session::TurnSource,
-    ) -> LocalBoxFuture<'_, Result<bool, String>> {
+    ) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
         Box::pin(async move {
             if self.node != self.root {
-                return Ok(false);
+                return Ok(TurnAdmission::Local);
             }
             let Some(server) = self.server.upgrade() else { return Err("the server is closing".to_owned()) };
             if !server.tree(&self.root).is_some_and(|tree| tree.is_subagent()) {
-                return Ok(false);
+                return Ok(TurnAdmission::Local);
             }
             let coordinator = server.coordinator().ok_or_else(|| "the coordinator is gone".to_owned())?;
             coordinator.begin_turn(&self.root, turn, source).await?;
-            Ok(true)
+            Ok(TurnAdmission::Assignment)
         })
     }
 
