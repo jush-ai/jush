@@ -35,6 +35,7 @@ use jush_provider_common::models_dev::ModelsDevError;
 use jush_web_api_protocol::providers::{ModelKind, ProviderDto, SETUP_MESSAGE, SetupPart, Vendor};
 use jush_web_api_protocol::text::EndpointUrl;
 
+use crate::catalog::catalog_key;
 use crate::catalog_cache::ModelCatalogCache;
 use crate::rotation::{AccountRotation, Candidate, Choice, ReadAgain};
 use crate::families::{
@@ -638,6 +639,15 @@ impl ProviderRegistry {
     pub async fn invalidate(&self, id: &ProviderId) -> Result<(), StoreError> {
         self.lock().retain(|(built, _), _| built != id);
         self.catalogs.invalidate(id).await
+    }
+
+    /// Forgets the provider of `entry`, whose requests go another way now or
+    /// carry another setting, while its account and configuration, and so what
+    /// lists its models, are the same: its catalog is read again, and shown as
+    /// it was until then.
+    pub fn rebuild(&self, entry: &ProviderEntry) {
+        self.lock().retain(|(built, _), _| *built != entry.id);
+        self.catalogs.expire(&entry.id, catalog_key(entry));
     }
 
     /// Forgets everything held of a deleted entry.

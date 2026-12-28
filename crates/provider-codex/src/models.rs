@@ -60,6 +60,9 @@ pub(crate) async fn list(shared: &Shared) -> Result<ProviderModelList, CatalogEr
             .http
             .get(url.clone())
             .headers(headers)
+            // The list holds each model's instructions: 900 KB, and 192 KB
+            // compressed.
+            .gzip()
             .send()
             .await
             .map_err(|error| {

@@ -6239,6 +6239,7 @@ dependencies = [
 name = "jush-provider-common"
 version = "0.1.65"
 dependencies = [
+ "async-compression",
  "async-stream",
  "base64 0.22.1",
  "bytes",

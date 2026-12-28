@@ -19,8 +19,10 @@ use std::fmt;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use async_compression::tokio::bufread::GzipDecoder;
 use bytes::Bytes;
 use jush_shared_types::ProviderHeader;
+use futures_util::TryStreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
@@ -33,6 +35,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{self, client::IntoClientRequest as _},
 };
+use tokio_util::io::{ReaderStream, StreamReader};
 use tower_service::Service as _;
 
 /// A request an entry makes through a device, as the route hands it on.
@@ -283,6 +286,7 @@ impl ProviderHttp {
             follows: self.follows,
             headers: self.headers.clone(),
             conversation: None,
+            gzip: false,
             inner: self.client.request(method, url),
         }
     }
@@ -296,6 +300,8 @@ pub struct RequestBuilder {
     /// The conversation the request serves; none for one that serves none,
     /// such as a model list.
     conversation: Option<String>,
+    /// Whether the answer is asked for compressed.
+    gzip: bool,
     inner: reqwest::RequestBuilder,
 }
 
@@ -333,12 +339,23 @@ impl RequestBuilder {
         self.map(|inner| inner.timeout(timeout))
     }
 
+    /// Asks for the answer compressed with gzip, which every endpoint that
+    /// compresses knows, and decompresses it as it is read. It is for a long
+    /// answer read whole, such as a model list: a vendor that compresses an
+    /// answer it streams may hold its words back.
+    pub fn gzip(self) -> Self {
+        let mut asked = self.header(http::header::ACCEPT_ENCODING, "gzip");
+        asked.gzip = true;
+        asked
+    }
+
     fn map(self, change: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder) -> Self {
         Self {
             through: self.through,
             follows: self.follows,
             headers: self.headers,
             conversation: self.conversation,
+            gzip: self.gzip,
             inner: change(self.inner),
         }
     }
@@ -346,6 +363,12 @@ impl RequestBuilder {
     /// Sends the request: through the entry's device when it connects
     /// through one, otherwise to the network.
     pub async fn send(self) -> Result<reqwest::Response, SendError> {
+        let gzip = self.gzip;
+        let answer = self.exchange().await?;
+        Ok(if gzip { gunzipped(answer) } else { answer })
+    }
+
+    async fn exchange(self) -> Result<reqwest::Response, SendError> {
         let (client, request) = self.inner.build_split();
         let mut request = request?;
         if let Some(own) = self.headers.as_ref().filter(|own| request.url().origin() == own.endpoint.origin()) {
@@ -399,6 +422,25 @@ impl RequestBuilder {
             "The address redirected more than {REDIRECTS} times"
         ))))
     }
+}
+
+/// `answer`, decompressed as it is read when it came as gzip.
+fn gunzipped(answer: reqwest::Response) -> reqwest::Response {
+    let coding = answer.headers().get(http::header::CONTENT_ENCODING);
+    if !coding.is_some_and(|coding| coding.as_bytes().eq_ignore_ascii_case(b"gzip")) {
+        return answer;
+    }
+    let mut plain = http::Response::new(());
+    *plain.status_mut() = answer.status();
+    *plain.headers_mut() = answer.headers().clone();
+    // They say how the compressed body is.
+    plain.headers_mut().remove(http::header::CONTENT_ENCODING);
+    plain.headers_mut().remove(http::header::CONTENT_LENGTH);
+    let mut decoder = GzipDecoder::new(StreamReader::new(answer.bytes_stream().map_err(std::io::Error::other)));
+    // A gzip body may have several members (RFC 1952 § 2.2). Looking for the
+    // next one also reads the answer to its end, so one cut off fails.
+    decoder.multiple_members(true);
+    plain.map(|()| reqwest::Body::wrap_stream(ReaderStream::new(decoder))).into()
 }
 
 /// Puts the entry's `headers` on a request serving `conversation`, each in
