@@ -605,8 +605,13 @@ impl Services {
             )
             .await?
             .ok_or(ProviderRefusal::NotFound)?;
-        if reconfigures || retimes || reroutes {
+        // An address of the entry's own, such as `127.0.0.1`, may be another
+        // server from another device, with other models.
+        let own_address = matches!(&entry.credential, EntryCredential::ApiKey(config) if config.base_url.is_some());
+        if reconfigures || (reroutes && own_address) {
             self.provider_registry.invalidate(&entry.id).await?;
+        } else if retimes || reroutes {
+            self.provider_registry.rebuild(&updated);
         }
         if rotates_anew {
             self.provider_registry.rotation().changed(&entry.id);

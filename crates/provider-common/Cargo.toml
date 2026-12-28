@@ -21,6 +21,7 @@ jush-shared-types = { path = "../shared-types" }
 jush-shared-gates = { path = "../shared-gates" }
 jush-shared-tcp = { path = "../shared-tcp" }
 jush-shared-artifacts = { path = "../shared-artifacts" }
+async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 async-stream = "0.3"
 base64.workspace = true
 bytes = { workspace = true, features = ["serde"] }
