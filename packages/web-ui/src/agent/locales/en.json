@@ -213,6 +213,7 @@
     "sendToNew": "New Conversation",
     "sendFailed": "Could Not Send to Conversation"
   },
+  "stopFailed": "Could Not Stop",
   "subagents": {
     "mainAgent": "Main agent",
     "agentNumber": "agent {number}",

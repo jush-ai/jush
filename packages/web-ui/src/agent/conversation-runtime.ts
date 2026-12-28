@@ -31,6 +31,7 @@ import type {
 import { ConversationLaneError } from '../transport/conversation-lane'
 import { pendingReturnCheck, waitToReconnect } from '../transport/liveness'
 import { failureHeadline } from './error-detail'
+import { reportStopFailure } from './stop-failure'
 import { SHOWN_HALF, boundedHistory } from './history'
 import { hasAcceptedSubmission, isWritten } from './submission'
 import type { ConversationState } from './types'
@@ -954,6 +955,10 @@ export class ConversationRuntime {
         break
       }
       case 'rejected':
+        if (event.command === 'abort_subagent' || event.command === 'abort_subagents') {
+          reportStopFailure(new RefusedError(event), state.id)
+          break
+        }
         // A saved message another page sent first is the caller's to tell.
         if (event.command !== 'send_saved') {
           state.lastError = shownError(new RefusedError(event))

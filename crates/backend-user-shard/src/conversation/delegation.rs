@@ -96,12 +96,6 @@ impl Delegation {
         self.host.submit(work.in_current_span()).await.map_err(text)?
     }
 
-    pub(super) async fn user_stop(&self, targets: Vec<RoundId>) {
-        if let Err(error) = self.stop(targets, Membership::Private).await {
-            tracing::warn!(event = "delegation.stop_failed", %error);
-        }
-    }
-
     pub(super) async fn stop(&self, targets: Vec<RoundId>, scope: Membership) -> Result<usize, StorageError> {
         let ended = self.host.control().stop_rounds(Stop::User { scope, targets }).await?;
         let stopped = ended.len();

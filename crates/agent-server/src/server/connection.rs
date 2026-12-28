@@ -570,9 +570,7 @@ impl<H: DeviceResolver> Connection<H> {
             ClientFrame::DequeueMessage { message_id } => {
                 self.remove_result(message_id.into_string(), false, None);
             }
-            ClientFrame::SteerNow { .. }
-            | ClientFrame::AbortSubagents {}
-            | ClientFrame::AbortSubagent { .. } => {}
+            ClientFrame::SteerNow { .. } => {}
             _ => self.reject(command, no_session()),
         }
     }
@@ -674,15 +672,19 @@ impl<H: DeviceResolver> Connection<H> {
                 self.send(ServerFrame::AbortResult { result });
                 return true;
             }
-            ClientFrame::AbortSubagents {} => {
-                if let Some(coordinator) = self.server.coordinator() {
-                    coordinator.abort_all_for_user(tree.root().id()).await;
-                }
-                return true;
-            }
-            ClientFrame::AbortSubagent { subagent_id, round } => {
-                if let Some(coordinator) = self.server.coordinator() {
-                    coordinator.abort_one_for_user(tree.root().id(), &subagent_id, round).await;
+            ClientFrame::AbortSubagents {} | ClientFrame::AbortSubagent { .. } => {
+                let result = match self.server.coordinator() {
+                    None => Err("the subagent coordinator is unavailable".to_owned()),
+                    Some(coordinator) => if let ClientFrame::AbortSubagent { subagent_id, round } = frame {
+                        coordinator.abort_one_for_user(&self.root, &subagent_id, round).await
+                    } else {
+                        coordinator.abort_all_for_user(&self.root).await
+                    },
+                };
+                if let Err(error) = result {
+                    tracing::warn!(event = "delegation.stop_failed", conversation = %self.root, %error);
+                    self.reject(kind, Refusal::new(AgentCode::SubagentFailed, "Could not stop the requested subagents"));
+                    return false;
                 }
                 return true;
             }

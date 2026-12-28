@@ -213,6 +213,7 @@
     "sendToNew": "Nuevo chat",
     "sendFailed": "No se pudo enviar al chat"
   },
+  "stopFailed": "No se pudo detener",
   "subagents": {
     "mainAgent": "Agente principal",
     "agentNumber": "agente {number}",

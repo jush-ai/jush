@@ -622,7 +622,7 @@ pub trait AgentCoordinator {
     ) -> LocalBoxFuture<'a, Result<String, String>>;
 
     /// Stops all running subagents owned by `root` (triggered from UI Stop All).
-    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, ()>;
+    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<(), String>>;
 
     /// Stops one running subagent owned by `root` (triggered from UI Stop).
     fn abort_one_for_user<'a>(
@@ -630,7 +630,7 @@ pub trait AgentCoordinator {
         root: &'a NodeId,
         subagent_id: &'a NodeId,
         round: Option<u64>,
-    ) -> LocalBoxFuture<'a, ()>;
+    ) -> LocalBoxFuture<'a, Result<(), String>>;
 
     /// Whether `root` currently has any live conversation-scoped subagents
     /// (keeps `root` non-idle / non-editable while children work).

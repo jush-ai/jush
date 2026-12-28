@@ -537,11 +537,9 @@ impl AgentCoordinator for ShardAgentCoordinator {
         })
     }
 
-    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, ()> {
+    fn abort_all_for_user<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if let Ok(shard) = self.shard() {
-                shard.abort_all_subagents_for_user(&conversation_of(root)).await;
-            }
+            self.shard()?.abort_all_subagents_for_user(&conversation_of(root)).await.map_err(|e| e.to_string())
         })
     }
 
@@ -550,17 +548,12 @@ impl AgentCoordinator for ShardAgentCoordinator {
         root: &'a NodeId,
         subagent_id: &'a NodeId,
         round: Option<u64>,
-    ) -> LocalBoxFuture<'a, ()> {
+    ) -> LocalBoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            if let Ok(shard) = self.shard() {
-                shard
-                    .abort_one_subagent_for_user(
-                        &conversation_of(root),
-                        &conversation_of(subagent_id),
-                        round,
-                    )
-                    .await;
-            }
+            self.shard()?
+                .abort_one_subagent_for_user(&conversation_of(root), &conversation_of(subagent_id), round)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -1568,31 +1561,31 @@ impl Shard {
 
     /// Stops all live subagents below `owner` (top-level conversation or middle
     /// subagent) for a UI Stop All action.
-    pub(crate) async fn abort_all_subagents_for_user(&self, owner: &ConversationId) {
-        let Ok(descendants) = self.descendant_subagents_of(owner).await else {
-            return;
-        };
+    async fn abort_all_subagents_for_user(&self, owner: &ConversationId) -> Result<(), StorageError> {
+        let descendants = self.descendant_subagents_of(owner).await?;
         let live: Vec<_> = descendants.iter().map(|row| &row.subagent).filter(|sub| sub.is_running()).collect();
         let parents: HashSet<_> = live.iter().map(|sub| &sub.conversation_id).collect();
         let targets = live.into_iter().filter(|sub| sub.private_parent_id.as_ref().is_none_or(|id| !parents.contains(id)))
             .map(|sub| sub.id()).collect();
-        self.delegation().user_stop(targets).await;
+        self.delegation().stop(targets, Membership::Private).await?;
+        Ok(())
     }
 
     /// Stops one live subagent below `owner` (top-level conversation or middle
     /// subagent) for a UI Stop action.
-    pub(crate) async fn abort_one_subagent_for_user(
+    async fn abort_one_subagent_for_user(
         &self,
         owner: &ConversationId,
         subagent_id: &ConversationId,
         round: Option<u64>,
-    ) {
-        let Ok(descendants) = self.descendant_subagents_of(owner).await else { return };
+    ) -> Result<(), StorageError> {
+        let descendants = self.descendant_subagents_of(owner).await?;
         if let Some(row) = descendants.iter().find(|row| row.subagent.conversation_id == *subagent_id)
             && row.subagent.is_running() && round.is_none_or(|r| r == row.subagent.round)
         {
-            self.delegation().user_stop(vec![row.subagent.id()]).await;
+            self.delegation().stop(vec![row.subagent.id()], Membership::Private).await?;
         }
+        Ok(())
     }
 
     /// Returns all subagent rows below `owner` (all subagents of `owner` when

@@ -213,6 +213,7 @@
     "sendToNew": "新對話",
     "sendFailed": "無法傳送到對話"
   },
+  "stopFailed": "無法停止",
   "subagents": {
     "mainAgent": "主智慧體",
     "agentNumber": "智慧體 {number}",

@@ -213,6 +213,7 @@
     "sendToNew": "Nova conversa",
     "sendFailed": "Não foi possível enviar para a conversa"
   },
+  "stopFailed": "Não foi possível parar",
   "subagents": {
     "mainAgent": "Agente principal",
     "agentNumber": "agente {number}",

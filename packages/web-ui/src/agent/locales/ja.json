@@ -213,6 +213,7 @@
     "sendToNew": "新しいチャット",
     "sendFailed": "会話に送信できませんでした"
   },
+  "stopFailed": "停止できませんでした",
   "subagents": {
     "mainAgent": "メインエージェント",
     "agentNumber": "エージェント {number}",

@@ -36,7 +36,6 @@
     "askSideQuestion": "Impossible de poser la question",
     "sendFollowUp": "Impossible d’envoyer la relance",
     "retrySideQuestion": "Impossible de réessayer",
-    "stopSideQuestion": "Impossible d’arrêter",
     "deleteSideQuestion": "Impossible de supprimer",
     "foldSideQuestion": "Impossible de modifier la question annexe"
   },

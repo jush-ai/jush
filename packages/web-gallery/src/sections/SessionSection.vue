@@ -2,8 +2,9 @@
 import { AT_REST, rootActivity } from '@jush-ai/web-ui/agent/agent-activity'
 import { SHAPES, useCardCost } from '../fixtures/cost'
 import { GALLERY_MARKS, shownAmong } from '../fixtures/device-marks'
-import { correction, requestFailure } from '../fixtures/request-failures'
+import { correction, refusal, requestFailure } from '../fixtures/request-failures'
 import type { ShownError } from '@jush-ai/web-ui/infra/errors'
+import { reportStopFailure } from '@jush-ai/web-ui/agent/stop-failure'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Layers, Play } from '@lucide/vue'
@@ -451,11 +452,16 @@ const runLineVariants: Record<string, string> = {
 }
 const briefAgents = reactive([briefSubagent()])
 const briefOpen = ref(true)
+const refuseBriefStop = ref(false)
 const briefAgentId = ref<string | null>(briefAgents[0]!.id)
 /** Stop Agent or Stop All on the brief's child: it stops, and its tab stays while the window shows it. */
 function stopBriefAgent(): void {
   const agent = briefAgents[0]!
   if (agent.phase === 'running') {
+    if (refuseBriefStop.value) {
+      reportStopFailure(refusal('subagent_failed'), agent.id)
+      return
+    }
     agent.phase = 'aborted'
     agent.endedAt = new Date().toISOString()
   }
@@ -3705,10 +3711,11 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="A Child's Brief"
-        note="A child's task brief, the message its spawn wrote, is Markdown an agent wrote: it renders as an answer does, headings, lists and tables included, inside the bubble that marks it as the child's input, folded behind Show More when long. Copy puts its Markdown on the clipboard; it has no Edit. What the user types keeps the user dialect (UserBlock). Close (×) closes the window and Open Again opens it; Stop Agent and Stop All stop the child."
+        note="A child's task brief, the message its spawn wrote, is Markdown an agent wrote: it renders as an answer does, headings, lists and tables included, inside the bubble that marks it as the child's input, folded behind Show More when long. Copy puts its Markdown on the clipboard; it has no Edit. What the user types keeps the user dialect (UserBlock). Close (×) closes the window and Open Again opens it. Stop Agent and Stop All stop the child. With Refuse Stop on, either action shows the failure and the child keeps running. Turn it off to try again."
       >
         <div class="mb-3 flex flex-wrap gap-2">
           <Button variant="ghost" size="sm" :disabled="briefOpen" @click="briefOpen = true">Open Again</Button>
+          <Switch v-model="refuseBriefStop" label="Refuse Stop" />
         </div>
         <div class="gallery-frame h-[32rem] overflow-hidden">
           <GalleryOwnWindows
