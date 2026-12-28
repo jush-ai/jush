@@ -476,7 +476,7 @@ CREATE TABLE schedules (
 CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
 -- Each schedule's runs: what fired it, when, its state with a note as JSON,
 -- schedule run note format 1, the `RunNote` of the web contract, the start
--- of its agent's last answer, the turn its message started, whether its
+-- of its answer, the input ID that opens or joins a turn, whether its
 -- agent notified, which makes it end Notified, the repeat's task that
 -- started it, null for a single trigger's, and the node of the agent its
 -- message reached, null for the main agent.
@@ -491,11 +491,15 @@ CREATE TABLE schedule_runs (
   turn_id     TEXT,
   notified    INTEGER NOT NULL CHECK (notified IN (0, 1)),
   task_id     TEXT,
-  agent_id    TEXT
+  agent_id    TEXT,
+  -- schedule_runs.input: run input format 1. A running run keeps the
+  -- message it owes until the conversation saves a receipt.
+  input       TEXT CHECK (input IS NULL OR (state = 'running' AND turn_id IS NOT NULL))
 ) STRICT;
 CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
--- One observed rest per active subscription until the run is skipped or
--- its input is saved. The run ID also identifies that input on recovery.
+CREATE INDEX schedule_runs_running ON schedule_runs (schedule_id, at) WHERE state = 'running';
+-- An accepted subscription occurrence until its run takes over. The run
+-- ID also identifies that input on recovery.
 CREATE TABLE pending_finishes (
   run_id      TEXT PRIMARY KEY,
   schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
@@ -530,7 +534,8 @@ CREATE TABLE pending_wakes (
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
 -- A URL's calls, each kept as it is taken, with its delivery ID: pending
--- until a run takes it, so a restart loses none; taken; or held, for one a
+-- until its run hands it off, claimed by run_id in the meantime; taken;
+-- or held, for one a
 -- paused schedule or its daily limit answered and one a pause or an edit
 -- dropped. A pending call keeps its method, its headers as JSON and its
 -- body; the others keep only what dedupes a repeated delivery ID, for an
@@ -544,9 +549,11 @@ CREATE TABLE schedule_calls (
   method      TEXT,
   headers     TEXT,
   body        BLOB,
+  run_id      TEXT REFERENCES schedule_runs (id) ON DELETE CASCADE,
   CHECK ((state = 'pending') = (method IS NOT NULL AND headers IS NOT NULL AND body IS NOT NULL))
 ) STRICT;
 CREATE INDEX schedule_calls_by_state ON schedule_calls (schedule_id, state, id);
+CREATE INDEX schedule_calls_by_run ON schedule_calls (run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX schedule_calls_by_delivery ON schedule_calls (schedule_id, delivery_id)
   WHERE delivery_id IS NOT NULL;
 

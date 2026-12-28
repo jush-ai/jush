@@ -63,6 +63,14 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_root ON nodes ((parent_id IS NULL)) WHERE parent_id IS NULL;
 CREATE INDEX nodes_children ON nodes (parent_id, number);
 
+-- A scheduled input removed before it became a block. Like a block on
+-- another branch, this is evidence of receipt, not an answer.
+CREATE TABLE schedule_withdrawals (
+  node_id  TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+  input_id TEXT NOT NULL,
+  PRIMARY KEY (node_id, input_id)
+) STRICT, WITHOUT ROWID;
+
 -- Each side question (comments-and-ask.md § Side questions), by its node, a
 -- child of the root without a number: the root's text block its history
 -- ends at, the character offsets of the asked words in the block's

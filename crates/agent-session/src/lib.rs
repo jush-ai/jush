@@ -929,6 +929,7 @@ impl AgentSession {
     pub fn first_checkpoint(&self) -> CheckpointUpdate {
         self.shared.read(|core| CheckpointUpdate {
             state: core.checkpoint_state(),
+            withdrawn_schedules: Vec::new(),
             changed_blocks: Vec::new(),
             block_count: 0,
             moved_from: None,

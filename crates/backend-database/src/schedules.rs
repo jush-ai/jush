@@ -7,11 +7,15 @@
 //! conversation. The backend's scheduler reads what it needs of these when it
 //! starts and when one changes; nothing here polls.
 
+mod starts;
+
+pub use starts::{Body, Due, Occurrence, RunInput};
+
 use std::ops::Range;
 
 use jush_shared_types::{BlockId, NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
-use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
+use jush_web_api_protocol::schedules::{RunNote, RunState, Timing, Trigger};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::StorageError;
@@ -25,7 +29,7 @@ const RUNS: &str = "schedule_runs";
 const CALLS: &str = "schedule_calls";
 const FINISHES: &str = "pending_finishes";
 
-pub fn new_run_id() -> ScheduleRunId {
+fn new_run_id() -> ScheduleRunId {
     ScheduleRunId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty")
 }
 
@@ -34,14 +38,23 @@ fn columns() -> String {
     format!(
         "id, conversation_id, name, trigger, time_zone, max_runs_per_day, prompt,
          paused, since, secret IS NOT NULL AS has_secret,
-         (SELECT {ARCHIVED_AT} IS NOT NULL
-            OR EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id AND outcome = 'aborted')
-          FROM {CONVERSATION_FROM} WHERE conversations.id = schedules.conversation_id) AS conversation_held,
+         (SELECT CASE
+            WHEN sc.outcome = 'aborted' THEN 'stopped'
+            WHEN {ARCHIVED_AT} IS NOT NULL THEN 'archived' END
+          FROM {CONVERSATION_FROM} WHERE conversations.id = schedules.conversation_id) AS hold,
          watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id, unread"
     )
 }
 
 const RUN_COLUMNS: &str = "id, schedule_id, cause, at, state, note, line, turn_id, notified, task_id, agent_id";
+
+/// Either prevents automatic work. Only a committed stop also cancels
+/// input still waiting in the conversation's saved queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    Stopped,
+    Archived,
+}
 
 /// A schedule as it is stored, without its secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,10 +74,8 @@ pub struct StoredSchedule {
     /// as answers to the user do.
     pub unread: bool,
     pub paused: bool,
-    /// Whether its conversation is archived, or is a subagent's that was
-    /// stopped, which keeps it from waking the conversation while it is. Read
-    /// with the schedule, never kept with it.
-    pub conversation_held: bool,
+    /// Read from the conversation, never kept with the schedule.
+    pub hold: Option<Hold>,
     /// When its trigger was last set or it was last turned on: no time of
     /// its timing before this fires.
     pub since: Timestamp,
@@ -80,7 +91,7 @@ impl StoredSchedule {
     /// Whether it wakes its conversation: neither paused, by the user, nor
     /// held back while its conversation is archived or its subagent stopped.
     pub fn on(&self) -> bool {
-        !self.paused && !self.conversation_held
+        !self.paused && self.hold.is_none()
     }
 }
 
@@ -91,11 +102,23 @@ impl StoredSchedule {
 pub(crate) fn count_from_now_in(connection: &Connection, conversation: &ConversationId, now: Timestamp) -> Result<(), StorageError> {
     connection.execute(
         &format!(
-            "UPDATE schedules SET since = ?2, watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
+            "UPDATE schedules SET since = max(since + 1, ?2), watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
                watch_checked_at = NULL
              WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS})"
         ),
         params![conversation.as_str(), now.as_millisecond()],
+    )?;
+    Ok(())
+}
+
+/// Discard unclaimed calls in the transaction that begins the hold. No
+/// cleanup can then run after a restore and discard a newly accepted call.
+pub(crate) fn hold_calls_in(connection: &Connection, conversation: &ConversationId) -> Result<(), StorageError> {
+    connection.execute(
+        &format!("UPDATE schedule_calls SET state = 'held', method = NULL, headers = NULL, body = NULL
+                  WHERE state = 'pending' AND run_id IS NULL AND schedule_id IN
+                    (SELECT id FROM schedules WHERE conversation_id = ?1 OR conversation_id IN ({OWN_SUBAGENTS}))"),
+        [conversation.as_str()],
     )?;
     Ok(())
 }
@@ -112,13 +135,18 @@ pub struct WatchOutput {
     pub checked_at: Timestamp,
 }
 
-/// A call of a URL to keep: held when it starts nothing, as for a paused
-/// schedule or one at its daily limit, which keeps only its delivery ID.
+pub enum CallStatus {
+    Refused,
+    Taken,
+    Held(ConversationId),
+    Gather,
+}
+
+/// A verified call. Acceptance decides whether to retain the body.
 #[derive(Debug, Clone)]
 pub struct NewCall {
     pub at: Timestamp,
     pub delivery: Option<String>,
-    pub held: bool,
     pub method: String,
     /// Each header, as the run's message shows them.
     pub headers: Vec<(String, String)>,
@@ -191,11 +219,10 @@ pub struct StoredRun {
     pub state: RunState,
     pub note: Option<RunNote>,
     pub line: Option<String>,
-    /// The turn its message started; none for a run skipped before it.
+    /// Its input, either a turn's opening message or a steer within it.
     pub turn: Option<TurnId>,
-    /// The agent its message reached: the schedule's, or the nearest live
-    /// one above it when that one could not take it; none for the main
-    /// agent.
+    /// Older runs could reach another node. New ones address the root of
+    /// the schedule's own conversation, including a subagent's.
     pub agent: Option<NodeId>,
     /// Its agent ran `jush notify send` while it worked: it ends Notified.
     pub notified: bool,
@@ -297,7 +324,12 @@ fn schedule_row(row: &Row<'_>) -> Result<StoredSchedule, StorageError> {
         prompt: row.get("prompt")?,
         unread: row.get("unread")?,
         paused: row.get("paused")?,
-        conversation_held: row.get("conversation_held")?,
+        hold: match row.get::<_, Option<String>>("hold")?.as_deref() {
+            Some("stopped") => Some(Hold::Stopped),
+            Some("archived") => Some(Hold::Archived),
+            None => None,
+            Some(_) => unreachable!("the schedule query names both holds"),
+        },
         since: instant(row, TABLE, "since")?,
         has_secret: row.get("has_secret")?,
         watch,
@@ -335,38 +367,48 @@ fn select_schedule(connection: &Connection, id: &ScheduleId) -> Result<Option<St
         .transpose()
 }
 
-fn forget_finish(db: &Connection, id: &ScheduleRunId) -> Result<(), StorageError> {
-    db.execute("DELETE FROM pending_finishes WHERE run_id = ?1", [id.as_str()])?;
-    Ok(())
-}
-
-fn insert_run(db: &Connection, run: &StoredRun) -> Result<(), StorageError> {
+fn insert_run(db: &Connection, run: &StoredRun, input: Option<RunInput>) -> Result<(), StorageError> {
     db.execute(
-        &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
+        &format!("INSERT INTO schedule_runs ({RUN_COLUMNS}, input)
+                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"),
         params![
             run.id.as_str(), run.schedule.as_str(), run.cause.as_str(), run.at.as_millisecond(),
             state_str(run.state), note_text(&run.note), run.line, run.turn.as_ref().map(TurnId::as_str),
-            run.notified, run.task, run.agent.as_ref().map(NodeId::as_str),
+            run.notified, run.task, run.agent.as_ref().map(NodeId::as_str), input.as_ref().map(to_json),
         ],
     )?;
     Ok(())
 }
 
-fn hold_back(
-    db: &Connection, mut run: StoredRun, day: Range<Timestamp>, limit: u32, calls: u32,
-) -> Result<(), StorageError> {
-    let changed = db.execute(
-        "UPDATE schedule_runs SET note = json_set(note, '$.calls', json_extract(note, '$.calls') + ?4)
-         WHERE id = (SELECT id FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND at < ?3
-                       AND state = 'skipped' AND json_extract(note, '$.kind') = 'limit' ORDER BY at DESC LIMIT 1)",
-        params![run.schedule.as_str(), day.start.as_millisecond(), day.end.as_millisecond(), calls],
+/// Deletion cascades to all runs. The time that fired may have settled
+/// before a manual run, even before that run delivered its message.
+fn delete_spent_appointment(db: &Connection, id: &ScheduleId) -> Result<bool, StorageError> {
+    let Some(StoredSchedule { trigger: Trigger::Time { timing: Timing::Once { at } }, since, .. }) = select_schedule(db, id)?
+        else { return Ok(false) };
+    if since >= at || starts::working(db, id)? { return Ok(false) }
+    Ok(db.execute(
+        "DELETE FROM schedules WHERE id = ?1 AND EXISTS (
+             SELECT 1 FROM schedule_runs WHERE schedule_id = ?1 AND at = ?2 AND cause = 'time' AND turn_id IS NOT NULL
+         )",
+        params![id.as_str(), at.as_millisecond()],
+    )? == 1)
+}
+
+fn drop_calls(db: &Connection, schedule: &ScheduleId) -> Result<(), StorageError> {
+    db.execute(
+        "UPDATE schedule_calls SET state = 'held', method = NULL, headers = NULL, body = NULL
+         WHERE schedule_id = ?1 AND state = 'pending' AND run_id IS NULL",
+        [schedule.as_str()],
     )?;
-    if changed == 0 {
-        run.state = RunState::Skipped;
-        run.turn = None;
-        run.note = Some(RunNote::Limit { limit, calls });
-        insert_run(db, &run)?;
-    }
+    Ok(())
+}
+
+fn release_calls(db: &Connection, run: &ScheduleRunId) -> Result<(), StorageError> {
+    db.execute(
+        "UPDATE schedule_calls SET state = 'taken', run_id = NULL, method = NULL, headers = NULL, body = NULL
+         WHERE run_id = ?1",
+        [run.as_str()],
+    )?;
     Ok(())
 }
 
@@ -484,59 +526,48 @@ impl ControlService {
         .await
     }
 
-    /// Writes `schedule`, new or changed, with its URL secret as sealed bytes
-    /// when it changes: `Some(None)` removes it.
+    /// A stale edit must neither resurrect a deleted schedule nor undo
+    /// another change. False asks the caller to apply the patch afresh.
     pub async fn put_schedule(
-        &self,
-        schedule: StoredSchedule,
-        secret: Option<Option<Vec<u8>>>,
-    ) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
+        &self, schedule: StoredSchedule, previous: Option<&StoredSchedule>, secret: Option<Option<Vec<u8>>>,
+    ) -> Result<bool, StorageError> {
+        let expected = previous.map(|s| (s.updated_at, s.since));
+        self.call(move |db, _| {
+            let tx = db.transaction()?;
             let a = &schedule;
-            transaction.execute(
+            let before = select_schedule(&tx, &a.id)?;
+            if before.as_ref().map(|s| (s.updated_at, s.since)) != expected { return Ok(false) }
+            let sql = if before.is_none() {
                 "INSERT INTO schedules (id, conversation_id, name, trigger, time_zone, max_runs_per_day,
                    prompt, paused, since, created_at, updated_at, agent_id, unread)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT (id) DO UPDATE SET name = ?3, trigger = ?4, time_zone = ?5,
-                   max_runs_per_day = ?6, prompt = ?7, paused = ?8,
-                   since = ?9, updated_at = ?11, unread = ?13
-                 WHERE conversation_id = ?2",
-                params![
-                    a.id.as_str(),
-                    a.conversation.as_str(),
-                    a.name,
-                    to_json(&a.trigger),
-                    a.time_zone,
-                    a.max_runs_per_day,
-                    a.prompt,
-                    a.paused,
-                    a.since.as_millisecond(),
-                    a.created_at.as_millisecond(),
-                    a.updated_at.as_millisecond(),
-                    a.agent.as_ref().map(|id| id.as_str()),
-                    a.unread,
-                ],
-            )?;
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            } else {
+                "UPDATE schedules SET name = ?3, trigger = ?4, time_zone = ?5, max_runs_per_day = ?6,
+                   prompt = ?7, paused = ?8, since = ?9, updated_at = ?11, unread = ?13
+                 WHERE id = ?1 AND conversation_id = ?2"
+            };
+            tx.execute(sql, params![
+                a.id.as_str(), a.conversation.as_str(), a.name, to_json(&a.trigger), a.time_zone,
+                a.max_runs_per_day, a.prompt, a.paused, a.since.as_millisecond(), a.created_at.as_millisecond(),
+                a.updated_at.as_millisecond(), a.agent.as_ref().map(NodeId::as_str), a.unread,
+            ])?;
             if let Some(secret) = secret {
-                transaction.execute(
-                    "UPDATE schedules SET secret = ?2 WHERE id = ?1",
-                    params![a.id.as_str(), secret],
-                )?;
+                tx.execute("UPDATE schedules SET secret = ?2 WHERE id = ?1", params![a.id.as_str(), secret])?;
             }
-            // A trigger that is no longer a change watch keeps no output.
-            if !matches!(a.trigger, Trigger::Change { .. }) {
-                transaction.execute(
-                    "UPDATE schedules SET watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
-                       watch_checked_at = NULL
-                     WHERE id = ?1",
-                    [a.id.as_str()],
-                )?;
+            if let Some(old) = before {
+                if a.paused || old.trigger != a.trigger { drop_calls(&tx, &a.id)?; }
+                let keep_watch = matches!((&old.trigger, &a.trigger),
+                    (Trigger::Change { command: old, .. }, Trigger::Change { command, .. }) if old == command);
+                if old.watch.is_some() && (!keep_watch || (old.paused && !a.paused)) {
+                    tx.execute(
+                        "UPDATE schedules SET watch_stdout = NULL, watch_digest = NULL, watch_exit = NULL,
+                           watch_checked_at = NULL WHERE id = ?1", [a.id.as_str()],
+                    )?;
+                }
             }
-            transaction.commit()?;
-            Ok(())
-        })
-        .await
+            tx.commit()?;
+            Ok(true)
+        }).await
     }
 
     /// The sealed URL secret of the schedule `id`.
@@ -546,33 +577,6 @@ impl ControlService {
                 .query_row("SELECT secret FROM schedules WHERE id = ?1", [id.as_str()], |row| row.get(0))
                 .optional()?
                 .flatten())
-        })
-        .await
-    }
-
-    /// Records what a change watch's command gave, or forgets it with none,
-    /// so the next run only records again.
-    pub async fn set_watch_output(
-        &self,
-        id: ScheduleId,
-        output: Option<WatchOutput>,
-    ) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            let (stdout, digest, exit, at) = match &output {
-                Some(output) => (
-                    Some(output.stdout.as_slice()),
-                    Some(output.digest.as_slice()),
-                    Some(output.exit),
-                    Some(output.checked_at.as_millisecond()),
-                ),
-                None => (None, None, None, None),
-            };
-            connection.execute(
-                "UPDATE schedules SET watch_stdout = ?2, watch_digest = ?3, watch_exit = ?4, watch_checked_at = ?5
-                 WHERE id = ?1",
-                params![id.as_str(), stdout, digest, exit, at],
-            )?;
-            Ok(())
         })
         .await
     }
@@ -601,18 +605,6 @@ impl ControlService {
         .await
     }
 
-    /// The run `id`.
-    pub async fn schedule_run(&self, id: ScheduleRunId) -> Result<Option<StoredRun>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare_cached(&format!("SELECT {RUN_COLUMNS} FROM schedule_runs WHERE id = ?1"))?
-                .query_row([id.as_str()], |row| Ok(run_row(row)))
-                .optional()?
-                .transpose()
-        })
-        .await
-    }
-
     /// The agent working for the run `id` ran `jush notify send`: the run
     /// notified; one that already ended Done ends Notified. Answers whether
     /// the run is there.
@@ -633,7 +625,7 @@ impl ControlService {
     /// failed run insert cannot erase these obligations or add listeners.
     pub async fn accept_finishes(
         &self, user: UserId, source: ConversationId, end: &super::tree::EndedTurn, at: Timestamp,
-    ) -> Result<Vec<PendingFinish>, StorageError> {
+    ) -> Result<Vec<ScheduleId>, StorageError> {
         let end = end.id.clone();
         self.call(move |db, _| {
             let tx = db.transaction()?;
@@ -653,9 +645,7 @@ impl ControlService {
                     params![run.as_str(), schedule.id.as_str(), schedule.since.as_millisecond(),
                             source.as_str(), end.as_str(), at.as_millisecond()],
                 )? == 1 {
-                    accepted.push(PendingFinish {
-                        run, schedule: schedule.id, since: schedule.since, source: source.clone(), end: end.clone(), at,
-                    });
+                    accepted.push(schedule.id);
                 }
             }
             tx.commit()?;
@@ -663,76 +653,81 @@ impl ControlService {
         }).await
     }
 
-    pub async fn pending_finishes(&self, user: UserId) -> Result<Vec<PendingFinish>, StorageError> {
+    pub async fn schedules_with_finishes(&self, user: UserId) -> Result<Vec<ScheduleId>, StorageError> {
         self.call(move |db, _| {
-            let mut statement = db.prepare_cached(
-                "SELECT * FROM pending_finishes WHERE source_id IN (SELECT id FROM conversations WHERE user_id = ?1)
-                 ORDER BY at, rowid",
-            )?;
-            let mut rows = statement.query([user.as_str()])?;
-            let mut finishes = Vec::new();
-            while let Some(row) = rows.next()? {
-                finishes.push(PendingFinish {
-                    run: decode(FINISHES, "run_id", ScheduleRunId::try_from(row.get::<_, String>("run_id")?))?,
-                    schedule: decode(FINISHES, "schedule_id", ScheduleId::try_from(row.get::<_, String>("schedule_id")?))?,
-                    since: instant(row, FINISHES, "since")?,
-                    source: decode(FINISHES, "source_id", ConversationId::try_from(row.get::<_, String>("source_id")?))?,
-                    end: decode(FINISHES, "end_id", BlockId::try_from(row.get::<_, String>("end_id")?))?,
-                    at: instant(row, FINISHES, "at")?,
-                });
-            }
-            Ok(finishes)
+            db.prepare(
+                "SELECT DISTINCT schedule_id FROM pending_finishes
+                 WHERE source_id IN (SELECT id FROM conversations WHERE user_id = ?1)",
+            )?.query_map([user.as_str()], |row| row.get::<_, String>(0))?
+                .map(|id| decode(FINISHES, "schedule_id", ScheduleId::try_from(id?))).collect()
         }).await
     }
 
-    /// Checking the daily limit, counting a held occurrence and recording
-    /// a run must see the same day, even when several rests recover at once.
-    pub async fn register_finish(
-        &self, finish: PendingFinish, run: StoredRun, day: Option<Range<Timestamp>>,
-    ) -> Result<bool, StorageError> {
+    /// An accepted end has first claim on the day's remaining runs even
+    /// while its registration waits for storage.
+    pub async fn next_finish(&self, id: ScheduleId) -> Result<Option<(StoredSchedule, PendingFinish)>, StorageError> {
+        self.read(move |db, _| {
+            let mut statement = db.prepare_cached(
+                "SELECT * FROM pending_finishes WHERE schedule_id = ?1 ORDER BY at, rowid LIMIT 1",
+            )?;
+            let mut rows = statement.query([id.as_str()])?;
+            let Some(row) = rows.next()? else { return Ok(None) };
+            let Some(schedule) = select_schedule(db, &id)? else { return Ok(None) };
+            Ok(Some((schedule, PendingFinish {
+                run: decode(FINISHES, "run_id", ScheduleRunId::try_from(row.get::<_, String>("run_id")?))?,
+                schedule: id,
+                since: instant(row, FINISHES, "since")?,
+                source: decode(FINISHES, "source_id", ConversationId::try_from(row.get::<_, String>("source_id")?))?,
+                end: decode(FINISHES, "end_id", BlockId::try_from(row.get::<_, String>("end_id")?))?,
+                at: instant(row, FINISHES, "at")?,
+            })))
+        }).await
+    }
+
+    /// Read identifiers only. A blocked recipient must not delay recovery
+    /// for another one or make startup retain all the messages and bodies.
+    pub async fn schedules_with_inputs(&self, user: UserId) -> Result<Vec<ScheduleId>, StorageError> {
+        self.call(move |db, _| {
+            db.prepare(
+                "SELECT DISTINCT r.schedule_id FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
+                 JOIN conversations c ON c.id = s.conversation_id
+                 WHERE c.user_id = ?1 AND r.state = 'running' AND r.input IS NOT NULL",
+            )?.query_map([user.as_str()], |row| row.get::<_, String>(0))?
+                .map(|id| decode(RUNS, "schedule_id", ScheduleId::try_from(id?))).collect()
+        }).await
+    }
+
+    /// Equal times keep the order in which the clock recorded the tasks.
+    pub async fn next_run_input(&self, id: ScheduleId) -> Result<Option<(StoredSchedule, StoredRun, RunInput)>, StorageError> {
+        self.read(move |db, _| {
+            let record = db.query_row(
+                &format!("SELECT {RUN_COLUMNS}, input FROM schedule_runs
+                          WHERE schedule_id = ?1 AND state = 'running' AND input IS NOT NULL ORDER BY at, rowid LIMIT 1"),
+                [id.as_str()], |row| Ok((run_row(row), row.get::<_, String>("input")?)),
+            ).optional()?;
+            let Some((run, text)) = record else { return Ok(None) };
+            let run = run?;
+            let input = json(RUNS, "input", &text)?;
+            Ok(select_schedule(db, &run.schedule)?.map(|schedule| (schedule, run, input)))
+        }).await
+    }
+
+    pub async fn acknowledge_run(&self, run: &StoredRun) -> Result<(), StorageError> {
+        let (id, cause) = (run.id.clone(), run.cause);
         self.call(move |db, _| {
             let tx = db.transaction()?;
-            let pending: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM pending_finishes WHERE run_id = ?1 AND schedule_id = ?2)",
-                params![run.id.as_str(), run.schedule.as_str()], |row| row.get(0),
-            )?;
-            if !pending { return Ok(false) }
-            let Some(schedule) = select_schedule(&tx, &run.schedule)?.filter(|s| finish.applies(s)) else {
-                forget_finish(&tx, &finish.run)?;
-                tx.commit()?;
-                return Ok(false);
-            };
-            if let (Some(limit), Some(day)) = (schedule.max_runs_per_day, day) {
-                let ran: u32 = tx.query_row(
-                    "SELECT count(*) FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND at < ?3 AND state != 'skipped'",
-                    params![run.schedule.as_str(), day.start.as_millisecond(), day.end.as_millisecond()], |r| r.get(0),
-                )?;
-                if ran >= limit {
-                    hold_back(&tx, run, day, limit, 1)?;
-                    forget_finish(&tx, &finish.run)?;
-                    tx.commit()?;
-                    return Ok(false);
-                }
-            }
-            insert_run(&tx, &run)?;
-            if run.state == RunState::Skipped { forget_finish(&tx, &run.id)?; }
-            tx.commit()?;
-            Ok(true)
+            tx.execute("UPDATE schedule_runs SET input = NULL WHERE id = ?1 AND input IS NOT NULL", [id.as_str()])?;
+            if cause == RunCause::Url { release_calls(&tx, &id)?; }
+            Ok(tx.commit()?)
         }).await
-    }
-
-    pub async fn forget_finish(&self, id: ScheduleRunId) -> Result<(), StorageError> {
-        self.call(move |db, _| forget_finish(db, &id)).await
-    }
-
-    /// Records a run, as it starts or as it is skipped.
-    pub async fn insert_schedule_run(&self, run: StoredRun) -> Result<(), StorageError> {
-        self.call(move |db, _| insert_run(db, &run)).await
     }
 
     /// Only the writer that moved the run out of `running` gets an end
     /// to publish. A stale read cannot erase a concurrent notification.
-    pub async fn end_schedule_run(&self, id: ScheduleRunId, end: RunEnd) -> Result<Option<RunState>, StorageError> {
+    pub async fn end_schedule_run(&self, run: &StoredRun, end: RunEnd) -> Result<Option<(RunState, bool)>, StorageError> {
+        let received = matches!(end, RunEnd::Turn(_));
+        let release = !received && run.cause == RunCause::Url;
+        let (id, schedule) = (run.id.clone(), run.schedule.clone());
         self.call(move |db, _| {
             let (state, note, line) = match end {
                 RunEnd::Turn(turn) if turn.outcome == super::tree::Terminal::Error => {
@@ -751,180 +746,106 @@ impl ControlService {
             let tx = db.transaction()?;
             let saved: Option<String> = tx.query_row(
                 "UPDATE schedule_runs SET state = CASE WHEN ?2 = 'done' AND notified THEN 'notified' ELSE ?2 END,
-                    note = ?3, line = ?4, turn_id = CASE WHEN ?2 != 'skipped' THEN turn_id END
+                    note = ?3, line = ?4, input = NULL, turn_id = CASE WHEN ?5 THEN turn_id END
                  WHERE id = ?1 AND state = 'running' RETURNING state",
-                params![id.as_str(), state_str(state), note_text(&note), line], |row| row.get(0),
+                params![id.as_str(), state_str(state), note_text(&note), line, received], |row| row.get(0),
             ).optional()?;
-            if saved.is_some() { forget_finish(&tx, &id)?; }
+            let Some(saved) = saved else { return Ok(None) };
+            if release { release_calls(&tx, &id)?; }
+            let deleted = delete_spent_appointment(&tx, &schedule)?;
             tx.commit()?;
-            saved.as_deref().map(state_of).transpose()
+            Ok(Some((state_of(&saved)?, deleted)))
         }).await
     }
 
-    /// Keeps a call of the schedule `id`'s URL as `state` holds it, and
-    /// answers whether it was taken: false, and nothing kept, when a call
-    /// carried its delivery ID since `since`. The calls no run waits for
-    /// that are older than `since` are forgotten, in the same transaction.
-    pub async fn accept_call(&self, id: ScheduleId, call: NewCall, since: Timestamp) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
-            transaction.execute(
+    /// A delivery ID, its payload or its contribution to the day's count,
+    /// and whether to start a burst are decided against one schedule.
+    pub async fn accept_call(
+        &self, id: ScheduleId, sealed: Vec<u8>, call: NewCall, since: Timestamp,
+        day: fn(&StoredSchedule, Timestamp) -> Option<Range<Timestamp>>,
+    ) -> Result<CallStatus, StorageError> {
+        self.call(move |db, _| {
+            let tx = db.transaction()?;
+            // A rotation invalidates the proof, a rename doesn't. Apply the
+            // current pause and daily limit, not the ones at verification.
+            let current = tx.query_row(
+                &format!("SELECT {} FROM schedules WHERE id = ?1 AND secret = ?2", columns()),
+                params![id.as_str(), sealed], |row| Ok(schedule_row(row)),
+            ).optional()?.transpose()?;
+            let Some(current) = current.filter(|s| matches!(s.trigger, Trigger::Url {})) else {
+                return Ok(CallStatus::Refused);
+            };
+            tx.execute(
                 "DELETE FROM schedule_calls WHERE schedule_id = ?1 AND state <> 'pending' AND at < ?2",
                 params![id.as_str(), since.as_millisecond()],
             )?;
             if let Some(delivery) = &call.delivery {
-                let seen: bool = transaction.query_row(
+                let seen: bool = tx.query_row(
                     "SELECT EXISTS (SELECT 1 FROM schedule_calls
                                     WHERE schedule_id = ?1 AND delivery_id = ?2 AND at >= ?3)",
-                    params![id.as_str(), delivery, since.as_millisecond()],
-                    |row| row.get(0),
+                    params![id.as_str(), delivery, since.as_millisecond()], |row| row.get(0),
                 )?;
-                if seen {
-                    return Ok(false);
-                }
+                if seen { return Ok(CallStatus::Taken) }
             }
-            let (state, method, headers, body) = match call.held {
-                true => ("held", None, None, None),
-                false => (
-                    "pending",
-                    Some(call.method),
-                    Some(to_json(&CallHeaders(call.headers))),
-                    Some(call.body),
-                ),
+            let held = !current.on() || starts::held(&tx, &current, day(&current, call.at).as_ref(), RunCause::Url, call.at, 1)?;
+            let (state, method, headers, body) = if held {
+                ("held", None, None, None)
+            } else {
+                ("pending", Some(call.method), Some(to_json(&CallHeaders(call.headers))), Some(call.body))
             };
-            transaction.execute(
+            tx.execute(
                 "INSERT INTO schedule_calls (schedule_id, at, delivery_id, state, method, headers, body)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![id.as_str(), call.at.as_millisecond(), call.delivery, state, method, headers, body],
             )?;
-            transaction.commit()?;
-            Ok(true)
-        })
-        .await
+            let status = if held { CallStatus::Held(current.conversation) }
+                else if starts::working(&tx, &id)? { CallStatus::Taken }
+                else { CallStatus::Gather };
+            tx.commit()?;
+            Ok(status)
+        }).await
     }
 
-    /// Takes the schedule `id`'s pending calls for a run, oldest first:
-    /// they are no longer pending, and keep only their delivery IDs.
-    pub async fn take_pending_calls(&self, id: ScheduleId) -> Result<Vec<PendingCall>, StorageError> {
-        self.call(move |connection, _| {
-            let transaction = connection.transaction()?;
-            let calls = transaction
-                .prepare(
-                    "SELECT at, method, headers, body FROM schedule_calls
-                     WHERE schedule_id = ?1 AND state = 'pending' ORDER BY id",
-                )?
-                .query_map([id.as_str()], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Vec<u8>>(3)?,
-                    ))
-                })?
+    /// Only the calls claimed by this run, in their original order.
+    pub async fn run_calls(&self, run: ScheduleRunId) -> Result<Vec<PendingCall>, StorageError> {
+        self.call(move |db, _| {
+            db.prepare("SELECT at, method, headers, body FROM schedule_calls WHERE run_id = ?1 ORDER BY id")?
+                .query_map([run.as_str()], |row| Ok((row.get::<_, i64>(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get(3)?)))?
                 .map(|row| {
                     let (at, method, headers, body) = row?;
                     Ok(PendingCall {
                         at: decode(CALLS, "at", Timestamp::from_millisecond(at))?,
-                        method,
-                        headers: json::<CallHeaders>(CALLS, "headers", &headers)?.0,
-                        body,
+                        method, headers: json::<CallHeaders>(CALLS, "headers", &headers)?.0, body,
                     })
-                })
-                .collect::<Result<Vec<_>, StorageError>>()?;
-            transaction.execute(
-                "UPDATE schedule_calls SET state = 'taken', method = NULL, headers = NULL, body = NULL
-                 WHERE schedule_id = ?1 AND state = 'pending'",
-                [id.as_str()],
-            )?;
-            transaction.commit()?;
-            Ok(calls)
-        })
-        .await
-    }
-
-    /// Drops the schedule `id`'s pending calls, as a pause or an edit of
-    /// its trigger does: they start nothing.
-    pub async fn drop_pending_calls(&self, id: ScheduleId) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
-            connection.execute(
-                "UPDATE schedule_calls SET state = 'held', method = NULL, headers = NULL, body = NULL
-                 WHERE schedule_id = ?1 AND state = 'pending'",
-                [id.as_str()],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    /// The user's schedules that have calls waiting for a run.
-    pub async fn schedules_with_pending_calls(&self, user: UserId) -> Result<Vec<ScheduleId>, StorageError> {
-        self.call(move |connection, _| {
-            connection
-                .prepare(
-                    "SELECT DISTINCT c.schedule_id FROM schedule_calls c
-                     JOIN schedules a ON a.id = c.schedule_id
-                     JOIN conversations v ON v.id = a.conversation_id
-                     WHERE v.user_id = ?1 AND c.state = 'pending'",
-                )?
-                .query_map([user.as_str()], |row| row.get::<_, String>(0))?
-                .map(|id| decode(CALLS, "schedule_id", ScheduleId::try_from(id?)))
-                .collect()
-        })
-        .await
-    }
-
-    /// Whether the schedule `id` has calls waiting for a run.
-    pub async fn has_pending_calls(&self, id: ScheduleId) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
-            Ok(connection.query_row(
-                "SELECT EXISTS (SELECT 1 FROM schedule_calls WHERE schedule_id = ?1 AND state = 'pending')",
-                [id.as_str()],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-    }
-
-    /// The runs of the schedule `id` since `since` that started work,
-    /// which its daily limit counts: every run but a skipped one.
-    pub async fn schedule_runs_since(
-        &self,
-        id: ScheduleId,
-        since: Timestamp,
-    ) -> Result<u32, StorageError> {
-        self.call(move |connection, _| {
-            let count: i64 = connection.query_row(
-                "SELECT count(*) FROM schedule_runs WHERE schedule_id = ?1 AND at >= ?2 AND state != 'skipped'",
-                params![id.as_str(), since.as_millisecond()],
-                |row| row.get(0),
-            )?;
-            decode(RUNS, "id", u32::try_from(count))
-        })
-        .await
-    }
-
-    /// Adds to the day's skipped count without replacing the run's state.
-    pub async fn hold_schedule_run(
-        &self, run: StoredRun, day: Range<Timestamp>, limit: u32, calls: u32,
-    ) -> Result<(), StorageError> {
-        self.call(move |db, _| {
-            let tx = db.transaction()?;
-            hold_back(&tx, run, day, limit, calls)?;
-            Ok(tx.commit()?)
+                }).collect()
         }).await
     }
 
-    /// When a time trigger of the schedule `id` last fired.
+    /// Only unclaimed calls without a run ahead of them need a timer.
+    pub async fn waiting_calls(&self, user: UserId) -> Result<std::collections::HashMap<ScheduleId, i64>, StorageError> {
+        self.call(move |db, _| {
+            db.prepare(
+                "SELECT c.schedule_id, max(c.id) FROM schedule_calls c
+                 JOIN schedules a ON a.id = c.schedule_id JOIN conversations v ON v.id = a.conversation_id
+                 WHERE v.user_id = ?1 AND c.state = 'pending' AND c.run_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM schedule_runs WHERE schedule_id = a.id AND state = 'running')
+                 GROUP BY c.schedule_id",
+            )?.query_map([user.as_str()], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?
+                .map(|row| {
+                    let (id, last) = row?;
+                    Ok((decode(CALLS, "schedule_id", ScheduleId::try_from(id))?, last))
+                }).collect()
+        }).await
+    }
+
+    pub async fn schedule_limited(
+        &self, id: ScheduleId, day: Range<Timestamp>, limit: u32,
+    ) -> Result<bool, StorageError> {
+        self.call(move |db, _| starts::limited(db, &id, &day, limit)).await
+    }
+
     pub async fn schedule_last_fired(&self, id: ScheduleId) -> Result<Option<Timestamp>, StorageError> {
-        self.call(move |connection, _| {
-            let at: Option<i64> = connection.query_row(
-                "SELECT max(at) FROM schedule_runs WHERE schedule_id = ?1 AND cause = 'time'",
-                [id.as_str()],
-                |row| row.get(0),
-            )?;
-            at.map(|at| decode(RUNS, "at", Timestamp::from_millisecond(at))).transpose()
-        })
-        .await
+        self.call(move |db, _| starts::last_time(db, &id)).await
     }
 
     /// The running runs of the conversation `id`'s schedules, whose message
@@ -934,7 +855,7 @@ impl ControlService {
             connection
                 .prepare_cached(&format!(
                     "SELECT {RUN_COLUMNS} FROM schedule_runs
-                     WHERE state = 'running' AND id NOT IN (SELECT run_id FROM pending_finishes)
+                     WHERE state = 'running' AND input IS NULL
                        AND schedule_id IN (SELECT id FROM schedules WHERE conversation_id = ?1)
                      ORDER BY at"
                 ))?
@@ -945,13 +866,14 @@ impl ControlService {
         .await
     }
 
-    /// Restore each conversation that owes a run an outcome once, even
-    /// when several messages joined its turn or are still in its queue.
+    /// Each conversation that owes an outcome, not those still awaiting
+    /// delivery. Acknowledging an input requests a fresh check.
     pub async fn conversations_with_runs(&self, user: UserId) -> Result<Vec<ConversationId>, StorageError> {
         self.call(move |db, _| {
             db.prepare(
                 "SELECT DISTINCT s.conversation_id FROM schedule_runs r JOIN schedules s ON s.id = r.schedule_id
-                 JOIN conversations c ON c.id = s.conversation_id WHERE c.user_id = ?1 AND r.state = 'running'",
+                 JOIN conversations c ON c.id = s.conversation_id WHERE c.user_id = ?1 AND r.state = 'running'
+                   AND r.input IS NULL",
             )?.query_map([user.as_str()], |row| row.get::<_, String>(0))?
                 .map(|id| decode(TABLE, "conversation_id", ConversationId::try_from(id?)))
                 .collect()

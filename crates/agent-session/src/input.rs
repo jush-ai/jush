@@ -235,19 +235,13 @@ impl InputQueue {
             .any(|input| matches!(input, Input::Steer(_)))
     }
 
-    /// Withdraws the pending human steer `id`; false when none is pending.
-    pub(super) fn cancel_steer(&mut self, id: &BlockId) -> bool {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|input| matches!(input, Input::Steer(steer) if &steer.id == id))
-        else {
-            return false;
-        };
-        self.entries.remove(index);
+    /// Withdraws the pending human steer `id`.
+    pub(super) fn cancel_steer(&mut self, id: &BlockId) -> Option<PendingSteer> {
+        let index = self.entries.iter().position(|input| matches!(input, Input::Steer(steer) if &steer.id == id))?;
+        let Input::Steer(steer) = self.entries.remove(index) else { unreachable!() };
         self.admitted.remove(id.as_str());
         self.arrivals = self.arrivals.saturating_sub(1);
-        true
+        Some(steer)
     }
 
     /// The human steers, as the pending steers list shows them.

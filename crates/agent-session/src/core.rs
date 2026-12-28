@@ -405,6 +405,13 @@ impl PendingAction {
     fn is_send(&self) -> bool {
         matches!(self.kind, ActionKind::Send { .. })
     }
+
+    fn withdraw(&mut self, persist: &mut PersistMarks) {
+        if matches!(self.kind, ActionKind::Send { prompt: Prompt::Schedule(_), .. }) {
+            persist.withdrawn_schedules.push(self.turn.clone());
+        }
+        self.end(ActionEnd::Dropped);
+    }
 }
 
 /// What ended a running call other than its tool.
@@ -1078,10 +1085,14 @@ impl SessionCore {
         message: QueuedMessage,
     ) -> Result<ActionHandle, AdmissionError> {
         self.refuse_admission()?;
-        let QueuedMessage { id, content, comments, schedule } = message;
-        if self.knows_turn(&id) {
+        if self.knows_turn(&message.id) {
             return Ok(ActionHandle::ended(ActionEnd::Duplicate));
         }
+        Ok(self.queue_message(message))
+    }
+
+    fn queue_message(&mut self, message: QueuedMessage) -> ActionHandle {
+        let QueuedMessage { id, content, comments, schedule } = message;
         let path = if matches!(self.activity, Activity::Idle) && self.pending.is_empty() {
             "starts_turn"
         } else {
@@ -1100,7 +1111,7 @@ impl SessionCore {
             "a message was admitted"
         );
         let prompt = Prompt::decoded(&id, schedule);
-        Ok(self.push_action(ActionKind::Send { content, comments, prompt }, id))
+        self.push_action(ActionKind::Send { content, comments, prompt }, id)
     }
 
     /// Admits a retry, a resume or a compaction pass.
@@ -1685,7 +1696,7 @@ impl SessionCore {
             return AbortStep::Running { target, cancel };
         }
         if let Some(mut action) = self.pending.pop_front() {
-            action.end(ActionEnd::Dropped);
+            action.withdraw(&mut self.persist);
             let target = match action.kind {
                 ActionKind::Send { .. } => AbortTarget::QueuedMessage,
                 _ => AbortTarget::QueuedAction,
@@ -2021,7 +2032,7 @@ impl SessionCore {
             return false;
         };
         self.log_withdrawn(id.as_str(), "queued");
-        action.end(ActionEnd::Dropped);
+        action.withdraw(&mut self.persist);
         true
     }
 
@@ -2087,7 +2098,7 @@ impl SessionCore {
             if !action.is_send() {
                 return true;
             }
-            action.end(ActionEnd::Dropped);
+            action.withdraw(&mut self.persist);
             cleared.push(action.turn.clone());
             false
         });
@@ -2154,17 +2165,26 @@ impl SessionCore {
     /// it opened, was taken already, as a page that lost the answer sends it
     /// again: it is accepted once.
     pub(super) fn steer(&mut self, message: QueuedMessage) -> Result<(), SteerError> {
-        let QueuedMessage { id: own_turn, content, comments, schedule } = message;
-        let id = BlockId::try_from(own_turn.as_str().to_owned()).expect("a turn id is not empty");
+        let id = BlockId::try_from(message.id.as_str().to_owned()).expect("a turn id is not empty");
         if self.inputs.pending_steers().iter().any(|steer| steer.id == id)
             || self.transcript.holds_steer(&id)
-            || self.knows_turn(&own_turn)
+            || self.knows_turn(&message.id)
         {
             return Ok(());
         }
         if self.disposing || matches!(self.activity, Activity::Closed { .. }) {
             return Err(SteerError::Closed);
         }
+        // On recovery, saved steers are ordinary queued messages. A later
+        // run of the same schedule must not join a turn ahead of them.
+        if let Some(next) = &message.schedule && self.pending.iter().any(|action| {
+            matches!(&action.kind, ActionKind::Send { prompt: Prompt::Schedule(prior), .. }
+                if prior.schedule_id == next.schedule_id)
+        }) {
+            drop(self.queue_message(message));
+            return Ok(());
+        }
+        let QueuedMessage { id: own_turn, content, comments, schedule } = message;
         if matches!(self.activity, Activity::Idle) {
             session_log!(
                 self,
@@ -2218,11 +2238,12 @@ impl SessionCore {
     }
 
     pub(super) fn cancel_steer(&mut self, id: &BlockId) -> bool {
-        let recalled = self.inputs.cancel_steer(id);
-        if recalled {
-            self.log_withdrawn(id.as_str(), "pending");
+        let Some(steer) = self.inputs.cancel_steer(id) else { return false };
+        if steer.schedule.is_some() {
+            self.persist.withdrawn_schedules.push(TurnId::try_from(steer.id.into_string()).expect("a block id is not empty"));
         }
-        recalled
+        self.log_withdrawn(id.as_str(), "pending");
+        true
     }
 
     /// Delivers the pending steer `id` now: the turn's round is cut
@@ -3829,6 +3850,7 @@ impl SessionCore {
             .collect();
         CheckpointUpdate {
             state: self.checkpoint_state(),
+            withdrawn_schedules: self.persist.withdrawn_schedules.clone(),
             changed_blocks,
             block_count: length,
             moved_from: Some(from),
@@ -3882,6 +3904,7 @@ impl SessionCore {
         self.persist.recorded = state.phase;
         let update = CheckpointUpdate {
             state,
+            withdrawn_schedules: self.persist.withdrawn_schedules.clone(),
             changed_blocks,
             block_count: transcript.len(),
             moved_from: rows.floor(),

@@ -27,29 +27,25 @@
 //! until a run takes it, so a restart loses none and starts the wait again. The
 //! edge holds the size and rate limits.
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use jush_backend_database::schedules::{CallStatus, NewCall, Occurrence, PendingCall, StoredSchedule};
 use jush_backend_database::StorageError;
-use jush_backend_database::schedules::{NewCall, PendingCall};
 use jush_backend_database::tree;
 use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_device_access::root_of;
 use jush_command_protocol::CommandCaller;
 use jush_device_interface::{FileContents, Device, WhenExists, WriteOptions};
 use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp};
-use jush_web_api_protocol::schedules::{RunState, Trigger};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
-use tokio::sync::Notify;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
-use super::runs::Fired;
+use super::Pending;
 use crate::shard::Shard;
 
 /// The wait each call of a burst restarts.
@@ -126,10 +122,10 @@ impl From<PendingCall> for Call {
 
 /// A burst of a schedule's calls waiting out its quiet; its calls wait
 /// in the database.
-pub(crate) struct Burst {
-    /// Woken when a call restarts the wait.
-    restarted: Rc<Notify>,
-    timer: AbortOnDropHandle<()>,
+pub(super) struct Burst {
+    through: i64,
+    first: Instant,
+    deadline: Instant,
 }
 
 /// The value of the header `name`, in lowercase, the first of them.
@@ -172,29 +168,14 @@ impl Shard {
     /// user's.
     pub async fn hook_call(&self, id: &ScheduleId, call: HookCall) -> Result<HookAnswer, StorageError> {
         let control = &self.services().control;
-        let schedule = control
-            .schedule(id.clone())
-            .await?
-            .filter(|schedule| matches!(schedule.trigger, Trigger::Url {}));
+        let Some(sealed) = control.schedule_secret(id.clone()).await? else { return Ok(HookAnswer::Refused) };
         let now = control.now();
-        let secret = match &schedule {
-            Some(_) => self.schedule_secret(id).await?,
-            None => None,
-        };
-        let (Some(schedule), Some(secret)) = (schedule, secret) else {
-            return Ok(HookAnswer::Refused);
-        };
-        if !verified(&call, &secret) {
+        if !verified(&call, &self.open_schedule_secret(id, &sealed)?) {
             return Ok(HookAnswer::Refused);
         }
         let delivery = header(&call, "x-github-delivery")
             .or_else(|| header(&call, "idempotency-key"))
             .map(str::to_owned);
-        // A paused schedule, or one of an archived conversation, starts nothing, as
-        // `jush schedule run` alone would; one at its daily limit counts the call in
-        // the day's skipped run.
-        let limited = schedule.on() && self.limit_reached(&schedule, now).await?.is_some();
-        let held = !schedule.on() || limited;
         let since = now
             .to_jiff()
             .checked_sub(DELIVERY_MEMORY)
@@ -203,93 +184,45 @@ impl Shard {
         let kept = NewCall {
             at: now,
             delivery,
-            held,
             method: call.method,
             headers: call.headers.into_iter().filter(|(name, _)| shown_header(name)).collect(),
             body: call.body.to_vec(),
         };
-        // Kept with its delivery ID at once: a delivery sent again is
-        // answered as the first, and a restart loses no call.
-        if !control.accept_call(id.clone(), kept, since).await? {
-            return Ok(HookAnswer::Taken);
-        }
-        if limited {
-            self.count_held_back(&schedule, 1).await?;
-        }
-        // A call while a run works waits for its end, which gathers it.
-        if !held && !self.schedule_working(id).await? {
-            self.gather(id);
+        match control.accept_call(id.clone(), sealed, kept, since, super::schedule_day).await? {
+            CallStatus::Refused => return Ok(HookAnswer::Refused),
+            CallStatus::Gather => self.rearm_schedules(),
+            CallStatus::Held(conversation) => self.mark(jush_backend_page_sync::Part::Metadata(conversation)),
+            CallStatus::Taken => {}
         }
         Ok(HookAnswer::Taken)
     }
 
-    /// Whether a run of the schedule works now.
-    async fn schedule_working(&self, id: &ScheduleId) -> Result<bool, StorageError> {
-        Ok(self
-            .services()
-            .control
-            .schedule_runs(id.clone(), jush_web_api_protocol::schedules::RUNS_SHOWN)
-            .await?
-            .iter()
-            .any(|run| run.state == RunState::Running))
-    }
-
-    /// Starts the schedule's burst, or restarts its wait; none once the shard
-    /// closes, whose close ended the bursts. The next start gathers the calls
-    /// that wait.
-    fn gather(&self, id: &ScheduleId) {
-        if self.is_closing() {
-            return;
-        }
-        let mut pending = self.schedules().pending.borrow_mut();
-        let entry = pending.entry(id.clone()).or_default();
-        match &entry.burst {
-            Some(burst) => burst.restarted.notify_one(),
-            None => {
-                let restarted = Rc::new(Notify::new());
-                let task = self.tasks().spawn_local(gather_until_quiet(
-                    Rc::downgrade(&self.this()),
-                    id.clone(),
-                    entry.generation,
-                    Instant::now(),
-                    restarted.clone(),
-                ));
-                entry.burst = Some(Burst {
-                    restarted,
-                    timer: AbortOnDropHandle::new(task),
-                });
-            }
-        }
-    }
-
-    /// A run of the schedule ended: the calls that came while it worked
-    /// start the next burst.
-    pub(crate) async fn run_ended(&self, id: &ScheduleId) {
-        match self.services().control.has_pending_calls(id.clone()).await {
-            Ok(true) => self.gather(id),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(event = "schedule_calls.failed", schedule = %id, step = "run_ended", %error, "the calls waiting for a run were not read"),
-        }
-    }
-
-    /// As the shard starts: the calls a run of the backend before kept
-    /// waiting start their bursts again, unless a run left working takes
-    /// them at its end.
-    pub(crate) async fn resume_pending_calls(&self) {
-        let ids = match self.services().control.schedules_with_pending_calls(self.user().clone()).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                tracing::warn!(event = "schedule_calls.failed", user = %self.user(), step = "read_all", %error, "the calls waiting for runs were not read");
-                return;
-            }
+    /// The scheduler's clock also owns the quiet period. Only seeing a
+    /// later call resets it, not a page read or a retry of a failed write.
+    pub(super) async fn url_due(
+        &self, schedule: &StoredSchedule, through: Option<i64>, at: Timestamp,
+    ) -> Result<Option<Instant>, StorageError> {
+        let id = &schedule.id;
+        let Some(through) = through else {
+            self.drop_pending(id);
+            return Ok(None);
         };
-        for id in ids {
-            match self.schedule_working(&id).await {
-                Ok(true) => {}
-                Ok(false) => self.gather(&id),
-                Err(error) => tracing::warn!(event = "schedule_calls.failed", schedule = %id, step = "keep", %error, "the calls waiting for a run stay"),
+        let now = Instant::now();
+        {
+            let mut pending = self.schedules().pending.borrow_mut();
+            let entry = pending.entry(id.clone()).or_insert_with(|| Pending::Burst(Burst {
+                through, first: now, deadline: now + BURST_WAIT,
+            }));
+            let Pending::Burst(burst) = entry else { return Ok(None) };
+            if through != burst.through {
+                burst.through = through;
+                burst.deadline = (now + BURST_WAIT).min(burst.first + BURST_MAX);
             }
+            if burst.deadline > now { return Ok(Some(burst.deadline)) }
         }
+        self.register(schedule, Occurrence::Calls { at, through }).await?;
+        self.drop_pending(id);
+        Ok(None)
     }
 
     /// Writes each call's body to `recipient`'s scratch directory on its
@@ -366,65 +299,6 @@ impl Shard {
         };
         written.map_err(|error| error.to_string())?
     }
-}
-
-/// Waits until the burst of the schedule `id` is quiet for 30 seconds,
-/// or 2 minutes passed since its first call, and fires one run with every
-/// call waiting, unless the schedule was paused, its trigger changed or it
-/// was deleted since `generation`.
-async fn gather_until_quiet(
-    shard: std::rc::Weak<Shard>,
-    id: ScheduleId,
-    generation: u64,
-    first: Instant,
-    restarted: Rc<Notify>,
-) {
-    loop {
-        let deadline = (Instant::now() + BURST_WAIT).min(first + BURST_MAX);
-        tokio::select! {
-            () = tokio::time::sleep_until(deadline) => break,
-            () = restarted.notified() => {}
-        }
-        if Instant::now() >= first + BURST_MAX {
-            break;
-        }
-    }
-    let Some(shard) = shard.upgrade() else {
-        return;
-    };
-    {
-        let mut pending = shard.schedules().pending.borrow_mut();
-        let Some(entry) = pending.get_mut(&id).filter(|entry| entry.generation == generation) else {
-            return;
-        };
-        // The timer is this task: dropping its handle would stop it at its
-        // next wait, so it is let go of instead.
-        if let Some(burst) = entry.burst.take() {
-            drop(burst.timer.detach());
-        }
-    }
-    let control = &shard.services().control;
-    let schedule = match control.schedule(id.clone()).await {
-        Ok(Some(schedule)) if schedule.on() && matches!(schedule.trigger, Trigger::Url {}) => schedule,
-        Ok(_) => return,
-        Err(error) => {
-            tracing::warn!(event = "schedule_url_run.deferred", schedule = %id, step = "read_schedule", %error, "a URL's calls started no run yet");
-            return;
-        }
-    };
-    let calls = match control.take_pending_calls(id.clone()).await {
-        Ok(calls) => calls,
-        Err(error) => {
-            tracing::warn!(event = "schedule_url_run.deferred", schedule = %id, step = "take_calls", %error, "a URL's calls started no run yet");
-            return;
-        }
-    };
-    // A pause or an edit while the calls were read drops them.
-    if calls.is_empty() || !shard.schedule_current(&id, generation) {
-        return;
-    }
-    let at = control.now();
-    shard.fire(&schedule, at, Fired::Calls(calls.into_iter().map(Call::from).collect())).await;
 }
 
 /// The calls a URL takes a minute, the refused ones included; more are

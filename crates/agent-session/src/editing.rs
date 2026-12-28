@@ -547,6 +547,7 @@ impl ForkSeed {
         let checkpoint = &self.checkpoint;
         let initial = CheckpointUpdate {
             state: checkpoint.state.clone(),
+            withdrawn_schedules: Vec::new(),
             changed_blocks: (checkpoint.start..).zip(checkpoint.transcript.iter().cloned()).collect(),
             block_count: checkpoint.block_count(),
             moved_from: None,

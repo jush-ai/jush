@@ -41,7 +41,7 @@ use std::{
 
 use jush_agent_store::StoreError;
 use jush_agent_transcript::DirtyRows;
-use jush_shared_types::{Block, SessionPhase};
+use jush_shared_types::{Block, SessionPhase, TurnId};
 use tokio::sync::Notify;
 
 use super::{SessionEvent, SessionShared, TurnError, cancel::TurnCancel};
@@ -51,6 +51,7 @@ use super::{SessionEvent, SessionShared, TurnError, cancel::TurnCancel};
 pub(crate) struct PersistMarks {
     pub(crate) dirty: bool,
     pub(crate) rows: DirtyRows,
+    pub(crate) withdrawn_schedules: Vec<TurnId>,
     /// The phase the last save the session prepared records.
     pub(crate) recorded: SessionPhase,
 }
@@ -60,6 +61,7 @@ impl Default for PersistMarks {
         Self {
             dirty: false,
             rows: DirtyRows::default(),
+            withdrawn_schedules: Vec::new(),
             recorded: SessionPhase::Idle,
         }
     }
@@ -73,9 +75,13 @@ pub(crate) async fn write_if_dirty(s: &SessionShared) -> Result<(), StoreError> 
         s.update(|core| core.release_settled());
         return Ok(());
     };
+    let sent = update.withdrawn_schedules.len();
     let saved = s.store.save(update).await;
     match &saved {
-        Ok(()) => s.update(|core| core.release_settled()),
+        Ok(()) => s.update(|core| {
+            core.persist.withdrawn_schedules.drain(..sent);
+            core.release_settled();
+        }),
         Err(_) => s.update(|core| core.restore_marks(rows)),
     }
     saved

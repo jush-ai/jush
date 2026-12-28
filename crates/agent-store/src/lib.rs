@@ -1003,6 +1003,9 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointUpdate {
     pub state: CheckpointState,
+    /// A waiting schedule message can disappear without leaving a block.
+    /// Keep its receipt with the removal, outside the session's live state.
+    pub withdrawn_schedules: Vec<TurnId>,
     /// The changed blocks by position, ascending.
     pub changed_blocks: Vec<(usize, Block)>,
     /// How many blocks the path has.

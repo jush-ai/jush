@@ -632,6 +632,9 @@ fn close_in(
         if changed == 0 {
             continue;
         }
+        if outcome == SubagentOutcome::Aborted {
+            super::schedules::hold_calls_in(tx, &id.conversation)?;
+        }
         tx.execute("DELETE FROM interrupted_turns WHERE conversation_id = ?1", [id.conversation.as_str()])?;
         tx.execute("UPDATE subagent_rounds SET prompt = NULL WHERE conversation_id = ?1 AND round = ?2",
             params![id.conversation.as_str(), integer(id.round)])?;

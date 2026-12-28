@@ -29,7 +29,7 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
-use super::schedules::count_from_now_in;
+use super::schedules::{count_from_now_in, hold_calls_in};
 use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
 /// A conversation as the index holds it.
@@ -1627,7 +1627,7 @@ pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Time
         "UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
         params![id.as_str(), now.as_millisecond()],
     )?;
-    Ok(())
+    hold_calls_in(connection, id)
 }
 
 /// Restores the conversation `id`. One whose project was deleted while it

@@ -1158,6 +1158,12 @@ fn write_checkpoint(
         "UPDATE nodes SET state = ?2, cut = ?3, output_revision = output_revision + ?4 WHERE id = ?1",
         params![node.as_str(), to_json(&update.state), replaced, i64::from(output)],
     )?;
+    for input in &update.withdrawn_schedules {
+        transaction.execute(
+            "INSERT INTO schedule_withdrawals (node_id, input_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![node.as_str(), input.as_str()],
+        )?;
+    }
     for round in completions {
         transaction.execute(
             "UPDATE nodes SET delivered = 1 WHERE id = ?1 AND parent_id = ?2 AND round = ?3",
@@ -1538,7 +1544,8 @@ pub fn message_result(
 pub fn received_schedule(db: &Connection, node: &NodeId, input: &TurnId) -> Result<bool, StorageError> {
     let written: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'user' AND turn_id = ?2)
-             OR EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'steer' AND id = ?2)",
+             OR EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'steer' AND id = ?2)
+             OR EXISTS(SELECT 1 FROM schedule_withdrawals WHERE node_id = ?1 AND input_id = ?2)",
         params![node.as_str(), input.as_str()], |row| row.get(0),
     )?;
     Ok(written || node_state(db, node)?.is_some_and(|state| state.queue.iter().any(|item| item.id == *input)))

@@ -11,7 +11,7 @@
 //!   answer, worded as the notice of a wake words them ([`turn_end`]).
 
 use jush_backend_database::tree::{EndedTurn, Terminal};
-use jush_backend_database::schedules::{RunCause, StoredSchedule};
+use jush_backend_database::schedules::{Due, RunCause, StoredSchedule};
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::ConversationId;
 
@@ -120,23 +120,23 @@ pub(crate) fn last_bytes(bytes: &[u8], limit: usize) -> Vec<u8> {
 }
 
 /// The clock time of `at` in the schedule's time zone: 09:00.
-fn clock(schedule: &StoredSchedule, at: Timestamp) -> String {
-    let zone = super::plan::zone(&schedule.time_zone).unwrap_or(jiff::tz::TimeZone::UTC);
+fn clock(zone: &str, at: Timestamp) -> String {
+    let zone = super::plan::zone(zone).unwrap_or(jiff::tz::TimeZone::UTC);
     at.to_jiff().to_zoned(zone).strftime("%H:%M").to_string()
 }
 
 /// What a run of `schedule` sends: the repeat's task `task`'s message,
 /// or the single trigger's prompt.
-pub(crate) fn prompt_of<'a>(schedule: &'a StoredSchedule, task: Option<&str>) -> &'a str {
-    let task = super::runs::tasks_of(&schedule.trigger)
+pub(super) fn due(schedule: &StoredSchedule, task: Option<&str>, cause: RunCause, at: Timestamp) -> Due {
+    let chosen = super::runs::tasks_of(&schedule.trigger)
         .and_then(|tasks| tasks.iter().find(|each| Some(each.id.as_str()) == task));
-    task.map_or(schedule.prompt.as_str(), |task| task.prompt.as_str())
+    let prompt = chosen.map_or(schedule.prompt.as_str(), |task| task.prompt.as_str());
+    let text = text(&schedule.name, &schedule.time_zone, prompt, cause, at, &Extra::None);
+    Due { at, task: task.map(str::to_owned), text }
 }
 
-/// The message of a run of `schedule` that `cause` fired at `at`, with
-/// `prompt`, as `prompt_of` finds it.
-pub(crate) fn text(schedule: &StoredSchedule, prompt: &str, cause: RunCause, at: Timestamp, extra: &Extra) -> String {
-    let time = clock(schedule, at);
+pub(super) fn text(name: &str, zone: &str, prompt: &str, cause: RunCause, at: Timestamp, extra: &Extra) -> String {
+    let time = clock(zone, at);
     let why = match (cause, extra) {
         (RunCause::Time, _) => format!("at {time}"),
         (RunCause::Now, _) => format!("run by the agent at {time}"),
@@ -148,7 +148,7 @@ pub(crate) fn text(schedule: &StoredSchedule, prompt: &str, cause: RunCause, at:
         (RunCause::Done, Extra::Done(finished)) => format!("{} finished at {time}", finished.name()),
         (RunCause::Done, _) => format!("its conversation finished at {time}"),
     };
-    let mut text = format!("Schedule \u{201c}{}\u{201d}, {why}\n\n{}", schedule.name, prompt.trim());
+    let mut text = format!("Schedule \u{201c}{name}\u{201d}, {why}\n\n{}", prompt.trim());
     match extra {
         Extra::None => {}
         Extra::Done(finished) => {
@@ -176,7 +176,7 @@ pub(crate) fn text(schedule: &StoredSchedule, prompt: &str, cause: RunCause, at:
                     "\n\nCall {number} of {}, {} {}",
                     calls.len(),
                     call.at.to_jiff().to_zoned(
-                        super::plan::zone(&schedule.time_zone).unwrap_or(jiff::tz::TimeZone::UTC)
+                        super::plan::zone(zone).unwrap_or(jiff::tz::TimeZone::UTC)
                     )
                     .strftime("%Y-%m-%d %H:%M:%S"),
                     call.method

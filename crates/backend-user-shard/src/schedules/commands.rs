@@ -187,8 +187,8 @@ pub(crate) fn schedule_group(shard: Weak<Shard>) -> GroupBuilder {
         )
 }
 
-fn refused(error: ScheduleError) -> RpcError {
-    failed(error)
+impl From<ScheduleError> for RpcError {
+    fn from(error: ScheduleError) -> Self { failed(error) }
 }
 
 fn id_of(text: &str) -> Result<ScheduleId, RpcError> {
@@ -437,16 +437,16 @@ impl TaskOps {
 
 /// What the options change, as a page's patch would, on `current` when
 /// they edit one.
-async fn patch(
+fn patch(
     shard: &Shard,
-    args: PartsArgs,
+    args: &PartsArgs,
     zone: String,
     current: Option<&StoredSchedule>,
-    ops: TaskOps,
+    ops: &TaskOps,
 ) -> Result<SchedulePatch, RpcError> {
     let creating = current.is_none();
     let zone = args.tz.clone().unwrap_or(zone);
-    let mut prompt = args.prompt.map(|prompt| prompt.trim().to_owned()).filter(|prompt| !prompt.is_empty());
+    let mut prompt = args.prompt.as_deref().map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
     let mut chosen = Vec::new();
     if let Some(at) = &args.at {
         chosen.push(Trigger::Time {
@@ -623,9 +623,9 @@ async fn patch(
         (false, false) => None,
     };
     let patch = SchedulePatch {
-        name: args.name.map(Trimmed::from),
+        name: args.name.clone().map(Trimmed::from),
         trigger,
-        time_zone: args.tz.or(creating.then_some(zone)),
+        time_zone: args.tz.clone().or(creating.then_some(zone)),
         max_runs_per_day,
         prompt: schedule_prompt,
         unread,
@@ -767,10 +767,10 @@ async fn create(shard: Rc<Shard>, call: Call<PartsArgs>, port: RpcPort) -> Resul
     let conversation = conversation_of(&call.invocation)?;
     let agent = schedule_agent(&shard, &conversation, call.invocation.caller.as_ref().map(|caller| &caller.node)).await?;
     let zone = user_zone(&shard).await?;
-    let mut patch = patch(&shard, call.args, zone, None, TaskOps::default()).await?;
+    let mut patch = patch(&shard, &call.args, zone, None, &TaskOps::default())?;
     // The user's grant is the confirmation: it is on at once.
     patch.paused = Some(false);
-    let (schedule, secret) = shard.create_schedule(&conversation, agent, patch).await.map_err(refused)?;
+    let (schedule, secret) = shard.create_schedule(&conversation, agent, patch).await?;
     print_shown(&shard, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, secret).await
 }
 
@@ -800,31 +800,33 @@ async fn schedule_agent(
 async fn edit(shard: Rc<Shard>, call: Call<EditArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let conversation = conversation_of(&call.invocation)?;
     let id = id_of(&call.args.id)?;
-    let current = shard.stored_schedule(&conversation, &id).await.map_err(refused)?;
     let ops = TaskOps {
         task: call.args.task,
         add: call.args.add_task == Some(true),
         delete: call.args.delete_task,
     };
-    let mut patch = patch(&shard, call.args.parts, current.time_zone.clone(), Some(&current), ops).await?;
-    patch.paused = match (call.args.paused == Some(true), call.args.on == Some(true)) {
+    let paused = match (call.args.paused == Some(true), call.args.on == Some(true)) {
         (true, true) => return Err(failed("--paused and --on contradict each other; give one")),
         (true, false) => Some(true),
         (false, true) => Some(false),
         (false, false) => None,
     };
     let new_secret = call.args.new_secret == Some(true);
-    if patch == SchedulePatch::default() && !new_secret {
-        return Err(failed("nothing to change: give an option, or the message on stdin"));
-    }
-    let (schedule, secret) = shard.change_schedule(&conversation, &id, patch, new_secret).await.map_err(refused)?;
+    let (schedule, secret) = shard.change_schedule(&conversation, &id, new_secret, |current| {
+        let mut patch = patch(&shard, &call.args.parts, current.time_zone.clone(), Some(current), &ops)?;
+        patch.paused = paused;
+        if patch == SchedulePatch::default() && !new_secret {
+            return Err(failed("nothing to change: give an option, or the message on stdin"));
+        }
+        Ok(patch)
+    }).await?;
     print_shown(&shard, &port, &call.invocation.path.join(" "), call.invocation.json, schedule, secret).await
 }
 
 async fn run(shard: Rc<Shard>, call: Call<RunArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let conversation = conversation_of(&call.invocation)?;
     let id = id_of(&call.args.id)?;
-    let schedule = shard.run_schedule_now(&conversation, &id, call.args.task).await.map_err(refused)?;
+    let schedule = shard.run_schedule_now(&conversation, &id, call.args.task).await?;
     port.stdout(format!("Started a run of \u{201c}{}\u{201d}.\n", schedule.name)).await?;
     Ok(0)
 }
@@ -832,8 +834,8 @@ async fn run(shard: Rc<Shard>, call: Call<RunArgs>, port: RpcPort) -> Result<u8,
 async fn delete(shard: Rc<Shard>, call: Call<IdArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let conversation = conversation_of(&call.invocation)?;
     let id = id_of(&call.args.id)?;
-    let schedule = shard.stored_schedule(&conversation, &id).await.map_err(refused)?;
-    shard.delete_schedule(&conversation, &id).await.map_err(refused)?;
+    let schedule = shard.stored_schedule(&conversation, &id).await?;
+    shard.delete_schedule(&conversation, &id).await?;
     port.stdout(format!("Deleted the schedule \u{201c}{}\u{201d}.\n", schedule.name)).await?;
     Ok(0)
 }

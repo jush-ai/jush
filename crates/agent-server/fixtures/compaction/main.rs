@@ -504,6 +504,7 @@ impl Conversation {
         let block_count = fixture.blocks.len();
         let initial = CheckpointUpdate {
             state: idle_state(model),
+            withdrawn_schedules: Vec::new(),
             changed_blocks: fixture.blocks.into_iter().enumerate().collect(),
             block_count,
             moved_from: None,

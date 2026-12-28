@@ -81,11 +81,12 @@ pub(super) async fn cancel_input(
     if state.queue.is_empty() && state.agent_inputs.is_empty() && state.reports.is_empty() {
         return Ok(());
     }
-    state.queue.clear();
+    let withdrawn_schedules = state.queue.drain(..)
+        .filter(|message| message.schedule.is_some()).map(|message| message.id).collect();
     state.agent_inputs.clear();
     state.next_turn_reports.append(&mut state.reports);
     session.save(jush_agent_store::CheckpointUpdate {
-        state: state.clone(), block_count: checkpoint.block_count(),
+        state: state.clone(), block_count: checkpoint.block_count(), withdrawn_schedules,
         changed_blocks: Vec::new(), moved_from: None, version: false,
     }).await
 }
