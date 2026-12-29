@@ -144,6 +144,10 @@ impl KeptSocket {
         };
         drop(events);
         self.drop_socket("reconnect");
+        if missed == Missed::Lost && !cancel.is_cancelled() {
+            tracing::info!(event = "responses_socket.reconnecting",
+                "the kept WebSocket was lost before the first event; trying the full request on a new one");
+        }
         Err(missed)
     }
 

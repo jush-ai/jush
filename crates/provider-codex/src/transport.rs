@@ -21,7 +21,7 @@ use jush_provider_common::{
     CallEvent, ErrorCode, ProviderEvent, ProviderFailure, SendError, Socket, SocketError, encode_body,
     form::coded,
     quota::Observation,
-    responses_socket::{Answer, Encoded, Events, Unanswered, Wire},
+    responses_socket::{Answer, Encoded, Events, Unanswered, Wire, log_fallback},
     wire::{
         WireError, decode_tagged, decode_untagged,
         responses::{Received, ResponsesEvent, sse_events},
@@ -141,7 +141,7 @@ pub(crate) async fn open(
         TransportMode::Auto => match over_socket(http, session, scope, headers, body, cancel, observed).await {
             Ok(Tried::Answering(answer)) => return Ok(answer.events()),
             Ok(Tried::Cancelled) => return Ok(nothing()),
-            Ok(Tried::Unanswered(_)) => {}
+            Ok(Tried::Unanswered(_)) => log_fallback(),
             // The same request would go out from the same device.
             Err(OpenError::Failed(failure))
                 if matches!(failure.code, Some(ErrorCode::DeviceRemoved | ErrorCode::DeviceOffline)) =>

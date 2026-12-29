@@ -1,17 +1,34 @@
 //! The task that owns a kept WebSocket. It answers the server's pings while no
 //! request runs, which would otherwise close the socket during a long tool
-//! call, and hands a request's messages to the request.
+//! call, and hands a request's messages to the request. Only a request in
+//! flight needs to discover a connection that silently stopped working.
 
-use std::{sync::Arc, time::Duration};
+use std::{future::poll_fn, io, sync::Arc, task::Context, time::Duration};
 
-use futures_util::{SinkExt as _, StreamExt as _};
-use tokio::{sync::mpsc, task::AbortHandle};
+use bytes::Bytes;
+use futures_util::{Sink, SinkExt as _, StreamExt as _};
+use tokio::{
+    sync::mpsc,
+    task::AbortHandle,
+    time::{self, Instant},
+};
 use tokio_tungstenite::tungstenite::{
     self, Message, Utf8Bytes,
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
+use tracing::Instrument as _;
 
 use crate::Socket;
+
+/// Check a quiet connection within a minute. Allow a second chance for a
+/// delayed pong, but notice a lost connection within about two minutes.
+const QUIET: Duration = Duration::from_secs(60);
+const PROBE_WAIT: Duration = Duration::from_secs(30);
+const PROBES: u32 = 2;
+
+/// Distinguish our delayed pongs from a peer's unsolicited heartbeats,
+/// even after the socket has gone on to another request.
+const PROBE_PREFIX: &str = "jush:";
 
 /// The most a pong or a close may take to go out, so a peer that takes
 /// nothing cannot hold the task.
@@ -38,6 +55,7 @@ enum Command {
     Send {
         text: Utf8Bytes,
         reply: mpsc::UnboundedSender<Event>,
+        span: tracing::Span,
     },
     /// The response ended: the task goes back to answering pings.
     Release,
@@ -76,7 +94,7 @@ impl Handle {
     /// has ended.
     pub(super) fn send(&self, text: Utf8Bytes) -> Option<mpsc::UnboundedReceiver<Event>> {
         let (reply, events) = mpsc::unbounded_channel();
-        self.commands.send(Command::Send { text, reply }).ok()?;
+        self.commands.send(Command::Send { text, reply, span: tracing::Span::current() }).ok()?;
         Some(events)
     }
 
@@ -102,23 +120,14 @@ impl Handle {
 async fn pump(mut socket: Socket, mut commands: mpsc::UnboundedReceiver<Command>) {
     loop {
         // Between requests.
-        let reply = tokio::select! {
+        let (text, reply, span) = tokio::select! {
             command = commands.recv() => match command {
-                Some(Command::Send { text, reply }) => {
-                    if let Err(error) = socket.send(Message::Text(text)).await {
-                        let _ = reply.send(Event::SendFailed(error));
-                        return;
-                    }
-                    // A request that went meanwhile releases or closes the
-                    // socket, which `serve` reads.
-                    let _ = reply.send(Event::Sent);
-                    reply
-                }
+                Some(Command::Send { text, reply, span }) => (text, reply, span),
                 Some(Command::Release) => continue,
                 Some(Command::Close(reason)) => return close(&mut socket, reason).await,
                 None => return close(&mut socket, "closed").await,
             },
-            message = socket.next() => match message {
+            message = socket.stream.next() => match message {
                 Some(Ok(Message::Ping(_))) => {
                     if !flush_pong(&mut socket).await {
                         return;
@@ -131,7 +140,7 @@ async fn pump(mut socket: Socket, mut commands: mpsc::UnboundedReceiver<Command>
                 None | Some(Ok(Message::Close(_) | Message::Text(_) | Message::Binary(_)) | Err(_)) => return,
             },
         };
-        if !serve(&mut socket, &mut commands, &reply).await {
+        if !serve(&mut socket, &mut commands, text, &reply).instrument(span).await {
             return;
         }
     }
@@ -142,10 +151,22 @@ async fn pump(mut socket: Socket, mut commands: mpsc::UnboundedReceiver<Command>
 async fn serve(
     socket: &mut Socket,
     commands: &mut mpsc::UnboundedReceiver<Command>,
+    text: Utf8Bytes,
     reply: &mpsc::UnboundedSender<Event>,
 ) -> bool {
+    if let Err(error) = send_request(socket, text).await {
+        let _ = reply.send(Event::SendFailed(error));
+        return false;
+    }
+    let _ = reply.send(Event::Sent);
+    let mut check = Check::new();
+    let mut partial = None;
     loop {
-        let event = tokio::select! {
+        // Bytes of an unfinished message postpone the check, but only the
+        // message itself can answer it. A pong can arrive in pieces too.
+        let deadline = partial.unwrap_or_else(|| check.deadline());
+        socket.read.mark_unchanged();
+        let message = tokio::select! {
             biased;
             command = commands.recv() => {
                 let reason = match command {
@@ -161,31 +182,52 @@ async fn serve(
                 close(socket, reason).await;
                 return false;
             }
-            message = socket.next() => match message {
-                Some(Ok(Message::Ping(_))) => {
-                    if !flush_pong(socket).await {
-                        let _ = reply.send(Event::Closed);
-                        return false;
-                    }
-                    Event::Keepalive
+            message = poll_fn(|cx| {
+                if let Some(probe) = &mut check.pending {
+                    probe.write(&mut socket.stream, cx)?;
                 }
-                Some(Ok(Message::Pong(_))) => Event::Keepalive,
-                Some(Ok(Message::Frame(_))) => continue,
-                Some(Ok(Message::Text(text))) => Event::Text(text.as_str().to_owned()),
-                Some(Ok(Message::Binary(bytes))) => match String::from_utf8(bytes.to_vec()) {
-                    Ok(text) => Event::Text(text),
-                    Err(error) => Event::NotText(error.into_bytes()),
-                },
-                None | Some(Ok(Message::Close(_))) => {
-                    let _ = reply.send(Event::Closed);
-                    return false;
-                }
-                Some(Err(error)) => {
+                socket.stream.poll_next_unpin(cx)
+            }) => message,
+            Ok(()) = socket.read.changed() => {
+                partial = Some(Instant::now() + QUIET);
+                continue;
+            }
+            () = time::sleep_until(deadline) => {
+                partial = None;
+                if let Err(error) = check.probe() {
                     let _ = reply.send(Event::Failed(error));
                     return false;
                 }
+                continue;
             }
         };
+        partial = None;
+        let event = match message {
+            Some(Ok(Message::Pong(data))) if check.pong(&data) => continue,
+            Some(Ok(Message::Ping(_))) => {
+                if !flush_pong(socket).await {
+                    let _ = reply.send(Event::Closed);
+                    return false;
+                }
+                Event::Keepalive
+            }
+            Some(Ok(Message::Pong(_))) => Event::Keepalive,
+            Some(Ok(Message::Frame(_))) => continue,
+            Some(Ok(Message::Text(text))) => Event::Text(text.as_str().to_owned()),
+            Some(Ok(Message::Binary(bytes))) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => Event::Text(text),
+                Err(error) => Event::NotText(error.into_bytes()),
+            },
+            None | Some(Ok(Message::Close(_))) => {
+                let _ = reply.send(Event::Closed);
+                return false;
+            }
+            Some(Err(error)) => {
+                let _ = reply.send(Event::Failed(error));
+                return false;
+            }
+        };
+        check.heard(if matches!(event, Event::Keepalive) { "keepalive" } else { "data" });
         if reply.send(event).is_err() {
             close(socket, "aborted").await;
             return false;
@@ -193,9 +235,130 @@ async fn serve(
     }
 }
 
+/// A ping cannot pass a half-written request. Bound the time without a
+/// write instead, not the time to send a large request.
+async fn send_request(socket: &mut Socket, text: Utf8Bytes) -> tungstenite::Result<()> {
+    let stall = QUIET + PROBE_WAIT * PROBES;
+    socket.written.mark_unchanged();
+    let sending = socket.stream.send(Message::Text(text));
+    tokio::pin!(sending);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut sending => return result,
+            Ok(()) = socket.written.changed() => {}
+            () = time::sleep(stall) => {
+                tracing::warn!(event = "responses_socket.lost", cause = "write", stalled_ms = stall.as_millis() as u64,
+                    "the model request stopped making progress on the WebSocket");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "request write stalled").into());
+            }
+        }
+    }
+}
+
+struct Check {
+    since: Instant,
+    pending: Option<Probe>,
+}
+
+struct Probe {
+    tag: Bytes,
+    attempt: u32,
+    deadline: Instant,
+    write: Write,
+}
+
+enum Write {
+    Queued,
+    Flushing,
+    Sent,
+}
+
+impl Probe {
+    /// Poll the ping alongside the read. A blocked write must not hide an
+    /// answer that's already waiting, or escape the probe's deadline.
+    fn write(
+        &mut self,
+        stream: &mut (impl Sink<Message, Error = tungstenite::Error> + Unpin),
+        cx: &mut Context<'_>,
+    ) -> tungstenite::Result<()> {
+        if matches!(self.write, Write::Queued) && stream.poll_ready_unpin(cx)?.is_ready() {
+            stream.start_send_unpin(Message::Ping(self.tag.clone()))?;
+            self.write = Write::Flushing;
+        }
+        if matches!(self.write, Write::Flushing) && stream.poll_flush_unpin(cx)?.is_ready() {
+            self.write = Write::Sent;
+        }
+        Ok(())
+    }
+}
+
+impl Check {
+    fn new() -> Self {
+        Self { since: Instant::now(), pending: None }
+    }
+
+    fn deadline(&self) -> Instant {
+        match &self.pending {
+            None => self.since + QUIET,
+            Some(probe) => probe.deadline,
+        }
+    }
+
+    /// Consume probe replies here, not as heartbeats that extend the
+    /// provider's wait for a first event.
+    fn pong(&mut self, data: &Bytes) -> bool {
+        let Some(probe) = &self.pending else { return data.starts_with(PROBE_PREFIX.as_bytes()) };
+        if probe.tag == *data {
+            self.heard("pong");
+        }
+        true
+    }
+
+    fn heard(&mut self, by: &'static str) {
+        if let Some(probe) = self.pending.take() {
+            tracing::info!(event = "responses_socket.alive", by, attempt = probe.attempt,
+                quiet_ms = self.since.elapsed().as_millis() as u64, "the quiet WebSocket answered");
+        }
+        self.since = Instant::now();
+    }
+
+    fn probe(&mut self) -> tungstenite::Result<()> {
+        let quiet_ms = self.since.elapsed().as_millis() as u64;
+        let deadline = Instant::now() + PROBE_WAIT;
+        let probe = match &mut self.pending {
+            None => self.pending.insert(Probe {
+                tag: Bytes::from(format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4())),
+                attempt: 1,
+                deadline,
+                write: Write::Queued,
+            }),
+            Some(probe) if probe.attempt < PROBES => {
+                // Either reply counts. If the first write is still blocked,
+                // keep flushing it instead of queuing another behind it.
+                if matches!(probe.write, Write::Sent) {
+                    probe.write = Write::Queued;
+                }
+                probe.deadline = deadline;
+                probe.attempt += 1;
+                probe
+            }
+            Some(probe) => {
+                let cause = if matches!(probe.write, Write::Sent) { "no_pong" } else { "ping_write" };
+                tracing::warn!(event = "responses_socket.lost", cause, quiet_ms, attempts = probe.attempt,
+                    "the model WebSocket did not answer its pings");
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no response to WebSocket pings").into());
+            }
+        };
+        tracing::info!(event = "responses_socket.probed", quiet_ms, attempt = probe.attempt,
+            "checking a quiet model WebSocket");
+        Ok(())
+    }
+}
+
 /// Sends the pong tungstenite queued for a ping; false when it could not.
 async fn flush_pong(socket: &mut Socket) -> bool {
-    matches!(tokio::time::timeout(CONTROL_WRITE_TIMEOUT, socket.flush()).await, Ok(Ok(())))
+    matches!(time::timeout(CONTROL_WRITE_TIMEOUT, socket.stream.flush()).await, Ok(Ok(())))
 }
 
 /// Closes the socket with `reason`, as far as the peer takes it.
@@ -205,5 +368,5 @@ async fn close(socket: &mut Socket, reason: &'static str) {
         reason: reason.into(),
     };
     // A socket the vendor already closed has nothing to receive the frame.
-    let _ = tokio::time::timeout(CONTROL_WRITE_TIMEOUT, socket.close(Some(frame))).await;
+    let _ = time::timeout(CONTROL_WRITE_TIMEOUT, socket.stream.close(Some(frame))).await;
 }

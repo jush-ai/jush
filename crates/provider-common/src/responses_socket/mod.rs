@@ -16,8 +16,8 @@
 //! - `encoded`: a request's body, encoded once for either way it may go.
 //! - `kept`: the socket a session keeps, the baseline its next request is
 //!   compared with, and a request's events on it.
-//! - `pump`: the task that owns the socket and answers its pings while no
-//!   request runs.
+//! - `pump`: the task that owns the socket. It answers pings even between
+//!   requests and checks a quiet connection only during a request.
 //!
 //! A provider opens the socket itself ([`crate::ProviderHttp::websocket`]),
 //! with its own headers, and says how its messages are read ([`Wire`]). When a
@@ -66,6 +66,15 @@ pub struct Wire {
     pub decode: Decode,
     /// The bytes of every request sent with it.
     pub sent: Rc<Cell<u64>>,
+}
+
+/// The provider is retrying a request the socket did not answer. A later
+/// call outcome alone cannot say which transport answered it.
+pub fn log_fallback() {
+    tracing::info!(
+        event = "responses_socket.fallback",
+        "the WebSocket gave no usable answer; trying the request over server-sent events"
+    );
 }
 
 /// How long an entry's requests go over server-sent events after its endpoint
