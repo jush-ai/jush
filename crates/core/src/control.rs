@@ -16,7 +16,6 @@ use jush_web_api_protocol::ids::ConversationId;
 #[derive(Default)]
 pub struct NativeTools {
     pub revision: &'static str,
-    pub guide: &'static str,
     /// The transcript resolver accepts numbered targets in this revision.
     pub numbered_history: bool,
     pub entry: Option<CapabilityEntry>,

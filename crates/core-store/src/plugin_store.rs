@@ -38,7 +38,10 @@ impl PluginStore for CoreStore {
     }
 
     fn plugin_versions(&self, conversation: ConversationId) -> Stored<'_, BTreeMap<String, String>> {
-        async move { self.conversation_plugin_versions(conversation).await.map_err(StoreError::new) }.boxed_local()
+        async move {
+            let (_, versions) = self.conversation_plugin_versions(conversation).await.map_err(StoreError::new)?;
+            Ok(versions)
+        }.boxed_local()
     }
 
     fn value(&self, plugin: String, key: String) -> Stored<'_, Option<PluginValue>> {

@@ -117,13 +117,14 @@ impl Core {
         let host = self.starter().metadata(&record.id).await?;
         let first_call_at = self.store().conversation_first_call(record.id.clone(), host.ledgers).await?;
         let ended_commands = self.ended_commands(&record.id).await;
+        let agent = self.store().agent_settings(record.id.clone()).await?;
         Ok(ConversationMetadata {
             extensions: host.extensions,
             model: record.model.as_ref().map(settings).transpose()?,
             browser_profile: record.browser_profile,
-            system_prompt: record.system_prompt,
-            commands: record.commands,
-            plugin_versions: record.plugin_versions,
+            system_prompt: agent.system_prompt,
+            commands: agent.commands,
+            plugin_versions: agent.plugin_versions,
             context_limit: record.context_limit,
             cwd: resolved.path,
             last_turn: facts.last_turn.as_ref().map(last_turn),

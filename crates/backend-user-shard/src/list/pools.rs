@@ -8,7 +8,7 @@ use std::sync::Arc;
 use jush_backend_product_store::projects::ProjectRecord;
 use jush_core::Core;
 use jush_core::starter::HostMetadata;
-use jush_core_device_access::{conversation_of, root_of};
+use jush_core_device_access::root_of;
 use jush_core_store::StorageError;
 use jush_core_sync::Part;
 use jush_plugin_host::PageCall;
@@ -260,22 +260,32 @@ async fn refresh(core: &Core, id: &ProjectId, switched: bool) -> Result<(), Stor
     core.mark(Part::ConversationOrder);
     let pools = pools(core);
     let mut affected = ConversationList::of(core).store().project_conversations(id.clone(), false).await?;
-    let open = core.agent().live_roots();
+    let open = core.settings_readers();
     let id = id.clone();
-    let members = core.store().call(move |db, _| {
-        let mut members = match pools.active(db, &id)? {
+    let (pool, readers) = core.store().call(move |db, _| {
+        let pool = match pools.active(db, &id)? {
             Some(pool) if switched => pool.ids(db, true)?,
             _ => Vec::new(),
         };
-        for root in open {
-            let member = conversation_of(&root);
+        let mut members = Vec::new();
+        for member in open {
             if pools.member_place(db, &member)?.is_some_and(|p| p.home.project.as_ref() == Some(&id)) {
                 members.push(member);
             }
         }
-        Ok(members)
+        Ok((pool, members))
     }).await?;
-    affected.extend(members);
+    if switched {
+        // A pool switch can change whose prompt a member reads. The
+        // offer refresh below also reloads its commands.
+        for member in &readers {
+            if let Err(error) = core.agent().adopt_settings(&root_of(member), false).await {
+                tracing::warn!(event = "subagent.prompt_refresh_failed", %member, %error);
+            }
+        }
+    }
+    affected.extend(pool);
+    affected.extend(readers);
     affected.sort();
     affected.dedup();
     if switched {

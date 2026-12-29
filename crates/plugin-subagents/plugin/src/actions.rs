@@ -73,7 +73,7 @@ impl Runtime {
         let owner: Rc<dyn AgentCommands> = self.this()?;
         let weak = Rc::downgrade(&owner);
         Ok(NativeTools {
-            revision: capability.revision(), entry, guide: "", numbered_history: true,
+            revision: capability.revision(), entry, numbered_history: true,
             install: Some(Box::new(move |set| commands::install(set, weak, capability))),
         })
     }
@@ -273,10 +273,14 @@ impl Runtime {
         let description = description.as_deref().map(str::trim).filter(|s| !s.is_empty())
             .map(str::to_owned).unwrap_or_else(|| first_line_preview(&prompt));
         let id = ConversationId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
+        let settings = match access.membership {
+            Membership::Private => Default::default(),
+            Membership::Shared(_) => self.core()?.store().agent_settings(caller.clone()).await.map_err(text)?,
+        };
         let start = ConversationStart {
             target, model: Some(setup.child.model), context_limit: setup.child.context_limit,
-            browser_profile: record.browser_profile, commands: record.commands, system_prompt: record.system_prompt,
-            plugin_versions: record.plugin_versions,
+            browser_profile: record.browser_profile, commands: settings.commands, system_prompt: settings.system_prompt,
+            plugin_versions: settings.plugin_versions,
         };
         let member = delegation.spawn(NewMember {
             id, start, description, profile, offered: setup.offered, forked_from_number: None,

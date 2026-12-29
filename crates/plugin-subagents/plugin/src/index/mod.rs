@@ -8,6 +8,7 @@ mod legacy;
 mod members;
 mod preferences;
 mod reports;
+mod settings;
 mod sharing;
 
 use std::sync::Arc;
@@ -66,6 +67,8 @@ impl Index {
     pub(crate) async fn install(&self, registered: bool) -> Result<bool, StorageError> {
         let store = &self.0;
         let path = store.directory().join(CORE_DATABASE);
+        let index = store.clone();
+        let settings = settings::PrivateSettings(self.1.clone());
         store.call(move |db, _| {
             let transaction = db.transaction()?;
             if !registered && !transaction.query_row(
@@ -87,6 +90,7 @@ impl Index {
                 END;
             ")?;
             transaction.commit()?;
+            index.install_settings_scope(settings);
             Ok(true)
         }).await
     }

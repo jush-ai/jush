@@ -32,7 +32,7 @@ use jush_core_store::conversation_index::{
     ConversationChange, ConversationRecord, RecordChange, SettingsChange, TargetSwitch,
 };
 use jush_core_device_access::access::Leaving;
-use jush_core_device_access::root_of;
+use jush_core_device_access::{conversation_of, root_of};
 use jush_core_device_access::transition::{ChangeRefusal, Switched};
 use jush_core_sync::Part;
 use jush_shared_gates::{Purpose, Reservation};
@@ -139,9 +139,11 @@ impl Core {
                 | ConversationChange::Settings(_)
                 | ConversationChange::Record(RecordChange::Released(_))
         );
-        let switched = self.apply_change(id, change, cancel).await?;
-        self.mark(if summarized { Part::Conversation(id.clone()) } else { Part::Metadata(id.clone()) });
-        Ok(switched)
+        let switched = self.apply_change(id, change, cancel).await;
+        if switched.is_ok() || matches!(switched, Err(ChangeRefusal::SettingsRefresh(_))) {
+            self.mark(if summarized { Part::Conversation(id.clone()) } else { Part::Metadata(id.clone()) });
+        }
+        switched
     }
 
     async fn apply_change(
@@ -189,11 +191,15 @@ impl Core {
                 let renews_commands = matches!(change, RecordChange::Commands(_) | RecordChange::PluginVersions(_));
                 let limits_context = matches!(change, RecordChange::ContextLimit(_));
                 let offers_changed = if let RecordChange::PluginVersions(versions) = &change {
+                    let (owner, previous) = self.store().conversation_plugin_versions(record.id.clone()).await?;
+                    // Report where to edit before validating the proposed
+                    // versions. The transaction checks ownership again.
+                    if owner != record.id { return Err(ChangeRefusal::InheritedSettings(owner)) }
                     self.plugins()
                         .check_versions(versions)
                         .map_err(|error| ChangeRefusal::PluginVersions(error.to_string()))?;
-                    record.plugin_versions.keys().chain(versions.keys()).any(|plugin| {
-                        record.plugin_versions.get(plugin) != versions.get(plugin) && self.plugins().contributes_offers(plugin)
+                    previous.keys().chain(versions.keys()).any(|plugin| {
+                        previous.get(plugin) != versions.get(plugin) && self.plugins().contributes_offers(plugin)
                     })
                 } else { false };
                 {
@@ -221,29 +227,40 @@ impl Core {
                 if offers_changed {
                     self.control().offers_changed(Some(std::slice::from_ref(&record.id))).await;
                 }
-                // A list of commands, or the versions they come from, change
-                // the guide's sentences and the index too.
-                let adopted = if prompt {
-                    self.agent().adopt_prompt(&root).await
-                } else if renews_commands {
-                    match self.agent().adopt_tree_commands(&root).await {
-                        Ok(()) => self.agent().adopt_prompt(&root).await,
-                        failed => failed,
-                    }
-                } else {
-                    Ok(())
-                };
-                if let Err(error) = adopted {
-                    tracing::error!(
-                        event = "conversation_change.not_adopted",
-                        conversation = %record.id,
-                        error,
-                        "the live conversation keeps its earlier prompt or commands until it opens again"
-                    );
+                if prompt || renews_commands {
+                    self.adopt_agent_settings(&record.id, renews_commands).await?;
                 }
                 Ok(None)
             }
         }
+    }
+
+    /// Take the snapshot after commit. A lane can follow metadata before
+    /// opening its tree, or without ever opening one. Later readers start
+    /// with the new settings.
+    pub fn settings_readers(&self) -> std::collections::BTreeSet<ConversationId> {
+        let mut readers = self.services().sync.followed_conversations(self.user());
+        readers.extend(self.agent().opening_roots().iter().map(conversation_of));
+        readers.extend(self.agent().live_roots().iter().map(conversation_of));
+        readers
+    }
+
+    async fn adopt_agent_settings(&self, owner: &ConversationId, commands: bool) -> Result<(), ChangeRefusal> {
+        let mut readers = self.settings_readers();
+        readers.remove(owner);
+        let members = self.store().settings_inheritors(owner.clone(), readers.into_iter().collect()).await?;
+        let mut result = Ok(());
+        for id in std::iter::once(owner).chain(&members) {
+            if let Err(error) = self.agent().adopt_settings(&root_of(id), commands).await {
+                tracing::error!(
+                    event = "conversation_change.not_adopted", conversation = %id, error,
+                    "the live conversation could not load the saved settings"
+                );
+                result = Err(ChangeRefusal::SettingsRefresh(id.clone()));
+            }
+            if id != owner { self.mark(Part::Metadata(id.clone())); }
+        }
+        result
     }
 
     /// The user's conversation `id` as the index holds it now.

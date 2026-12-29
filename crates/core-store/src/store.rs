@@ -16,7 +16,7 @@
 //! transaction open across a wait.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jush_shared_types::{Clock, Timestamp};
 use jush_web_api_protocol::ids::UserId;
@@ -42,6 +42,7 @@ pub const SEARCH_INDEX: &str = "search.sqlite";
 #[derive(Clone)]
 pub struct CoreStore {
     db: tokio_rusqlite::Connection,
+    pub(crate) settings_scope: Arc<OnceLock<Box<dyn crate::agent_settings::SettingsScope>>>,
     clock: Arc<dyn Clock>,
     principal: UserId,
     /// What its entries' keys and its plugins' secrets are sealed under.
@@ -80,6 +81,7 @@ impl CoreStore {
             ConversationStores::open(directory.join(CONVERSATION_DATABASES), MAX_WRITERS, blobs).await?;
         let store = Self {
             db,
+            settings_scope: Arc::default(),
             clock,
             principal,
             key,

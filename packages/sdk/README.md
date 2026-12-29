@@ -767,6 +767,20 @@ changes to the list. Each member has a conversation of its own. Use
 `team.events(id)` for its transcript and commands, and `await team.history(id)`
 for its history. The member's id is the root node of that history.
 
+A private member at any depth reads `systemPrompt`, `commands` and
+`pluginVersions` from the main conversation. Change them there, even for a
+member that is already working or will reopen later. Its next model request
+and next command use the new settings. A command already sent finishes where
+it started. The member keeps its profile's model and instructions.
+
+A member's `get()` shows the settings it inherits. Trying to change one of
+those settings on the member throws a `JushError` with status `409`, code
+`setting_unavailable` and the ID of the conversation to update. With several
+fields in a patch, `update()` reports that error for each inherited field in
+`results` and applies the others as usual. On upgrade, old values on private
+members no longer override the main conversation, even if you set them
+separately.
+
 `team.sendToAgent(id, text, messageId?, options?)` steers a member at work
 or starts a turn for one at rest. Reuse the message id to retry a send whose
 answer you lost. `options` names the labels and assignment as for `run`.

@@ -177,6 +177,7 @@ impl Core {
                     Some(target) if *target != source.target => Some(self.device_core().resolve_target(&source).await?),
                     _ => None,
                 };
+                let settings = store.agent_settings(source.id.clone()).await?;
                 let operation = ForkOperation {
                     id: destination.clone(),
                     source: source.id.clone(),
@@ -191,9 +192,9 @@ impl Core {
                         // commands it names, the plugins' versions and its
                         // context limit.
                         browser_profile: source.browser_profile.clone(),
-                        system_prompt: source.system_prompt.clone(),
-                        commands: source.commands.clone(),
-                        plugin_versions: source.plugin_versions.clone(),
+                        system_prompt: settings.system_prompt,
+                        commands: settings.commands,
+                        plugin_versions: settings.plugin_versions,
                         context_limit: source.context_limit,
                         created_at: services.clock.now(),
                         context_version: source.context_version,

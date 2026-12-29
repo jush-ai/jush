@@ -119,6 +119,11 @@ impl<K: Eq + Hash + Clone> KeyedSerialGate<K> {
         Arc::ptr_eq(&self.gates, &permit.gates)
     }
 
+    /// The keys with a holder or waiter at this instant.
+    pub fn keys(&self) -> Vec<K> {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).keys().cloned().collect()
+    }
+
     /// How many keys have a holder or a waiter.
     pub fn len(&self) -> usize {
         self.gates

@@ -224,7 +224,7 @@ pub struct ProductPrompt {
 /// which may differ by conversation, as a program's conversation speaks as
 /// its product. A tree reads them as it opens, and its children and side
 /// questions carry the root's; the product's change of them reaches every
-/// node from its next request ([`AgentServer::adopt_prompt`]).
+/// node from its next request ([`AgentServer::adopt_settings`]).
 pub trait PromptSource {
     fn prompt<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<ProductPrompt, String>>;
 }
@@ -325,15 +325,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         self.refresh_roots(self.live_roots()).await
     }
 
-    /// Gives the live tree of the conversation `root`, if it has one, the
-    /// product's prompt of it now, from each node's next request.
-    pub async fn adopt_prompt(&self, root: &NodeId) -> Result<(), String> {
-        // A tree that is opening read the prompt before the change; it is
-        // live once the order is ours.
-        let _turn = self.opening.acquire(root.clone()).await;
-        if let Some(tree) = self.tree(root) {
+    /// An opener may have read the old settings without listing its tree yet.
+    pub fn opening_roots(&self) -> Vec<NodeId> {
+        self.opening.keys()
+    }
+
+    /// A change to commands also changes the guide and the prompt's index.
+    pub async fn adopt_settings(self: &Rc<Self>, root: &NodeId, commands: bool) -> Result<(), String> {
+        {
+            let _turn = self.opening.acquire(root.clone()).await;
+            let Some(tree) = self.tree(root) else { return Ok(()) };
             tree.adopt_prompt(self.deps.prompts.prompt(root).await?);
         }
+        // Command offers can call back into the conversation. They have
+        // their own refresh order and must not hold the opening order.
+        if commands { self.adopt_tree_commands(root).await? }
         Ok(())
     }
 
@@ -653,6 +659,10 @@ impl<H: DeviceResolver> AgentServer<H> {
             return Ok(live.commands());
         }
         let toolset = self.toolset(root, node != root).await?;
+        // Don't roll back a node that opened while the plugins answered.
+        if let Some(live) = self.node(root, node) {
+            return Ok(live.commands());
+        }
         self.runtime_commands(&toolset.commands)
             .map_err(|error| error.to_string())
     }

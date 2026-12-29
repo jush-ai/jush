@@ -1,12 +1,10 @@
 //! Each agent node's commands, for the rpc calls its jobs make
 //! (`crates/device-interface/src/rpc.rs`).
 //!
-//! A node registers its command set while one of its shell environments lives,
-//! and replaces it when its commands change, as a plugin turned on or off
-//! changes them. A job's call names its node, and the relay dispatches the call
-//! to that node's commands now, provided the node belongs to the job's
-//! conversation. The registration is removed with the last environment that
-//! holds it.
+//! A shell environment or a plugin command holds a registration. A job's
+//! call names its node, and the relay dispatches it to the node's current
+//! commands, provided the node belongs to the job's conversation. The last
+//! holder to drop the registration removes it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,17 +45,6 @@ impl CommandRegistration {
     pub fn replace(&self, commands: Rc<CommandSet>, selection: CommandSelection) {
         self.0.commands.replace(Commands { set: commands, selection });
     }
-
-    /// The manifest of the node's commands now.
-    pub fn selection(&self) -> CommandSelection {
-        self.0.commands.borrow().selection.clone()
-    }
-
-    /// Whether this registration already holds the exact same command set as
-    /// `commands`.
-    pub fn same_commands(&self, commands: &Rc<CommandSet>) -> bool {
-        Rc::ptr_eq(&self.0.commands.borrow().set, commands)
-    }
 }
 
 impl Drop for Node {
@@ -78,9 +65,9 @@ impl Drop for Node {
 }
 
 impl CommandRouter {
-    /// Registers `node` of `conversation` with its commands and their
-    /// manifest. A node registered already keeps its registration, which
-    /// the answer shares.
+    /// Install the current commands even when sharing a registration.
+    /// A plugin can still hold an earlier one on a live node that has
+    /// never opened a shell environment to receive command changes.
     pub fn register(
         &self,
         node: &str,
@@ -90,7 +77,11 @@ impl CommandRouter {
     ) -> CommandRegistration {
         let mut nodes = self.nodes.borrow_mut();
         if let Some(registered) = nodes.get(node).and_then(Weak::upgrade) {
-            return CommandRegistration(registered);
+            let registration = CommandRegistration(registered);
+            if registration.0.conversation == *conversation {
+                registration.replace(commands, selection);
+            }
+            return registration;
         }
         let registered = Rc::new(Node {
             id: node.to_owned(),
@@ -120,20 +111,6 @@ impl CommandRouter {
             return Err(format!("node {node} belongs to another conversation"));
         }
         Ok(registered)
-    }
-
-    /// The live registration and manifest of `node` for `conversation`, when
-    /// one is already held.
-    pub fn registered(
-        &self,
-        node: &str,
-        conversation: &ConversationId,
-    ) -> Option<(CommandRegistration, CommandSelection)> {
-        let registered = self.nodes.borrow().get(node).and_then(Weak::upgrade)?;
-        (registered.conversation == *conversation).then(|| {
-            let selection = registered.commands.borrow().selection.clone();
-            (CommandRegistration(registered), selection)
-        })
     }
 
     /// The manifest of `node`'s commands, provided it is registered for

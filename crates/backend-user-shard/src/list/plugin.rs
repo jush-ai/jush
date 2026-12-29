@@ -319,13 +319,14 @@ async fn new(
         // it, as a Fork does.
         None => (row.workspace, starting.target.clone()),
     };
+    let settings = core.store().agent_settings(from.clone()).await.map_err(words)?;
     let start = ConversationStart {
         target,
         model: starting.model,
         browser_profile: starting.browser_profile,
-        system_prompt: starting.system_prompt,
-        commands: starting.commands,
-        plugin_versions: starting.plugin_versions,
+        system_prompt: settings.system_prompt,
+        commands: settings.commands,
+        plugin_versions: settings.plugin_versions,
         context_limit: starting.context_limit,
     };
     let id = ConversationId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is a conversation's id");

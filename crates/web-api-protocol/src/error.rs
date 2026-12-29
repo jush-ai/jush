@@ -110,8 +110,8 @@ pub enum ErrorCode {
     ProviderNotFound,
     /// The provider entry's catalog does not list the model.
     ModelNotFound,
-    /// The conversation's model does not offer the thinking effort or the
-    /// service tier.
+    /// The model doesn't offer the effort or tier, or this conversation
+    /// inherits the setting from another conversation.
     SettingUnavailable,
     /// The conversation has no model yet: it cannot be opened, titled, or
     /// given an effort or a tier.

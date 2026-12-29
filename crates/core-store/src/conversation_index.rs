@@ -4,8 +4,8 @@
 //!
 //! - the target and the execution-context revision;
 //! - the model selection, which is the conversation's model settings
-//!   (`crates/shared-types/src/catalog.rs`), and what else a program sets
-//!   for its agents;
+//!   (`crates/shared-types/src/catalog.rs`); the agent settings a program
+//!   can share across conversations are read by [`crate::agent_settings`];
 //! - whether its device resources are released.
 //!
 //! The agent tree itself is in the conversation's own database. What a list
@@ -58,15 +58,6 @@ pub struct ConversationRecord {
     pub browser_profile: Option<BrowserProfileName>,
     /// How many times its browser profile changed.
     pub browser_profile_revision: u64,
-    /// The system prompt its agents read in place of Jush's; none for
-    /// Jush's.
-    pub system_prompt: Option<String>,
-    /// The commands its agents have, by path without `jush`; none for every
-    /// command.
-    pub commands: Option<Vec<String>>,
-    /// The versions it names of the program's plugins, by their ids; a
-    /// plugin it names none of runs on its current version.
-    pub plugin_versions: BTreeMap<String, String>,
     /// The tokens of the context window its agents use; none for the limit
     /// the user set on their model
     /// (`crates/shared-types/src/context_limit.rs`).
@@ -165,9 +156,11 @@ pub enum WorkRelease {
 }
 
 /// What a change found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeOutcome {
     Applied,
+    /// Only the owner can change an inherited setting.
+    Inherited(ConversationId),
     /// A device let go of that the conversation did not reach: nothing
     /// changed.
     Unchanged,
@@ -218,7 +211,7 @@ pub enum Creation {
 
 const CONVERSATION_COLUMNS: &str = "id, target_device_id, target_path, context_version, model,
      created_at, updated_at, released, browser_profile, browser_profile_revision,
-     system_prompt, commands, plugin_versions, context_limit,
+     context_limit,
      COALESCE((SELECT revision FROM conversation_work WHERE conversation_id = conversations.id), 0) AS work_revision,
      (SELECT json_group_array(said_at ORDER BY said_at) FROM waits_for_user
       WHERE conversation_id = conversations.id) AS waits";
@@ -249,23 +242,6 @@ impl CoreStore {
                 .query_map([], |row| row.get::<_, String>(0))?
                 .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
                 .collect()
-        })
-        .await
-    }
-
-    /// The versions the conversation `id` names of the program's plugins;
-    /// none for a conversation that is not there.
-    pub async fn conversation_plugin_versions(&self, id: ConversationId) -> Result<BTreeMap<String, String>, StorageError> {
-        self.call(move |connection, _| {
-            let column: Option<Option<String>> = connection
-                .prepare_cached("SELECT plugin_versions FROM conversations WHERE id = ?1")?
-                .query_row([id.as_str()], |row| row.get(0))
-                .optional()?;
-            column
-                .flatten()
-                .map(|text| decode("conversations", "plugin_versions", serde_json::from_str::<BTreeMap<String, String>>(&text)))
-                .transpose()
-                .map(Option::unwrap_or_default)
         })
         .await
     }
@@ -435,6 +411,7 @@ impl CoreStore {
         id: ConversationId,
         change: RecordChange,
     ) -> Result<ChangeOutcome, StorageError> {
+        let scope = self.settings_scope.clone();
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let exists: Option<i64> = transaction
@@ -442,6 +419,12 @@ impl CoreStore {
                 .optional()?;
             if exists.is_none() {
                 return Ok(ChangeOutcome::Missing);
+            }
+            if matches!(change, RecordChange::SystemPrompt(_) | RecordChange::Commands(_) | RecordChange::PluginVersions(_))
+                && let Some(scope) = scope.get()
+                && let Some(owner) = scope.inherited_from(&transaction, &id)?
+            {
+                return Ok(ChangeOutcome::Inherited(owner));
             }
             match &change {
                 RecordChange::Released(released) => {
@@ -752,16 +735,6 @@ fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
             "browser_profile_revision",
             u64::try_from(row.get::<_, i64>("browser_profile_revision")?),
         )?,
-        system_prompt: row.get("system_prompt")?,
-        commands: row
-            .get::<_, Option<String>>("commands")?
-            .map(|text| decode(TABLE, "commands", serde_json::from_str::<Vec<String>>(&text)))
-            .transpose()?,
-        plugin_versions: row
-            .get::<_, Option<String>>("plugin_versions")?
-            .map(|text| decode(TABLE, "plugin_versions", serde_json::from_str::<BTreeMap<String, String>>(&text)))
-            .transpose()?
-            .unwrap_or_default(),
         context_limit: row
             .get::<_, Option<i64>>("context_limit")?
             .map(|tokens| decode(TABLE, "context_limit", u32::try_from(tokens)))

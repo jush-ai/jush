@@ -469,32 +469,11 @@ impl Core {
             Ok(commands) => commands,
             Err(error) => return Ok(failed_run(&error)),
         };
-        let (_registration, selection) = match self.commands().registered(root.as_str(), conversation) {
-            Some((registration, selection)) if registration.same_commands(&commands) => (registration, selection),
-            Some((registration, _)) => {
-                let selection = match self.catalog().select(&commands) {
-                    Ok(selection) => selection,
-                    Err(error) => return Ok(failed_run(&error)),
-                };
-                // Only the registration of an agent no session holds can lag
-                // behind a plugin switch; a live one's is refreshed by
-                // `AgentServer::adopt_toolset`.
-                if self.agent().node(&root, &root).is_none() {
-                    registration.replace(commands, selection);
-                }
-                let selection = registration.selection();
-                (registration, selection)
-            }
-            None => {
-                let selection = match self.catalog().select(&commands) {
-                    Ok(selection) => selection,
-                    Err(error) => return Ok(failed_run(&error)),
-                };
-                let registration = self.commands().register(root.as_str(), conversation, commands, selection);
-                let selection = registration.selection();
-                (registration, selection)
-            }
+        let selection = match self.catalog().select(&commands) {
+            Ok(selection) => selection,
+            Err(error) => return Ok(failed_run(&error)),
         };
+        let _registration = self.commands().register(root.as_str(), conversation, commands, selection.clone());
         let CommandToRun { command, timeout, tail, labels, assignment } = command;
         let node = root.clone();
         let run = async |admitted: &ConversationDevice| {

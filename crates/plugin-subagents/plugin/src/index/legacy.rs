@@ -204,10 +204,13 @@ impl Copy {
         } else { parent.target.clone() };
         let model = node.model.as_deref().map(|value| json::<ModelSelection>("nodes", "model", value)).transpose()?;
         let context_limit = node.context_limit.map(|n| decode("nodes", "context_limit", u32::try_from(n))).transpose()?;
+        let settings = if sharing.shared(tx, &parent.id)? {
+            jush_core_store::agent_settings::owned_settings(tx, &parent.id)?
+        } else { Default::default() };
         let new = NewConversation {
             id: child, target: &target, model: model.as_ref().or(parent.model.as_ref()),
-            browser_profile: parent.browser_profile.as_ref(), system_prompt: parent.system_prompt.as_deref(),
-            commands: parent.commands.as_deref(), plugin_versions: &parent.plugin_versions,
+            browser_profile: parent.browser_profile.as_ref(), system_prompt: settings.system_prompt.as_deref(),
+            commands: settings.commands.as_deref(), plugin_versions: &settings.plugin_versions,
             context_limit, context_version: 0, at: self.since,
         };
         if insert_conversation(tx, &new)? != 1 { return Err(conflict(child)) }

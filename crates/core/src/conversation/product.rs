@@ -55,7 +55,7 @@ const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runn
 
 /// The guide of a conversation whose list names `commands`, every command
 /// of `plugins` when none.
-fn guide(plugins: &Registry, commands: Option<&CommandList>, extra: &str) -> String {
+fn guide(plugins: &Registry, commands: Option<&CommandList>) -> String {
     let has = |path: &[&str]| {
         plugins.has_command(path)
             && commands.is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
@@ -69,7 +69,6 @@ fn guide(plugins: &Registry, commands: Option<&CommandList>, extra: &str) -> Str
     }
     guide.push_str(GUIDE_WAIT);
     guide.push_str(GUIDE_LINKS);
-    guide.push_str(extra);
     guide
 }
 
@@ -88,24 +87,16 @@ impl PromptSource for CorePrompts {
                 .core
                 .upgrade()
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
-            let record = core
-                .store()
-                .conversation(conversation_of(root))
-                .await
-                .map_err(|error| error.to_string())?;
-            let (system_prompt, commands) = match record {
-                Some(record) => (record.system_prompt, record.commands.as_deref().map(CommandList::new)),
-                None => (None, None),
-            };
-            let tools = core.control().tools(root, false, commands.as_ref()).await?;
-            Ok(match system_prompt {
+            let settings = core.store().agent_settings(conversation_of(root)).await.map_err(|error| error.to_string())?;
+            let commands = settings.commands.as_deref().map(CommandList::new);
+            Ok(match settings.system_prompt {
                 Some(prompt) => ProductPrompt {
                     identity: Rc::from(prompt),
                     guide: Rc::from(""),
                 },
                 None => ProductPrompt {
                     identity: Rc::from(INSTRUCTIONS),
-                    guide: Rc::from(guide(&core.services().plugins.current(), commands.as_ref(), tools.guide)),
+                    guide: Rc::from(guide(&core.services().plugins.current(), commands.as_ref())),
                 },
             })
         })
@@ -116,11 +107,8 @@ impl Core {
     /// The commands the conversation of `root` names, none for every
     /// command, and the versions it names of the program's plugins.
     pub(crate) async fn tools_named(&self, root: &NodeId) -> Result<(Option<CommandList>, BTreeMap<String, String>), StorageError> {
-        let record = self.store().conversation(conversation_of(root)).await?;
-        Ok(match record {
-            Some(record) => (record.commands.map(|commands| CommandList::new(&commands)), record.plugin_versions),
-            None => (None, BTreeMap::new()),
-        })
+        let settings = self.store().agent_settings(conversation_of(root)).await?;
+        Ok((settings.commands.as_deref().map(CommandList::new), settings.plugin_versions))
     }
 }
 

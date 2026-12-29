@@ -358,11 +358,8 @@ impl ShellEnvironmentFactory<RemoteDevice> for CoreShellEnvironments {
                 scope.node.as_str(),
                 &conversation,
                 scope.commands.clone(),
-                selection.clone(),
+                selection,
             );
-            // A temporary registration held by a watch on an idle node may
-            // predate a plugin toggle; a real shell always installs its own.
-            registration.replace(scope.commands.clone(), selection);
             Ok(Rc::new(Registered {
                 environment,
                 registration,

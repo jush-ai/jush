@@ -2,8 +2,8 @@
 //!
 //! A tree has a root and its side questions. Each uses the same assembly
 //! path with a separate session, provider runtime and command selection.
-//! Live command changes reach the next request through context sources;
-//! the index in the system prompt is rendered only once.
+//! The system prompt indexes the node's own commands. Context sources
+//! announce the plugins' commands and changes to them.
 
 mod reply_files;
 
@@ -119,15 +119,17 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.commands.borrow().clone()
     }
 
-    /// Updates live shells as well as new ones. The initial index stays in
-    /// the system prompt; context sources describe subsequent changes.
+    /// Keep the index and live shells on the same commands as a new shell.
     pub(crate) fn replace_commands(
         &self,
         inherited: Rc<CommandSet>,
         commands: Rc<CommandSet>,
     ) -> bool {
         self.runtime.inherited.replace(inherited);
-        self.runtime.commands.replace(commands.clone());
+        let previous = self.runtime.commands.replace(commands.clone());
+        if !Rc::ptr_eq(&previous, &commands) {
+            self.runtime.index.replace(commands.render_index());
+        }
         if let Err(error) = self.runtime.environments.replace_commands(&commands) {
             // The catalog serves every set the product composes, so this is a
             // defect; the shell keeps the commands it had.
@@ -422,8 +424,8 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     /// The instructions of its system prompt: a child's added ones change
     /// with its setup.
     instructions: RefCell<Instructions>,
-    /// The capability index of its commands, rendered once.
-    index: CapabilityIndex,
+    /// Render once per command set, not once per request.
+    index: RefCell<CapabilityIndex>,
     /// The command environment can name this root differently outside
     /// the conversation. Its own ledger and transcript still use 0.
     number: Cell<u64>,
@@ -713,7 +715,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
             Ok(system_prompt(
                 &product.identity,
                 &product.guide,
-                &self.index,
+                &self.index.borrow(),
                 identity,
                 instructions.added.as_deref(),
             ))
@@ -1267,7 +1269,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         record: RefCell::new(record.clone()),
         devices,
         instructions: RefCell::new(instructions),
-        index,
+        index: RefCell::new(index),
         number: Cell::new(record.number),
         preamble: RefCell::new(preamble),
         context,

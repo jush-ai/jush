@@ -81,6 +81,7 @@
 //! its completion instead. The crate holds no domain's policy: the domains
 //! above it decide and it stores.
 
+pub mod agent_settings;
 pub mod attachments;
 pub mod columns;
 pub mod command_history;

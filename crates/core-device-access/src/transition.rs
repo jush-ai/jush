@@ -112,6 +112,10 @@ pub enum ChangeRefusal {
     ModelNotFound,
     #[error(transparent)]
     SettingUnavailable(#[from] jush_shared_types::UnavailableSetting),
+    #[error("This setting is inherited. Change it on the main conversation {0}.")]
+    InheritedSettings(ConversationId),
+    #[error("The setting was saved, but conversation {0} could not load it. Apply it again to refresh the conversation.")]
+    SettingsRefresh(ConversationId),
     /// An effort or a tier for a conversation without a model.
     #[error("Choose a model for the conversation first")]
     ModelNotSelected,
@@ -171,7 +175,7 @@ impl ChangeRefusal {
             Self::TurnInFlight => (ErrorCode::TurnInFlight, 409),
             Self::ProviderNotFound => (ErrorCode::ProviderNotFound, 404),
             Self::ModelNotFound => (ErrorCode::ModelNotFound, 404),
-            Self::SettingUnavailable(_) => (ErrorCode::SettingUnavailable, 409),
+            Self::SettingUnavailable(_) | Self::InheritedSettings(_) => (ErrorCode::SettingUnavailable, 409),
             Self::ModelNotSelected => (ErrorCode::ModelNotSelected, 409),
             Self::DeviceNotFound => (ErrorCode::DeviceNotFound, 404),
             Self::DeviceOffline(_) => (ErrorCode::DeviceOffline, 409),
@@ -181,7 +185,9 @@ impl ChangeRefusal {
             Self::DeviceIsPrimary => (ErrorCode::DeviceIsPrimary, 409),
             Self::RestrictedDevice => (ErrorCode::RestrictedDevice, 409),
             Self::PluginVersions(_) | Self::PluginOptions(_) | Self::History(_) => (ErrorCode::InvalidBody, 400),
-            Self::Runtime(_) | Self::Storage(_) | Self::PluginFailed(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
+            Self::Runtime(_) | Self::SettingsRefresh(_) | Self::Storage(_) | Self::PluginFailed(_) | Self::Cancelled => {
+                (ErrorCode::OperationFailed, 500)
+            }
         }
     }
 }
@@ -227,6 +233,15 @@ fn wait_ended(conversation: &ConversationId, what: &'static str, waited: std::ti
     );
 }
 
+fn applied(outcome: Result<ChangeOutcome, StorageError>) -> Result<bool, ChangeRefusal> {
+    match outcome? {
+        ChangeOutcome::Applied => Ok(true),
+        ChangeOutcome::Unchanged => Ok(false),
+        ChangeOutcome::Inherited(owner) => Err(ChangeRefusal::InheritedSettings(owner)),
+        ChangeOutcome::Missing => Err(ChangeRefusal::NotFound),
+    }
+}
+
 impl dyn DeviceCore + '_ {
     /// Holds the conversation for a release once the core
     /// reserved its idle tree, `tree`: its transfers and streams ended and
@@ -258,14 +273,7 @@ impl dyn DeviceCore + '_ {
         id: &ConversationId,
         change: RecordChange,
     ) -> Result<(), ChangeRefusal> {
-        match self
-            .store()
-            .change_conversation(id.clone(), change)
-            .await?
-        {
-            ChangeOutcome::Applied | ChangeOutcome::Unchanged => Ok(()),
-            ChangeOutcome::Missing => Err(ChangeRefusal::NotFound),
-        }
+        applied(self.store().change_conversation(id.clone(), change).await).map(drop)
     }
 
     /// A move's commit (§ steps 3 and 4), its destination `to` checked:
@@ -368,12 +376,8 @@ impl dyn DeviceCore + '_ {
             .change_conversation(record.id.clone(), RecordChange::Leave(device.clone()))
             .await;
         drop(transfers);
-        match committed? {
-            ChangeOutcome::Applied => {}
-            // Another leave or a move to the device came first.
-            ChangeOutcome::Unchanged => return Ok(false),
-            ChangeOutcome::Missing => return Err(ChangeRefusal::NotFound),
-        }
+        // Another leave or a move to the device can come first.
+        if !applied(committed)? { return Ok(false) }
         let reason = left_reason(&name);
         slot.withdraw_jobs_on(&device, &reason, |node| self.agent_works_on(&record.id, node, &device));
         Ok(true)
