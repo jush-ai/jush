@@ -143,6 +143,7 @@ pub fn module(header: &str) -> String {
 
     {
         use jush_shared_lanes as connection;
+        use jush_web_api_protocol::connection as page;
         for (name, description, value) in [
             ("CONNECTION_FRAME", "A page connection frame's kind: JSON of the connection's own message.", connection::CONNECTION_FRAME),
             ("OPEN_FRAME", "A page connection frame's kind: a lane's open.", connection::OPEN_FRAME),
@@ -153,6 +154,10 @@ pub fn module(header: &str) -> String {
             ("CREDIT_FRAME", "A page connection frame's kind: the backend's credit for a lane's next messages.", connection::CREDIT_FRAME),
             ("BINARY_FLAG", "A data frame's flag: the message is binary.", connection::BINARY_FLAG),
             ("MORE_FLAG", "A data frame's flag: more pieces of the message follow.", connection::MORE_FLAG),
+            ("PIECE_CODING", "The coding bits of a text piece from the backend.", page::PIECE_CODING),
+            ("DEFLATE", "An independent compressed piece.", page::DEFLATE),
+            ("DEFLATE_START", "A compressed piece that starts a series with its decoded bytes.", page::DEFLATE_START),
+            ("DEFLATE_NEXT", "A compressed piece that uses the lane's dictionary and replaces it.", page::DEFLATE_NEXT),
         ] {
             source.push('\n');
             push_doc(&mut source, Some(description), 0);

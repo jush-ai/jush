@@ -44,7 +44,7 @@ use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::state::{PageMessage, SyncEvent, SyncFollow, SyncFollowed};
 
 use crate::conversation::notifications::OpenPage;
-use crate::shard::lane::PageSession;
+use crate::shard::lane::{PageSession, Series};
 use crate::shard::{Lane, LaneClose, LaneEnd, LaneGone, LaneMessage, LaneReader, Shard};
 
 /// How a channel ended.
@@ -384,7 +384,19 @@ impl Channel<'_> {
             promoted = self.session.user.role == Role::User && user.role != Role::User;
             self.session.user = user.clone();
         }
-        self.send_text(text).await?;
+        match &event {
+            SyncEvent::Conversation { conversation } => {
+                // A tab or a saved layout can hold arbitrary plugin data.
+                let work = &conversation.work;
+                let series = (work.tabs.is_empty() && work.windows.is_none())
+                    .then(|| Series::Summary(conversation.id.clone()));
+                self.page.send_compressible(text, series).await
+            }
+            SyncEvent::ConversationOrder { .. } | SyncEvent::Devices { .. } | SyncEvent::Models { .. } => {
+                self.page.send_compressible(text, None).await
+            }
+            _ => self.page.send(text).await,
+        }.map_err(|LaneGone| End::PageGone)?;
         if promoted {
             Box::pin(self.send_part(&Part::Users)).await?;
             Box::pin(self.send_part(&Part::ServerUpgrade)).await?;
@@ -419,11 +431,7 @@ impl Channel<'_> {
     }
 
     async fn send(&mut self, event: &SyncEvent) -> Result<(), End> {
-        self.send_text(text_of(event)).await
-    }
-
-    async fn send_text(&mut self, text: String) -> Result<(), End> {
-        self.page.send(text).await.map_err(|LaneGone| End::PageGone)
+        self.page.send(text_of(event)).await.map_err(|LaneGone| End::PageGone)
     }
 }
 

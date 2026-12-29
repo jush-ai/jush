@@ -97,7 +97,7 @@ use jush_backend_database::conversation_attachments::{AttachmentRow, uploaded_af
 use jush_conversation_lane_protocol::{
     SteerOutcome, Follow, Followed,
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
-    RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, TranscriptPatch, Understood, Version, decode_client_frame,
+    RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, ShellStatus, TranscriptPatch, Understood, Version, decode_client_frame,
 };
 use jush_device_interface::RpcPort;
 use jush_shared_gates::{GateLease, Purpose};
@@ -115,6 +115,7 @@ use super::attachment_facts::StreamedText;
 use super::metadata_changes;
 use super::failure_facts;
 use crate::sync::etag_of;
+use crate::shard::lane::Series;
 use crate::shard::{Lane, LaneClose, LaneEnd, LaneMessage, LaneReader, Shard};
 use jush_backend_device_access::remote_files::{RemoteFile, RemoteFileRefusal};
 use jush_backend_device_access::root_of;
@@ -1045,9 +1046,23 @@ impl Shard {
         streamed: &mut StreamedText,
         frames: Vec<ServerFrame>,
     ) -> bool {
+        // Opening a follow can carry all the updates the page missed in
+        // the same batch as the acknowledgement.
+        let compressible = frames.iter().all(|frame| matches!(frame,
+            ServerFrame::Opened { .. } | ServerFrame::Stale { .. } | ServerFrame::Rebased { .. }
+            | ServerFrame::TranscriptPatch { .. } | ServerFrame::Agent { .. } | ServerFrame::Agents { .. }
+            | ServerFrame::CacheChart { .. } | ServerFrame::RequestOutput { .. }
+            | ServerFrame::ShellOutput { .. } | ServerFrame::ShellProgress { .. }
+            | ServerFrame::SendResult { .. }
+        ));
+        let single = frames.len() == 1;
+        let mut series = None;
         let mut texts = Vec::with_capacity(frames.len());
         for frame in frames {
             let mut frame = self.present(conversation, streamed, frame).await;
+            if single {
+                series = output_series(&frame);
+            }
             if let ServerFrame::Error { request_id, .. } | ServerFrame::Rejected { request_id, .. } = &mut frame {
                 *request_id = Some(page.request().clone());
             }
@@ -1079,7 +1094,11 @@ impl Shard {
         } else {
             format!("[{}]", texts.join(","))
         };
-        page.send(text).await.is_ok()
+        if compressible {
+            page.send_compressible(text, series).await.is_ok()
+        } else {
+            page.send(text).await.is_ok()
+        }
     }
 
     /// A server frame as the page receives it: a transcript frame carries
@@ -1442,6 +1461,29 @@ fn blocks_added(patches: &[TranscriptPatch]) -> Vec<Block> {
             TranscriptPatch::AppendText { .. } | TranscriptPatch::Truncate { .. } => Vec::new(),
         })
         .collect()
+}
+
+/// Only an append by itself or progress of one command may be a dictionary.
+/// In particular, the attachment and plugin facts added when presenting an
+/// append aren't part of the stream of words.
+fn output_series(frame: &ServerFrame) -> Option<Series> {
+    match frame {
+        ServerFrame::TranscriptPatch { node, patches, version, attachments, reply_blocks, failures: None }
+            if attachments.is_empty() && reply_blocks.is_empty() =>
+        {
+            let [TranscriptPatch::AppendText { index, .. }] = patches.as_slice() else {
+                return None;
+            };
+            Some(Series::Block(node.clone(), *index, version.clone()))
+        }
+        ServerFrame::ShellProgress { node, status } => {
+            let ShellStatus::Running { command, .. } = status.as_ref() else {
+                return None;
+            };
+            Some(Series::Command(node.clone(), command.command_id.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// A frame's JSON text. A frame that may carry many blocks, a rewrite's

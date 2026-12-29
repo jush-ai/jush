@@ -5210,6 +5210,7 @@ dependencies = [
  "bytes",
  "cookie",
  "data-encoding",
+ "flate2",
  "futures-util",
  "garde",
  "http-body",

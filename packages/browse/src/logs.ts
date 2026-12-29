@@ -16,6 +16,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import type { BrowserContext, Page, Request, WebSocket } from 'playwright'
 import { z } from 'zod'
+import { PagePieces } from '@jush-ai/web-ui/transport/page-pieces'
 import { BINARY_FLAG, CLOSE_FRAME, CONNECTION_FRAME, CREDIT_FRAME, DATA_FRAME, MORE_FLAG, OPENED_FRAME, OPEN_FRAME, REFUSED_FRAME } from '@jush-ai/protocol'
 
 export const LOG_KINDS = ['console', 'network', 'sockets'] as const
@@ -201,9 +202,9 @@ export class Logs {
     const name = url.pathname + url.search
     this.add('sockets', `open ${name}`)
     if (url.pathname.endsWith('/api/connect')) {
-      const lanes = new Map<number, string>()
-      socket.on('framesent', (frame) => this.add('sockets', `sent ${laneFrameText(frame.payload, lanes)}`))
-      socket.on('framereceived', (frame) => this.add('sockets', `received ${laneFrameText(frame.payload, lanes)}`))
+      const lanes = new Map<number, LoggedLane>()
+      socket.on('framesent', (frame) => this.add('sockets', `sent ${laneFrameText(frame.payload, lanes, 'sent')}`))
+      socket.on('framereceived', (frame) => this.add('sockets', `received ${laneFrameText(frame.payload, lanes, 'received')}`))
       socket.on('socketerror', (error) => this.add('sockets', `error ${name} ${error}`))
       socket.on('close', () => this.add('sockets', `closed ${name}`))
       return
@@ -301,11 +302,19 @@ export function recordDirectChannels(mark: string): void {
   }
 }
 
+interface LoggedLane {
+  name: string
+  decoder: PagePieces
+  // Each direction can be partway through a UTF-8 character at the same time.
+  sent: TextDecoder
+  received: TextDecoder
+}
+
 /**
  * A page connection frame as a line: the connection's own JSON, or the lane's number
  * and what it carries, named by its open's target, which `lanes` keeps by number.
  */
-function laneFrameText(payload: string | Buffer, lanes: Map<number, string>): string {
+function laneFrameText(payload: string | Buffer, lanes: Map<number, LoggedLane>, direction: 'sent' | 'received'): string {
   if (typeof payload === 'string' || payload.length === 0) {
     return `connection ${frameText(payload)}`
   }
@@ -327,24 +336,37 @@ function laneFrameText(payload: string | Buffer, lanes: Map<number, string>): st
     } catch {
       // A target that is not JSON is told as it came.
     }
-    lanes.set(lane, named)
+    lanes.set(lane, { name: named, decoder: new PagePieces(), sent: new TextDecoder(), received: new TextDecoder() })
     return `lane ${lane} ${named} open`
   }
-  const named = `lane ${lane} ${lanes.get(lane) ?? '?'}`
+  const entry = lanes.get(lane)
+  const named = `lane ${lane} ${entry?.name ?? '?'}`
   switch (kind) {
     case OPENED_FRAME:
       return `${named} opened`
     case REFUSED_FRAME:
+      lanes.delete(lane)
       return `${named} refused ${frameText(body.toString('utf8'))}`
     case CLOSE_FRAME:
+      lanes.delete(lane)
       return `${named} close ${body.length >= 2 ? body.readUInt16BE(0) : ''} ${body.subarray(2).toString('utf8')}`
     case CREDIT_FRAME:
       return `${named} credit ${body.length >= 2 ? body.readUInt16BE(0) : ''}`
     case DATA_FRAME: {
+      // A page can close the lane while a piece is on its way to it.
+      if (!entry) {
+        return `lane ${lane} <discarded piece>`
+      }
       const flags = body[0] ?? 0
       const piece = body.subarray(1)
-      const more = (flags & MORE_FLAG) !== 0 ? ' (more follows)' : ''
-      return (flags & BINARY_FLAG) !== 0 ? `${named} <${piece.length} bytes>${more}` : `${named} ${frameText(piece.toString('utf8'))}${more}`
+      const stream = (flags & MORE_FLAG) !== 0
+      const more = stream ? ' (more follows)' : ''
+      if ((flags & BINARY_FLAG) !== 0) {
+        return `${named} <${piece.length} bytes>${more}`
+      }
+      const decoded = direction === 'received' ? entry.decoder.decode(flags, piece) : piece
+      const text = decoded ? frameText(entry[direction].decode(decoded, { stream })) : '<unreadable piece>'
+      return `${named} ${text}${more}`
     }
     default:
       return `${named} kind ${kind} ${frameText(body)}`
@@ -355,7 +377,11 @@ function frameText(payload: string | Buffer): string {
   if (typeof payload !== 'string') {
     return `<${payload.length} bytes>`
   }
-  return payload.length > FRAME_TEXT ? `${payload.slice(0, FRAME_TEXT)}… (${payload.length} characters)` : payload
+  if (payload.length <= FRAME_TEXT) {
+    return payload
+  }
+  const end = payload.codePointAt(FRAME_TEXT - 1)! > 0xffff ? FRAME_TEXT - 1 : FRAME_TEXT
+  return `${payload.slice(0, end)}… (${payload.length} characters)`
 }
 
 /**

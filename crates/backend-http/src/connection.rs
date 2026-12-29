@@ -27,6 +27,9 @@
 //!   with a message to send in turn, a user stream's after the others', so a
 //!   large message holds another lane back by one piece at most. Once it has
 //!   written nothing for the heartbeat interval it writes a `heartbeat`.
+//! - For a page that accepts DEFLATE, the writer alone keeps the last piece
+//!   of one series per lane. It encodes only the piece whose turn it is:
+//!   even a large rewrite can't monopolize the writer or the shard thread.
 //! - The connection ends with its session, as it is signed out or expires,
 //!   with `session_ended`; as the backend shuts down, with
 //!   `backend_closing`; and as the page breaks the protocol, with
@@ -40,6 +43,8 @@
 //! shard/src/shard/lane.rs`) under the request ID of its open, in a span of
 //! its own, with the connection's ID beside it.
 
+mod deflate;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,14 +54,14 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
 use jush_backend_database::StorageError;
 use jush_backend_database::accounts::TokenHash;
 use jush_backend_user_shard::services::Services;
 use jush_backend_user_shard::shard::lane::{
-    Counted, FromConnection, Lane, LaneKind, LaneMessage, LaneOrigin, LanePriority, LaneReader,
+    Counted, FromConnection, Lane, LaneEncoding, LaneKind, LaneMessage, LaneOrigin, LanePriority, LaneReader,
     PageSession, ToConnection, open_lane,
 };
 use jush_shared_types::{RequestId, Timestamp};
@@ -125,12 +130,13 @@ impl Opened {
     }
 }
 
-/// `WS /api/connect?page=<id>`: a missing or ended session answers 401
+/// `WS /api/connect?page=<id>&pieces=deflate`: a missing or ended session answers 401
 /// before the upgrade.
 pub(super) async fn connect(
     State(state): State<AppState>,
     Extension(Closing(closing)): Extension<Closing>,
     jar: CookieJar,
+    uri: Uri,
     client: PageClient,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
@@ -157,11 +163,12 @@ pub(super) async fn connect(
         user: session.user,
         expires_at: session.expires_at,
     };
+    let deflate = uri.query().is_some_and(|query| query.split('&').any(|pair| pair == "pieces=deflate"));
     let span = tracing::Span::current();
     Ok(upgrade
         .max_message_size(MAX_CONNECTION_MESSAGE_BYTES)
         .max_frame_size(MAX_CONNECTION_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve(socket, state, closing, client, session).instrument(span)))
+        .on_upgrade(move |socket| serve(socket, state, closing, client, session, deflate).instrument(span)))
 }
 
 /// How a connection ended.
@@ -289,12 +296,7 @@ enum Write {
     /// credit, ahead of every lane's pieces.
     Control(Bytes),
     /// A lane's message, in pieces, whose `written` says once the last went.
-    Data {
-        lane: u32,
-        priority: LanePriority,
-        message: LaneMessage,
-        written: oneshot::Sender<()>,
-    },
+    Data(Sending),
     /// A lane's close, which drops what of the lane is still to write.
     Close { lane: u32, frame: Bytes },
     /// Drops what of a lane that closed is still to write, with no frame.
@@ -328,6 +330,7 @@ async fn serve(
     closing: CancellationToken,
     client: PageClient,
     session: PageSession,
+    deflate: bool,
 ) {
     let _counted = Counted::connection();
     let opened_at = Instant::now();
@@ -344,7 +347,7 @@ async fn serve(
     let tuning = state.services.pages;
     let (sink, mut stream) = socket.split();
     let (to_writer, writes) = mpsc::unbounded_channel();
-    let mut writer = tokio::spawn(write(sink, writes, tuning.heartbeat).in_current_span());
+    let mut writer = tokio::spawn(write(sink, writes, tuning.heartbeat, deflate).in_current_span());
     let (to_connection, mut from_lanes) = mpsc::unbounded_channel();
     let (answers, mut answered) = mpsc::unbounded_channel();
     let ended = CancellationToken::new();
@@ -468,6 +471,9 @@ impl Connection {
                 Ok(())
             }
             Frame::Open { lane, target } => self.open(lane, &target),
+            Frame::Data { flags, .. } if flags & jush_web_api_protocol::connection::PIECE_CODING != 0 => {
+                Err(Ending::Protocol("only the backend compresses pieces"))
+            }
             Frame::Data { lane, flags, piece } => self.data(lane, flags, piece),
             Frame::Close { lane, code, reason } => self.page_closed(lane, code, reason),
             Frame::Opened { .. } | Frame::Refused { .. } | Frame::Credit { .. } => {
@@ -704,21 +710,11 @@ impl Connection {
     /// Takes what an owner told the connection.
     fn told(&mut self, told: ToConnection) {
         match told {
-            ToConnection::Data {
-                lane,
-                priority,
-                message,
-                written,
-            } => {
+            ToConnection::Data { lane, priority, encoding, bytes, written } => {
                 // A lane that closed sends nothing more: dropping `written`
                 // tells its owner.
                 if matches!(self.lanes.get(&lane), Some(Slot::Open(open)) if !open.closed) {
-                    self.write(Write::Data {
-                        lane,
-                        priority,
-                        message,
-                        written,
-                    });
+                    self.write(Write::Data(Sending { lane, priority, encoding, bytes, at: 0, written }));
                 }
             }
             ToConnection::Close { lane, code, reason } => {
@@ -836,7 +832,7 @@ pub(super) async fn session_expiry(
 struct Sending {
     lane: u32,
     priority: LanePriority,
-    binary: bool,
+    encoding: LaneEncoding,
     bytes: Bytes,
     /// How much of `bytes` went.
     at: usize,
@@ -849,7 +845,9 @@ async fn write(
     mut sink: SplitSink<WebSocket, Message>,
     mut writes: mpsc::UnboundedReceiver<Write>,
     heartbeat: Duration,
+    deflate: bool,
 ) {
+    let mut dictionaries = deflate.then(deflate::Dictionaries::new);
     let mut control: VecDeque<Bytes> = VecDeque::new();
     // The interactive lanes' messages, then the user streams'.
     let mut sending: [VecDeque<Sending>; 2] = Default::default();
@@ -864,7 +862,7 @@ async fn write(
                     finish = Some((code, reason));
                     break;
                 }
-                Ok(write) => queue(write, &mut control, &mut sending),
+                Ok(write) => queue(write, &mut control, &mut sending, dictionaries.as_mut()),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -877,7 +875,7 @@ async fn write(
                 write = writes.recv() => match write {
                     Some(Write::Finish { code, reason }) => finish = Some((code, reason)),
                     Some(write) => {
-                        queue(write, &mut control, &mut sending);
+                        queue(write, &mut control, &mut sending, dictionaries.as_mut());
                         continue;
                     }
                     None => return,
@@ -901,7 +899,7 @@ async fn write(
                 let Some(next) = sending.iter_mut().find_map(VecDeque::pop_front) else {
                     continue;
                 };
-                let (frame, rest) = piece(next);
+                let (frame, rest) = piece(next, dictionaries.as_mut());
                 match rest {
                     Ok(rest) => {
                         let at = usize::from(rest.priority == LanePriority::Bulk);
@@ -924,38 +922,27 @@ async fn write(
 }
 
 /// Puts what the reader asked in its queue.
-fn queue(write: Write, control: &mut VecDeque<Bytes>, sending: &mut [VecDeque<Sending>; 2]) {
+fn queue(
+    write: Write,
+    control: &mut VecDeque<Bytes>,
+    sending: &mut [VecDeque<Sending>; 2],
+    dictionaries: Option<&mut deflate::Dictionaries>,
+) {
     match write {
         Write::Control(frame) => control.push_back(frame),
-        Write::Data {
-            lane,
-            priority,
-            message,
-            written,
-        } => {
-            let (binary, bytes) = match message {
-                LaneMessage::Text(text) => (false, Bytes::from(text)),
-                LaneMessage::Binary(bytes) => (true, bytes),
-            };
-            let at = usize::from(priority == LanePriority::Bulk);
-            sending[at].push_back(Sending {
-                lane,
-                priority,
-                binary,
-                bytes,
-                at: 0,
-                written,
-            });
+        Write::Data(message) => {
+            let at = usize::from(message.priority == LanePriority::Bulk);
+            sending[at].push_back(message);
         }
-        Write::Close { lane, frame } => {
+        Write::Close { lane, .. } | Write::Forget { lane } => {
             for queue in sending.iter_mut() {
                 queue.retain(|message| message.lane != lane);
             }
-            control.push_back(frame);
-        }
-        Write::Forget { lane } => {
-            for queue in sending.iter_mut() {
-                queue.retain(|message| message.lane != lane);
+            if let Some(dictionaries) = dictionaries {
+                dictionaries.remove(&lane);
+            }
+            if let Write::Close { frame, .. } = write {
+                control.push_back(frame);
             }
         }
         Write::Finish { .. } => unreachable!("the writer finishes before it queues"),
@@ -964,15 +951,25 @@ fn queue(write: Write, control: &mut VecDeque<Bytes>, sending: &mut [VecDeque<Se
 
 /// The next piece of `message`, and the message with what is left of it, or,
 /// when the piece is its last, what tells its owner it went.
-fn piece(mut message: Sending) -> (Bytes, Result<Sending, oneshot::Sender<()>>) {
+fn piece(
+    mut message: Sending,
+    dictionaries: Option<&mut deflate::Dictionaries>,
+) -> (Bytes, Result<Sending, oneshot::Sender<()>>) {
     let rest = message.bytes.slice(message.at..);
-    let first = jush_shared_lanes::pieces(message.lane, message.binary, rest)
+    let binary = matches!(message.encoding, LaneEncoding::Binary);
+    let mut first = jush_shared_lanes::pieces(message.lane, binary, rest)
         .next()
         .expect("a message has a first piece");
-    let Frame::Data { piece, .. } = &first else {
+    let Frame::Data { piece, flags, .. } = &mut first else {
         unreachable!("a message's pieces are data frames")
     };
     message.at += piece.len();
+    if let (Some(dictionaries), LaneEncoding::Deflate(series)) = (dictionaries, &message.encoding)
+        && let Some((coding, body)) = deflate::encode(dictionaries, message.lane, series.as_ref(), piece)
+    {
+        *flags |= coding;
+        *piece = body;
+    }
     let more = message.at < message.bytes.len();
     let rest = if more { Ok(message) } else { Err(message.written) };
     (first.encode(), rest)

@@ -31,7 +31,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Bytes;
 use jush_backend_database::accounts::TokenHash;
-use jush_shared_types::{RequestId, Timestamp};
+use jush_conversation_lane_protocol::Version;
+use jush_shared_types::{CommandId, NodeId, RequestId, Timestamp};
 use jush_web_api_protocol::auth::UserDto;
 use jush_web_api_protocol::sessions::SessionId;
 use jush_web_api_protocol::connection::LANE_CREDIT;
@@ -111,11 +112,42 @@ pub struct LaneOrigin {
     pub stream: Option<String>,
 }
 
-/// One message of a lane, whole.
+/// One message from the page, whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LaneMessage {
     Text(String),
     Binary(Bytes),
+}
+
+/// How the writer may send an owner's bytes. Only the owner knows which
+/// messages are safe to compress together, before their types are lost.
+#[derive(Debug)]
+pub enum LaneEncoding {
+    Text,
+    Binary,
+    Deflate(Option<Series>),
+}
+
+/// Two pieces can share a dictionary only in the same series on the same lane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Series {
+    Block(NodeId, u32, Version),
+    Command(NodeId, CommandId),
+    Summary(ConversationId),
+}
+
+impl Series {
+    /// Regenerate can put another answer at the same index. Only pieces of
+    /// the same append and consecutive appends refer to the same block.
+    pub fn continues(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            (Self::Block(node, index, now), Self::Block(owner, at, last)) => {
+                node == owner && index == at && now.epoch == last.epoch
+                    && matches!(now.revision.checked_sub(last.revision), Some(0 | 1))
+            }
+            _ => self == previous,
+        }
+    }
 }
 
 /// What a lane tells its connection.
@@ -125,7 +157,8 @@ pub enum ToConnection {
     Data {
         lane: u32,
         priority: LanePriority,
-        message: LaneMessage,
+        encoding: LaneEncoding,
+        bytes: Bytes,
         written: oneshot::Sender<()>,
     },
     /// The owner closes the lane with this code and reason.
@@ -298,21 +331,28 @@ impl Lane {
 
     /// Sends one JSON text message.
     pub async fn send(&mut self, text: String) -> Result<(), LaneGone> {
-        self.send_message(LaneMessage::Text(text)).await
+        self.send_message(LaneEncoding::Text, text.into()).await
+    }
+
+    /// Sends text the writer may compress, independently unless `series`
+    /// names the updates it can refer to.
+    pub(crate) async fn send_compressible(&mut self, text: String, series: Option<Series>) -> Result<(), LaneGone> {
+        self.send_message(LaneEncoding::Deflate(series), text.into()).await
     }
 
     /// Sends one binary message.
     pub async fn send_bytes(&mut self, bytes: Bytes) -> Result<(), LaneGone> {
-        self.send_message(LaneMessage::Binary(bytes)).await
+        self.send_message(LaneEncoding::Binary, bytes).await
     }
 
-    async fn send_message(&mut self, message: LaneMessage) -> Result<(), LaneGone> {
+    async fn send_message(&mut self, encoding: LaneEncoding, bytes: Bytes) -> Result<(), LaneGone> {
         let (written, went) = oneshot::channel();
         self.to_connection
             .send(ToConnection::Data {
                 lane: self.origin.lane,
                 priority: self.origin.kind.priority(),
-                message,
+                encoding,
+                bytes,
                 written,
             })
             .map_err(|_| LaneGone)?;

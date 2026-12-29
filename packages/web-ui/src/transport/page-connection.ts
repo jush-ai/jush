@@ -54,6 +54,7 @@ import {
   type PageConnectionMessage,
 } from '@jush-ai/protocol'
 import { pageLog } from '../infra/log'
+import { PagePieces } from './page-pieces'
 import { openSocket, reconnectNow, waitForConnection, watchSilence, type ReconnectWait, type SilenceWatch } from './liveness'
 
 export type { LaneRefusal, LaneTarget }
@@ -157,6 +158,7 @@ export class Lane extends EventTarget {
   readonly early: Outgoing[] = []
   /** The message whose pieces it sends, and how much of it went. */
   sending: (Outgoing & { at: number }) | null = null
+  readonly decoder = new PagePieces()
   /** The pieces of the backend's message that more pieces complete. */
   assembling: { pieces: Uint8Array<ArrayBuffer>[]; binary: boolean } | null = null
   openTimer: ReturnType<typeof setTimeout> | null = null
@@ -262,6 +264,7 @@ function connect(): void {
   }
   const url = new URL(options.url(), globalThis.location?.href)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  url.searchParams.set('pieces', 'deflate')
   const opening = openSocket(url, 'page connection')
   opening.binaryType = 'arraybuffer'
   socket = opening
@@ -421,6 +424,7 @@ function finish(lane: Lane, code: number, reason: string, by: 'page' | 'backend'
   lane.early.length = 0
   lane.sending = null
   lane.assembling = null
+  lane.decoder.clear()
   for (const turn of turns) {
     const at = turn.indexOf(lane)
     if (at !== -1) {
@@ -487,7 +491,12 @@ function receive(bytes: Uint8Array): boolean {
         return false
       }
       if (lane?.readyState === Lane.OPEN) {
-        take(lane, bytes[5]!, bytes.slice(6))
+        const flags = bytes[5]!
+        const piece = lane.decoder.decode(flags, bytes.subarray(6))
+        if (piece === null || (lane.assembling && lane.assembling.binary !== ((flags & BINARY_FLAG) !== 0))) {
+          return false
+        }
+        take(lane, flags, piece)
       }
       return true
     }
