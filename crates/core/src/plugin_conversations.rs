@@ -30,7 +30,7 @@ use jush_plugin_interface::{
 use jush_runner_client::JobOrigin;
 use jush_shared_types::{
     AgentMessage, AgentMessageEvent, Attribution, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, Timestamp, TurnId,
-    UserContentBlock,
+    UserContentBlock, opened_assignment,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use serde_json::{Map, Value};
@@ -198,7 +198,12 @@ impl Core {
 
     async fn input_saved(&self, to: &ConversationId, message: &QueuedMessage) -> Result<bool, PortFailure> {
         let root = root_of(to);
-        let message = message.clone();
+        let mut message = message.clone();
+        // A pending steer shows what the program named. Its checkpoint
+        // and the turn it may open keep the resolved assignment instead.
+        if message.sent_by.is_none() {
+            message.assignment_id = opened_assignment(message.assignment_id, &message.id);
+        }
         self.store().databases().read(to, move |db| Ok(match tree::saved_input(db, &root, &message)? {
             tree::SavedInput::Missing => Ok(false),
             tree::SavedInput::Conflict => Err(refused("this input id belongs to a different message")),
