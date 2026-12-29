@@ -1217,7 +1217,9 @@ CREATE TABLE server_settings (
     CHECK (subscription_machines IN ('shared', 'per_account')),
   -- Whether startup extraction of legacy in-tree subagents (`nodes.number > 0`)
   -- has completed cleanly across all conversation databases.
-  legacy_subagents_extracted INTEGER NOT NULL DEFAULT 0 CHECK (legacy_subagents_extracted IN (0, 1))
+  legacy_subagents_extracted INTEGER NOT NULL DEFAULT 0 CHECK (legacy_subagents_extracted IN (0, 1)),
+  -- Only an upgrade with unproven assignments needs the receipt check.
+  legacy_delegations_checked INTEGER NOT NULL DEFAULT 1 CHECK (legacy_delegations_checked IN (0, 1))
 ) STRICT;
 
 -- A conversation's workflow-defined task board (`crates/backend-database/src/board.rs`),

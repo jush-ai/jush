@@ -489,6 +489,7 @@ impl Backend {
                 "legacy subagent extraction failed; will retry on next start"
             );
         }
+        storage.control.assignments().restore_legacy_links(&storage.conversations).await?;
         Ok((storage, secret))
     }
 

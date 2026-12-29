@@ -60,6 +60,8 @@ pub(crate) struct Schema {
     initial: &'static str,
     history: &'static [Shipped],
     branches: &'static [Branch],
+    /// The same check runs before shutdown and under the migration's write lock.
+    preflight: Option<fn(&Connection) -> Result<(), StorageError>>,
 }
 
 /// A run of independent changes also made in development without `missing`.
@@ -114,6 +116,7 @@ pub(crate) const CONTROL: Schema = Schema {
     sql: include_str!("control.sql"),
     history: control::HISTORY,
     branches: control::BRANCHES,
+    preflight: Some(control::check_delegations),
 };
 
 /// Each conversation's database's schema: its nodes, the records of its
@@ -128,6 +131,7 @@ pub(crate) const CONVERSATION: Schema = Schema {
     sql: include_str!("conversation.sql"),
     history: conversation::HISTORY,
     branches: &[],
+    preflight: None,
 };
 
 /// Turns a stored error into the migration's failure, which leaves the
@@ -192,13 +196,15 @@ pub fn schema_fit(path: &Path, kind: DatabaseKind) -> Result<SchemaFit, StorageE
     };
     Ok(match current {
         Some(true) => SchemaFit::Current,
-        Some(false) => SchemaFit::Migrates {
-            bytes: connection.query_row(
+        Some(false) => {
+            if let Some(check) = kind.schema().preflight { check(&connection)?; }
+            let bytes = connection.query_row(
                 "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
                 [],
                 |row| row.get::<_, i64>(0),
-            )? as u64,
-        },
+            )? as u64;
+            SchemaFit::Migrates { bytes }
+        }
         None => SchemaFit::Other,
     })
 }
@@ -310,6 +316,7 @@ impl Schema {
             .ok_or_else(|| StorageError::OtherSchema {
                 path: path.to_owned(),
             })?;
+        if let Some(check) = self.preflight { check(&transaction)?; }
         // A migration runs once per database, on its first open or read
         // after an upgrade, and that open or read waits for it: the log says
         // when it ran and what it cost.

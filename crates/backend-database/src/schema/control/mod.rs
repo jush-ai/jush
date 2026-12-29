@@ -124,6 +124,35 @@ mod from_0_3_6559_dev_saved_turn;
 mod from_0_3_6564_dev_jobs;
 mod from_0_3_6564_dev_finishes;
 mod from_0_3_6564_dev_lookups;
+mod from_0_3_6626;
+
+/// Before rounds kept their own caller, only a chain of first assignments
+/// back to a top-level conversation had an unambiguous return address. The
+/// old server can also still deliver its outstanding notices by their keys.
+pub(super) fn check_delegations(db: &rusqlite::Connection) -> Result<(), super::StorageError> {
+    let legacy: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subagent_conversations')
+                        WHERE name = 'spawner_conversation_id')", [], |row| row.get(0),
+    )?;
+    if !legacy { return Ok(()) }
+    let busy: bool = db.query_row(
+        "WITH RECURSIVE proven(id) AS (
+           SELECT s.conversation_id FROM subagent_conversations s
+             JOIN conversations c ON c.id = s.spawner_conversation_id
+            WHERE s.round = 1 AND NOT EXISTS (
+              SELECT 1 FROM subagent_conversations WHERE conversation_id = c.id)
+           UNION ALL
+           SELECT s.conversation_id FROM subagent_conversations s
+             JOIN proven ON proven.id = s.spawner_conversation_id WHERE s.round = 1
+         )
+         SELECT EXISTS(SELECT 1 FROM pending_wakes WHERE wake_kind = 'subagent')
+             OR EXISTS(SELECT 1 FROM subagent_conversations s WHERE s.ended_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM proven WHERE id = s.conversation_id))",
+        [], |row| row.get(0),
+    )?;
+    if busy { return Err(super::StorageError::LegacyDelegations) }
+    Ok(())
+}
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -578,6 +607,10 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_3_6564_dev_lookups.sql"),
         migration: from_0_3_6564_dev_lookups::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6626.sql"),
+        migration: from_0_3_6626::MIGRATION,
     },
 ];
 

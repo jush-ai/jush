@@ -11,6 +11,7 @@
 //!                 |                       ^
 //!                 +-- close --> report ---+ (address fixed at close)
 
+mod legacy;
 mod policy;
 
 pub use policy::{AppendTo, Membership, Stop};
@@ -146,17 +147,17 @@ const HOME_PROJECT: &str = "CASE WHEN sc.conversation_id IS NULL THEN c.target_p
 
 enum AuthorityFor<'a> {
     Command(&'a str),
-    TimedResume,
+    SavedCaller,
 }
 
-/// A command needs a live job. A timed resume has a saved caller instead,
+/// A command needs a live job. A saved caller needs no job,
 /// but a move can change that caller's scope without changing its round.
 fn authority(
     db: &Connection, caller: &Caller, check: AuthorityFor<'_>, owner: Option<&UserId>,
 ) -> Result<Option<Authority>, StorageError> {
     let job = match check {
         AuthorityFor::Command(job) => Some(job),
-        AuthorityFor::TimedResume => None,
+        AuthorityFor::SavedCaller => None,
     };
     let row = db.query_row(
         &format!("SELECT {HOME_PROJECT},
@@ -445,7 +446,7 @@ fn may_resume(
         return Ok(false);
     }
     if let Some(caller) = &member.caller {
-        return Ok(authority(db, caller, AuthorityFor::TimedResume, Some(owner))?
+        return Ok(authority(db, caller, AuthorityFor::SavedCaller, Some(owner))?
             .is_some_and(|now| now.can_direct(scope, caller, member)));
     }
     // Deleting a caller clears its ID but keeps the call site. A genuinely

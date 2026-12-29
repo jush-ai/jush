@@ -181,6 +181,9 @@ pub enum StorageError {
         path.display()
     )]
     OtherSchema { path: std::path::PathBuf },
+    /// This older format cannot carry every return address across an upgrade.
+    #[error("Retry after subagents report back.")]
+    LegacyDelegations,
     /// A migration failed; its transaction left the database as it was.
     #[error(
         "{} could not be migrated from schema version {from}: {source}",

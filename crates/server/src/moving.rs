@@ -320,7 +320,19 @@ fn take_steps(
                         StepState::Skipped { why: SkipReason::NoChanges },
                     ),
                     Data::Snapshot => {
-                        let migrating = data::migrating(backend)?;
+                        let migrating = match data::migrating(backend) {
+                            Err(error) if matches!(error.get_ref().and_then(|cause| cause.downcast_ref()),
+                                Some(jush_backend_database::StorageError::LegacyDelegations)) => {
+                                // Work arrived after preparation. Nothing has moved yet;
+                                // the old backend must run for that work to finish.
+                                notices.failed_step(&error.to_string(), true);
+                                start_previous(services, screen, journal)?;
+                                *stopped = false;
+                                Journal::remove(&path)?;
+                                return Err(Failure::Failed(error));
+                            }
+                            result => result?,
+                        };
                         let mut copied = 0;
                         data::take(backend, &journal.from, &migrating, &mut |done, total| {
                             copied = total;
@@ -561,6 +573,10 @@ fn return_to_from(
     layout.point_at(&journal.from)?;
     layout.install_units(&journal.from)?;
     services.reload(&layout.path_units())?;
+    start_previous(services, screen, journal)
+}
+
+fn start_previous(services: &dyn Services, screen: &Screen, journal: &Journal) -> io::Result<()> {
     let started = services
         .start(MANAGER_UNIT)
         .and_then(|()| {

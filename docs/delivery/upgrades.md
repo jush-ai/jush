@@ -293,6 +293,13 @@ runners', which no step waits for:
 5. **Data.** `jush-server` reads the schema version of each database in the
    data directory that the configuration names, and compares it with the new
    backend's. It knows them, because it is built from the same workspace.
+   - Older releases kept only the last caller of each subagent. If the
+     upgrade cannot preserve a running assignment's return address, or a
+     report in that format is still in transit, let the agents finish and
+     report on the old version, then retry. The check runs again after
+     shutdown. If new work prevents the move then, the old services restart
+     without a database switch. A server that already records the caller of
+     each round needs no such pause. Recovering old links sends no reports.
    - When databases need migration, the check allows for the snapshot and
      for a return if the new release fails to start. For example, if the
      databases to migrate total 12 GiB and the largest is 1 GiB, a first
