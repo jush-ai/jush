@@ -45,7 +45,7 @@ use jush_backend_device_access::device_commands::reachable;
 use jush_backend_device_access::root_of;
 use jush_plugin_host::Lost;
 use jush_backend_database::server_log::ServerLog;
-use jush_runner_client::{CommandCatalog, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
+use jush_runner_client::{CallStreams, CommandCatalog, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
 use jush_runner_protocol::wire::{DeviceLogLine, LinkedWorktree};
 use jush_backend_runners::device_key::conversation_of;
 use jush_command_protocol::ResidentSequence;
@@ -177,6 +177,14 @@ impl LinkPolicy for ShardPolicy {
             }
             Ok(())
         })
+    }
+
+    fn call_streams(
+        &self,
+        path: &[String],
+        args: &serde_json::Map<String, serde_json::Value>,
+    ) -> CallStreams {
+        jush_backend_device_access::device_commands::call_streams(path, args)
     }
 
     /// Runs the call in its node's commands, once the command set checked it.

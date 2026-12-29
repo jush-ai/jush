@@ -62,6 +62,8 @@ use tokio_util::{
     task::TaskTracker,
 };
 
+use crate::CallStreams;
+
 /// How long a pipe waits for its ends.
 pub const ARRIVAL: Duration = Duration::from_secs(120);
 
@@ -99,19 +101,12 @@ struct Slot {
     upload: Arc<UploadHold>,
     /// The byte channel's ends, until the ends that use them arrive.
     sender: Option<mpsc::Sender<Piece>>,
-    /// How long its ends have to arrive; none for a pipe of a call, which
-    /// the call bounds.
-    arrival: Option<Duration>,
     receiver: Option<mpsc::Receiver<Piece>>,
     /// How its two ends' runners may talk, once both are devices.
     route: PairRoute,
     /// The sink's device the source's stream pipe is told, with the route,
     /// once the pipe may move to the direct channel.
     sink_told: Arc<watch::Sender<Option<PipeSink>>>,
-    /// Whether the pipe outlives its device's connection, as a call's does.
-    survives: bool,
-    /// Whether its device reads it over a WebSocket that resumes.
-    resumable: bool,
     core: Arc<Core>,
     deadline: watch::Sender<Option<Instant>>,
 }
@@ -141,9 +136,35 @@ enum End {
     Device(String),
 }
 
-/// What the ends of one pipe share: its outcome, and the connection a
-/// device's sink reads it on.
+/// A call bounds its own pipes. Its output resumes on a new connection;
+/// its input doesn't. Both ends get the format fixed here before either
+/// runner writes, even when the handler names the second runner later.
+#[derive(Clone, Copy)]
+enum Kind {
+    Timed(Duration),
+    CallInput(CallStreams),
+    CallOutput(CallStreams),
+}
+
+impl Kind {
+    fn deadline(self) -> Option<Instant> {
+        match self {
+            Self::Timed(arrival) => Some(Instant::now() + arrival),
+            Self::CallInput(_) | Self::CallOutput(_) => None,
+        }
+    }
+
+    fn forwarded(self) -> bool {
+        matches!(self,
+            Self::CallInput(CallStreams::Forwarded { stdin: true })
+            | Self::CallOutput(CallStreams::Forwarded { .. })
+        )
+    }
+}
+
+/// What the ends of one pipe share.
 struct Core {
+    kind: Kind,
     state: watch::Sender<Outcome>,
     /// Closes the HTTP connection a device's sink reads the pipe on, once
     /// the device claimed it.
@@ -202,8 +223,9 @@ pub enum PipeError {
 }
 
 impl Core {
-    fn new() -> Arc<Self> {
+    fn new(kind: Kind) -> Arc<Self> {
         Arc::new(Self {
+            kind,
             state: watch::Sender::new(Outcome::Open),
             sink_connection: OnceLock::new(),
         })
@@ -301,36 +323,29 @@ impl Pipes {
     /// [`Pipes::mint`], whose ends have `arrival` to arrive rather than the
     /// pipes' own window, as a forwarded connection's do.
     pub fn mint_within(&self, source: Option<&str>, sink: Option<&str>, arrival: Duration) -> Pipe {
-        self.mint_pipe(source, sink, Some(arrival), false, false)
+        self.mint_pipe(source, sink, Kind::Timed(arrival))
     }
 
     /// The standard output of an rpc call `device`'s runner reads: it
     /// outlives the device's connection and resumes where the runner got to.
-    pub fn call_stdout(&self, device: &str) -> Pipe {
-        self.mint_pipe(None, Some(device), None, true, true)
+    pub(crate) fn call_stdout(&self, device: &str, streams: CallStreams) -> Pipe {
+        self.mint_pipe(None, Some(device), Kind::CallOutput(streams))
     }
 
     /// The finite standard input of an rpc call `device`'s runner sends: it
     /// outlives the device's connection, and the loss of the connection it
     /// goes over fails it.
-    pub fn call_stdin(&self, device: &str) -> Pipe {
-        self.mint_pipe(Some(device), None, None, true, false)
+    pub(crate) fn call_stdin(&self, device: &str, streams: CallStreams) -> Pipe {
+        self.mint_pipe(Some(device), None, Kind::CallInput(streams))
     }
 
-    fn mint_pipe(
-        &self,
-        source: Option<&str>,
-        sink: Option<&str>,
-        arrival: Option<Duration>,
-        survives: bool,
-        resumable: bool,
-    ) -> Pipe {
+    fn mint_pipe(&self, source: Option<&str>, sink: Option<&str>, kind: Kind) -> Pipe {
         let id: Arc<str> = uuid::Uuid::new_v4().simple().to_string().into();
-        let core = Core::new();
+        let core = Core::new(kind);
         // One chunk at a time: a pipe carries bulk bytes, so its writer waits for
         // its reader rather than the backend holding them without end.
         let (sender, receiver) = mpsc::channel(1);
-        let deadline = watch::Sender::new(arrival.map(|arrival| Instant::now() + arrival));
+        let deadline = watch::Sender::new(kind.deadline());
         let end =
             |device: Option<&str>| device.map_or(End::Open, |device| End::Device(device.into()));
         let watching = deadline.subscribe();
@@ -351,9 +366,6 @@ impl Pipes {
                 sink_told: Arc::new(watch::Sender::new(None)),
                 core: core.clone(),
                 deadline,
-                arrival,
-                survives,
-                resumable,
             },
         );
         self.0.tasks.spawn_local(watch_arrival(
@@ -533,11 +545,9 @@ impl Pipes {
         (slot.source == party || slot.sink == party) && slot.core.fail(reason)
     }
 
-    /// A device's report that its sink stopped reading before the source's
-    /// end, as a job that ended or closed its standard input does: the pipe
-    /// drains, as a reader in this process that lets go drains it, and its
-    /// source and the device's response end without a failure. It counts
-    /// only from the pipe's sink; a pipe already over stays as it ended.
+    /// Only the sink can confirm that it decoded a forwarded pipe or that
+    /// it stopped reading on purpose, as a job that closed stdin does.
+    /// A pipe already over stays as it ended.
     pub fn drain_from_device(&self, id: &str, device: &str) {
         let slots = self.0.slots.borrow();
         if let Some(slot) = slots.get(id)
@@ -554,7 +564,7 @@ impl Pipes {
         for slot in self.0.slots.borrow().values() {
             // A call's pipes outlive the connection; its session's end and its
             // own failures end them.
-            if (slot.source == party || slot.sink == party) && !slot.survives {
+            if (slot.source == party || slot.sink == party) && matches!(slot.core.kind, Kind::Timed(_)) {
                 slot.core.fail(&reason);
             }
         }
@@ -572,7 +582,7 @@ impl Pipes {
         let mut slots = self.0.slots.borrow_mut();
         let slot = slots
             .get_mut(id)
-            .filter(|slot| slot.resumable)
+            .filter(|slot| matches!(slot.core.kind, Kind::CallOutput(_)))
             .ok_or(PipeRefusal::NotFound)?;
         if slot.sink != End::Device(device.into()) || !slot.core.is_open() {
             return Err(PipeRefusal::NotFound);
@@ -655,8 +665,7 @@ impl Slot {
         if (self.source_arrived || self.source_queued) && self.sink_arrived {
             self.deadline.send_replace(None);
         } else if self.deadline.borrow().is_none() {
-            self.deadline
-                .send_replace(self.arrival.map(|arrival| Instant::now() + arrival));
+            self.deadline.send_replace(self.core.kind.deadline());
         }
     }
 }
@@ -710,20 +719,21 @@ impl Pipe {
     /// The pipe as the runner wire names it: the id its end reports
     /// `pipe_done` under, and the origin-relative URL of its HTTP exchange.
     pub fn wire_ref(&self) -> PipeRef {
-        PipeRef {
-            id: self.id.to_string(),
-            url: format!("/api/pipes/{}", self.id),
-            shown: false,
-        }
+        self.reference("/api/pipes")
     }
 
     /// A call's standard output (`Pipes::call_stdout`) as the runner wire names
     /// it: the route its WebSocket that resumes opens on.
     pub fn call_output_ref(&self) -> PipeRef {
+        self.reference(wire::CALL_OUTPUT_ROUTE)
+    }
+
+    fn reference(&self, route: &str) -> PipeRef {
         PipeRef {
             id: self.id.to_string(),
-            url: format!("{}/{}", wire::CALL_OUTPUT_ROUTE, self.id),
+            url: format!("{route}/{}", self.id),
             shown: false,
+            zstd_blocks: self.core.kind.forwarded(),
         }
     }
 
@@ -906,7 +916,11 @@ impl PipeReader {
                     match self.core.failure() {
                         Some(failure) => Some(Err(failure)),
                         None => {
-                            self.core.drain();
+                            // Forward EOF so the decoder can detect a short final
+                            // block. Only its report can confirm this end.
+                            if !self.core.kind.forwarded() {
+                                self.core.drain();
+                            }
                             None
                         }
                     }
@@ -1331,9 +1345,9 @@ impl DeviceSink {
     ///   that ends a silent response keeps it.
     /// - Its end goes in an end frame, with the cause when it failed.
     ///
-    /// Reading the source to its end drains the pipe, and a response cut short
-    /// fails it. A pipe the device drained by reporting that it stopped reading
-    /// ([`Pipes::drain_from_device`]) ends the response with a whole end.
+    /// A cut response fails the pipe. Reading to EOF drains a plain pipe;
+    /// a forwarded pipe waits for the sink's report. A sink that stops
+    /// reading on purpose ends either one ([`Pipes::drain_from_device`]).
     pub fn into_frames(mut self) -> BoxStream<'static, Bytes> {
         self.reader.abandoned = Abandoned::Fail(
             self.gone

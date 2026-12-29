@@ -1520,10 +1520,9 @@ pub enum Outbound {
     RpcCancel {
         call_id: String,
     },
-    /// This runner's end of a pipe closed: `ok` when its HTTP exchange
-    /// completed or, from a sink, when it stopped reading on purpose before
-    /// the end, as a job that ended or closed its standard input does, which
-    /// ends the pipe for its writer as a whole one; otherwise why it failed.
+    /// This runner's end of a pipe closed. A forwarded pipe succeeds only
+    /// when its sink reports `ok` after decoding or stops reading on purpose,
+    /// as a job that closed its standard input does. Either end can fail it.
     PipeDone {
         pipe_id: String,
         ok: bool,
@@ -1879,6 +1878,10 @@ pub struct PipeRef {
     /// (`crates/runner-process/src/pipes/uploads.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shown: bool,
+    /// Both runners use independent blocks for this pipe's data. Moves and
+    /// replay count encoded bytes, not the bytes the programs read.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zstd_blocks: bool,
 }
 
 /// What authorizes an artifact: a job and the manifest it runs with, a user

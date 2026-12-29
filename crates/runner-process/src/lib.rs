@@ -3,7 +3,8 @@
 //! The crate holds:
 //!
 //! - starting and reaping processes, and standard IO;
-//! - the way to the backend and its pipes;
+//! - the way to the backend and its pipes, including block compression
+//!   between runners outside the choice of path (`pipes::blocks`);
 //! - lines and tails of streams;
 //! - private state files, and line counts of a change;
 //! - the steps that may hold up the control thread, and its watch;

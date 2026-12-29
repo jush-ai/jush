@@ -32,7 +32,7 @@ use tokio_tungstenite::tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use super::moves::{self, Relayed};
+use super::moves::Relayed;
 use super::{Attempt, PipeClient, RECONNECT_FOR, RECONNECT_PAUSE, cancelled, socket_error};
 
 /// How one connection of the pipe ended.
@@ -66,7 +66,7 @@ impl PipeClient {
             receiver.recv().await.map(|item| (item, receiver))
         })
         .boxed();
-        Ok(moves::follow(pipe.id.clone(), relayed, self.pairs()))
+        Ok(self.follow(pipe, relayed))
     }
 
     async fn resume(

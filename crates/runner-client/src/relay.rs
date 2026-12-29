@@ -39,7 +39,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    DeviceJobs, Link, LinkPolicy,
+    CallStreams, DeviceJobs, Link, LinkPolicy,
     link::JobOrigin,
     pipes::{Pipe, PipeError, PipeReader, PipeWriter, Pipes},
     session::DeviceSession,
@@ -411,9 +411,10 @@ async fn run(
     entry: &Rc<CallEntry>,
 ) -> Result<u8, Ended> {
     link.policy().admit_call(&origin).await?;
-    let stdout = link.pipes().call_stdout(link.device());
+    let streams = link.policy().call_streams(&call.path, &call.args);
+    let stdout = link.pipes().call_stdout(link.device(), streams);
     stdout.hold_source().map_err(|error| error.to_string())?;
-    let stdin = call.stdin.then(|| link.pipes().call_stdin(link.device()));
+    let stdin = call.stdin.then(|| link.pipes().call_stdin(link.device(), streams));
     *entry.pipes.borrow_mut() = Some(CallPipes {
         stdout: stdout.clone(),
         stdin: stdin.clone(),
@@ -445,7 +446,11 @@ async fn run(
         caller: origin.caller.clone(),
         stdin: call.stdin,
         pipes: Some(RelayedPipes {
-            stdin: stdin.as_ref().map(|pipe| pipe.id().to_owned()),
+            // A forwarded call can consume its own stdin before starting
+            // the far job. Only hand on the pipe if the job gets it.
+            stdin: stdin.as_ref()
+                .filter(|_| !matches!(streams, CallStreams::Forwarded { stdin: false }))
+                .map(|pipe| pipe.id().to_owned()),
             stdout: stdout.id().to_owned(),
         }),
     };
@@ -494,7 +499,9 @@ async fn run(
     let mut watching = true;
     let result = loop {
         tokio::select! {
-            result = &mut handler => break result,
+            // A job reports its input before its exit. If both are ready,
+            // the exit must not hide a failure in the last block.
+            biased;
             failure = &mut broken, if watching => {
                 watching = false;
                 if entry.resumable.get() && port.untouched() {
@@ -503,6 +510,7 @@ async fn run(
                     entry.stop(Stop::Ended(failure.reason().to_owned()));
                 }
             }
+            result = &mut handler => break result,
         }
     };
     if let Some(cause) = entry.cause() {
@@ -599,7 +607,7 @@ impl RelayPort {
     /// (`crates/runner-jobs/src/commands/rpc.rs`).
     async fn write_medium(&self, facts: MediumFacts, bytes: Bytes) -> Result<(), PortError> {
         let failed = |error: &dyn std::fmt::Display| PortError::Ended(format!("the medium: {error}"));
-        let pipe = self.link.pipes.call_stdout(self.link.device());
+        let pipe = self.link.pipes.call_stdout(self.link.device(), CallStreams::Local);
         pipe.hold_source().map_err(|error| failed(&error))?;
         if let Some(pipes) = self.entry.pipes.borrow_mut().as_mut() {
             pipes.media.push(pipe.clone());

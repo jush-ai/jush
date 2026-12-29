@@ -76,6 +76,14 @@ const NO_LIVE_WORK: &str = "No matching live job or stream";
 /// answered (`crates/runner-protocol/src/wire/mod.rs`).
 pub const END_GRACE: Duration = Duration::from_secs(5);
 
+/// Which streams the handler hands to another runner. The calling runner
+/// needs their format before the handler can start reading input.
+#[derive(Clone, Copy)]
+pub enum CallStreams {
+    Local,
+    Forwarded { stdin: bool },
+}
+
 /// What the connection's owner decides for its jobs' calls: the product's
 /// policy on top of the generic plumbing.
 pub trait LinkPolicy {
@@ -84,6 +92,13 @@ pub trait LinkPolicy {
     /// conversation still reaches the job's device. A refusal is the call's
     /// failure, before any pipe is minted.
     fn admit_call<'a>(&'a self, job: &'a JobOrigin) -> LocalBoxFuture<'a, Result<(), String>>;
+
+    /// The call's streams, independent of whether the call will succeed.
+    fn call_streams(
+        &self,
+        path: &[String],
+        args: &serde_json::Map<String, serde_json::Value>,
+    ) -> CallStreams;
 
     /// Runs the `rpc` call `invocation` from `job`.
     fn dispatch(
@@ -1975,11 +1990,8 @@ impl Link {
                 }
             }
             Outbound::PipeDone { pipe_id, ok, error } => {
-                // The HTTP exchange's end is what settles a pipe; a device
-                // reports a failed transfer early, and a sink that stopped
-                // reading before the end while it still holds its exchange,
-                // which drains the pipe. A pipe the backend already ended
-                // fails on the device too, which says nothing new.
+                // A forwarded pipe's sink confirms the end after decoding.
+                // Any sink may stop early, and either end can report failure.
                 if ok {
                     self.0.pipes.drain_from_device(&pipe_id, &self.0.device);
                 } else {

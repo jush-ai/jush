@@ -147,7 +147,7 @@ use serde::de::DeserializeOwned;
 
 /// The wire's version, which a runner's hello names. A hello of another
 /// version is refused, whatever release headers the socket opened with.
-pub const VERSION: u32 = 75;
+pub const VERSION: u32 = 76;
 /// How long a stopped job has after `TERM` before a stop sends `KILL`, the
 /// backend's stop and the runner's own alike (`crates/runner-shell/src/job.rs`).
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
@@ -190,11 +190,14 @@ pub const JOB_LIVE_INTERVAL: Duration = Duration::from_millis(250);
 /// first [`JOB_VIEW_BYTES`] and its newest [`JOB_VIEW_BYTES`], at most, for
 /// the same reason as [`JOB_LIVE_INTERVAL`].
 pub const JOB_GROWTH_INTERVAL: Duration = Duration::from_secs(2);
-/// The most bytes of one binary message of a stream pipe's lane
-/// (`crates/runner-device/src/lib.rs`): the runner splits larger writes, so a
-/// reader holds one message at a time and a ping is not stuck behind a large
-/// one.
-pub const STREAM_PIPE_MESSAGE_BYTES: usize = 64 * 1024;
+/// A pipe block holds one read, up to the length its header can name.
+pub const PIPE_BLOCK_BYTES: usize = u16::MAX as usize + 1;
+/// Two big-endian u16s: original and payload lengths, each minus one.
+/// Equal lengths mean literal bytes, a shorter payload one Zstandard frame.
+pub const PIPE_BLOCK_HEADER: usize = 2 * size_of::<u16>();
+/// The most bytes of one binary message of a stream pipe's lane. A literal
+/// block still costs one credit, and a ping waits for at most one message.
+pub const STREAM_PIPE_MESSAGE_BYTES: usize = PIPE_BLOCK_HEADER + PIPE_BLOCK_BYTES;
 /// The most bytes of a WebSocket close frame's reason: the protocol's control
 /// frames carry 125 bytes, two of them the status code.
 const CLOSE_REASON_BYTES: usize = 123;

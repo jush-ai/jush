@@ -61,7 +61,7 @@ use jush_runner_protocol::pairs::PairRoute;
 use jush_backend_database::conversation_index::{
     AttachedDeviceRecord, ExecutionTarget, RecordChange,
 };
-use jush_runner_client::{JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
+use jush_runner_client::{CallStreams, JobEnd, JobStart, Pipe, RemoteJob, Withdrawal};
 use jush_command_declarations::MAX_STDIN_BODY;
 use jush_device_interface::{
     Call, GroupBuilder, LeafBuilder, ProcessEnd, RpcError,
@@ -203,6 +203,21 @@ struct ShellArgs {
     /// it, stdin is the script
     #[schemars(length(min = 1))]
     script: Option<String>,
+}
+
+/// Only a script argument leaves the pipe on stdin for the target. Without
+/// one the backend has to read the script before the target can run.
+pub fn call_streams(
+    path: &[String],
+    args: &serde_json::Map<String, serde_json::Value>,
+) -> CallStreams {
+    if path == [jush_device_interface::JUSH_ROOT, "device", "shell"] {
+        CallStreams::Forwarded {
+            stdin: args.get("script").is_some_and(serde_json::Value::is_string),
+        }
+    } else {
+        CallStreams::Local
+    }
 }
 
 /// The `device` group, whose handlers act in `shard`.
@@ -1162,9 +1177,9 @@ async fn shell(
     // takes it, and the job gets no stdin of its own (`crates/command-declarations/src/lib.rs`). It is not the declaration's stdin field: that one,
     // given as its positional, would leave stdin unread, where a script
     // argument streams it to the far program.
-    let (script, streams_stdin) = match script {
-        Some(script) => (script, true),
-        None => (script_from_stdin(&port).await?, false),
+    let script = match script {
+        Some(script) => script,
+        None => script_from_stdin(&port).await?,
     };
     let conversation = conversation_of(&invocation)?;
     let wanted = resolve_device(&*shard, &conversation, &device).await?;
@@ -1191,7 +1206,6 @@ async fn shell(
         &conversation,
         target,
         script,
-        streams_stdin,
         &invocation,
         &port,
     )
@@ -1222,13 +1236,12 @@ async fn script_from_stdin(port: &RpcPort) -> Result<String, RpcError> {
 
 /// Runs `script` as one job on `target` through the conversation's device
 /// access, with the calling command's standard output, and its standard
-/// input when `streams_stdin` says the script did not come from there.
+/// input when the call hands it on.
 async fn run_on_device(
     shard: &dyn DeviceShard,
     conversation: &ConversationId,
     target: &ReachableDevice,
     script: String,
-    streams_stdin: bool,
     invocation: &RpcInvocation,
     port: &RpcPort,
 ) -> Result<u8, String> {
@@ -1246,7 +1259,7 @@ async fn run_on_device(
         .pipes()
         .pipe(&relayed.stdout)
         .ok_or("the command's standard output is gone")?;
-    let stdin = match relayed.stdin.as_ref().filter(|_| streams_stdin) {
+    let stdin = match relayed.stdin.as_ref() {
         Some(id) => Some(
             shard
                 .pipes()

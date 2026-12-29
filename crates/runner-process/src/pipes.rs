@@ -14,6 +14,7 @@
 //!   moves its bytes to the pair's direct channel and back, while its lane
 //!   carries its start, its end and its moves (`moves`).
 
+mod blocks;
 mod lanes;
 mod moves;
 mod resumed;
@@ -181,7 +182,16 @@ impl PipeClient {
             }
         })
         .boxed();
-        Ok(moves::follow(pipe.id.clone(), relayed, self.pairs()))
+        Ok(self.follow(pipe, relayed))
+    }
+
+    fn follow(
+        &self,
+        pipe: &wire::PipeRef,
+        relayed: BoxStream<'static, io::Result<moves::Relayed>>,
+    ) -> BoxStream<'static, io::Result<Bytes>> {
+        let bytes = moves::follow(pipe.id.clone(), relayed, self.pairs());
+        if pipe.zstd_blocks { blocks::decode(bytes) } else { bytes }
     }
 
     pub async fn put<S>(&self, path: &str, body: S, cancel: &CancellationToken) -> io::Result<()>
@@ -264,6 +274,11 @@ impl PipeClient {
             opened = self.lanes.open(&target) => opened?,
         };
         let (sinks, mut sink) = watch::channel(None::<wire::PipeSink>);
+        let body = if pipe.zstd_blocks {
+            blocks::encode(pipe.id.clone(), body.boxed()).left_stream()
+        } else {
+            body.right_stream()
+        };
         let sending = Sending {
             socket: sender,
             pipe: pipe.id.clone(),

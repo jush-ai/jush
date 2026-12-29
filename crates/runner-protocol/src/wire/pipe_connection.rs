@@ -23,7 +23,7 @@ pub const PIPE_CONNECTION_ROUTE: &str = "/api/runner/pipes";
 
 /// How many of a lane's messages the runner may send that the backend's pipe
 /// has not taken: at most [`STREAM_PIPE_MESSAGE_BYTES`](super::STREAM_PIPE_MESSAGE_BYTES)
-/// each, 1 MiB, what the relay keeps in flight for one pipe at 2 MB/s over
+/// each, about 1 MiB, what the relay keeps in flight for one pipe at 2 MB/s over
 /// a half-second round trip. Without a bound, a pipe whose sink reads slowly
 /// would hold its whole source in the backend's memory.
 pub const PIPE_LANE_CREDIT: u16 = 16;

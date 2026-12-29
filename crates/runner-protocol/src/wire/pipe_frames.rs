@@ -96,7 +96,7 @@ use serde::{Deserialize, Serialize};
 pub const PIPE_IDLE: Duration = Duration::from_secs(30);
 /// The most bytes of one data frame; a writer splits larger chunks, so a
 /// reader holds one frame at a time.
-pub const PIPE_DATA_BYTES: usize = 64 * 1024;
+pub const PIPE_DATA_BYTES: usize = super::STREAM_PIPE_MESSAGE_BYTES;
 /// The most bytes of an end frame's map, its cause's words included: a reader
 /// holds the frame whole.
 const PIPE_END_BYTES: usize = 64 * 1024;

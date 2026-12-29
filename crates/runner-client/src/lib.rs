@@ -48,7 +48,7 @@ pub const RESTRICTED_RPC_REFUSAL: &str = "restricted devices cannot run account 
 pub use device_jobs::{CLOUD_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER_RESTARTED, UPGRADED};
 pub use file_watch::{DeviceEvent, DeviceSubscriber};
 pub use link::{
-    DirectAdmission, DirectAnswer, ForwardEvent, HttpHead, HttpRequest, PackageEvent, PeerEvent, JobEnd, JobMedium, JobOrigin, JobOutput, Link, LinkDriver, LinkEnd, LinkOptions,
+    CallStreams, DirectAdmission, DirectAnswer, ForwardEvent, HttpHead, HttpRequest, PackageEvent, PeerEvent, JobEnd, JobMedium, JobOrigin, JobOutput, Link, LinkDriver, LinkEnd, LinkOptions,
     DeviceLog, LinkPolicy, SocketEnd,
     END_GRACE, PING_INTERVAL, WeakLink,
 };

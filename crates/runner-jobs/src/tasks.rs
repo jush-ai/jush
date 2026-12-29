@@ -99,8 +99,9 @@ struct ContextRecord {
 /// The file of a job's [`StartRecord`] in its directory.
 pub const START_RECORD: &str = "start.json";
 
-/// How long a task's pipe transfers may run on after its process ended.
-const PIPE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long to keep an abandoned input response after its reader exits,
+/// in case the backend never answers the early close.
+const INPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The runner's jobs and raw processes. The registration owns the table,
 /// registers each task before its setup runs so that its input and signals
@@ -830,17 +831,18 @@ impl JobConfig {
         } = controls;
         let io_cancel = cancel.child_token();
         let _io_guard = io_cancel.clone().drop_guard();
-        let input_cancel = io_cancel.child_token();
+        let process_cancel = io_cancel.child_token();
+        let response_cancel = io_cancel.child_token();
         let pipe_tasks = TaskTracker::new();
         if let Some(reference) = stdin {
             let pipes = self.pipes.clone();
             let input = child.input.clone();
             let output = self.output.clone();
             // The job stops reading when it ends.
-            let stopped = input_cancel.clone();
-            // The read itself lasts until the backend ends it, within the
-            // pipes' grace after the job's end.
-            let reading = io_cancel.clone();
+            let stopped = process_cancel.clone();
+            // The response can outlive the reader until the backend hears
+            // that the reader stopped.
+            let reading = response_cancel.clone();
             pipe_tasks.spawn(async move {
                 // The read, which the job may stop before the backend
                 // answers it, and its body once answered.
@@ -897,15 +899,19 @@ impl JobConfig {
                             while let Some(Ok(_)) = body.next().await {}
                         }
                     }
-                    result => {
-                        // EOF, also when the pipe failed or the source was
-                        // refused, releases a reader; a program that closed
-                        // its standard input or a job that ended reads none.
+                    Ok(false) => {
                         tokio::select! {
                             _ = stopped.cancelled() => {}
                             _sent = input.send(ProcessInput::End) => {}
                         }
-                        report_pipe(&output, reference.id.clone(), result.map(|_| ()));
+                        report_pipe(&output, reference.id.clone(), Ok(()));
+                    }
+                    Err(error) => {
+                        // Stop the program instead of sending EOF. Leave its
+                        // stdout open: dropping the upload would race this
+                        // report and hide the reason the input failed.
+                        report_pipe(&output, reference.id.clone(), Err(error));
+                        stopped.cancel();
                     }
                 }
             });
@@ -950,7 +956,7 @@ impl JobConfig {
             let due = job.as_ref().and_then(|(logs, ..)| logs.due(followed));
             tokio::select! {
                 biased;
-                _ = cancel.cancelled(), if !child.is_cancelled() => child.cancel(),
+                _ = process_cancel.cancelled(), if !child.is_cancelled() => child.cancel(),
                 signal = signals.recv(), if !signals.is_closed() => {
                     if let Some(signal) = signal
                         && let Err(error) = child.signal(signal) {
@@ -1027,7 +1033,7 @@ impl JobConfig {
                     while let Ok(chunk) = child.output.try_recv() {
                         let logs = job.as_mut().map(|(logs, ..)| logs);
                         let (stream, length) = (chunk.stream, chunk.bytes.len());
-                        let cancelled = take_chunk(chunk, logs, &id, &self.output, &paced, stdout_pipe.as_ref(), &cancel, &mut stdout_line_start).await?;
+                        let cancelled = take_chunk(chunk, logs, &id, &self.output, &paced, stdout_pipe.as_ref(), &process_cancel, &mut stdout_line_start).await?;
                         child.kept(stream, length);
                         if cancelled {
                             child.cancel();
@@ -1047,7 +1053,7 @@ impl JobConfig {
                     };
                     let logs = job.as_mut().map(|(logs, ..)| logs);
                     let (stream, length) = (chunk.stream, chunk.bytes.len());
-                    let cancelled = take_chunk(chunk, logs, &id, &self.output, &paced, stdout_pipe.as_ref(), &cancel, &mut stdout_line_start).await?;
+                    let cancelled = take_chunk(chunk, logs, &id, &self.output, &paced, stdout_pipe.as_ref(), &process_cancel, &mut stdout_line_start).await?;
                     child.kept(stream, length);
                     if cancelled {
                         child.cancel();
@@ -1081,21 +1087,13 @@ impl JobConfig {
         let exit = child.wait().await;
         drop(execution);
         drop(stdout_pipe);
-        input_cancel.cancel();
-        // Input may remain live after a command that does not read it exits.
-        // Cancel reads, but let a completed stdout upload receive its confirmation.
+        process_cancel.cancel();
+        // The caller can still be reading stdout long after the producer
+        // exits. Its call owns that transfer, not the input cleanup timer.
+        // Canceling the job still stops both through `io_cancel`.
         pipe_tasks.close();
-        if cancel.is_cancelled() {
-            io_cancel.cancel();
-        }
-        // A pipe transfer cannot outlive its process indefinitely.
-        let finished = tokio::select! {
-            _ = pipe_tasks.wait() => true,
-            _ = cancel.cancelled() => false,
-            _ = tokio::time::sleep(PIPE_GRACE) => false,
-        };
-        if !finished {
-            io_cancel.cancel();
+        if tokio::time::timeout(INPUT_GRACE, pipe_tasks.wait()).await.is_err() {
+            response_cancel.cancel();
             pipe_tasks.wait().await;
         }
         let error = failure.or(exit.error);
