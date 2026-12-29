@@ -12,7 +12,7 @@ import { ICON_PX, useIconPx } from '@jush-ai/web-ui/ui/icon-metrics'
 import { usePhone } from '@jush-ai/web-ui/ui/phone'
 import ConversationDot from './ConversationDot.vue'
 import DeviceMark from './DeviceMark.vue'
-import { projectTarget, type ProjectQualifier } from './project-devices'
+import { projectRowDevice, projectTarget, type ProjectQualifier } from './project-devices'
 import type { SidebarProject } from './types'
 import type { DotSource } from './conversation-dot'
 
@@ -111,7 +111,7 @@ const emit = defineEmits<{
     </span>
     <!-- The spinner takes the device mark's box, so the name keeps its width. -->
     <RowSpinner v-if="working" class="h-6! w-4! phone:size-8!" />
-    <DeviceMark v-else :device="project.targetKind === 'cloud' ? { kind: 'cloud' } : project.device" />
+    <DeviceMark v-else :device="projectRowDevice(project)" />
     <span
       class="absolute inset-y-0 right-[23px] flex items-center opacity-0 pointer-events-none transition-opacity duration-150 motion-reduce:transition-none group-hover/project:opacity-100 group-hover/project:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto phone:right-9 phone:opacity-100 phone:pointer-events-auto"
     >

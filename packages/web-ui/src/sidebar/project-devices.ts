@@ -1,5 +1,9 @@
 import { t } from './locales/text'
-import type { SidebarDevice, SidebarProject } from './types'
+import type { SidebarDevice, SidebarProject, SidebarRowDevice } from './types'
+
+export function projectRowDevice(project: SidebarProject): SidebarRowDevice {
+  return project.targetKind === 'cloud' ? { kind: 'cloud' } : project.device
+}
 
 /** What a device is called where the sidebar names it: the Cloud, a device by its name, or a removed one. */
 export function projectDeviceName(project: SidebarProject): string {

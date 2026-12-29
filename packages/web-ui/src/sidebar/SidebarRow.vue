@@ -4,7 +4,6 @@ import { computed } from 'vue'
 import { AlarmClock, Archive, Pin, PinOff, Square } from '@lucide/vue'
 import WorktreeIcon from '@jush-ai/web-ui/ui/WorktreeIcon.vue'
 import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
-import Tag from '@jush-ai/web-ui/ui/Tag.vue'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import TitleInput from '@jush-ai/web-ui/ui/TitleInput.vue'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
@@ -52,8 +51,13 @@ const shownTitle = computed(() => conversationTitle(props.conversation.title))
 const isPool = computed(() => props.conversation.pool !== undefined)
 const poolRunning = computed(() => isPool.value && isRunning(props.conversation.status))
 
-// The row's end holds, in the flow, the marks: the pin, the alarm clock and the device's
-// mark, each in a box as wide as its glyph (14, 14 and 16px), 6px from the row's
+const marks = computed(() => {
+  const { pool, device, pinned, scheduled, worktree } = props.conversation
+  return pool ? { profile: pool.profile, device } : { pinned, scheduled, worktree, device }
+})
+
+// The row's end holds the marks in the flow, each in a box as wide as its
+// glyph (16px for profiles and devices, 14px otherwise), 6px from the row's
 // end. They are marks, not buttons. Every glyph at the row's end, mark or button,
 // stands 6px from the next, as two side-by-side 20px buttons' 14px glyphs do, so
 // the spacing does not change where the buttons meet the marks, and a row with
@@ -81,11 +85,12 @@ const END_INSET_PX = 6
 /** An extra-small icon button (`IconButton` `xs`) is 20px with its glyph centered. */
 const BUTTON_INSET_PX = (20 - ICON_PX.in24) / 2
 
-/** The widths of the marks that stay on hover, the device's, the worktree's and the alarm clock's, from the row's end. */
+/** The widths of the marks that stay on hover, from the row's end. */
 const stayingMarks = computed(() => [
-  ...(props.conversation.device ? [ICON_PX.markIn28] : []),
-  ...(props.conversation.worktree ? [ICON_PX.in24] : []),
-  ...(props.conversation.scheduled ? [ICON_PX.in24] : []),
+  ...(marks.value.device ? [ICON_PX.markIn28] : []),
+  ...(marks.value.profile ? [ICON_PX.markIn28] : []),
+  ...(marks.value.worktree ? [ICON_PX.in24] : []),
+  ...(marks.value.scheduled ? [ICON_PX.in24] : []),
 ])
 
 /** Where the actions' right edge stands, from the row's: Archive's glyph where the pin's is. */
@@ -93,23 +98,17 @@ const actionsRight = computed(() =>
   stayingMarks.value.reduce((right, width) => right + width + MARK_GAP_PX, END_INSET_PX - BUTTON_INSET_PX))
 
 const titleMargin = computed(() => {
-  if (phone.value) {
+  if (phone.value || (isPool.value && !poolRunning.value)) {
     return ''
-  }
-  if (isPool.value) {
-    if (!poolRunning.value) {
-      return ''
-    }
-    return props.menuOpen ? 'mr-[26px]' : 'group-hover/row:mr-[26px]'
   }
   // Pinned: the pin holds the title back by Archive's glyph; Unpin's glyph, the gap before
   // Archive's and 12px remain, less the title's own 8px gap. Not pinned: the first mark
   // holds it back, and Archive's glyph, the gap and the 12px remain the same way; with no
   // mark only the row's end does.
-  const margin = props.conversation.pinned || stayingMarks.value.length
-    ? { hover: 'group-hover/row:mr-6', menu: 'mr-6' }
-    : { hover: 'group-hover/row:mr-[26px]', menu: 'mr-[26px]' }
-  return props.menuOpen ? margin.menu : margin.hover
+  const margin = marks.value.pinned || stayingMarks.value.length
+    ? { hover: 'group-hover/row:mr-6', focus: 'group-focus-within/row:mr-6', menu: 'mr-6' }
+    : { hover: 'group-hover/row:mr-[26px]', focus: 'group-focus-within/row:mr-[26px]', menu: 'mr-[26px]' }
+  return props.menuOpen ? margin.menu : [margin.hover, isPool.value && margin.focus]
 })
 
 const pinClass = computed(() => {
@@ -163,19 +162,25 @@ const rowClass = computed(() => [
       v-else
       :data-sidebar-title="conversation.id"
       class="min-w-0 flex-1 overflow-clip text-ellipsis whitespace-nowrap transition-[margin] duration-[80ms] ease-out"
-      :class="[!isPool && conversation.unread && !open ? 'text-fg-emphasis' : '', conversation.pool?.profile ? '' : titleMargin]"
+      :class="[!isPool && conversation.unread && !open ? 'text-fg-emphasis' : '', titleMargin]"
       @dblclick="!isPool && emit('renameStart', conversation.id)"
     >{{ shownTitle }}</span>
-    <Tag
-      v-if="!renaming && conversation.pool?.profile"
-      class="shrink-0 transition-[margin] duration-[80ms] ease-out"
-      :class="titleMargin"
-    >{{ conversation.pool.profile }}</Tag>
-    <!-- The pin's glyph, the alarm clock, the worktree's mark and the device's mark end the row, in the flow, so the title never
-         reaches them. The marks stay on hover; the pin gives its place to Archive. -->
-    <span v-if="!renaming && !isPool && (conversation.pinned || conversation.device || conversation.scheduled || conversation.worktree)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
+    <!-- The marks stay on hover; only the pin gives its place to Archive. -->
+    <span v-if="!renaming && (marks.pinned || stayingMarks.length)" class="flex shrink-0 items-center gap-1.5 phone:gap-0.5">
+      <Tooltip
+        v-if="marks.profile"
+        tag="span"
+        :content="marks.profile"
+        role="img"
+        :aria-label="marks.profile"
+        class="flex h-6 w-4 shrink-0 items-center justify-center text-fg-muted phone:size-8"
+      >
+        <span class="flex size-4 items-center justify-center rounded-full bg-overlay/10 text-[10px] font-semibold leading-none phone:size-5 phone:text-[12px]">
+          {{ marks.profile.charAt(0).toUpperCase() }}
+        </span>
+      </Tooltip>
       <span
-        v-if="conversation.pinned"
+        v-if="marks.pinned"
         class="pointer-events-none flex h-6 w-3.5 items-center justify-center text-fg-muted transition-opacity phone:size-8"
         :class="pinClass"
       >
@@ -183,7 +188,7 @@ const rowClass = computed(() => [
       </span>
       <!-- The alarm clock marks a conversation with schedules, even when all are paused. -->
       <span
-        v-if="conversation.scheduled"
+        v-if="marks.scheduled"
         role="img"
         :aria-label="scheduleText('mark')"
         class="flex h-6 w-3.5 shrink-0 items-center justify-center text-fg-muted phone:size-8"
@@ -192,26 +197,25 @@ const rowClass = computed(() => [
       </span>
       <!-- The worktree's mark says it works in a linked worktree of its project, which its tip names; a mark only. -->
       <Tooltip
-        v-if="conversation.worktree"
-        :content="deviceText('directory.worktree', { name: conversation.worktree })"
+        v-if="marks.worktree"
+        :content="deviceText('directory.worktree', { name: marks.worktree })"
         tag="span"
         class="flex h-6 w-3.5 shrink-0 items-center justify-center text-fg-muted phone:size-8"
       >
         <WorktreeIcon
           role="img"
-          :aria-label="deviceText('directory.worktree', { name: conversation.worktree })"
+          :aria-label="deviceText('directory.worktree', { name: marks.worktree })"
           :size="phone ? ICON_PX.in32 : ICON_PX.in24"
         />
       </Tooltip>
-      <DeviceMark v-if="conversation.device" :device="conversation.device" />
+      <DeviceMark v-if="marks.device" :device="marks.device" />
     </span>
-    <!-- While renaming the field has the whole row: no actions, no pin glyph over it. The actions
-         stand where the pin is, and left of the alarm clock and the device's mark when the row is not pinned. -->
+    <!-- While renaming the field has the whole row. Otherwise the actions stand left of the marks. -->
     <span
       v-if="!renaming && !phone && (!isPool || poolRunning)"
       class="on-fill absolute inset-y-0 flex items-center transition-opacity"
       :class="menuOpen ? 'opacity-100' : 'opacity-0 group-hover/row:opacity-100 focus-within:opacity-100'"
-      :style="{ right: `${isPool ? END_INSET_PX - BUTTON_INSET_PX : actionsRight}px` }"
+      :style="{ right: `${actionsRight}px` }"
     >
       <template v-if="isPool">
         <span data-sidebar-action="stop" class="flex items-center">

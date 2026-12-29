@@ -92,11 +92,8 @@ export interface SidebarConversation {
    * request read but not answered still waits in the conversation, but its row is settled.
    */
   needsYou?: boolean
-  /**
-   * The paired device a conversation outside a project runs on, which its row's end shows;
-   * absent on the Cloud and in a project.
-   */
-  device?: SidebarDevice
+  /** A pool worker's execution target, or a plain conversation's paired device outside a project. */
+  device?: SidebarRowDevice
   /** Whether it has schedules, paused ones included. */
   scheduled?: boolean
   /** The name git gives the linked worktree it works in, which a mark at its row's end shows. */
@@ -104,6 +101,9 @@ export interface SidebarConversation {
   /** Pool membership when this conversation belongs to a project worker pool. */
   pool?: SidebarPoolMember
 }
+
+/** The device mark at the end of a project or conversation row. */
+export type SidebarRowDevice = SidebarDevice | { kind: 'cloud' }
 
 /** A device as a row's mark shows it: by name, state and mark (`shownMark`), or as one since removed. */
 export type SidebarDevice =

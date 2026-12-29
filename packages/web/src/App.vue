@@ -142,7 +142,7 @@ const sidebarConversations = keptComputed(() =>
       pinned: conversation.pinned,
       unread: conversation.unread,
       needsYou: conversation.needsYou,
-      device: resources.conversationDevice(conversation.target),
+      device: resources.conversationDevice(conversation),
       scheduled: conversation.scheduled,
       worktree: conversation.worktree,
       pool: conversation.pool,

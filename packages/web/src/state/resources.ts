@@ -11,7 +11,6 @@ import {
   poolStopAllAnswerSchema,
   projectAnswerSchema,
   type ChangeProject,
-  type ConversationTarget,
   type CreateProject,
   type DeviceDto,
   type InitiatingWorkflowChoice,
@@ -30,12 +29,13 @@ import { SIDEBAR_WIDTH } from '@jush-ai/web-ui/sidebar/sidebar-width'
 import { sidebarEntries } from '@jush-ai/web-ui/plugins/page'
 import type { PairingDevice } from '@jush-ai/web-ui/devices/pairing'
 import { vendorLogo } from '@jush-ai/web-ui/settings/vendor-logos'
-import type { SidebarDevice } from '@jush-ai/web-ui/sidebar/types'
+import { projectRowDevice } from '@jush-ai/web-ui/sidebar/project-devices'
+import type { SidebarDevice, SidebarRowDevice } from '@jush-ai/web-ui/sidebar/types'
 import { PLUGIN_PAGES } from '../plugins/generated/pages'
 import { pluginEnabled } from '../plugins/enabled'
 import { deviceMarkOf, targetKindOf } from './devices'
 import { emptyLocalState, readLocalState, writeLocalState } from './local'
-import type { Device, Project } from './types'
+import type { Conversation, Device, Project } from './types'
 
 /** Product data and page state. Components own interaction and presentation. */
 /** The file browser's name of each platform a runner reports. */
@@ -160,13 +160,18 @@ export const useResources = defineStore('resources', () => {
       ? { kind: 'paired', name: device.name, state: device.state, downloadPercent: device.downloadPercent, mark: deviceMarkOf(device, devices) }
       : { kind: 'removed' }
   }
-  /**
-   * The device a conversation's sidebar row shows: for one outside a project on a paired device, its
-   * name and state, or that it was removed; none on the Cloud, in a project, or before the first
-   * snapshot names the devices.
-   */
-  function conversationDevice(target: ConversationTarget): SidebarDevice | undefined {
-    return target.kind === 'device' && product.snapshot ? sidebarDevice(target.deviceId) : undefined
+  /** A pool's folder tells who owns a worker, not where it runs. Follow its own target. */
+  function conversationDevice({ target, pool }: Pick<Conversation, 'target' | 'pool'>): SidebarRowDevice | undefined {
+    if (target.kind === 'device') {
+      return product.snapshot ? sidebarDevice(target.deviceId) : undefined
+    }
+    if (!pool) {
+      return undefined
+    }
+    if (target.kind === 'cloud') {
+      return { kind: 'cloud' }
+    }
+    return projectDevices.value.get(target.projectId)
   }
   // A project that says what it said stays the same object, so its header is
   // not drawn again at each change of the state (`keepSame`).
@@ -192,6 +197,7 @@ export const useResources = defineStore('resources', () => {
       return { ...checkout, targetKind: 'device', device: sidebarDevice(project.deviceId) }
     }),
   )
+  const projectDevices = computed(() => new Map(projects.value.map((project) => [project.id, projectRowDevice(project)])))
   const hidden = { provider: preferences.hidesProvider, model: preferences.hidesModel }
   const providers = computed(() =>
     (product.snapshot?.providers ?? []).map((provider) =>

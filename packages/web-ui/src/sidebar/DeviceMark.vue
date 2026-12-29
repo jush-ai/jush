@@ -7,7 +7,7 @@ import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import { usePhone } from '@jush-ai/web-ui/ui/phone'
 import { deviceIcon } from '@jush-ai/web-ui/targets/icons'
 import { deviceStatusLabel } from '@jush-ai/web-ui/devices/state'
-import type { SidebarDevice } from './types'
+import type { SidebarRowDevice } from './types'
 
 /**
  * Where a row's work runs, as the row's end shows it: a conversation's and a
@@ -27,7 +27,7 @@ import type { SidebarDevice } from './types'
  * matches the row's buttons beside it.
  */
 const props = defineProps<{
-  device: SidebarDevice | { kind: 'cloud' }
+  device: SidebarRowDevice
 }>()
 
 const phone = usePhone()

@@ -12,6 +12,18 @@ import { productWould } from '../product-would'
 
 const PROJECT_ID = 'p-aurora'
 const WORKFLOW_ID = 'build-pool'
+const projectDevice = { kind: 'paired', name: 'alex-mbp', state: 'online', mark: GALLERY_MARKS.mac } as const
+
+function workerTarget(number: number): Pick<SidebarConversation, 'projectId' | 'device'> {
+  switch (number % 3) {
+    case 0: return { projectId: null, device: { kind: 'cloud' } }
+    case 1: return {
+      projectId: null,
+      device: { kind: 'paired', name: 'build-box', state: 'online', mark: GALLERY_MARKS.ubuntu },
+    }
+    default: return { projectId: PROJECT_ID, device: projectDevice }
+  }
+}
 
 function initialConversations(): SidebarConversation[] {
   return [
@@ -38,7 +50,7 @@ function initialConversations(): SidebarConversation[] {
       title: 'Refactor shader cache keys',
       updatedAt: ago(25_000),
       status: 'active',
-      projectId: PROJECT_ID,
+      ...workerTarget(5),
       pinned: false,
       unread: null,
       pool: {
@@ -54,7 +66,7 @@ function initialConversations(): SidebarConversation[] {
       title: 'Audit frame allocator bounds',
       updatedAt: ago(55_000),
       status: 'awaiting_commands',
-      projectId: PROJECT_ID,
+      ...workerTarget(4),
       pinned: false,
       unread: null,
       pool: {
@@ -119,7 +131,7 @@ const projects = computed<SidebarProject[]>(() => [
     name: 'aurora-engine',
     path: '/Users/alex/Projects/aurora-engine',
     targetKind: 'device',
-    device: { kind: 'paired', name: 'alex-mbp', state: 'online', mark: GALLERY_MARKS.mac },
+    device: projectDevice,
     savedScope: 'conversation',
     savedCount: 0,
     ...(poolEnabled.value
@@ -151,7 +163,7 @@ function selectConversation(id: string): void {
       title: inHistory.title,
       updatedAt: inHistory.endedAt,
       status: 'idle',
-      projectId: PROJECT_ID,
+      ...workerTarget(inHistory.number),
       pinned: false,
       unread: null,
       pool: {
@@ -185,7 +197,7 @@ function spawnWorker(): void {
       title: titles[num % titles.length]!,
       updatedAt: new Date().toISOString(),
       status: 'active',
-      projectId: PROJECT_ID,
+      ...workerTarget(num),
       pinned: false,
       unread: null,
       pool: {
