@@ -43,7 +43,12 @@ export function createConversationClient(
     await before()
     signal.throwIfAborted()
     return connectTransport(conversation)
-  }, options)
+  }, {
+    ...options,
+    // Every page lane, including the Agents window's, reconstructs the
+    // same command views. Only the metadata frames vary by consumer.
+    understands: [...(options.understands ?? []), 'shell_progress'],
+  })
 }
 
 /** Opens the lane of `conversation`, and answers its transport at once. */

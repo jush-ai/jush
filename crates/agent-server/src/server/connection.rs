@@ -26,6 +26,8 @@
 //! - Each `abort` stops one thing. A requested save confirmation follows
 //!   separately so a slow disk can't hold the draft or the next frame.
 
+mod progress;
+
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
@@ -39,7 +41,7 @@ use jush_agent_session::{
 use jush_agent_tools::DeviceResolver;
 use jush_conversation_lane_protocol::{
     AgentCode, ClientFrame, ClientFrameKind, EditOutcome, EditRequest, Follow, Followed, Held, RegenerateRequest,
-    Refusal, RemoveOutcome, STORED_EPOCH, SendMessage, ServerFrame, SteerOutcome, Version,
+    Refusal, RemoveOutcome, STORED_EPOCH, SendMessage, ServerFrame, SteerOutcome, Understood, Version,
 };
 use jush_provider_common::Ahead;
 use jush_shared_types::{BlockId, NodeId, QueuedMessage, SessionPhase, TurnId};
@@ -115,6 +117,7 @@ fn agent_ended() -> Refusal {
 /// frame.
 pub(crate) struct Outbox {
     sender: RefCell<Option<mpsc::Sender<Vec<ServerFrame>>>>,
+    progress: RefCell<Option<progress::CommandTails>>,
     /// Shared with the receiving end, which holds no sender: the channel
     /// closes once the connection and its tree let go of the outbox.
     lagged: Rc<Cell<bool>>,
@@ -127,6 +130,7 @@ impl Outbox {
         let lagged = Rc::new(Cell::new(false));
         let outbox = Rc::new(Self {
             sender: RefCell::new(Some(sender)),
+            progress: RefCell::default(),
             lagged: lagged.clone(),
         });
         (
@@ -145,11 +149,17 @@ impl Outbox {
     }
 
     /// Queues the frames of one step, which go in one message.
-    pub(crate) fn push_step(&self, frames: Vec<ServerFrame>) -> bool {
+    pub(crate) fn push_step(&self, mut frames: Vec<ServerFrame>) -> bool {
         let mut sender = self.sender.borrow_mut();
         let Some(queue) = sender.as_ref() else {
             return false;
         };
+        // No step can be skipped: a failed enqueue ends the connection.
+        if let Some(tails) = self.progress.borrow_mut().as_mut() {
+            for frame in &mut frames {
+                tails.encode(frame);
+            }
+        }
         match queue.try_send(frames) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
@@ -263,8 +273,8 @@ impl<H: DeviceResolver> Connection<H> {
     /// becomes, and the page waits for the answer of the `send_saved` it sent.
     pub async fn handle_as(&self, frame: ClientFrame, command: ClientFrameKind) -> bool {
         match frame {
-            ClientFrame::Open { follows, .. } => {
-                self.open(follows).await;
+            ClientFrame::Open { follows, understands, .. } => {
+                self.open(follows, understands.contains(&Understood::ShellProgress)).await;
                 false
             }
             ClientFrame::Close {} => {
@@ -277,6 +287,11 @@ impl<H: DeviceResolver> Connection<H> {
             }
             ClientFrame::Unfollow { value } => {
                 self.follows.unregister(&value);
+                if let Followed::Transcript { node } = value
+                    && self.outbox.progress.borrow_mut().as_mut().is_some_and(|tails| tails.forget(&node))
+                {
+                    self.send(ServerFrame::ShellReset { node });
+                }
                 false
             }
             frame => match self.attached() {
@@ -486,7 +501,7 @@ impl<H: DeviceResolver> Connection<H> {
     ///
     /// A live tree already follows the conversation's model selection. A second
     /// `open` on one connection is refused.
-    async fn open(&self, follows: Vec<Follow>) {
+    async fn open(&self, follows: Vec<Follow>, progress: bool) {
         if self.attached().is_some() {
             self.reject(
                 ClientFrameKind::Open,
@@ -524,6 +539,7 @@ impl<H: DeviceResolver> Connection<H> {
         let held: Vec<Held> = follows.iter().map(|follow| follow.holds.clone()).collect();
         let saved = self.saved_for(&held).await;
         let building = Instant::now();
+        *self.outbox.progress.borrow_mut() = progress.then(progress::CommandTails::default);
         tree.attach(self.id, self.outbox.clone(), self.follows.clone());
         // In the step that attached it, with nothing awaited between: no
         // change falls between the attachment and the follows, and a stale

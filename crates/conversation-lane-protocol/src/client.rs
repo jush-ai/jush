@@ -15,6 +15,9 @@ pub enum Understood {
     /// `metadata_changed`, which sends the fields of the metadata that
     /// changed rather than the whole of it.
     MetadataChanged,
+    /// `shell_progress` after a command's first view, and `shell_reset`
+    /// when a follow stops with commands in flight.
+    ShellProgress,
 }
 
 /// A frame the web app sends. The connection belongs to one conversation, so

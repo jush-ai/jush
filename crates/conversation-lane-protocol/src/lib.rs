@@ -47,6 +47,7 @@
 //!                         <----------- agent { version }
 //!                         <----------- request_output, cache_chart,
 //!                                      shell_output, as they change
+//!                         <----------- shell_progress (if requested)
 //! ```
 //!
 //! # Versions
@@ -94,7 +95,7 @@ pub use agents::{AgentEntry, AgentRole, SideQuestion, Subagent};
 pub use cost::{AgentCost, CacheChart, CacheMiss, ChartPoint, CostPrice, CostTotals};
 pub use follow::{Follow, Followed, Held};
 pub use server::{
-    AbortResult, AbortTarget, AgentCode, AttachmentSourceDto, CommandView, ConversationAttachment, EditOutcome, ReplyBlockFacts,
+    AbortResult, AbortTarget, AgentCode, AttachmentSourceDto, CommandProgress, CommandView, ConversationAttachment, EditOutcome, ReplyBlockFacts,
     Failures, JobModel, JobPhase, Refusal,
     RequestOutput, ServerFrame, RemoveOutcome, ShellStatus, SteerOutcome, TurnSpeed,
 };

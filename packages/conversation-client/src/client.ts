@@ -26,6 +26,7 @@ import {
 import { MAX_PAGE_MESSAGE_BYTES } from '@jush-ai/protocol'
 import { asError, createId } from '@jush-ai/utils'
 import type { ConversationClientListener, ClientSessionEvent, ServerFrameOf } from './events'
+import { CommandTails } from './progress'
 import type { HeldEdge, TranscriptRead } from './transcript'
 import { FrameTooLargeError, type ConversationClientTransport } from './transport'
 
@@ -230,7 +231,7 @@ export interface ConversationClientOptions {
    * it. A frame neither the protocol nor it takes drops the connection.
    */
   conversationFrame?: (frame: unknown) => ConversationFrameTake | null
-  /** The frames `conversationFrame` takes that a page takes only when its `open` names them. */
+  /** Optional frames the client or its `conversationFrame` can take on this lane. */
   understands?: readonly Understood[]
   /**
    * The conversation's own values the client follows: all of them by default.
@@ -332,6 +333,7 @@ export class ConversationClient {
    */
   private readonly refollowing = new Set<keyof ConversationTags>()
   private readonly understands: readonly Understood[]
+  private commandTails?: CommandTails
   private readonly values: readonly (keyof ConversationTags)[]
   /** Ends the reads when the client is disposed. */
   private readonly detached = new AbortController()
@@ -388,6 +390,9 @@ export class ConversationClient {
     if (this.disposed) {
       throw new Error('Agent connection closed')
     }
+    if (this.transport) {
+      throw new Error('Agent connection already open')
+    }
     this.root = root
     this.held = options.held ?? (() => undefined)
     this.draft = options.draft
@@ -437,6 +442,15 @@ export class ConversationClient {
       if (this.disposed || ended.signal.aborted) {
         transport.close()
         throw ended.signal.reason ?? new Error('Agent connection closed')
+      }
+      // Another attempt can have connected during the reads or the await.
+      // Two listeners must never advance one lane's command bases.
+      if (this.transport) {
+        transport.close()
+        throw new Error('Agent connection already open')
+      }
+      if (this.understands.includes('shell_progress')) {
+        this.commandTails = new CommandTails()
       }
       const stopFrames = transport.onFrame((frame) => this.receive(frame))
       const stopClose = transport.onClose((error) => this.disconnect(error))
@@ -882,6 +896,7 @@ export class ConversationClient {
     this.detachTransport()
     transport.close()
     this.refollowing.clear()
+    this.commandTails = undefined
     this.rejectWaiters(error)
     this.emit({ type: 'disconnected', error })
   }
@@ -1148,6 +1163,9 @@ export class ConversationClient {
         this.changeAgent(frame)
         return
       case 'stale':
+        if (frame.value.kind === 'transcript') {
+          this.commandTails?.forget(frame.value.node)
+        }
         this.stale(frame.value)
         return
       case 'rebased':
@@ -1204,6 +1222,7 @@ export class ConversationClient {
         return
       }
       case 'closed':
+        this.commandTails?.clear()
         for (const subscription of this.subscriptions.values()) {
           subscription.state = { status: 'none' }
         }
@@ -1221,14 +1240,23 @@ export class ConversationClient {
         }
         this.rejectAborts(new Error('Session closed'))
         return
+      case 'shell_reset':
+        this.commandTails?.forget(frame.node)
+        return
+      case 'shell_progress':
       case 'shell_output': {
+        const view = this.commandTails ? this.commandTails.take(frame) : frame
+        if (view?.type !== 'shell_output') {
+          this.disconnect(new Error('Command progress did not follow its output'))
+          return
+        }
         // A command's view pushed while its node's page is read goes after
         // the page's own commands, whichever of the two is older.
         const state = this.subscriptions.get(frame.node)?.state
         if (state?.status === 'reading') {
-          state.frames.push(frame)
-        } else {
-          this.emit(frame)
+          state.frames.push(view)
+        } else if (state?.status === 'current') {
+          this.emit(view)
         }
         return
       }

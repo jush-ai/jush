@@ -10,7 +10,7 @@ import { NO_COST, agentCost, conversationCost, recentOf, type CostShown, type Co
 import { boundedHistory, latestBlocks, type TranscriptReveal } from '@jush-ai/web-ui/agent/history'
 import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { finishedSubagents, runningSubagents } from '@jush-ai/web-ui/agent/subagents'
-import { parseScopedCommandId } from '@jush-ai/web-ui/agent/terminals'
+import { isTerminalRunning, parseScopedCommandId } from '@jush-ai/web-ui/agent/terminals'
 import { ConversationRuntime, RemovalRefusedError, isRecordedTurnFailure, untilUnsent } from '@jush-ai/web-ui/agent/conversation-runtime'
 import {
   beginSavedEdit,
@@ -2487,12 +2487,20 @@ export const useConversations = defineStore('conversations', () => {
     return shown !== null && !ahead.includes(shown) && conversation.subagents.some((agent) => agent.id === shown) ? [...ahead, shown] : ahead
   }
 
-  /** The side questions whose cards are open, whose latest pages the opening reads with the root's. */
+  /** A folded card can still own a taskbar command that needs its final frame. */
   function sideNodes(conversation: Conversation): string[] {
-    return conversation.sides.flatMap((side) => (side.listed && !side.record.folded ? [side.id] : []))
+    return conversation.sides.flatMap((side) => {
+      if (!side.listed) {
+        return []
+      }
+      const shown = !side.record.folded || conversation.terminals.some(
+        (terminal) => terminal.subagentId === side.id && isTerminalRunning(terminal.phase),
+      )
+      return shown ? [side.id] : []
+    })
   }
 
-  /** Follows the open side questions on `conversation`'s own lane. */
+  /** Follows the side questions the card or the taskbar shows on the conversation's own lane. */
   function createFollowing(runtime: ConversationRuntime) {
     return {
       changed(now: readonly string[], before: readonly string[]): void {
