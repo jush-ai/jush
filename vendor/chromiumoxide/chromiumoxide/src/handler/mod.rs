@@ -656,8 +656,7 @@ impl Stream for Handler {
                                 } else {
                                     pin.targets
                                         .get_mut(&requested)
-                                        .and_then(|related| related.get_or_create_page())
-                                        .map(|page| Page::from(page.clone()))
+                                        .and_then(|related| related.related_page(cx))
                                 };
                                 let _ = tx.send(page);
                             }

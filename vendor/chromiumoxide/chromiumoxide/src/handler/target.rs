@@ -3,7 +3,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-use chromiumoxide_cdp::cdp::browser_protocol::target::DetachFromTargetParams;
 use futures::channel::oneshot::Sender;
 use futures::stream::Stream;
 use futures::task::{Context, Poll};
@@ -13,7 +12,10 @@ use chromiumoxide_cdp::cdp::browser_protocol::page::{FrameId, GetFrameTreeParams
 use chromiumoxide_cdp::cdp::browser_protocol::{
     browser::BrowserContextId,
     log as cdplog, performance,
-    target::{AttachToTargetParams, SessionId, SetAutoAttachParams, TargetId, TargetInfo},
+    target::{
+        AttachToTargetParams, FilterEntry, SessionId, SetAutoAttachParams, TargetFilter, TargetId,
+        TargetInfo,
+    },
 };
 use chromiumoxide_cdp::cdp::events::CdpEvent;
 use chromiumoxide_types::{Command, Method, Request, Response};
@@ -36,9 +38,7 @@ use crate::handler::viewport::Viewport;
 use crate::handler::{PageInner, REQUEST_TIMEOUT};
 use crate::listeners::{EventListenerRequest, EventListeners};
 use crate::{ArcHttpRequest, page::Page};
-use chromiumoxide_cdp::cdp::js_protocol::runtime::{
-    ExecutionContextId, RunIfWaitingForDebuggerParams,
-};
+use chromiumoxide_cdp::cdp::js_protocol::runtime::ExecutionContextId;
 use std::time::Duration;
 
 macro_rules! advance_state {
@@ -180,6 +180,18 @@ impl Target {
         self.page.as_ref().map(|p| p.inner())
     }
 
+    /// The parent can ask for a child already polled in this pass. Poll
+    /// again when creating its receiver, or the first command to an idle
+    /// frame has no waker and waits for an unrelated browser event.
+    pub(crate) fn related_page(&mut self, cx: &Context<'_>) -> Option<Page> {
+        let new = self.page.is_none();
+        let page = self.get_or_create_page()?;
+        if new {
+            cx.waker().wake_by_ref();
+        }
+        Some(Page::from(page.clone()))
+    }
+
     pub fn is_page(&self) -> bool {
         self.r#type().is_page()
     }
@@ -274,31 +286,6 @@ impl Target {
             CdpEvent::PageLifecycleEvent(ev) => self.frame_manager.on_page_lifecycle_event(ev),
             CdpEvent::PageFrameStartedLoading(ev) => {
                 self.frame_manager.on_frame_started_loading(ev);
-            }
-
-            // `Target` events
-            CdpEvent::TargetAttachedToTarget(ev) => {
-                if ev.waiting_for_debugger {
-                    let runtime_cmd = RunIfWaitingForDebuggerParams::default();
-
-                    self.queued_events.push_back(TargetEvent::Request(Request {
-                        method: runtime_cmd.identifier(),
-                        session_id: Some(ev.session_id.clone().into()),
-                        params: serde_json::to_value(runtime_cmd).unwrap(),
-                    }));
-                }
-
-                if "service_worker" == &ev.target_info.r#type {
-                    let detach_command = DetachFromTargetParams::builder()
-                        .session_id(ev.session_id.clone())
-                        .build();
-
-                    self.queued_events.push_back(TargetEvent::Request(Request {
-                        method: detach_command.identifier(),
-                        session_id: self.session_id.clone().map(Into::into),
-                        params: serde_json::to_value(detach_command).unwrap(),
-                    }));
-                }
             }
 
             // `NetworkManager` events
@@ -603,7 +590,14 @@ impl Target {
         let attach = SetAutoAttachParams::builder()
             .flatten(true)
             .auto_attach(true)
-            .wait_for_debugger_on_start(true)
+            // Only child frames need a page session. Chrome can pause even
+            // a worker the filter excludes, leaving no session to resume it.
+            // Explicit debugging has its own connection.
+            .wait_for_debugger_on_start(false)
+            .filter(TargetFilter::new(vec![
+                FilterEntry::builder().r#type("iframe").build(),
+                FilterEntry::builder().exclude(true).build(),
+            ]))
             .build()
             .unwrap();
         let enable_performance = performance::EnableParams::default();
