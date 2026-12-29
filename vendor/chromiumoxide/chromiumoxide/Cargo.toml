@@ -233,6 +233,7 @@ patches = [
     "Touch emulation only for a viewport that has touch, so a page keeps a fine pointer with hover",
     "A same-document navigation completes its watcher at once instead of waiting for a load that never comes",
     "Flattened child targets (out-of-process frames) are registered with their parent's session, their console messages reach their tab, and target creation and attachment may arrive in either order",
+    "Auto-attach only to out-of-process frames without pausing workers, and poll a new child page's command receiver even on an idle connection",
     "License files have Unix line endings",
     "The CDP connection is tokio-tungstenite 0.29, the workspace's WebSocket, in place of async-tungstenite 0.32 with a second tungstenite",
     "Connecting takes the DevTools WebSocket URL only: the lookup over HTTP at json/version, which alone needed reqwest 0.13, is left out, since Jush connects to the Chrome it launched",
