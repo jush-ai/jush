@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_runner_protocol::direct::{
     BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
-    Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadOpened, ResidentBinding, StreamWatched,
+    Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadMark, ReadOpened, ReadProof, ResidentBinding, StreamWatched,
     TextOpened, WATCH_HEARTBEAT, WriteEnd,
 };
 use jush_live_view_protocol::{FrameSplitter, VIDEO_FRAME, raw_kind};
@@ -50,6 +50,7 @@ pub struct FileRange {
     pub size: u64,
     pub version: String,
     pub modified: jush_runner_protocol::wire::Timestamp,
+    pub mark: Option<ReadMark>,
     pub read_at: ReadAt,
     pub body: ByteStream,
 }
@@ -95,7 +96,7 @@ pub struct StreamRequest {
 /// the peers' thread, and ends, dropped, when its channel closes.
 pub trait Operations: Send + Sync + 'static {
     /// A file's bytes from `offset`, `length` of them or to its end.
-    fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>)
+    fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>, proof: Option<ReadProof>)
     -> Answer<FileRange>;
     /// A verified part of a snapshot or a preview made from it.
     fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)>;
@@ -333,9 +334,10 @@ async fn carry_out(
             offset,
             length,
             version,
+            proof,
             ..
         } => {
-            let range = match operations.read(scope, path, offset.unwrap_or(0), length).await {
+            let range = match operations.read(scope, path, offset.unwrap_or(0), length, proof).await {
                 Ok(range) => range,
                 Err(error) => {
                     out.refuse(error).await;
@@ -353,7 +355,7 @@ async fn carry_out(
                 out.refuse(error).await;
                 return;
             }
-            let Some(opened) = ReadOpened::new(range.size, range.version, range.modified, range.read_at) else {
+            let Some(opened) = ReadOpened::new(range.size, range.version, range.modified, range.read_at, range.mark) else {
                 let error = ChannelError::new(
                     ChannelErrorCode::DeviceOperationFailed,
                     500,

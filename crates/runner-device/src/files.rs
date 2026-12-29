@@ -36,9 +36,10 @@
 //! The pipe itself keeps no deadline.
 
 use std::{
+    collections::HashMap,
     io::{self, SeekFrom},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use bytes::Bytes;
@@ -57,6 +58,7 @@ use jush_runner_process::{
     pipes::{PipeClient, UploadBody, report_pipe, report_queued},
     private_files::{chmod, io_error},
 };
+use jush_runner_protocol::direct::{ReadMark, ReadProof};
 use jush_runner_protocol::wire::{self, Inbound, PipeRef, ReadAt};
 
 use crate::{fs::error_code, git::GitService, search::Search};
@@ -68,6 +70,7 @@ pub struct FileTransfers {
     output: mpsc::UnboundedSender<wire::Frame>,
     pipes: PipeClient,
     transfers: TaskTracker,
+    proofs: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// Ends every transfer: cancelled by `close` and by the device connection's
     /// shutdown.
     cancel: CancellationToken,
@@ -83,7 +86,14 @@ impl FileTransfers {
             output,
             pipes,
             transfers: TaskTracker::new(),
+            proofs: Arc::default(),
             cancel,
+        }
+    }
+
+    pub fn cancel_read(&self, id: &str) {
+        if let Some(cancel) = self.proofs.lock().expect("the proof table is intact").get(id) {
+            cancel.cancel();
         }
     }
 
@@ -97,6 +107,7 @@ impl FileTransfers {
             offset,
             length,
             version: held,
+            proof,
             output,
         } = message
         else {
@@ -109,8 +120,17 @@ impl FileTransfers {
         let reply = self.output.clone();
         let pipes = self.pipes.clone();
         let transfer = self.cancel.child_token();
+        // Register before returning to the ordered control channel. The
+        // very next message can cancel this read, even before it runs.
+        let proofs = proof.as_ref().map(|_| {
+            self.proofs.lock().expect("the proof table is intact").insert(id.clone(), transfer.clone());
+            self.proofs.clone()
+        });
         self.transfers.spawn(async move {
-            let read = open_upload(target, offset.unwrap_or(0), length, held.as_deref(), &transfer).await;
+            let read = open_upload(target, offset.unwrap_or(0), length, held.as_deref(), proof, &transfer).await;
+            if let Some(proofs) = proofs {
+                proofs.lock().expect("the proof table is intact").remove(&id);
+            }
             let read = match read {
                 Ok(read) => read,
                 Err(error) => {
@@ -525,41 +545,67 @@ pub async fn open_read(
     offset: u64,
     length: Option<u64>,
     held: Option<&str>,
+    proof: Option<ReadProof>,
     cancel: &CancellationToken,
 ) -> io::Result<OpenedRead> {
-    let (file, len, stat) = open_range(target, offset, length, cancel).await?;
-    let opened = opened_file(stat, held);
-    let body: Option<FileBody> = (!opened.unchanged).then(|| Box::pin(chunks(file.take(len))) as FileBody);
+    let (opened, source) = source(target, offset, length, held, proof, cancel).await?;
+    let body: Option<FileBody> = source.map(|source| match source {
+        Source::File(file, len) => Box::pin(chunks(file.take(len))) as FileBody,
+        Source::Checked(bytes) => Box::pin(futures_util::stream::iter([Ok(bytes)])),
+    });
     Ok(OpenedRead { opened, body })
 }
 
-/// What a read that holds the versions `held` names answers of a file of
-/// `stat`.
-fn opened_file(stat: wire::FileStat, held: Option<&str>) -> wire::OpenedFile {
+/// Ordinary reads keep streaming the open file. Both paths expose only a
+/// checked window after a move. Don't reopen the name after checking it.
+enum Source {
+    File(fs::File, u64),
+    Checked(Bytes),
+}
+
+async fn source(
+    target: io::Result<PathBuf>, offset: u64, length: Option<u64>, held: Option<&str>,
+    proof: Option<ReadProof>, cancel: &CancellationToken,
+) -> io::Result<(wire::OpenedFile, Option<Source>)> {
+    let (file, len, stat) = open_range(target, offset, length, cancel).await?;
     let version = wire::file_version(stat.size, stat.mtime.0);
     let unchanged = held.is_some_and(|held| wire::names_version(held, &version));
-    wire::OpenedFile {
-        stat,
-        version,
-        unchanged,
+    let mut opened = wire::OpenedFile { stat, version, unchanged, mark: None };
+    if unchanged {
+        return Ok((opened, None));
     }
+    if len == 0 && proof.is_none() {
+        return Ok((opened, Some(Source::File(file, len))));
+    }
+    let file = file.into_std().await;
+    let (file, stamp) = tokio::task::spawn_blocking(move || {
+        let stamp = crate::marks::stamp(&file).ok();
+        (file, stamp)
+    }).await.map_err(io::Error::other)?;
+    let Some(proof) = proof else {
+        opened.mark = stamp.map(|stamp| ReadMark { stamp, digest: None, window: None });
+        return Ok((opened, Some(Source::File(fs::File::from_std(file), len))));
+    };
+    if stamp.as_ref() != Some(&proof.stamp) || length != Some(len) {
+        return Err(io::Error::other("The open file changed"));
+    }
+    let stamp = proof.stamp.clone();
+    let (digest, window, bytes) = crate::copies::resume(file, opened.stat.size, offset, len, proof, cancel.clone()).await?;
+    opened.mark = Some(ReadMark { stamp, digest: Some(digest), window: Some(window) });
+    Ok((opened, Some(Source::Checked(bytes))))
 }
 
 /// [`open_read`] for the backend's `fs_readFile`: the range as an upload's
 /// body, which goes again from any offset (`jush_runner_process::pipes`).
 async fn open_upload(
-    target: io::Result<PathBuf>,
-    offset: u64,
-    length: Option<u64>,
-    held: Option<&str>,
-    cancel: &CancellationToken,
+    target: io::Result<PathBuf>, offset: u64, length: Option<u64>, held: Option<&str>,
+    proof: Option<ReadProof>, cancel: &CancellationToken,
 ) -> io::Result<UploadRead> {
-    let (file, len, stat) = open_range(target, offset, length, cancel).await?;
-    let opened = opened_file(stat, held);
-    let body = if opened.unchanged {
-        None
-    } else {
-        Some(UploadBody::new().file(file.into_std().await, offset, len))
+    let (opened, source) = source(target, offset, length, held, proof, cancel).await?;
+    let body = match source {
+        None => None,
+        Some(Source::File(file, len)) => Some(UploadBody::new().file(file.into_std().await, offset, len)),
+        Some(Source::Checked(bytes)) => Some(UploadBody::new().bytes(bytes)),
     };
     Ok(UploadRead { opened, body })
 }

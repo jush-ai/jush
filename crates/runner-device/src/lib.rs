@@ -57,6 +57,7 @@ pub mod fs;
 pub mod git;
 mod history;
 pub mod device;
+mod marks;
 pub mod numbers;
 mod repositories;
 pub mod search;

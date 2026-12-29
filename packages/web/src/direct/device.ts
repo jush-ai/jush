@@ -98,6 +98,11 @@ export class DeviceDirect {
     return this.state.choice === 'direct' ? this.peer : null
   }
 
+  /** Why an operation starts on the relay, not where a previous one finished. */
+  relayReason() {
+    return this.route === 'server' ? 'policy' : this.peer && this.rejectedAt !== null ? 'slower' : 'unavailable'
+  }
+
   /** The connected peer, whether or not the choice uses it, as its path is measured. */
   connected(): DirectPeer | null {
     return this.peer

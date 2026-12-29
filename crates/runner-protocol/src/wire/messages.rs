@@ -475,8 +475,15 @@ pub enum Inbound {
             with = "unwrap_or_skip"
         )]
         version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(dive)]
+        proof: Option<crate::direct::ReadProof>,
         output: PipeRef,
     },
+    /// Stop a pending proof of `fs_readFile` on this connection. The read
+    /// still reports its own result and pipe end. A late cancel does nothing.
+    #[serde(rename = "fs_cancelRead")]
+    FsCancelRead { id: String },
     /// The file's size and SHA-256, and none of its bytes, so the backend
     /// can tell whether it holds them already; a file over `limit` bytes
     /// answers its size alone, before a byte is read (`crates/runner-device/src/files.rs`).
@@ -1099,6 +1106,7 @@ impl Inbound {
             | Self::ArtifactLocation { .. }
             | Self::NumbersReserved { .. }
             | Self::FsReadFile { .. }
+            | Self::FsCancelRead { .. }
             | Self::FsHashFile { .. }
             | Self::FsWriteFile { .. }
             | Self::FsDownloadFile { .. }
@@ -2451,6 +2459,8 @@ pub struct OpenedFile {
     pub stat: FileStat,
     pub version: String,
     pub unchanged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<crate::direct::ReadMark>,
 }
 
 /// What `fs_hashFile` answers: the bytes hashed, their SHA-256, which names

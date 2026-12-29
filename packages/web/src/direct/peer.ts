@@ -19,7 +19,8 @@
  */
 import { z } from 'zod'
 import { watch } from 'vue'
-import { DIRECT_CONNECT_MS, DIRECT_MESSAGE_BYTES, DIRECT_PROBE_LABEL, DIRECT_QUEUE_BYTES } from '@jush-ai/protocol'
+import type { RelayReason } from './traffic'
+import { DIRECT_CONNECT_MS, DIRECT_MESSAGE_BYTES, DIRECT_PROBE_LABEL, DIRECT_QUEUE_BYTES, TRANSFER_IDLE_MS } from '@jush-ai/protocol'
 import type { DirectAddresses, DirectAttempt, DirectPermission, DirectStage } from '@jush-ai/web-ui/devices/direct'
 import { channelRefusalSchema, videoOpenedSchema, type ChannelErrorCode, type ChannelHeader, type ReadAt, type VideoOpened } from '../api/generated/web-api'
 
@@ -31,6 +32,13 @@ export class ChannelFailed extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'ChannelFailed'
+  }
+}
+
+/** Distinct from a close before opening: don't spend a second timeout on the same peer. */
+export class ChannelStalled extends ChannelFailed {
+  constructor() {
+    super('The direct channel made no progress')
   }
 }
 
@@ -68,6 +76,14 @@ export class ChannelRefused extends Error {
 export function relayAnswers(error: unknown): boolean {
   return error instanceof ChannelFailed
     || (error instanceof ChannelRefused && (error.code === 'busy' || error.code === 'too_large'))
+}
+
+export function failureReason(error: unknown): RelayReason {
+  if (error instanceof ChannelStalled)
+    return 'stalled'
+  if (error instanceof ChannelRefused)
+    return error.code === 'busy' || error.code === 'too_large' ? error.code : 'refused'
+  return 'failed'
 }
 
 /** A message of the runner's after its answer. */
@@ -536,7 +552,7 @@ function opened(channel: OperationDataChannel, limitMs?: number, signal?: AbortS
       settle(signal!.reason)
       channel.close()
     }
-    const timer = limitMs === undefined ? undefined : setTimeout(() => settle(new ChannelFailed('The direct channel did not open in time')), limitMs)
+    const timer = limitMs === undefined ? undefined : setTimeout(() => settle(new ChannelStalled()), limitMs)
     if (signal?.aborted)
       return abort()
     channel.addEventListener('open', open)
@@ -613,10 +629,10 @@ async function channelOn<T>(
   })
   channel.addEventListener('error', () => inbox.finish(new ChannelFailed('The direct channel failed')))
   try {
-    await opened(channel, undefined, signal)
+    await opened(channel, DIRECT_CONNECT_MS, signal)
   } catch (error) {
-    // Without a limit, only a close or the caller's abort comes before the open.
-    if (signal?.aborted)
+    channel.close()
+    if (signal?.aborted || error instanceof ChannelStalled)
       throw error
     throw connection.connectionState === 'connected' ? new ChannelNeverOpened() : error
   }
@@ -628,9 +644,35 @@ async function channelOn<T>(
     signal?.throwIfAborted()
     throw new ChannelFailed(String(error))
   }
+  // An explicit close must wake a waiter even if SCTP never confirms it.
+  const close = () => {
+    closed.resolve()
+    inbox.finish(new ChannelFailed('The direct channel was closed'))
+    channel.close()
+  }
+  const receive = async (limit: number) => {
+    // An upload's end is queued behind its last bytes. A decreasing
+    // queue is progress even before the runner can send its answer.
+    let queued = channel.bufferedAmount
+    const idle = () => {
+      if (header.op === 'write' && channel.bufferedAmount < queued) {
+        queued = channel.bufferedAmount
+        timer = setTimeout(idle, limit)
+        return
+      }
+      inbox.finish(new ChannelStalled())
+      close()
+    }
+    let timer = setTimeout(idle, limit)
+    try {
+      return await inbox.next()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
   let answered: Promise<T> | null = null
   const answer = () => {
-    answered ??= inbox.next().then((first) => {
+    answered ??= receive(header.op === 'write' || (header.op === 'read' && header.proof) ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS).then((first) => {
       if (first === null || first.kind !== 'text')
         throw new ChannelFailed('The direct channel ended before its answer')
       return parseAnswer(first.text, answerSchema)
@@ -641,32 +683,59 @@ async function channelOn<T>(
     while (channel.bufferedAmount > DIRECT_QUEUE_BYTES) {
       if (channel.readyState !== 'open')
         throw new ChannelFailed('The direct channel closed')
-      await new Promise((resolve) => {
-        channel.addEventListener('bufferedamountlow', resolve, { once: true })
-        channel.addEventListener('close', resolve, { once: true })
+      const before = channel.bufferedAmount
+      await new Promise<void>((resolve, reject) => {
+        const finish = () => {
+          clearTimeout(timer)
+          channel.removeEventListener('bufferedamountlow', finish)
+          channel.removeEventListener('close', finish)
+          if (channel.bufferedAmount >= before && channel.readyState === 'open') {
+            close()
+            reject(new ChannelStalled())
+          } else {
+            resolve()
+          }
+        }
+        const timer = setTimeout(finish, header.op === 'write' ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS)
+        channel.addEventListener('bufferedamountlow', finish)
+        channel.addEventListener('close', finish)
       })
     }
     if (channel.readyState !== 'open')
       throw new ChannelFailed('The direct channel closed')
+  }
+  const send = (message: string | Uint8Array<ArrayBuffer>) => {
+    try {
+      if (typeof message === 'string')
+        channel.send(message)
+      else
+        channel.send(message)
+    } catch (error) {
+      close()
+      throw new ChannelFailed(String(error))
+    }
   }
   return {
     closed: closed.promise,
     answer,
     async next() {
       await answer()
-      return inbox.next()
+      // Watches and live views have their own heartbeat. A quiet file
+      // search may be scanning a large directory before its next match.
+      return header.op === 'watch' || header.op === 'stream' || header.op === 'video'
+        ? inbox.next() : receive(header.op === 'search' ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS)
     },
     async sendText(text) {
       await room()
-      channel.send(text)
+      send(text)
     },
     async sendBytes(bytes) {
       for (let offset = 0; offset < bytes.length; offset += DIRECT_MESSAGE_BYTES) {
         await room()
-        channel.send(bytes.slice(offset, offset + DIRECT_MESSAGE_BYTES))
+        send(bytes.slice(offset, offset + DIRECT_MESSAGE_BYTES))
       }
     },
-    close: () => channel.close(),
+    close,
   }
 }
 

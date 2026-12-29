@@ -1595,10 +1595,11 @@ impl Link {
             send_ms: None,
             bytes: None,
         };
-        let answered = self.wait_for(id.clone(), expected).inspect_err(|error| ending.fail(error))?;
+        let mut answered = self.wait_for(id.clone(), expected).inspect_err(|error| ending.fail(error))?;
         let message = message(id);
         ending.bytes = frame(&message).map(|frame| frame.encoded_len()).ok();
         self.send(&message).inspect_err(|error| ending.fail(error))?;
+        answered.cancel_read = matches!(message, Inbound::FsReadFile { proof: Some(_), .. });
         ending.send_ms = Some(ending.began.elapsed().as_millis() as u64);
         let answer = answered.receive().await.inspect_err(|error| ending.fail(error))?;
         ending.outcome = "ok";
@@ -1625,6 +1626,7 @@ impl Link {
             link: self.clone(),
             id,
             receiver,
+            cancel_read: false,
         })
     }
 
@@ -2524,6 +2526,9 @@ pub(crate) struct Registration {
     link: Link,
     id: String,
     receiver: oneshot::Receiver<Result<Answer, DeviceError>>,
+    /// Before a proof answers, closing its pipe can't stop the scan: the
+    /// runner hasn't opened its end yet.
+    cancel_read: bool,
 }
 
 impl Registration {
@@ -2546,6 +2551,9 @@ impl Drop for Registration {
         let waiting = &mut self.link.0.state.borrow_mut().waiting;
         if waiting.get(&self.id).is_some_and(|waiting| waiting.answer.is_closed()) {
             waiting.remove(&self.id);
+            if self.cancel_read {
+                self.link.post(&Inbound::FsCancelRead { id: self.id.clone() });
+            }
         }
     }
 }

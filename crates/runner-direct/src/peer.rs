@@ -893,6 +893,7 @@ impl Served {
                     ChannelHeader::Watch { .. } => Kind::Watch,
                     _ => Kind::Request,
                 };
+                let credit = matches!(header, ChannelHeader::Read { credit: true, .. });
                 self.tasks.spawn(operation::run(
                     operations.clone(),
                     introduction.clone(),
@@ -902,7 +903,7 @@ impl Served {
                     video,
                     cancel,
                 ));
-                channel.run(kind, input, output, false);
+                channel.run(kind, input, output, credit);
             }
             Behaviour::Runner { operations, device } => {
                 let header = (!data.binary)

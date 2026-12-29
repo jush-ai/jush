@@ -12,11 +12,11 @@ import { blobOpenedSchema, type BlobRead } from '../api/generated/web-api'
 import { useSession } from '../auth/session'
 import { descriptionsOf } from '../conversation/activity'
 import { useConversations } from '../conversation/store'
-import { holds } from '../state/account-owner'
 import { useProduct } from '../state/product'
-import { bindingOn, directRouteOn, type DirectRoute } from '.'
+import { bindingOn, directOwner, directRouteOn, type DirectRoute } from '.'
 import { bytesToEnd } from './operations'
-import { ChannelFailed, openOn, type DirectPeer } from './peer'
+import { ChannelFailed, failureReason, openOn, type DirectPeer } from './peer'
+import type { RelayReason } from './traffic'
 import { mediaHeaders, rangeAnswer, rangeBytes, rangeHeaders, rangeStatus } from './raw'
 import { blobRoute } from './routes'
 
@@ -62,15 +62,14 @@ function remember(cache: Map<string, Held>, key: string, value: Held): void {
 }
 
 function current(snapshot: Snapshot): boolean {
-  const session = useSession()
-  return !session.leaving && session.user?.id === snapshot.owner && holds(snapshot.owner)
+  return directOwner() === snapshot.owner
     && useProduct().activeConversationId === snapshot.conversation
 }
 
 function locate(blob: string, owner: string): Snapshot | null {
   const product = useProduct()
   const item = useConversations().items.find((entry) => entry.id === product.activeConversationId)
-  if (!item || item.archived || !holds(owner))
+  if (!item || item.archived)
     return null
   const paths: AttachmentSourceDto[] = []
   const seen = new Set<string>()
@@ -100,15 +99,17 @@ function locate(blob: string, owner: string): Snapshot | null {
   return paths.length && size > 0 ? { owner, conversation: item.id, blob, size, paths } : null
 }
 
-function* candidates(snapshot: Snapshot, preview: BlobPreview | null): Generator<Candidate> {
+function* candidates(snapshot: Snapshot, preview: BlobPreview | null, reason?: (why: RelayReason) => void): Generator<Candidate> {
   const { conversation, size } = snapshot
   for (const source of snapshot.paths) {
     if (!current(snapshot))
       return
     const route = directRouteOn(conversation, source.device)
     const peer = route?.device.current()
-    if (!route || !peer)
+    if (!route || !peer) {
+      reason?.(route?.device.relayReason() ?? 'unavailable')
       continue
+    }
     const canRead = () => {
       const device = bindingOn(conversation, source.device)?.device
       return current(snapshot) && route.current() && device && device.route !== 'server'
@@ -116,10 +117,20 @@ function* candidates(snapshot: Snapshot, preview: BlobPreview | null): Generator
     }
     if (canRead())
       yield { source, peer, route: { ...route, current: () => !!canRead() } }
+    else
+      reason?.('policy')
   }
 }
 
-async function readCopy(snapshot: Snapshot, candidate: Candidate, read: BlobRead, signal: AbortSignal): Promise<Held> {
+/** Reactive: an original on the relay can move when a usable copy appears.
+ * Never send the path or a list of the account's devices to the worker. */
+export function copyPeers(blob: string): Set<DirectPeer> {
+  const owner = directOwner()
+  const snapshot = owner && locate(blob, owner)
+  return new Set(snapshot ? Array.from(candidates(snapshot, null), ({ peer }) => peer) : [])
+}
+
+async function readCopy(snapshot: Snapshot, candidate: Candidate, read: BlobRead, signal: AbortSignal, progress?: () => void): Promise<Held> {
   const { source, route, peer } = candidate
   const { blob, size } = snapshot
   const copy = { path: source.path, blob, size, read }
@@ -132,7 +143,7 @@ async function readCopy(snapshot: Snapshot, candidate: Candidate, read: BlobRead
     // uncompressed 4096-square RGBA preview fits in 64 MiB.
     if (read.kind === 'preview' && opened.length > 64 * 1024 * 1024)
       throw new ChannelFailed('The preview exceeds its decoded dimensions')
-    const bytes = await bytesToEnd(() => channel.next(), opened.length)
+    const bytes = await bytesToEnd(() => channel.next(), opened.length, progress)
     if (read.kind === 'original' && bytes.length === size) {
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).toHex()
       if (digest !== blob)
@@ -170,12 +181,13 @@ export interface BlobWindow {
   cached: boolean
 }
 
-export async function blobWindow(url: URL, range: string | null, signal: AbortSignal): Promise<BlobWindow | null> {
+export async function blobWindow(
+  url: URL, range: string | null, signal: AbortSignal, progress?: () => void, reason?: (why: RelayReason) => void,
+): Promise<BlobWindow | null> {
   const blob = blobRoute(url.pathname)
   const preset = presetOf(url)
-  const session = useSession()
-  const user = session.user
-  if (!blob || preset === undefined || !user || session.leaving || !holds(user.id))
+  const user = useSession().user
+  if (!blob || preset === undefined || !user || directOwner() !== user.id)
     return null
   let cache = kept.get(toRaw(user))
   if (!cache)
@@ -198,13 +210,14 @@ export async function blobWindow(url: URL, range: string | null, signal: AbortSi
     const read: BlobRead = preset ? { kind: 'preview', preset } : {
       kind: 'original', offset, length: whole ? size : Math.min(UPLOAD_CHUNK_BYTES, part!.length),
     }
-    for (const candidate of candidates(snapshot, preset)) {
+    for (const candidate of candidates(snapshot, preset, reason)) {
       signal.throwIfAborted()
       try {
-        value = await readCopy(snapshot, candidate, read, signal)
+        value = await readCopy(snapshot, candidate, read, signal, progress)
         break
       } catch (error) {
         signal.throwIfAborted()
+        reason?.(failureReason(error))
         if (error instanceof ChannelFailed)
           candidate.route.device.failed(candidate.peer)
       }

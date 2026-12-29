@@ -78,6 +78,10 @@ impl DeviceServer {
         }
     }
 
+    pub fn cancel_read(&self, id: &str) {
+        self.files.cancel_read(id);
+    }
+
     /// Filesystem work never blocks the connection's control-message loop.
     /// A file's contents go to the transfers, whose pipes pace them.
     pub fn handle_filesystem(&self, message: Inbound) -> io::Result<()> {

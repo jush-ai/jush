@@ -49,6 +49,7 @@ use std::rc::Rc;
 use bytes::Bytes;
 use jush_runner_client::{ConditionalRead, OpenedRead, PipeReader, PipeWriter};
 use jush_device_interface::{ByteRange, FileStat, Device as _, DeviceError, WhenExists, WriteOptions};
+use jush_runner_protocol::direct::{ReadMark, ReadProof};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::ReadAt;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -71,6 +72,8 @@ pub struct DownloadRequest {
     pub head: bool,
     pub range: Option<String>,
     pub if_none_match: Option<String>,
+    /// The device that served the first part, and evidence for joining another.
+    pub resume: Option<(DeviceId, ReadProof)>,
 }
 
 impl DownloadRequest {
@@ -116,6 +119,8 @@ pub enum Download {
     /// The part's bytes as the device reads them; the edge holds the lease
     /// until it sent the last one.
     Stream {
+        device: String,
+        mark: Option<ReadMark>,
         stat: FileStat,
         version: String,
         part: RangeAnswer,
@@ -194,6 +199,9 @@ impl dyn DeviceShard + '_ {
         });
         let opened = waits
             .wait(async {
+                if let Some((id, proof)) = request.resume {
+                    return device.resume_read(id.as_str(), &path, read, proof).await;
+                }
                 match request.if_none_match.as_deref() {
                     Some(held) => device.read_pipe_unless(&path, read, held).await,
                     None => device.read_pipe(&path, read).await.map(ConditionalRead::Opened),
@@ -213,6 +221,8 @@ impl dyn DeviceShard + '_ {
         };
         // A description of the file is read at the first read's number.
         let OpenedRead {
+            device: source,
+            mut mark,
             stat,
             version,
             body,
@@ -248,14 +258,17 @@ impl dyn DeviceShard + '_ {
         // the size is known, of the version that size is of.
         if asked.map(|asked| asked.offset) != Some(range.offset) {
             let part = waits.wait(device.read_pipe(&path, range)).await??;
-            if part.version != version {
+            if part.version != version || part.device != source || part.read_at.epoch != read_at.epoch {
                 return Ok(Download::Changed);
             }
+            mark = part.mark;
             body = part.body;
         }
         // The bytes move at the edge; the shard only holds the admission.
         let lease = self.lease_transfer(admitted, open, std::future::pending(), || {});
         Ok(Download::Stream {
+            device: source,
+            mark: matches!(request.path, DownloadPath::Named(_)).then_some(mark).flatten(),
             stat,
             version,
             part,
@@ -314,6 +327,7 @@ impl dyn DeviceShard + '_ {
     pub async fn open_upload(
         &self,
         id: &ConversationId,
+        expected: &DeviceId,
         path: String,
         replace: bool,
         cancel: &CancellationToken,
@@ -325,6 +339,7 @@ impl dyn DeviceShard + '_ {
         let open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
         let waits = Waits::until_ended(cancel, &open.ended);
         let admitted = self.admit_device(&record.id, None, waits).await?;
+        admitted.device.require_device(expected)?;
         bind_to(&open, &admitted)?;
         let device = admitted.device.device.clone();
         let path = admitted.device.path(&path);

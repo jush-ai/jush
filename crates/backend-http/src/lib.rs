@@ -48,6 +48,7 @@ mod cookies;
 mod cost;
 mod debug;
 mod credentials;
+mod device_writes;
 mod devices;
 mod diagnostics;
 mod direct;
@@ -325,6 +326,8 @@ impl Listening {
             .map(|socket| tokio::spawn(manage::serve(socket, state.clone(), stop.clone())));
         let reaping_uploads = {
             let uploads = state.uploads.clone();
+            let writes = state.writes.clone();
+            let clock = state.services.clock.clone();
             let stop = stop.clone();
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(attachments::UPLOAD_REAP_INTERVAL);
@@ -337,6 +340,7 @@ impl Listening {
                             break;
                         }
                         _ = interval.tick() => {
+                            writes.reap(clock.now());
                             uploads.reap_idle().await;
                         }
                     }
@@ -424,6 +428,7 @@ pub struct AppState {
     pub update: Arc<jush_backend_database::update::Update>,
     /// In-flight chunked attachment uploads.
     pub uploads: Arc<attachments::AttachmentUploads>,
+    pub writes: Arc<device_writes::DeviceWrites>,
 }
 
 impl FromRef<AppState> for Arc<jush_backend_database::update::Update> {
@@ -743,6 +748,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/workspaces/{id}/moves", post(workspaces::moves))
         .route("/cloud", get(cloud::status))
         .route("/cloud/reset", post(cloud::reset))
+        .route("/device-writes", post(device_writes::issue))
         .route("/devices", get(devices::list))
         .route("/devices/claim", post(devices::claim))
         .route("/devices/{id}", delete(devices::revoke).patch(devices::change))

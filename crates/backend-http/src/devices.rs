@@ -31,6 +31,7 @@ use jush_backend_user_shard::conversation::workflows::DeviceWorkflowsRefusal;
 use super::AppState;
 use super::body::JsonBody;
 use super::error::ApiError;
+use super::device_writes::WriteOn;
 use super::gate::AuthUser;
 use super::query::QueryParams;
 
@@ -284,9 +285,13 @@ pub(super) async fn make_directory(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    WriteOn(expected): WriteOn,
     JsonBody(CreateDeviceDirectory { path }): JsonBody<CreateDeviceDirectory>,
 ) -> Result<(StatusCode, Json<CreatedDirectory>), ApiError> {
     let device = owned_device(&state, &user.id, &id, Some(DeviceKind::User)).await?;
+    if device.id != expected {
+        return Err(device_not_found());
+    }
     let path = path.as_str().to_owned();
     let made = state
         .shards

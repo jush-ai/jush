@@ -1,8 +1,8 @@
 /**
  * A conversation's operations over either path (`crates/runner-protocol/src/direct.rs`, `packages/web/src/direct/index.ts`): each starts on the
- * path the device's choice names at that moment and finishes there. One
- * that fails on the direct channel sets the choice to `relay` and runs
- * again on the relay, a write once; a refusal the runner answers is the
+ * path the device's choice names at that moment. Only a read or a write
+ * not yet committed to the channel can be retried after a lost answer.
+ * A refusal the runner answers is the
  * operation's answer, as the relay's route would give it, unless it sends
  * the operation to the relay (`busy`, `too_large`).
  */
@@ -19,7 +19,7 @@ import { reconnectNow } from '@jush-ai/web-ui/transport/liveness'
 import { watchReceiver, watchText } from '../conversation/file-watch'
 import { ApiError } from '../api/client'
 import { fileBrowserEntry, fileBrowserError } from '../api/files'
-import { searchEvents } from '../api/file-search'
+import { searchEvents, type FileSearch } from '../api/file-search'
 import { errorCodeSchema } from '@jush-ai/protocol'
 import {
   drivesListedSchema,
@@ -33,7 +33,9 @@ import {
   type WriteEnd,
 } from '../api/generated/web-api'
 import type { DirectRoute } from '.'
-import { ChannelFailed, ChannelRefused, openOn, relayAnswers, type DirectPeer, type OperationChannel } from './peer'
+import { Transfer, type Operation, type Path, type Traffic } from './traffic'
+import { recordTraffic } from './totals'
+import { ChannelFailed, ChannelRefused, failureReason, openOn, relayAnswers, type DirectPeer, type OperationChannel } from './peer'
 
 /**
  * The relay's answer to a refusal of the runner's: the same code, status
@@ -54,34 +56,76 @@ export function relayError(refused: ChannelRefused): ApiError {
 /** The direct route of an operation as it starts; none while the conversation has none. */
 export type RouteOf = () => DirectRoute | null
 
-/**
- * Runs `direct` on the conversation's peer when the choice is `direct` as
- * the operation starts, and `relay` otherwise, or after the direct channel
- * failed or sent the operation to the relay.
- */
-export async function eitherPath<T>(
-  routeOf: RouteOf,
-  direct: (peer: DirectPeer, route: DirectRoute) => Promise<T>,
-  relay: () => Promise<T>,
-): Promise<T> {
+/** Call `sent` after the message that can change the device was queued.
+ * Losing an answer after that point does not undo the operation. */
+type Attempt<T> = (peer: DirectPeer, route: DirectRoute, sent: () => void) => Promise<T>
+
+/** An operation can outlive the request that opens it, as a search does. */
+class OperationRequest {
+  readonly transfer: Transfer
+  path: Path = 'relay'
+
+  constructor(operation: Operation) {
+    this.transfer = new Transfer(operation, recordTraffic)
+  }
+
+  finish(outcome: Traffic['outcome']): void {
+    this.transfer.finish(outcome, this.path)
+  }
+}
+
+async function select<T>(request: OperationRequest, routeOf: RouteOf, direct: Attempt<T>, relay: () => Promise<T>): Promise<T> {
   const route = routeOf()
   const peer = route?.device.current()
-  if (!route || !peer)
-    return relay()
+  request.path = peer ? 'direct' : 'relay'
+  let sent = false
+  if (route && peer) {
+    try {
+      const answer = await direct(peer, route, () => { sent = true })
+      if (!route.current())
+        throw new DOMException('The device changed.', 'AbortError')
+      return answer
+    } catch (error) {
+      if (!route.current())
+        throw new DOMException('The device changed.', 'AbortError')
+      request.transfer.reason = failureReason(error)
+      if (error instanceof ChannelFailed)
+        route.device.failed(peer)
+      // `busy` refuses the channel before the runner takes its header.
+      // `too_large` can mean an already computed answer didn't fit.
+      if (!relayAnswers(error) || (sent && !(error instanceof ChannelRefused && error.code === 'busy')))
+        throw error instanceof ChannelRefused ? relayError(error) : error
+    }
+  } else {
+    request.transfer.reason = route?.device.relayReason() ?? 'unavailable'
+  }
+  request.path = 'relay'
+  return relay()
+}
+
+function failureOf(error: unknown) {
+  return error instanceof DOMException && error.name === 'AbortError' ? 'cancelled' : 'failed'
+}
+
+/** Count a payload once the consumer has it, not when we know its
+ * length. In particular, a queued upload isn't yet a written file. */
+export async function eitherPath<T>(
+  routeOf: RouteOf,
+  direct: Attempt<T>,
+  relay: () => Promise<T>,
+  operation: Operation,
+  size?: (answer: T) => number,
+): Promise<T> {
+  const request = new OperationRequest(operation)
   try {
-    const answer = await direct(peer, route)
-    if (!route.current())
-      throw new DOMException('The device changed.', 'AbortError')
-    return answer
+    const result = await select(request, routeOf, direct, relay)
+    const bytes = size?.(result)
+    if (bytes)
+      request.transfer.took(request.path, bytes)
+    request.finish('complete')
+    return result
   } catch (error) {
-    if (!route.current())
-      throw new DOMException('The device changed.', 'AbortError')
-    if (error instanceof ChannelFailed)
-      route.device.failed(peer)
-    if (relayAnswers(error))
-      return relay()
-    if (error instanceof ChannelRefused)
-      throw relayError(error)
+    request.finish(failureOf(error))
     throw error
   }
 }
@@ -107,7 +151,7 @@ export async function describeDirect(peer: DirectPeer, route: DirectRoute, path:
 /** Every byte until the runner closes the channel. Check the length while
  * receiving, before retaining excess bytes or trusting a short answer. */
 export async function bytesToEnd(
-  next: () => Promise<{ kind: 'text' | 'bytes'; bytes?: Uint8Array } | null>, expected?: number,
+  next: () => Promise<{ kind: 'text' | 'bytes'; bytes?: Uint8Array } | null>, expected?: number, progress?: () => void,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const parts: Uint8Array[] = []
   let length = 0
@@ -120,6 +164,8 @@ export async function bytesToEnd(
     length += message.bytes.length
     if (expected !== undefined && length > expected)
       throw new ChannelFailed('The channel exceeded its answer length')
+    if (message.bytes.length)
+      progress?.()
     parts.push(message.bytes)
   }
   if (expected !== undefined && length !== expected)
@@ -141,9 +187,9 @@ export async function bytesToEnd(
  */
 export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
   const failure = (error: unknown) => fileBrowserError(error)
-  const either = async <T>(direct: (peer: DirectPeer, route: DirectRoute) => Promise<T>, onRelay: () => Promise<T>) => {
+  const either = async <T>(operation: Operation, direct: Attempt<T>, onRelay: () => Promise<T>, size?: (value: T) => number) => {
     try {
-      return await eitherPath(routeOf, direct, onRelay)
+      return await eitherPath(routeOf, direct, onRelay, operation, size)
     } catch (error) {
       throw failure(error)
     }
@@ -151,7 +197,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
   return {
     ...relay,
     list: (path) =>
-      either(async (peer, route) => {
+      either('list', async (peer, route) => {
         const channel = await openOn(peer, route, { ...route.scope, op: 'list', path }, listedSchema)
         const listed = await channel.answer()
         return { value: listed.entries.map(fileBrowserEntry), readAt: listed.readAt }
@@ -159,7 +205,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...(relay.listDrives
       ? {
           listDrives: () =>
-            either(async (peer, route) => {
+            either('drives', async (peer, route) => {
               const channel = await openOn(peer, route, { ...route.scope, op: 'drives' }, drivesListedSchema)
               const listed = await channel.answer()
               return { value: listed.drives, readAt: listed.readAt }
@@ -173,7 +219,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
             // What a preview shows of the file: its size, time and version,
             // from a read of none of its bytes.
             describe: (path: string) =>
-              either(async (peer, route) => {
+              either('describe', async (peer, route) => {
                 const { size, modifiedAt, version, readAt } = await describeDirect(peer, route, path)
                 return { value: { size, modifiedAt, version }, readAt }
               }, () => relay.contents!.describe(path)),
@@ -183,7 +229,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...(relay.readText
       ? {
           readText: (path: string, held: string | null) =>
-            either<Read<FileText>>(async (peer, route) => {
+            either<Read<FileText>>('text', async (peer, route) => {
               const text: ChannelHeader = held === null
                 ? { ...route.scope, op: 'text', path }
                 : { ...route.scope, op: 'text', path, version: held }
@@ -193,14 +239,16 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
                 return { unchanged: true, readAt: opened.readAt }
               const bytes = await bytesToEnd(() => channel.next())
               return { value: { text: new TextDecoder().decode(bytes), version: opened.version }, readAt: opened.readAt }
-            }, () => relay.readText!(path, held)),
+            }, () => relay.readText!(path, held),
+            (answer) => 'value' in answer ? new TextEncoder().encode(answer.value.text).length : 0),
         }
       : {}),
     ...(relay.createDirectory
       ? {
           createDirectory: (path: string, signal?: AbortSignal) =>
-            either(async (peer, route) => {
+            either('mkdir', async (peer, route, sent) => {
               const channel = await openOn(peer, route, { ...route.scope, op: 'mkdir', path }, openedSchema, true, signal)
+              sent()
               await channel.answer()
             }, () => relay.createDirectory!(path, signal)),
         }
@@ -208,8 +256,9 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...(relay.remove
       ? {
           remove: (path: string, signal?: AbortSignal) =>
-            either(async (peer, route) => {
+            either('delete', async (peer, route, sent) => {
               const channel = await openOn(peer, route, { ...route.scope, op: 'delete', path }, openedSchema, true, signal)
+              sent()
               await channel.answer()
             }, () => relay.remove!(path, signal)),
         }
@@ -223,82 +272,72 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...(relay.upload
       ? {
           upload: (path: string, file: File, options: FileUploadOptions) =>
-            either(
-              (peer, route) => writeFile(peer, route, path, file, options),
+            either('upload',
+              (peer, route, sent) => writeFile(peer, route, path, file, options, sent),
               () => relay.upload!(path, file, options),
+              () => file.size,
             ),
         }
       : {}),
   }
 }
 
-/**
- * A search on a `search` channel, or on the relay as `eitherPath` chooses:
- * the runner answers once the search started, then sends its lines as bytes
- * until it ends. An abort, or a caller that stops reading, closes the channel,
- * which stops the search on the device.
- */
+/** Choose only once. Retrying a search that already returned matches
+ * would repeat them. Stop the device even if the caller leaves the loop. */
 async function* searchEitherPath(
   routeOf: RouteOf,
   root: string,
   text: string,
   signal: AbortSignal,
-  relay: NonNullable<FileReads['search']>,
+  relay: FileSearch,
 ): AsyncGenerator<FileSearchEvent> {
-  let opened: OperationChannel<unknown> | null
-  let abort = () => {}
+  const request = new OperationRequest('search')
+  const took = (length: number) => request.transfer.took(request.path, length)
+  let outcome: Traffic['outcome'] = 'cancelled'
+  let channel: OperationChannel<unknown> | undefined
   try {
-    opened = await eitherPath<OperationChannel<unknown> | null>(routeOf, async (peer, route) => {
-      const channel = await openOn(peer, route, { ...route.scope, op: 'search', root, query: { text } }, openedSchema, true, signal)
-      // An abort while the runner answers closes the channel too.
-      abort = () => channel.close()
-      signal.addEventListener('abort', abort, { once: true })
-      if (signal.aborted)
-        channel.close()
+    channel = await select<OperationChannel<unknown> | undefined>(request, routeOf, async (peer, route) => {
+      const opened = await openOn(peer, route, { ...route.scope, op: 'search', root, query: { text } }, openedSchema, true, signal)
       try {
-        await channel.answer()
+        await opened.answer()
+        return opened
       } catch (error) {
-        // A channel the abort closed did not fail: the direct path stays as it was.
+        opened.close()
         signal.throwIfAborted()
         throw error
       }
-      return channel
-    }, async () => null)
+    }, async () => undefined)
+    if (!channel) {
+      yield* relay(root, text, signal, took)
+    } else {
+      const opened = channel
+      yield* searchEvents(new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          const message = await opened.next()
+          if (message === null)
+            controller.close()
+          else if (message.kind === 'bytes')
+            controller.enqueue(message.bytes)
+          else
+            controller.error(new ChannelFailed('The runner sent text among bytes'))
+        },
+      }), took)
+    }
+    outcome = signal.aborted ? 'cancelled' : 'complete'
   } catch (error) {
-    signal.removeEventListener('abort', abort)
+    outcome = signal.aborted ? 'cancelled' : failureOf(error)
     throw fileBrowserError(error)
-  }
-  if (opened === null) {
-    signal.removeEventListener('abort', abort)
-    yield* relay(root, text, signal)
-    return
-  }
-  const channel = opened
-  const bytes = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      const message = await channel.next()
-      if (message === null)
-        controller.close()
-      else if (message.kind === 'bytes')
-        controller.enqueue(message.bytes)
-      else
-        controller.error(new ChannelFailed('The runner sent text among bytes'))
-    },
-    cancel: () => channel.close(),
-  })
-  try {
-    yield* searchEvents(bytes)
   } finally {
-    signal.removeEventListener('abort', abort)
-    channel.close()
+    channel?.close()
+    request.finish(outcome)
   }
 }
 
 /**
  * Writes `file` to `path` on a `write` channel: its bytes, as the
  * channel's queue takes them, then `{ end: true }`; the runner answers once
- * the file is in place. An abort closes the channel, which leaves the file
- * as it was.
+ * the file is in place. Only an abort before the end message guarantees
+ * that the file stays as it was.
  */
 async function writeFile(
   peer: DirectPeer,
@@ -306,6 +345,7 @@ async function writeFile(
   path: string,
   file: File,
   options: FileUploadOptions,
+  committed: () => void,
 ): Promise<void> {
   options.signal.throwIfAborted()
   const channel = await openOn(peer, route, { ...route.scope, op: 'write', path, replace: options.replace }, openedSchema, true, options.signal)
@@ -324,6 +364,7 @@ async function writeFile(
     }
     const end: WriteEnd = { end: true }
     await channel.sendText(JSON.stringify(end))
+    committed()
     await channel.answer()
   } catch (error) {
     // An abort is the caller's, not a failure of the channel.
@@ -331,6 +372,7 @@ async function writeFile(
     throw error
   } finally {
     options.signal.removeEventListener('abort', abort)
+    channel.close()
   }
 }
 

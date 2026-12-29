@@ -15,14 +15,13 @@
  * - Relay Only is for one whose network or policy makes the attempts unwelcome;
  *   it makes no peer.
  *
- * Each operation chooses as it starts and finishes there, while an open stream
- * or watch reopens on the other path when the choice changes.
+ * A raw read can change paths at a checked offset. A stream or watch
+ * reopens when the choice changes. Other operations choose as they start.
  *
  * - A channel that closed before it opened while its peer stays connected says
  *   nothing about the path and is tried once more.
- * - Any other failure sets the choice to `relay` at once and the operation runs
- *   again there, a write once, since one that did not finish leaves the file as
- *   it was.
+ * - A channel failure sets the choice to `relay`. A lost answer is not a
+ *   refusal: never repeat a write that might already have taken effect.
  *
  * While the choice is `relay`, the page makes a new peer:
  *
@@ -57,7 +56,8 @@ import { DeviceLive } from './live'
 import { DeviceMeter, meterState, pageClock, type MeterState } from './meter'
 import { connectPeer } from './peer'
 import { DeviceSignaling, isBusy } from './signaling'
-import { holdsAny } from '../state/account-owner'
+import { holds, holdsAny } from '../state/account-owner'
+import { useSession } from '../auth/session'
 
 /** A device in use, with its signaling lane, its peer for live views and the measuring of its paths. */
 interface UsedDevice {
@@ -106,10 +106,18 @@ export function bindingOn(conversation: string, deviceId: string | null) {
   return { device, cwd: bound.cwd, primary: bound.primary, key }
 }
 
+/** Sign-out in another tab can precede the close of this page's channels. */
+export function directOwner(): string | null {
+  const session = useSession()
+  const id = session.user?.id
+  return id && !session.leaving && holds(id) ? id : null
+}
+
 /** A route keeps track of the choice even on Relay Only, so an open stream can follow a later change. */
 export function directRouteOn(conversation: string, deviceId: string | null): DirectRoute | null {
   const store = useConversations()
-  if (!store.currentBindings(conversation))
+  const owner = directOwner()
+  if (!owner || !store.currentBindings(conversation))
     return null
   const binding = bindingOn(conversation, deviceId)
   if (!binding?.cwd || binding.device.kind !== 'user' || binding.device.state !== 'online')
@@ -119,7 +127,7 @@ export function directRouteOn(conversation: string, deviceId: string | null): Di
   return {
     deviceId: device.id, device: direct, live, primary: binding.primary, scope: { conversation, cwd },
     current() {
-      if (!store.currentBindings(conversation))
+      if (directOwner() !== owner || !store.currentBindings(conversation))
         return false
       const now = bindingOn(conversation, deviceId)
       return now?.key === binding.key && now.device.state === 'online'

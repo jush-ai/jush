@@ -11,7 +11,6 @@
 //!   for a minute closes its connection.
 
 use std::io;
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -26,10 +25,7 @@ use super::listener::ConnectionWatch;
 use jush_backend_device_access::lease::Lease;
 use jush_backend_device_access::transfer::OpenUpload;
 
-/// How long a transfer waits for the user's browser, and a connection for
-/// any byte, before it ends: the stalled-client timeout web servers use,
-/// nginx's `send_timeout` among them.
-pub(super) const TRANSFER_IDLE: Duration = Duration::from_secs(60);
+pub(super) use jush_runner_protocol::direct::TRANSFER_IDLE;
 
 /// A download's body: the device's bytes as the user's browser takes them.
 ///

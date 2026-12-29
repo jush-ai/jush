@@ -970,6 +970,7 @@ impl Owner<'_> {
             }
             Inbound::Sync { id } => self.volumes.sync(id)?,
             Inbound::ElevationRequest { id } => self.elevation_request(id)?,
+            Inbound::FsCancelRead { id } => self.device.cancel_read(&id),
             message if message.fs_request_id().is_some() => self.device.handle_filesystem(message)?,
             message if message.git_request_id().is_some() => self.device.handle_git(message)?,
             Inbound::FsSubscribe { .. } | Inbound::FsUnsubscribe { .. } | Inbound::FsRenew { .. } => {

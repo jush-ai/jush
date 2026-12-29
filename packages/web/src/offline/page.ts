@@ -7,6 +7,8 @@
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import { errorFields } from '@jush-ai/web-ui/infra/errors'
 import { answerRawRequests } from '../direct/raw-bridge'
+import { trafficSchema } from '../direct/traffic'
+import { flushTraffic, recordTraffic } from '../direct/totals'
 import { WORKER_LOG } from './notifications'
 
 /** Where the built app and the development server serve the worker, so its scope is the whole origin. */
@@ -21,6 +23,7 @@ const HASHED = '/assets/'
  * fetches every byte from the relay and does not open offline.
  */
 export function startServiceWorker(): void {
+  window.addEventListener('pagehide', flushTraffic, { capture: true })
   const container = typeof navigator === 'undefined' ? undefined : navigator.serviceWorker
   if (!container)
     return
@@ -31,6 +34,11 @@ export function startServiceWorker(): void {
   // The worker has no page ID of its own: it tells an open page of its failures, which the page writes.
   container.addEventListener('message', (event: MessageEvent<unknown>) => {
     const data = event.data
+    if (typeof data === 'object' && data !== null && Reflect.get(data, 'type') === 'jush-transfer') {
+      const result = trafficSchema.safeParse(data)
+      if (result.success)
+        recordTraffic(result.data)
+    }
     if (typeof data === 'object' && data !== null && Reflect.get(data, 'type') === WORKER_LOG) {
       const name = Reflect.get(data, 'event')
       const fields = Reflect.get(data, 'fields')

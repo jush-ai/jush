@@ -9,7 +9,7 @@ import {
   type NotificationWords,
 } from './notifications'
 import { blobRoute, rawRoute } from '../direct/routes'
-import { answerBlob } from './transfers'
+import { answerRead } from './transfers'
 
 /**
  * The page's one service worker, served from the root so that its scope is the
@@ -89,14 +89,6 @@ function clientBuild(id: string): Promise<string | null> {
   return build
 }
 
-/** What the page answers first: that it does not serve the request, or the answer's status and headers. */
-type First =
-  | { type: 'network' }
-  | { type: 'answer'; status: number; headers: Record<string, string>; body: boolean }
-
-/** What the page answers to each pull of the body. */
-type Next = { type: 'bytes'; bytes: Uint8Array } | { type: 'end' } | { type: 'failed' }
-
 self.addEventListener('install', () => {
   void self.skipWaiting()
 })
@@ -109,10 +101,8 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   if (event.request.method !== 'GET' || url.origin !== self.location.origin)
     return
-  if (blobRoute(url.pathname) && event.clientId && event.request.credentials !== 'omit')
-    event.respondWith(answerBlob(event.request, self.clients.get(event.clientId)))
-  else if (rawRoute(url.pathname))
-    event.respondWith(answer(event))
+  if ((blobRoute(url.pathname) || rawRoute(url.pathname)) && event.clientId && event.request.credentials !== 'omit')
+    event.respondWith(answerRead(event.request, self.clients.get(event.clientId)))
   else if (event.request.mode === 'navigate' && isAppPage(url.pathname))
     event.respondWith(navigate(event))
   else if (url.pathname.startsWith(HASHED))
@@ -338,105 +328,6 @@ function readPage(value: unknown): { build: string; files: string[] } | null {
   return { build: value.build, files }
 }
 
-async function answer(event: FetchEvent): Promise<Response> {
-  const request = event.request
-  const client = event.clientId ? await self.clients.get(event.clientId) : undefined
-  if (!client)
-    return fetch(request)
-  const channel = new MessageChannel()
-  const port = channel.port1
-  const replies = replyQueue(port)
-  client.postMessage(
-    {
-      type: 'jush-direct-raw',
-      url: request.url,
-      range: request.headers.get('range'),
-      ifNoneMatch: request.headers.get('if-none-match'),
-    },
-    [channel.port2],
-  )
-  const first = readFirst(await replies.next())
-  if (!first || first.type === 'network') {
-    port.close()
-    return fetch(request)
-  }
-  if (!first.body) {
-    port.close()
-    return new Response(null, { status: first.status, headers: first.headers })
-  }
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      port.postMessage({ type: 'pull' })
-      const next = readNext(await replies.next())
-      if (next?.type === 'bytes') {
-        controller.enqueue(next.bytes)
-        return
-      }
-      port.close()
-      if (next?.type === 'end')
-        controller.close()
-      else
-        controller.error(new Error('The direct channel failed under the transfer'))
-    },
-    cancel() {
-      port.postMessage({ type: 'cancel' })
-      port.close()
-    },
-  })
-  return new Response(body, { status: first.status, headers: first.headers })
-}
-
-/** The port's messages in order, one at a time. */
-function replyQueue(port: MessagePort): { next(): Promise<unknown> } {
-  const queued: unknown[] = []
-  let waiting: ((value: unknown) => void) | null = null
-  port.onmessage = (event) => {
-    if (waiting) {
-      waiting(event.data)
-      waiting = null
-    } else {
-      queued.push(event.data)
-    }
-  }
-  return {
-    next: () =>
-      queued.length > 0
-        ? Promise.resolve(queued.shift())
-        : new Promise((resolve) => {
-            waiting = resolve
-          }),
-  }
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
-
-/** The page's first answer, checked as it arrives; none for one that does not read. */
-function readFirst(value: unknown): First | null {
-  if (!isRecord(value))
-    return null
-  if (value.type === 'network')
-    return { type: 'network' }
-  if (value.type !== 'answer' || typeof value.status !== 'number' || typeof value.body !== 'boolean' || !isRecord(value.headers))
-    return null
-  const headers: Record<string, string> = {}
-  for (const [name, header] of Object.entries(value.headers)) {
-    if (typeof header !== 'string')
-      return null
-    headers[name] = header
-  }
-  return { type: 'answer', status: value.status, headers, body: value.body }
-}
-
-/** The page's answer to a pull, checked as it arrives; none for one that does not read. */
-function readNext(value: unknown): Next | null {
-  if (!isRecord(value))
-    return null
-  if (value.type === 'bytes' && value.bytes instanceof Uint8Array)
-    return { type: 'bytes', bytes: value.bytes }
-  if (value.type === 'end' || value.type === 'failed')
-    return { type: value.type }
-  return null
-}
-

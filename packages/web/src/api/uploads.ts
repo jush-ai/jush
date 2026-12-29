@@ -1,4 +1,5 @@
 import {
+  TRANSFER_IDLE_MS,
   UPLOAD_CHUNK_BYTES,
   UPLOAD_COMPLETE_HEADER,
   UPLOAD_OFFSET_HEADER,
@@ -9,7 +10,7 @@ import { readImage } from '@jush-ai/web-ui/agent/message-editor/intake'
 import type { KeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
 import { coded, environmental } from '@jush-ai/web-ui/infra/errors'
 import { PAGE_HEADER, PAGE_ID } from '@jush-ai/web-ui/infra/log'
-import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, readResponse, unreachable, untilReached } from './client'
+import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, readResponse, unreachable, untilReached, writeHeaders } from './client'
 import {
   type AttachmentDto,
   attachmentAnswerSchema,
@@ -24,28 +25,20 @@ function sentMediaType(file: File): string {
 }
 
 /**
- * How long an upload may go without a byte moving before it fails, the
- * backend's own stall rule (`crates/backend-device-access/src/access.rs`).
+ * Only content-addressed attachments can repeat an ambiguous upload.
+ * A second write to a device path could replace a newer file.
  */
-const UPLOAD_STALL_MS = 60_000
-
-/**
- * Sends a file's raw bytes, reporting how many have gone as they go. A try
- * that cannot reach the backend waits for it and sends the bytes again from
- * the start, as every request of the page does (`untilReached`); only the
- * backend's own answer fails the upload. Resolves with the answer's JSON,
- * or null for an answer without a body.
- */
-export function uploadBytes(
+export async function uploadBytes(
   path: string,
   file: File,
   options: {
-    method?: 'POST' | 'PUT'
     mediaType?: string
     signal: AbortSignal
     progress: (sent: number) => void
-  },
+  } & ({ method: 'PUT'; device: string } | { method?: 'POST' }),
 ): Promise<unknown> {
+  if (options.method === 'PUT')
+    return sendBytes(path, file, options, await writeHeaders(options.device, options.signal))
   return untilReached(() => sendBytes(path, file, options), options.signal)
 }
 
@@ -63,6 +56,7 @@ function sendBytes(
     signal: AbortSignal
     progress: (sent: number) => void
   },
+  headers: Record<string, string> = {},
 ): Promise<unknown> {
   const { signal } = options
   return new Promise((resolve, reject) => {
@@ -90,11 +84,13 @@ function sendBytes(
     const moved = () => {
       clearTimeout(stall)
       // A deadline, as a request's own timeout is: the backend did not answer in time.
-      stall = setTimeout(() => stop(environmental(new DOMException('Upload stalled.', 'TimeoutError'))), UPLOAD_STALL_MS)
+      stall = setTimeout(() => stop(environmental(new DOMException('Upload stalled.', 'TimeoutError'))), TRANSFER_IDLE_MS)
     }
     xhr.open(options.method ?? 'POST', apiUrl(path))
     xhr.withCredentials = true
     xhr.setRequestHeader(PAGE_HEADER, PAGE_ID)
+    for (const [name, value] of Object.entries(headers))
+      xhr.setRequestHeader(name, value)
     xhr.setRequestHeader('Content-Type', options.mediaType ?? sentMediaType(file))
     xhr.upload.onprogress = (event) => {
       moved()
@@ -188,7 +184,7 @@ function sendChunk(
     const abort = () => stop(signal.reason)
     const moved = () => {
       clearTimeout(stall)
-      stall = setTimeout(() => stop(environmental(new DOMException('Upload stalled.', 'TimeoutError'))), UPLOAD_STALL_MS)
+      stall = setTimeout(() => stop(environmental(new DOMException('Upload stalled.', 'TimeoutError'))), TRANSFER_IDLE_MS)
     }
     xhr.open('PUT', apiUrl(path))
     xhr.withCredentials = true

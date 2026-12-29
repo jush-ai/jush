@@ -3,6 +3,10 @@ import { invalidResponse } from './client'
 import { searchLineSchema } from './generated/web-api'
 import { t } from './locales/text'
 
+export type FileSearch = (
+  root: string, text: string, signal: AbortSignal, took?: (bytes: number) => void,
+) => AsyncIterable<FileSearchEvent>
+
 /**
  * A search's answer as the file views read it, over the relay or a direct
  * channel alike (`crates/runner-protocol/src/search.rs`): `bytes` carry one
@@ -10,7 +14,7 @@ import { t } from './locales/text'
  * Output that ends before the search's end line was cut short, which rejects.
  * Leaving the loop before the end cancels `bytes`, which stops the search.
  */
-export async function* searchEvents(bytes: ReadableStream<Uint8Array>): AsyncGenerator<FileSearchEvent> {
+export async function* searchEvents(bytes: ReadableStream<Uint8Array>, took?: (bytes: number) => void): AsyncGenerator<FileSearchEvent> {
   const reader = bytes.getReader()
   const decoder = new TextDecoder()
   let rest = ''
@@ -20,6 +24,7 @@ export async function* searchEvents(bytes: ReadableStream<Uint8Array>): AsyncGen
       const { done, value } = await reader.read()
       if (done)
         break
+      took?.(value.length)
       rest += decoder.decode(value, { stream: true })
       for (let end = rest.indexOf('\n'); end >= 0; end = rest.indexOf('\n')) {
         const line = rest.slice(0, end)

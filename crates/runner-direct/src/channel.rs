@@ -17,7 +17,7 @@
 //! so the other side learns that everything arrived.
 
 use bytes::Bytes;
-use jush_runner_protocol::direct::QUEUE_BYTES;
+use jush_runner_protocol::direct::{QUEUE_BYTES, TRANSFER_IDLE};
 #[cfg(doc)]
 use jush_runner_protocol::direct::VIDEO_QUEUE_BYTES;
 use jush_runner_protocol::pairs::Grant;
@@ -110,6 +110,9 @@ pub(crate) struct Channel {
     /// other side's window dropped, rather than once it drained.
     abort: Option<(CancellationToken, std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>)>,
     aborted: bool,
+    /// A page can suspend its own timers with a checked window still held
+    /// here. Only a blocked reply has a deadline, never a quiet subscription.
+    blocked: Option<(std::pin::Pin<Box<tokio::time::Sleep>>, usize)>,
 }
 
 impl Drop for Channel {
@@ -138,6 +141,7 @@ impl Channel {
             queue: QUEUE_BYTES,
             abort: None,
             aborted: false,
+            blocked: None,
         }
     }
 
@@ -153,6 +157,7 @@ impl Channel {
             queue: QUEUE_BYTES,
             abort: None,
             aborted: false,
+            blocked: None,
         }
     }
 
@@ -177,6 +182,7 @@ impl Channel {
             queue: QUEUE_BYTES,
             abort: None,
             aborted: false,
+            blocked: None,
         }
     }
 
@@ -191,6 +197,7 @@ impl Channel {
     fn abort_now(&mut self) {
         self.abort = None;
         self.aborted = true;
+        self.blocked = None;
         self.pending = None;
         self.output = None;
         self.room = false;
@@ -261,11 +268,15 @@ impl Channel {
             (Kind::Pair | Kind::Write | Kind::Stream, true) => {
                 Some(Input::Bytes(Bytes::from(data)))
             }
-            (Kind::Pair, false) => {
+            (Kind::Pair | Kind::Request, false) => {
                 if let (Some(credit), Ok(grant)) =
                     (&mut self.credit, serde_json::from_slice::<Grant>(&data))
                 {
-                    credit.window += grant.grant as usize;
+                    let Some(window) = credit.window.checked_add(grant.grant as usize) else { return false };
+                    if *kind == Kind::Request && window > QUEUE_BYTES {
+                        return false;
+                    }
+                    credit.window = window;
                     if let Some(granted) = &credit.granted {
                         granted.send_modify(|total| *total += u64::from(grant.grant));
                     }
@@ -396,6 +407,14 @@ impl Channel {
             && self.output.is_some()
             && windowed
             && sending.buffered_amount() < self.queue;
+        if matches!(self.phase, Phase::Running { kind: Kind::Request, .. }) && !self.room {
+            let queued = sending.buffered_amount();
+            if self.blocked.as_ref().is_none_or(|(_, before)| wrote || queued < *before) {
+                self.blocked = Some((Box::pin(tokio::time::sleep(TRANSFER_IDLE)), queued));
+            }
+        } else {
+            self.blocked = None;
+        }
         let done = matches!(self.phase, Phase::Closing)
             && self.pending.is_none()
             && self.output.is_none()
@@ -408,6 +427,12 @@ impl Channel {
     pub(crate) fn poll_output(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         use std::task::Poll;
         if !self.aborted && self.take_abort(Some(context)) {
+            return Poll::Ready(());
+        }
+        if let Some((deadline, _)) = &mut self.blocked
+            && std::future::Future::poll(deadline.as_mut(), context).is_ready()
+        {
+            self.abort_now();
             return Poll::Ready(());
         }
         if !self.room {

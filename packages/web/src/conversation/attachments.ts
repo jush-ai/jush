@@ -105,6 +105,7 @@ export async function attachmentOrigin(id: string, { source }: MessageAttachment
         const owner = encodeURIComponent(device.agent ?? device.conversation)
         await apiRequest(`/conversations/${owner}/attachments/${encodeURIComponent(id)}/file`, { waits: false, signal: stop.signal })
       },
+      'describe',
     )
     return !stop.signal.aborted && current() ? source.path : null
   } catch {

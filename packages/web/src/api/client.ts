@@ -353,6 +353,14 @@ export async function apiRequest(
   return waits ? untilReached(() => send(path, request), request.signal ?? undefined, onUnreachable) : send(path, request)
 }
 
+/** The browser may replay the same HTTP request without calling us
+ * again. Only the first one can spend this ticket on the server. */
+export async function writeHeaders(device: string, signal?: AbortSignal): Promise<Record<string, string>> {
+  const answer = await apiRequest('/device-writes', { method: 'POST', signal, waits: false, redirect: 'error' })
+  const ticket = await readResponse(answer, z.string().regex(/^[0-9a-f]{32}$/))
+  return { 'X-Jush-Write': ticket, 'X-Jush-Device': device }
+}
+
 /** One try of a request, with its own deadline. */
 async function send(path: string, options: Omit<ApiRequestOptions, 'waits' | 'onUnreachable'>): Promise<Response> {
   const { timeoutMs, streams, ...request } = options

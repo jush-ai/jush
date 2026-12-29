@@ -12,7 +12,7 @@ import {
   type FileUploadOptions,
 } from '@jush-ai/web-ui/files/types'
 import { z } from 'zod'
-import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, jsonBody, readResponse } from './client'
+import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, jsonBody, readResponse, writeHeaders } from './client'
 import {
   deviceDrivesSchema,
   directoryListsSchema,
@@ -370,8 +370,13 @@ function listTogether(endpoint: string, listOne: ListOne): ListOne {
 /** The reads and writes a file source makes through `endpoints`, each a request. */
 export function fileReads(
   endpoints: FileRoutes,
-  device: Pick<Device, 'platform' | 'home'> | null,
+  device: Pick<Device, 'id' | 'platform' | 'home'> | null,
 ): FileReads {
+  const target = () => {
+    if (!device)
+      throw new FileBrowserError('offline', t('files.selectDevice'))
+    return device.id
+  }
   const {
     directory: endpoint,
     drives: drivesEndpoint,
@@ -418,10 +423,10 @@ export function fileReads(
       ? {
           async createDirectory(path: string, signal?: AbortSignal) {
             try {
+              const json = jsonBody({ path } satisfies CreateDirectory)
               await apiRequest(endpoint, {
-                method: 'POST',
-                signal,
-                ...jsonBody({ path } satisfies CreateDirectory),
+                ...json, method: 'POST', signal, waits: false, redirect: 'error',
+                headers: { ...json.headers, ...await writeHeaders(target(), signal) },
               })
             } catch (error) {
               browserError(error)
@@ -474,6 +479,7 @@ export function fileReads(
             try {
               await uploadBytes(`${uploadEndpoint}?${query}`, file, {
                 method: 'PUT',
+                device: target(),
                 signal: options.signal,
                 progress: options.progress,
               })
@@ -487,7 +493,9 @@ export function fileReads(
       ? {
           async remove(path: string, signal?: AbortSignal) {
             try {
-              await apiRequest(`${removeEndpoint}?${new URLSearchParams({ path })}`, { method: 'DELETE', signal })
+              await apiRequest(`${removeEndpoint}?${new URLSearchParams({ path })}`, {
+                method: 'DELETE', signal, waits: false, redirect: 'error', headers: await writeHeaders(target(), signal),
+              })
             } catch (error) {
               browserError(error)
             }
@@ -496,7 +504,7 @@ export function fileReads(
       : {}),
     ...(searchEndpoint
       ? {
-          async *search(root: string, text: string, signal: AbortSignal) {
+          async *search(root: string, text: string, signal: AbortSignal, took?: (bytes: number) => void) {
             let response: Response
             try {
               response = await apiRequest(searchEndpoint, {
@@ -510,7 +518,7 @@ export function fileReads(
             }
             if (!response.body)
               throw new FileBrowserError('other', t('files.searchCut'))
-            yield* searchEvents(response.body)
+            yield* searchEvents(response.body, took)
           },
         }
       : {}),

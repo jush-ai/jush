@@ -1,169 +1,385 @@
-/**
- * Private media never enters the worker's build cache. A cache-only fetch
- * checks the browser's own cookie-varying entries without contacting the
- * server. On a miss only the requesting page can answer, one window per
- * pull. Each later window starts at the first byte not delivered yet.
- */
-import { DIRECT_CONNECT_MS } from '@jush-ai/protocol'
-import { rangeAnswer, rangeBytes, rangeHeaders, rangeStatus } from '../direct/raw'
+/** One response, one consumer position. Network reads stream until the
+ * page offers a direct path. Keep the old reader until its replacement
+ * has proved the next bytes. A failed direct read takes the same exit as
+ * a new window of a snapshot that no longer has a local copy. */
+import { TRANSFER_IDLE_MS, UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
+import { blobRoute } from '../direct/routes'
+import { Transfer, type Path, type RelayReason } from '../direct/traffic'
+import { Offer, pageRead, ReadFailed, type Answer, type Resume, type Sender } from './read-port'
+import { Receipt, span, type Span } from './receipt'
 
-interface Sender {
-  url: string
-  postMessage(message: unknown, transfer: MessagePort[]): void
+function discard(response: Response): void {
+  void response.body?.cancel().catch(() => {})
 }
 
-interface WindowAnswer {
-  status: number
-  headers: Headers
-  bytes: Uint8Array<ArrayBuffer>
-  cached: boolean
-}
+// WebKit accepts only-if-cached but can send a GET on a miss. Checking
+// Request.cache can't distinguish it. Skip the speculative fetch there;
+// ordinary relay reads and the page's verified cache still work.
+const agent = globalThis.navigator?.userAgent ?? ''
+const cacheOnly = !/AppleWebKit\//.test(agent) || /(?:Chrome|Chromium)\//.test(agent)
 
-function readWindow(value: unknown): WindowAnswer | null {
-  if (!value || typeof value !== 'object' || !('type' in value) || value.type !== 'window'
-    || !('status' in value) || (value.status !== 200 && value.status !== 206)
-    || !('headers' in value) || !value.headers || typeof value.headers !== 'object'
-    || !('bytes' in value) || !(value.bytes instanceof Uint8Array) || !(value.bytes.buffer instanceof ArrayBuffer) || !value.bytes.length)
-    return null
-  const headers = new Headers()
-  for (const [key, item] of Object.entries(value.headers)) {
-    if (typeof item !== 'string')
-      return null
-    headers.set(key, item)
-  }
-  const bytes = new Uint8Array(value.bytes.buffer, value.bytes.byteOffset, value.bytes.byteLength)
-  return { status: value.status, headers, bytes, cached: 'cached' in value && value.cached === true }
-}
-
-/** Keep the existing request envelope: an older page recognizes it and
- * sends a route it doesn't serve to the network immediately. */
-async function pageWindow(client: Sender, url: string, range: string | null, signal: AbortSignal): Promise<WindowAnswer | null> {
-  signal.throwIfAborted()
-  const { port1: port, port2 } = new MessageChannel()
-  const answer = Promise.withResolvers<unknown>()
-  const cancel = () => {
-    port.postMessage({ type: 'cancel' })
-    answer.resolve(null)
-  }
-  const timer = setTimeout(cancel, DIRECT_CONNECT_MS)
-  signal.addEventListener('abort', cancel, { once: true })
-  port.onmessage = (message) => answer.resolve(message.data)
-  port.onmessageerror = cancel
-  try {
-    client.postMessage({ type: 'jush-direct-raw', url, range, ifNoneMatch: null }, [port2])
-    const data = await answer.promise
-    signal.throwIfAborted()
-    return readWindow(data)
-  } catch {
-    signal.throwIfAborted()
-    return null
-  } finally {
-    signal.removeEventListener('abort', cancel)
-    clearTimeout(timer)
-    port.close()
-  }
-}
-
-/** Require the exact part, not just a successful status. A server or
- * proxy that ignores Range must never append the whole object to a prefix. */
-function span(answer: Pick<WindowAnswer, 'headers' | 'status'>, range: string | null) {
-  const { status, headers } = answer
-  const length = Number(headers.get('content-length'))
-  const size = status === 206 ? Number(headers.get('content-range')?.split('/')[1]) : length
-  if (!Number.isSafeInteger(size) || size < 1 || !Number.isSafeInteger(length) || length < 1)
-    return null
-  const part = rangeAnswer(range, size)
-  const bytes = rangeBytes(part)
-  if (!bytes || status !== rangeStatus(part) || bytes.length !== length
-    || (rangeHeaders(part)['content-range'] ?? null) !== headers.get('content-range'))
-    return null
-  return { ...bytes, size }
-}
-
-async function cached(request: Request): Promise<Response | null> {
-  if (!['default', 'force-cache', 'only-if-cached'].includes(request.cache))
+/** Do not serve an unversioned file from a possibly stale cache entry.
+ * A cache miss is a network error in Fetch. */
+async function cached(request: Request, file: boolean): Promise<Response | null> {
+  if (!cacheOnly || !['default', 'force-cache'].includes(request.cache)
+    || (file && !new URL(request.url).searchParams.has('version')) || request.headers.has('if-none-match'))
     return null
   try {
     const response = await fetch(request, { mode: 'same-origin', cache: 'only-if-cached', redirect: 'error' })
-    if (response.status === 200 && !request.headers.has('range'))
+    if ((response.status === 200 && !request.headers.has('range'))
+      || (response.status === 206 && span(response, request.headers.get('range'), file)))
       return response
-    if (response.status === 206 && span(response, request.headers.get('range')))
-      return response
-    void response.body?.cancel().catch(() => {})
+    discard(response)
   } catch {
-    // A cache miss is a network error in Fetch. Not all browsers support
-    // this lookup for a navigation.
+    request.signal.throwIfAborted()
   }
   return null
 }
 
-export async function answerBlob(request: Request, source: Promise<Sender | undefined>): Promise<Response> {
+/** Count time only while asking for data. A paused player has no pending
+ * read. Cancellation stops both the wait and the underlying request. */
+async function progress<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  const stop = Promise.withResolvers<never>()
+  const abort = () => stop.reject(signal.reason)
+  const timer = setTimeout(() => stop.reject(new ReadFailed('stalled')), TRANSFER_IDLE_MS)
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    if (signal.aborted)
+      abort()
+    return await Promise.race([pending, stop.promise])
+  } finally {
+    clearTimeout(timer)
+    signal.removeEventListener('abort', abort)
+  }
+}
+
+/** Read at most the exact window. Don't trust a declared length or
+ * consume an unbounded body when a proxy ignores the range. */
+async function checkedWindow(response: Response, length: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+  if (!response.body || length > UPLOAD_CHUNK_BYTES)
+    throw new ReadFailed('failed')
+  const reader = response.body.getReader()
+  const bytes = new Uint8Array(length)
+  let used = 0
+  try {
+    for (;;) {
+      const chunk = await progress(reader.read(), signal)
+      if (chunk.done) {
+        if (used !== length)
+          throw new ReadFailed('failed')
+        return bytes
+      }
+      if (!chunk.value.length || used + chunk.value.length > length)
+        throw new ReadFailed('failed')
+      bytes.set(chunk.value, used)
+      used += chunk.value.length
+    }
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+}
+
+function reason(error: unknown): RelayReason {
+  return error instanceof ReadFailed ? error.reason : 'failed'
+}
+
+function mayConnect(why: RelayReason): boolean {
+  return why === 'unavailable' || why === 'policy' || why === 'slower' || why === 'stalled' || why === 'failed'
+}
+
+/** Media elements use no-cors, which strips a replacement Range. These
+ * requests are to our own origin and must not follow a redirect. */
+function network(request: Request, signal: AbortSignal, range?: string, resume?: Resume): Promise<Response> {
+  if (!range)
+    return fetch(request, { mode: 'same-origin', redirect: 'error', signal })
+  return fetch(request, {
+    mode: 'same-origin', cache: 'no-store', redirect: 'error', signal,
+    headers: { range, ...(resume && { 'x-jush-resume': JSON.stringify([resume.device, resume.proof]) }) },
+  })
+}
+
+interface Read {
+  request: Request
+  client: Sender
+  transfer: Transfer
+  file: boolean
+  cancel: AbortController
+  signal: AbortSignal
+}
+
+/** Reopen only at `offset`. On a file the acknowledgment, the window
+ * hash and all the response headers must agree before returning a byte. */
+async function resumeAt(
+  read: Read, part: Span, offset: number, receipt: Receipt | null, direct: boolean,
+): Promise<{ bytes: Uint8Array; path: Path } | { response: Response }> {
+  const { client, request, signal, file } = read
+  if (file && !receipt)
+    throw new ReadFailed('unsupported')
+  const end = part.offset + part.length
+  const through = file ? Math.min(end, offset + UPLOAD_CHUNK_BYTES) : end
+  const range = `bytes=${offset}-${through - 1}`
+  const resume = await receipt?.proof()
+  signal.throwIfAborted()
+  const answer = direct ? await pageRead(client, request, range, signal, resume)
+    : { response: await progress(network(request, signal, range, resume), signal) }
+  if ('reason' in answer)
+    throw new ReadFailed(answer.reason)
+  const { response } = answer
+  const actual = span(response, range, file)
+  if (!actual || actual.size !== part.size || actual.offset !== offset || actual.length !== through - offset) {
+    discard(response)
+    throw new ReadFailed('changed')
+  }
+  if (!file) {
+    if (!direct && response.body)
+      return { response }
+    if (!answer.window || answer.window.length !== Math.min(UPLOAD_CHUNK_BYTES, actual.length)) {
+      discard(response)
+      throw new ReadFailed('failed')
+    }
+    return { bytes: answer.window, path: answer.cached ? 'cache' : 'direct' }
+  }
+  const bytes = await checkedWindow(response, actual.length, signal)
+  await receipt!.check(response, bytes)
+  return { bytes, path: direct ? 'direct' : 'relay' }
+}
+
+function stream(read: Read, answer: Answer, initial: Path, part: Span | null, offer?: Offer): Response {
+  const { signal, cancel, transfer, file } = read
+  const { response } = answer
+  const { status, statusText, headers } = response
+  const receipt = file && part && initial !== 'cache' ? Receipt.of(response, part) : null
+  const movable = part && initial !== 'cache' && (!file || receipt)
+  let offset = part?.offset ?? 0
+  const end = part ? offset + part.length : answer.window?.length ?? null
+  let path = initial
+  let reader = response.body?.getReader()
+  let first = answer.window
+  const stopReader = () => {
+    void reader?.cancel().catch(() => {})
+    reader = undefined
+    offer?.close()
+    offer = undefined
+  }
+  const abort = () => {
+    stopReader()
+    transfer.finish('cancelled', path)
+  }
+  const finish = (outcome: 'complete' | 'failed' | 'cancelled') => {
+    signal.removeEventListener('abort', abort)
+    stopReader()
+    transfer.finish(outcome, path)
+    cancel.abort()
+  }
+  signal.addEventListener('abort', abort, { once: true })
+  if (!movable) {
+    offer?.close()
+    offer = undefined
+  }
+  if (!reader && !first) {
+    finish(response.ok || status === 304 ? 'complete' : 'failed')
+    return response
+  }
+  const next = async (): Promise<Uint8Array | undefined> => {
+    if (first) {
+      const bytes = first
+      first = undefined
+      return bytes
+    }
+    if (reader) {
+      // An optional move must not lose the old reader's outstanding chunk.
+      const pending = reader.read()
+      try {
+        let chunk = await progress(offer ? offer.until(pending) : pending, signal)
+        while (chunk === 'ready') {
+          const candidate = offer!
+          candidate.close()
+          offer = undefined
+          if (part) {
+            try {
+              const moved = await resumeAt(read, part, offset, receipt, true)
+              if ('bytes' in moved) {
+                stopReader()
+                path = moved.path
+                return moved.bytes
+              }
+            } catch (error) {
+              signal.throwIfAborted()
+              transfer.reason = reason(error)
+              if (mayConnect(transfer.reason) || transfer.reason === 'busy')
+                offer = candidate.following()
+            }
+          }
+          chunk = await progress(offer ? offer.until(pending) : pending, signal)
+        }
+        if (!chunk.done)
+          return chunk.value
+        if (end === null || end === offset)
+          return undefined
+        throw new ReadFailed('failed')
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!movable || reason(error) === 'changed')
+          throw error
+        transfer.reason = reason(error)
+        stopReader()
+        path = path === 'direct' ? 'relay' : 'direct'
+      }
+    }
+    if (!part || !movable)
+      throw new ReadFailed('unsupported')
+    // One attempt per path at this position. A failed read of a resumed
+    // relay body must break the loop rather than start it all over again.
+    const resume = async (direct: boolean) => {
+      const moved = await resumeAt(read, part, offset, receipt, direct)
+      if ('bytes' in moved) {
+        path = moved.path
+        return moved.bytes
+      }
+      path = 'relay'
+      reader = moved.response.body!.getReader()
+      const chunk = await progress(reader.read(), signal)
+      if (chunk.done)
+        throw new ReadFailed('failed')
+      return chunk.value
+    }
+    if (path === 'direct' || offer?.offered) {
+      offer?.close()
+      offer = undefined
+      try {
+        return await resume(true)
+      } catch (error) {
+        signal.throwIfAborted()
+        transfer.reason = reason(error)
+        if (transfer.reason === 'changed')
+          throw error
+      }
+    }
+    // A move need not be the last. Subscribe once while on the relay,
+    // rather than asking the page again on every window.
+    if (!offer && mayConnect(transfer.reason))
+      offer = new Offer(read.client, read.request.url, receipt?.device)
+    return resume(false)
+  }
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        signal.throwIfAborted()
+        const bytes = await next()
+        signal.throwIfAborted()
+        if (!bytes) {
+          finish(response.ok ? 'complete' : 'failed')
+          controller.close()
+          return
+        }
+        if (!bytes.length || (end !== null && offset + bytes.length > end))
+          throw new ReadFailed('failed')
+        offset += bytes.length
+        if (receipt && offset !== end)
+          await receipt.add(bytes)
+        signal.throwIfAborted()
+        controller.enqueue(bytes)
+        transfer.took(path, bytes.length)
+        if (offset === end) {
+          finish('complete')
+          controller.close()
+        }
+      } catch (error) {
+        finish(signal.aborted ? 'cancelled' : 'failed')
+        throw error
+      }
+    },
+    cancel() { finish('cancelled') },
+  }, { highWaterMark: 0 })
+  return new Response(body, { status, statusText, headers })
+}
+
+export async function answerRead(request: Request, source: Promise<Sender | undefined>): Promise<Response> {
   const client = await source.catch(() => undefined)
-  if (!client || new URL(client.url).origin !== new URL(request.url).origin || new URL(client.url).pathname.startsWith('/s/')
-    || request.headers.has('authorization') || request.credentials === 'omit')
+  const url = new URL(request.url)
+  const file = !blobRoute(url.pathname)
+  if (!client || new URL(client.url).origin !== url.origin || new URL(client.url).pathname.startsWith('/s/')
+    || request.headers.has('authorization') || request.credentials === 'omit' || request.headers.has('if-range')
+    || request.headers.has('x-jush-resume') || request.cache === 'only-if-cached')
     return fetch(request)
-  const hit = await cached(request)
-  if (hit)
-    return hit
-  if (request.cache === 'only-if-cached')
-    return fetch(request)
+  const preview = !file && url.searchParams.has('thumb')
+  const transfer = new Transfer(file ? 'file' : preview ? 'preview' : 'blob', (item) => {
+    try { client.postMessage(item, []) } catch { /* The page has gone. */ }
+  })
   const cancel = new AbortController()
   const signal = AbortSignal.any([request.signal, cancel.signal])
+  const read = { client, request, file, transfer, cancel, signal }
   const range = request.headers.get('range')
-  const first = await pageWindow(client, request.url, range, signal)
-  if (!first)
-    return fetch(request)
-  const preset = new URL(request.url).searchParams.get('thumb')
-  const part = span(first, preset === 'waveform' ? null : range)
-  if (!part || first.bytes.length > part.length)
-    return fetch(request)
-  const { status, headers } = first
-  if (first.bytes.length === part.length)
-    return new Response(first.bytes, { status, headers })
-  // A derived object must have arrived whole. A preset may be encoded
-  // differently on another device, so never splice two encodings.
-  if (preset)
-    return fetch(request)
-  let offset = part.offset
-  const end = offset + part.length
-  let next: Uint8Array<ArrayBuffer> | null = first.bytes
-  let relay: ReadableStreamDefaultReader<Uint8Array> | null = null
-  const stream = new ReadableStream<Uint8Array>({
-    async pull(controller) {
+  let offer: Offer | undefined
+  try {
+    const hit = await cached(request, file)
+    signal.throwIfAborted()
+    if (hit)
+      return stream(read, { response: hit }, 'cache', preview ? null : span(hit, range, file))
+    const direct = async (device?: string): Promise<Response | undefined> => {
+      const first = await pageRead(client, request, range, signal, undefined, device)
       signal.throwIfAborted()
-      if (!next && !relay) {
-        const remaining = `bytes=${offset}-${end - 1}`
-        const answer = await pageWindow(client, request.url, remaining, signal)
-        if (answer && span(answer, remaining)?.size === part.size) {
-          next = answer.bytes
-        } else {
-          // Media elements use no-cors, which strips a replacement Range.
-          const resumed = await fetch(request, { mode: 'same-origin', headers: { range: remaining }, signal })
-          if (!resumed.body || span(resumed, remaining)?.size !== part.size) {
-            void resumed.body?.cancel().catch(() => {})
-            throw new Error('The server did not resume the requested snapshot')
-          }
-          relay = resumed.body.getReader()
-        }
+      if ('reason' in first) {
+        transfer.reason = first.reason
+        if (first.reason === 'changed')
+          throw new ReadFailed('changed')
+        waitingFor = first.device ?? device
+        return
       }
-      const bytes = next ?? (await relay!.read()).value
-      next = null
+      const part = span(first.response, preview && url.searchParams.get('thumb') === 'waveform' ? null : range, file)
+      const valid = file ? !first.window && (!first.response.body || !!part)
+        : first.window && part && (first.window.length === part.length || (!preview && first.window.length === UPLOAD_CHUNK_BYTES && first.window.length < part.length))
+      if (valid)
+        return stream(read, first, first.cached ? 'cache' : 'direct', preview ? null : part)
+      discard(first.response)
+      transfer.reason = 'failed'
+    }
+    let waitingFor: string | undefined
+    const first = await direct()
+    if (first)
+      return first
+    if (!preview && mayConnect(transfer.reason))
+      offer = new Offer(client, request.url, waitingFor)
+    // A peer can become ready even before the relay sent its headers.
+    // Nothing was delivered, so use a fresh direct read, not a receipt.
+    const relay = new AbortController()
+    const pending = network(request, AbortSignal.any([signal, relay.signal]))
+    let response: Response | 'ready'
+    try {
+      response = await progress(offer ? offer.until(pending) : pending, signal)
+    } catch (error) {
       signal.throwIfAborted()
-      if (!bytes?.length || offset + bytes.length > end) {
-        cancel.abort()
-        throw new Error('The snapshot has the wrong length')
+      relay.abort()
+      if (offer) {
+        offer.close()
+        transfer.reason = reason(error)
+        const replacement = await direct(waitingFor)
+        if (replacement)
+          return replacement
       }
-      offset += bytes.length
-      controller.enqueue(bytes)
-      if (offset === end) {
-        controller.close()
-        void relay?.cancel().catch(() => {})
+      throw error
+    }
+    while (response === 'ready') {
+      const candidate = offer!
+      candidate.close()
+      offer = undefined
+      const replacement = await direct(waitingFor)
+      if (replacement) {
+        relay.abort()
+        void pending.then(discard, () => {})
+        return replacement
       }
-    },
-    cancel() {
-      cancel.abort()
-      void relay?.cancel().catch(() => {})
-    },
-  })
-  return new Response(stream, { status, headers })
+      if (mayConnect(transfer.reason) || transfer.reason === 'busy')
+        offer = candidate.following()
+      response = await progress(offer ? offer.until(pending) : pending, signal)
+    }
+    signal.throwIfAborted()
+    const part = preview ? null : span(response, range, file)
+    return stream(read, { response }, 'relay', part, offer)
+  } catch (error) {
+    offer?.close()
+    transfer.finish(signal.aborted ? 'cancelled' : 'failed', 'relay')
+    cancel.abort()
+    throw error
+  }
 }

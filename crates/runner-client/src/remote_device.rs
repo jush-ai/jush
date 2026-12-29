@@ -18,6 +18,7 @@ use jush_device_interface::{
     SymbolicLink, WhenExists, WholeOutput, WriteOptions,
 };
 use jush_device_paths::DevicePaths;
+use jush_runner_protocol::direct::{ReadMark, ReadProof};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::{
     self, FsResult, GitBranches, GitChanges, GitCommit, GitLog, GitRepositories, GitResult, Inbound, PipeRef, ReadAt, STDIN_CHUNK_BYTES,
@@ -65,6 +66,8 @@ pub enum Admission {
 /// A file a read opened: its metadata and version then, its bytes, and the
 /// device's number before it read (`crates/runner-device/src/subscriptions.rs`).
 pub struct OpenedRead {
+    pub device: String,
+    pub mark: Option<ReadMark>,
     pub stat: FileStat,
     pub version: String,
     pub body: PipeReader,
@@ -293,7 +296,7 @@ impl RemoteDevice {
     /// before any byte. A range is read up to the end the file had when it was
     /// opened. Dropping the reader stops the read.
     pub async fn read_pipe(&self, path: &str, range: ByteRange) -> Result<OpenedRead, DeviceError> {
-        opened(self.read_pipe_held(self.cwd(), path, range, None, true).await?)
+        opened(self.read_pipe_held(self.cwd(), path, range, None, true, None).await?)
     }
 
     /// [`RemoteDevice::read_pipe`], with a relative `path` resolved against
@@ -307,7 +310,7 @@ impl RemoteDevice {
         range: ByteRange,
     ) -> Result<OpenedRead, DeviceError> {
         opened(
-            self.read_pipe_held(Some(cwd.to_owned()), path, range, None, false)
+            self.read_pipe_held(Some(cwd.to_owned()), path, range, None, false, None)
                 .await?,
         )
     }
@@ -361,7 +364,15 @@ impl RemoteDevice {
         range: ByteRange,
         held: &str,
     ) -> Result<ConditionalRead, DeviceError> {
-        self.read_pipe_held(self.cwd(), path, range, Some(held), true).await
+        self.read_pipe_held(self.cwd(), path, range, Some(held), true, None).await
+    }
+
+    /// Only the named device can resume a read. Check the very link used
+    /// for the call, before sending any part of the earlier receipt.
+    pub async fn resume_read(
+        &self, device: &str, path: &str, range: ByteRange, proof: ReadProof,
+    ) -> Result<ConditionalRead, DeviceError> {
+        self.read_pipe_held(self.cwd(), path, range, None, true, Some((device, proof))).await
     }
 
     /// A read of `path`'s `range` unless the file still has the version
@@ -374,8 +385,12 @@ impl RemoteDevice {
         range: ByteRange,
         held: Option<&str>,
         shown: bool,
+        resume: Option<(&str, ReadProof)>,
     ) -> Result<ConditionalRead, DeviceError> {
         let link = self.link()?;
+        if resume.as_ref().is_some_and(|(device, _)| *device != link.device()) {
+            return Err(DeviceError::interrupted("The device changed"));
+        }
         let _lease = self.admit()?;
         let (answer, reader) = answered(&link, Expected::Fs("readFile"), |id, output| {
             Inbound::FsReadFile {
@@ -385,6 +400,7 @@ impl RemoteDevice {
                 offset: (range.offset > 0).then_some(range.offset),
                 length: range.length,
                 version: held.map(str::to_owned),
+                proof: resume.map(|(_, proof)| proof),
                 output: PipeRef { shown, ..output },
             }
         })
@@ -402,6 +418,8 @@ impl RemoteDevice {
             });
         }
         Ok(ConditionalRead::Opened(OpenedRead {
+            device: link.device().to_owned(),
+            mark: opened.mark,
             stat,
             version: opened.version,
             body: reader,
@@ -1580,7 +1598,7 @@ impl DeviceFs for RemoteDevice {
     // What the backend reads for itself goes after what a page shows.
     fn read_file<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Bytes, DeviceError>> {
         Box::pin(async move {
-            let read = self.read_pipe_held(self.cwd(), path, ByteRange::default(), None, false).await?;
+            let read = self.read_pipe_held(self.cwd(), path, ByteRange::default(), None, false, None).await?;
             collect_pipe(opened(read)?.body, usize::MAX).await
         })
     }
@@ -1591,7 +1609,7 @@ impl DeviceFs for RemoteDevice {
         range: ByteRange,
     ) -> LocalBoxFuture<'a, Result<ByteStream, DeviceError>> {
         Box::pin(async move {
-            let read = self.read_pipe_held(self.cwd(), path, range, None, false).await?;
+            let read = self.read_pipe_held(self.cwd(), path, range, None, false, None).await?;
             Ok(byte_stream(opened(read)?.body))
         })
     }

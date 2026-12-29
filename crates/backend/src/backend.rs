@@ -664,6 +664,7 @@ impl Backend {
             sources: Arc::default(),
             debug: Arc::default(),
             uploads: Arc::default(),
+            writes: Arc::default(),
         };
         let runner_socket = match config.runner_socket.as_deref().map(runner_socket).transpose() {
             Ok(socket) => socket.flatten(),

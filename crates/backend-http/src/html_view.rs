@@ -188,6 +188,7 @@ async fn answer(
         let conversation = grant.conversation.clone();
         let request = DownloadRequest {
             path: DownloadPath::Place(place.clone()),
+            resume: None,
             version: None,
             head: method == Method::HEAD,
             range: header(&headers, RANGE),

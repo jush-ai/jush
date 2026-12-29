@@ -38,6 +38,12 @@ pub const MAX_CHANNELS: usize = 64;
 /// How long the page waits for a peer to connect, and the runner keeps one
 /// that has not.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A transfer that makes no progress, on either path, releases its resources.
+/// As with nginx's send timeout, a slow reader that keeps up can go on.
+pub const TRANSFER_IDLE: Duration = Duration::from_secs(60);
+/// The unit of a content index. A seek checks at most two extra blocks,
+/// and one upload window of digests covers 256 GiB.
+pub const READ_BLOCK_BYTES: u64 = 1024 * 1024;
 /// How long a watch channel stays silent before it says `heartbeat`, as the
 /// relay's watch does.
 pub const WATCH_HEARTBEAT: Duration = Duration::from_secs(30);
@@ -294,6 +300,13 @@ pub enum ChannelHeader {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[garde(inner(length(min = 1)))]
         version: Option<String>,
+        /// Only pages that grant back the bytes they consume ask for credit.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[garde(skip)]
+        credit: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(dive)]
+        proof: Option<ReadProof>,
     },
     /// Only the snapshot `copy` names can answer this request.
     Blob {
@@ -412,6 +425,44 @@ impl ChannelHeader {
         };
         Some(Scope { conversation, cwd })
     }
+}
+
+/// The original interval `[start, end)` and the evidence for joining
+/// its next bytes to an earlier read, never authority to read a file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ReadProof {
+    #[garde(skip)]
+    pub stamp: jush_shared_types::BlobRef,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub start: u64,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub end: u64,
+    #[garde(skip)]
+    pub check: ReadCheck,
+}
+
+/// On the first move the reader knows only what it has received. From
+/// then on it holds the digest the runner made in that same pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadCheck {
+    Prefix { hash: jush_shared_types::BlobRef },
+    Interval { hash: jush_shared_types::BlobRef },
+}
+
+/// A change to the open file invalidates the stamp. Only an answer that
+/// verified a proof also names the digest of the original interval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadMark {
+    pub stamp: jush_shared_types::BlobRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<jush_shared_types::BlobRef>,
+    /// The exact bytes returned by the resumed request, checked before
+    /// the worker hands them to the browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<jush_shared_types::BlobRef>,
 }
 
 /// A candidate path and the immutable content it must hold.
@@ -601,16 +652,19 @@ pub struct ReadOpened {
     pub version: String,
     pub modified_at: jush_shared_types::Timestamp,
     pub read_at: ReadAt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<ReadMark>,
 }
 
 impl ReadOpened {
     /// The answer for a file of `size` bytes at `version`, modified at
     /// `modified` and read at `read_at`; none for a time out of range.
-    pub fn new(size: u64, version: String, modified: crate::wire::Timestamp, read_at: ReadAt) -> Option<Self> {
+    pub fn new(size: u64, version: String, modified: crate::wire::Timestamp, read_at: ReadAt, mark: Option<ReadMark>) -> Option<Self> {
         Some(Self {
             ok: true,
             size,
             version,
+            mark,
             modified_at: jush_shared_types::Timestamp::from_millisecond(modified.0).ok()?,
             read_at,
         })

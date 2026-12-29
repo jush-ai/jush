@@ -32,6 +32,7 @@ use typed_path::Utf8TypedPath;
 use super::AppState;
 use super::body::JsonBody;
 use super::content::content_headers;
+use super::device_writes::WriteOn;
 use super::error::{ApiError, READ_AT, read_at_value};
 use super::gate::AuthUser;
 use super::listener::Peer;
@@ -174,18 +175,20 @@ pub(super) async fn make_directory(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    WriteOn(expected): WriteOn,
     JsonBody(body): JsonBody<CreateDirectory>,
 ) -> Result<(StatusCode, Json<CreatedDirectory>), ApiError> {
-    make_directory_on(&state, &user.id, &id, None, body).await
+    make_directory_on(&state, &user.id, &id, None, expected, body).await
 }
 
 pub(super) async fn make_directory_on_device(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path((id, device)): Path<(String, String)>,
+    WriteOn(expected): WriteOn,
     JsonBody(body): JsonBody<CreateDirectory>,
 ) -> Result<(StatusCode, Json<CreatedDirectory>), ApiError> {
-    make_directory_on(&state, &user.id, &id, Some(&device), body).await
+    make_directory_on(&state, &user.id, &id, Some(&device), expected, body).await
 }
 
 /// Makes a directory, with its parents.
@@ -194,9 +197,11 @@ async fn make_directory_on(
     user: &UserId,
     id: &str,
     device: Option<&str>,
+    expected: DeviceId,
     CreateDirectory { path }: CreateDirectory,
 ) -> Result<(StatusCode, Json<CreatedDirectory>), ApiError> {
     let made = on_device(state, user, id, device, async move |device| {
+        device.require_device(&expected)?;
         let path = device.path(&path);
         DeviceFs::mkdir(&device.device, &path, MkdirOptions { recursive: true })
             .await
@@ -213,9 +218,11 @@ pub(super) async fn remove(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<String>,
+    WriteOn(expected): WriteOn,
     QueryParams(RemoveQuery { path }): QueryParams<RemoveQuery>,
 ) -> Result<StatusCode, ApiError> {
     on_device(&state, &user.id, &id, None, async move |device| {
+        device.require_device(&expected)?;
         let kept = [device.home.as_deref(), Some(device.root.as_str())];
         let path = device.rooted(path.as_str()).map_err(DeviceAccessError::from)?;
         if protected_path(&path, kept.into_iter().flatten()) {
@@ -367,8 +374,28 @@ async fn raw_on(
     let path = query.path.as_str().to_owned();
     // The bytes of a version a request names can only be that version's.
     let versioned = query.version.is_some();
+    // A receipt is useful only for one explicit, bounded GET. It is not
+    // a URL parameter: URLs enter history and a browser's cache keys.
+    let resume = headers.get("x-jush-resume").map(|value| {
+        let invalid = || ApiError::invalid_query("Invalid read continuation");
+        let (source, proof): (String, jush_runner_protocol::direct::ReadProof) =
+            serde_json::from_slice(value.as_bytes()).map_err(|_| invalid())?;
+        let source = DeviceId::try_from(source).map_err(|_| invalid())?;
+        let range = header(headers, RANGE);
+        let RangeAnswer::Part { start, length, .. } = RangeAnswer::of(range.as_deref(), u64::MAX) else {
+            return Err(invalid());
+        };
+        if method != Method::GET || headers.contains_key(IF_NONE_MATCH)
+            || range.as_deref() != Some(&format!("bytes={start}-{}", start + length - 1))
+            || length > jush_runner_protocol::wire::UPLOAD_CHUNK_BYTES || proof.start > start
+            || start + length > proof.end || proof.end > jush_shared_types::MAX_SAFE_INTEGER {
+            return Err(invalid());
+        }
+        Ok((source, proof))
+    }).transpose()?;
     let request = DownloadRequest {
         path: DownloadPath::Named(path.clone()),
+        resume,
         version: query.version.map(|version| version.as_str().to_owned()),
         head: method == Method::HEAD,
         range: header(headers, RANGE),
@@ -436,6 +463,8 @@ pub(super) fn download_answer(
             Ok(read_answer(&read_at, (part.status(), file.headers(&part))))
         }
         Download::Stream {
+            device,
+            mark,
             stat,
             version,
             part,
@@ -452,6 +481,17 @@ pub(super) fn download_answer(
             let mut headers = file.headers(&part);
             // Streamed, the answer has no length, which a HEAD reports.
             headers.remove(CONTENT_LENGTH);
+            if let Some(mark) = mark {
+                headers.insert("x-jush-read-device", header_value(&device));
+                headers.insert("x-jush-read-size", HeaderValue::from(stat.size));
+                headers.insert("x-jush-read-stamp", header_value(mark.stamp.as_str()));
+                if let (Some(digest), Some(window)) = (mark.digest, mark.window) {
+                    headers.insert("x-jush-read-digest", header_value(digest.as_str()));
+                    headers.insert("x-jush-read-window", header_value(window.as_str()));
+                    headers.insert(axum::http::header::CACHE_CONTROL,
+                        HeaderValue::from_static("private, no-store, no-transform"));
+                }
+            }
             // From here a connection nothing moves on is closed; a Cloud that
             // woke for the admission did not count.
             let watch = peer.control.watch(TRANSFER_IDLE, lease.ending());
@@ -502,6 +542,7 @@ pub(super) async fn upload(
     AuthUser(user): AuthUser,
     ConnectInfo(peer): ConnectInfo<Peer>,
     Path(id): Path<String>,
+    WriteOn(expected): WriteOn,
     QueryParams(UploadQuery { path, replace }): QueryParams<UploadQuery>,
     body: Body,
 ) -> Result<StatusCode, ApiError> {
@@ -513,7 +554,7 @@ pub(super) async fn upload(
         .call(move |shard, cancel| async move {
             shard
                 .device_shard()
-                .open_upload(&conversation, path, replace.0, &cancel)
+                .open_upload(&conversation, &expected, path, replace.0, &cancel)
                 .await
         })
         .await??;

@@ -134,13 +134,14 @@ impl Drop for ReportedStream {
 }
 
 impl Operations for DeviceOperations {
-    fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>) -> Answer<FileRange> {
-        let cancel = self.closed.clone();
+    fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>, proof: Option<jush_runner_protocol::direct::ReadProof>) -> Answer<FileRange> {
+        let cancel = self.closed.child_token();
         Box::pin(async move {
+            let _guard = cancel.clone().drop_guard();
             let target = resolve(&scope.cwd, &path);
             // Taken before the read, as every read of what a subscription covers.
             let read_at = jush_runner_device::numbers::read_at();
-            let read = open_read(target, offset, length, None, &cancel)
+            let read = open_read(target, offset, length, None, proof, &cancel)
                 .await
                 .map_err(|error| match error.kind() {
                     // A path that is not a regular file is no file to read.
@@ -153,6 +154,7 @@ impl Operations for DeviceOperations {
                 size: read.opened.stat.size,
                 version: read.opened.version,
                 modified: read.opened.stat.mtime,
+                mark: read.opened.mark,
                 read_at,
                 body: read.body.unwrap_or_else(|| Box::pin(futures_util::stream::empty())),
             })
@@ -208,7 +210,7 @@ impl Operations for DeviceOperations {
             // One byte more than the limit, so a file past it is refused
             // once that byte arrives.
             let limit = Some(EDIT_FILE_BYTES as u64 + 1);
-            let read = open_read(target, 0, limit, held.as_deref(), &cancel)
+            let read = open_read(target, 0, limit, held.as_deref(), None, &cancel)
                 .await
                 .map_err(failed)?;
             let version = read.opened.version;

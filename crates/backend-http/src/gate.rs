@@ -178,6 +178,7 @@ impl<S: Send + Sync> FromRequestParts<S> for AuthUser {
 pub(super) struct CurrentSession {
     pub(super) token: TokenHash,
     pub(super) id: SessionId,
+    pub(super) expires_at: Timestamp,
     pub(super) verified_at: Option<Timestamp>,
 }
 
@@ -243,6 +244,7 @@ pub(super) async fn session(
     request.extensions_mut().insert(CurrentSession {
         token: TokenHash::of(&token),
         id: session.id,
+        expires_at: session.expires_at,
         verified_at: session.verified_at,
     });
     request.extensions_mut().insert(AuthUser(session.user));

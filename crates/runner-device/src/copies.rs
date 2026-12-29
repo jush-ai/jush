@@ -16,7 +16,10 @@ use std::{
 
 use bytes::Bytes;
 use jush_command_protocol::sniff_media_type;
-use jush_runner_protocol::{direct::{BlobCopy, BlobOpened, BlobRead}, wire::UPLOAD_CHUNK_BYTES};
+use jush_runner_protocol::{
+    direct::{BlobCopy, BlobOpened, BlobRead, READ_BLOCK_BYTES as BLOCK, ReadCheck, ReadProof},
+    wire::UPLOAD_CHUNK_BYTES,
+};
 use jush_shared_previews::{recordings, thumbnails::{self, Preview}};
 use jush_shared_types::{BlobRef, preview::BlobPreview};
 use sha2::{Digest, Sha256};
@@ -25,9 +28,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{files::open_range, fs::check_cancelled};
 
-/// A seek may need both neighboring blocks. Keep that extra read below
-/// two MiB while fitting the index for 256 GiB into one upload window.
-const BLOCK: u64 = 1024 * 1024;
 type DigestBytes = [u8; 32];
 const INDEX_BYTES: usize = UPLOAD_CHUNK_BYTES as usize;
 const MAX_BLOCKS: usize = INDEX_BYTES / size_of::<DigestBytes>();
@@ -69,19 +69,39 @@ impl Index {
 pub(crate) fn identify(
     file: &mut File, size: u64, cancel: &CancellationToken,
 ) -> io::Result<(BlobRef, Option<Blocks>)> {
+    scan(file, size, cancel, None)
+}
+
+/// Start at the interval's first byte, not the beginning of the file.
+/// The block cut by a move contributes its prefix to the receipt and its
+/// full contents to the index. Both must come from the very same read.
+fn scan(
+    file: &mut File, size: u64, cancel: &CancellationToken, prefix: Option<(u64, &BlobRef)>,
+) -> io::Result<(BlobRef, Option<Blocks>)> {
     let mut whole = Sha256::new();
+    let mut receipt = Sha256::new();
     let mut index = (size > UPLOAD_CHUNK_BYTES && size.div_ceil(BLOCK) <= MAX_BLOCKS as u64).then(Vec::new);
     let mut buffer = vec![0; size.min(BLOCK) as usize];
-    let mut left = size;
-    while left > 0 {
+    let mut at = 0;
+    while at < size {
         check_cancelled(cancel)?;
-        let bytes = &mut buffer[..left.min(BLOCK) as usize];
+        let bytes = &mut buffer[..(size - at).min(BLOCK) as usize];
         file.read_exact(bytes)?;
         whole.update(&*bytes);
-        if let Some(blocks) = &mut index {
-            blocks.push(DigestBytes::from(Sha256::digest(&*bytes)));
+        let block = index.as_mut().map(|blocks| {
+            let hash = DigestBytes::from(Sha256::digest(&*bytes));
+            blocks.push(hash);
+            hash
+        });
+        if let Some((len, _)) = prefix && at < len {
+            let take = (len - at).min(bytes.len() as u64) as usize;
+            let hash = block.filter(|_| take == bytes.len()).unwrap_or_else(|| Sha256::digest(&bytes[..take]).into());
+            receipt.update(hash);
         }
-        left -= bytes.len() as u64;
+        at += bytes.len() as u64;
+    }
+    if let Some((_, expected)) = prefix && format!("{:x}", receipt.finalize()) != expected.as_str() {
+        return Err(unavailable());
     }
     let blob = BlobRef::try_from(format!("{:x}", whole.finalize())).map_err(io::Error::other)?;
     let blocks = index.map(|index| {
@@ -92,6 +112,42 @@ pub(crate) fn identify(
     Ok((blob, blocks))
 }
 
+/// A move has no stored attachment. Pin just the original range, then
+/// use the same checked windows and memory budget as a stored snapshot.
+pub(crate) async fn resume(
+    mut file: File, size: u64, at: u64, length: u64, proof: ReadProof, cancel: CancellationToken,
+) -> io::Result<(BlobRef, BlobRef, Bytes)> {
+    let start = proof.start;
+    let end = proof.end;
+    if start > at || at >= end || end > size || length > end - at || length == 0
+        || length > UPLOAD_CHUNK_BYTES || (end - start).div_ceil(BLOCK) > MAX_BLOCKS as u64 {
+        return Err(unavailable());
+    }
+    let permit = tokio::select! {
+        () = cancel.cancelled() => return Err(unavailable()),
+        held = PERMITS.clone().acquire_owned() => Arc::new(held.map_err(io::Error::other)?),
+    };
+    tokio::task::spawn_blocking(move || {
+        check_cancelled(&cancel)?;
+        let size = end - start;
+        file.seek(SeekFrom::Start(start))?;
+        let digest = match proof.check {
+            ReadCheck::Prefix { hash } => {
+                let (digest, _) = scan(&mut file, size, &cancel, Some((at - start, &hash)))?;
+                file.seek(SeekFrom::Start(start))?;
+                digest
+            }
+            ReadCheck::Interval { hash } => hash,
+        };
+        let mut reader = CopyReader::at(file, start, size, &digest, cancel)?;
+        let bytes = reader.part(at - start, length)?;
+        if crate::marks::stamp(&reader.file)? != proof.stamp {
+            return Err(unavailable());
+        }
+        Ok((digest, BlobRef::of(&bytes), Bytes::from_owner(Delivery { bytes, _permit: permit })))
+    }).await.map_err(io::Error::other)?
+}
+
 fn unavailable() -> io::Error {
     io::Error::other("The device has no matching copy")
 }
@@ -100,6 +156,7 @@ fn unavailable() -> io::Error {
 /// came from the same read as the expected digest.
 struct CopyReader {
     file: File,
+    start: u64,
     size: u64,
     cancel: CancellationToken,
     content: Content,
@@ -111,23 +168,22 @@ enum Content {
 }
 
 impl CopyReader {
-    fn checked(mut file: File, copy: &BlobCopy, cancel: CancellationToken) -> io::Result<Self> {
-        let size = copy.size;
+    fn at(mut file: File, start: u64, size: u64, digest: &BlobRef, cancel: CancellationToken) -> io::Result<Self> {
         check_cancelled(&cancel)?;
         let content = if size <= UPLOAD_CHUNK_BYTES {
             let mut bytes = vec![0; size as usize];
             file.read_exact(&mut bytes)?;
-            if BlobRef::of(&bytes) != copy.blob {
+            if &BlobRef::of(&bytes) != digest {
                 return Err(unavailable());
             }
             Content::Whole(Bytes::from(bytes))
         } else {
-            let known = INDEX.lock().unwrap_or_else(PoisonError::into_inner).get(&copy.blob);
+            let known = INDEX.lock().unwrap_or_else(PoisonError::into_inner).get(digest);
             let blocks = match known {
                 Some(blocks) => blocks,
                 None => {
-                    let (digest, blocks) = identify(&mut file, size, &cancel)?;
-                    if digest != copy.blob {
+                    let (actual, blocks) = identify(&mut file, size, &cancel)?;
+                    if &actual != digest {
                         return Err(unavailable());
                     }
                     blocks.ok_or_else(unavailable)?
@@ -135,7 +191,7 @@ impl CopyReader {
             };
             Content::Indexed(blocks)
         };
-        Ok(Self { file, size, cancel, content })
+        Ok(Self { file, start, size, cancel, content })
     }
 
     fn part(&mut self, offset: u64, length: u64) -> io::Result<Bytes> {
@@ -149,7 +205,7 @@ impl CopyReader {
         };
         let start = offset / BLOCK * BLOCK;
         let through = (end.div_ceil(BLOCK) * BLOCK).min(self.size);
-        self.file.seek(SeekFrom::Start(start))?;
+        self.file.seek(SeekFrom::Start(self.start + start))?;
         let mut data = vec![0; (through - start) as usize];
         for (i, bytes) in data.chunks_mut(BLOCK as usize).enumerate() {
             check_cancelled(&self.cancel)?;
@@ -245,7 +301,7 @@ pub async fn read(copy: BlobCopy, cancel: CancellationToken) -> io::Result<(Blob
     let working = permit.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let _working = working;
-        CopyReader::checked(file, &copy, cancel)?.prepare(copy.read)
+        CopyReader::at(file, 0, size, &copy.blob, cancel)?.prepare(copy.read)
     }).await.map_err(io::Error::other)??;
     let preview = match prepared {
         Prepared::Ready(preview) => preview,

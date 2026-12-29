@@ -227,6 +227,16 @@ pub fn module(header: &str) -> String {
             u64::try_from(direct::CONNECT_TIMEOUT.as_millis()).expect("a timeout fits"),
         ),
         (
+            "TRANSFER_IDLE_MS",
+            "How long a transfer waits without progress.",
+            u64::try_from(direct::TRANSFER_IDLE.as_millis()).expect("a timeout fits"),
+        ),
+        (
+            "READ_BLOCK_BYTES",
+            "The size of a block in a file's checked read index.",
+            direct::READ_BLOCK_BYTES,
+        ),
+        (
             "DIRECT_WATCH_HEARTBEAT_MS",
             "How long a direct channel's watch stays silent before its heartbeat.",
             u64::try_from(direct::WATCH_HEARTBEAT.as_millis()).expect("a timeout fits"),

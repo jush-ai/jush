@@ -560,6 +560,16 @@ pub struct ConversationDevice {
 }
 
 impl ConversationDevice {
+    /// A relay write names the device on which the user saw the file, even
+    /// when admission resolves the conversation's current primary.
+    pub fn require_device(&self, expected: &DeviceId) -> Result<(), DeviceAccessError> {
+        match self.device.device_id() {
+            Some(id) if id == expected.as_str() => Ok(()),
+            Some(_) => Err(DeviceError::interrupted("The device changed").into()),
+            None => Err(DeviceError::offline("runner disconnected").into()),
+        }
+    }
+
     /// `path` as a request names it on this device: from `~`, under the home
     /// its runner reported, while it reported one; any other as it is.
     pub fn path(&self, path: &str) -> String {
