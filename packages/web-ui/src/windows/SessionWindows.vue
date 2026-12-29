@@ -669,13 +669,14 @@ const systemAfter = computed<TaskbarItem[]>(() => props.own
   .flatMap((window) => window.count === undefined || !window.systemTail ? [] : itemOf(window.id) ?? [])
   .filter((item) => ownOf(item.id)?.used || item.state !== 'closed'))
 /**
- * What Open lists: every window of the work but those that say it does not
- * (`openable`). A device's own window is the primary device's only, unless its
- * entry lists what the device has to open (`openMenu`), such as its
- * simulators, which each device has its own of.
+ * Open can show an existing tab, start one or offer a menu. A window only
+ * the agent can start, such as Skydive, has no entry until it has a tab.
+ * Other devices offer only their own menus, such as their simulators.
  */
 const opens = computed<TaskbarOpen[]>(() => {
-  const listed = windows.value.filter((window) => window.window.openable !== false && (!elsewhere(window) || window.offers !== null))
+  const listed = windows.value.filter((window) => window.window.openable !== false && (
+    window.offers !== null || (!elsewhere(window) && (window.selected !== null || window.starts !== null))
+  ))
   const tags = deviceTags(listed.map((window) => (window.offers === null ? null : window.window.device ?? null)), props.work?.devices ?? [])
   return listed.map((window, at) => ({
     kind: window.window.id,

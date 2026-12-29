@@ -4375,7 +4375,7 @@ onBeforeUnmount(() => {
         title="Skydive"
         note="The screen tasks the agent handed to Skydive, a tab each in their window, the skydive plugin’s `skydive` kind (`crates/plugin-skydive/page/src/index.ts`). Hand Over a Task as the Agent starts one as jush skydive run does: the window shows the picture Skydive gets, a mark where it last acted, how the task goes and for how long, and what was written. What you send goes to Skydive. It fills the form in, then asks and stops, and its tab closes by itself: the question is the agent’s to answer. Tell It Something as the Agent goes on with the task, whose tab opens again. Stop, or closing the tab, stops the task. The texts stand beside the picture in a wide window and below it in a narrow one, whatever the picture’s shape. Every part keeps its room in every state."
       >
-        <GallerySpecimen variant="tabs · the conversation’s tasks · live" wide>
+        <GallerySpecimen variant="live · Open lists Skydive only while a task has a tab" wide>
           <div class="gallery-frame flex h-[34rem] overflow-hidden">
             <GalleryWorkWindows class="w-full" :work="skydiveWork" />
           </div>
