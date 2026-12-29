@@ -10,9 +10,10 @@ import {
   type FileBrowserLink,
   type FileBrowserSource,
   type FileUploadOptions,
+  type FileText,
 } from '@jush-ai/web-ui/files/types'
 import { z } from 'zod'
-import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, jsonBody, readResponse, writeHeaders } from './client'
+import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, jsonBody, readResponse, readSizedResponse, writeHeaders } from './client'
 import {
   deviceDrivesSchema,
   directoryListsSchema,
@@ -394,8 +395,8 @@ export function fileReads(
     }
     try {
       const response = await apiRequest(`${endpoint}?${new URLSearchParams({ path })}`)
-      const directory = await readResponse(response, directorySchema)
-      return { value: directory.entries.map(fileBrowserEntry), readAt: readAtOf(response.headers) }
+      const { value: directory, bytes } = await readSizedResponse(response, directorySchema)
+      return { value: directory.entries.map(fileBrowserEntry), readAt: readAtOf(response.headers), bytes }
     } catch (error) {
       browserError(error)
     }
@@ -440,13 +441,14 @@ export function fileReads(
             ...rawFileContents(rawEndpoint),
             ...(htmlEndpoint
               ? {
-                  async htmlUrl(path: string) {
+                  async htmlPage(path: string, _file: FileText, signal: AbortSignal) {
                     try {
                       const response = await apiRequest(htmlEndpoint, {
+                        signal,
                         method: 'POST',
                         ...jsonBody({ path } satisfies HtmlRequest),
                       })
-                      return (await readResponse(response, htmlUrlSchema)).url
+                      return await readResponse(response, htmlUrlSchema)
                     } catch (error) {
                       browserError(error)
                     }

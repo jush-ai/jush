@@ -117,6 +117,7 @@ pub trait ProductPort {
         &'a self,
         conversation: &'a ConversationId,
         device: Option<&'a DeviceId>,
+        expected: Option<&'a DeviceId>,
         operation: &'a NativeOperation,
         args: Map<String, Value>,
         input: String,
@@ -304,6 +305,8 @@ pub struct PageCall {
     /// The device of the conversation the page asked about; none for its
     /// primary device.
     pub device: Option<DeviceId>,
+    /// A control write must reach the device on which the user saw it.
+    pub expected: Option<DeviceId>,
 }
 
 /// Why a page call did not answer.
@@ -1742,6 +1745,34 @@ impl UserPlugins {
         }
     }
 
+    /// The same enabled plugin and catalog binding admit both paths. A
+    /// direct request names the method, never an operation or package.
+    async fn page_method(
+        &self, plugin: &str, name: &str, scope: Scope,
+    ) -> Result<(usize, &jush_plugin_interface::Method, CancellationToken), PageCallError> {
+        let Some((index, _)) = self.0.registry.plugin(plugin) else {
+            return Err(PageCallError::UnknownPlugin(plugin.to_owned()));
+        };
+        let enabled = self.enabled().await.map_err(PluginError::failed)?;
+        let Some(live) = self.0.live(index, &enabled) else {
+            return Err(PageCallError::Disabled(plugin.to_owned()));
+        };
+        let method = self.0.registry.method(plugin, name, scope).ok_or_else(|| PageCallError::UnknownMethod {
+            plugin: plugin.to_owned(), method: name.to_owned(),
+        })?;
+        Ok((index, method, live.ended))
+    }
+
+    pub async fn control(
+        &self, plugin: &str, name: &str,
+    ) -> Result<(&NativeOperation, &jush_plugin_interface::Control, CancellationToken), PageCallError> {
+        let (_, method, ended) = self.page_method(plugin, name, Scope::Conversation).await?;
+        let (operation, control) = method.binding().ok_or_else(|| PageCallError::UnknownMethod {
+            plugin: plugin.to_owned(), method: name.to_owned(),
+        })?;
+        Ok((operation, control, ended))
+    }
+
     /// Calls a page method: the plugin has it for the call's scope, and
     /// its parameters fit its schema.
     pub async fn page_call(
@@ -1749,28 +1780,8 @@ impl UserPlugins {
         call: PageCall,
         cancel: CancellationToken,
     ) -> Result<Value, PageCallError> {
-        let Some((index, registered)) = self.0.registry.plugin(&call.plugin) else {
-            return Err(PageCallError::UnknownPlugin(call.plugin));
-        };
-        let enabled = self.enabled().await.map_err(PluginError::failed)?;
-        if !enabled[index] {
-            return Err(PageCallError::Disabled(call.plugin));
-        }
-        let scope = match call.conversation {
-            Some(_) => Scope::Conversation,
-            None => Scope::User,
-        };
-        let method = registered.page.as_ref().and_then(|page| {
-            page.methods
-                .iter()
-                .find(|method| method.name == call.method && method.scope == scope)
-        });
-        let Some(method) = method else {
-            return Err(PageCallError::UnknownMethod {
-                plugin: call.plugin,
-                method: call.method,
-            });
-        };
+        let scope = if call.conversation.is_some() { Scope::Conversation } else { Scope::User };
+        let (index, method, ended) = self.page_method(&call.plugin, &call.method, scope).await?;
         method
             .params
             .check(&call.params)
@@ -1780,6 +1791,20 @@ impl UserPlugins {
                 "the parameters are not an object".into(),
             ));
         };
+        if let Some((operation, control)) = method.binding() {
+            let conversation = call.conversation.as_ref().expect("a control has a conversation");
+            let answer = self.0.product.package_call(
+                conversation, call.device.as_ref(), call.expected.as_ref(), operation,
+                params, String::new(), control.kind, &cancel,
+            );
+            let result = tokio::select! {
+                biased;
+                () = ended.cancelled() => return Err(PageCallError::Disabled(call.plugin)),
+                result = answer => result.map_err(|failure| control_error(failure, &control.unavailable))?,
+            };
+            method.result.check(&result).map_err(PluginError::failed)?;
+            return Ok(result);
+        }
         let request = Request::PageCall {
             user: self.0.user.clone(),
             method: call.method,
@@ -1798,6 +1823,21 @@ impl UserPlugins {
             ))
             .into()),
         }
+    }
+}
+
+/// A control speaks the command package's JSON error protocol. The page
+/// needs its reason and message, not the agent's diagnostic details.
+fn control_error(failure: PortFailure, unavailable: &str) -> PluginError {
+    match failure {
+        PortFailure::Refused(PortRefusal::Resident { message }) => PluginError::refused(unavailable, message),
+        PortFailure::Refused(PortRefusal::Operation { stderr }) => {
+            match jush_shared_types::control_failure(&stderr) {
+                Some((code, message)) => PluginError::refused(code, message),
+                None => PluginError::failed("the window control returned no error document"),
+            }
+        }
+        failure => failure.into(),
     }
 }
 
@@ -1981,7 +2021,7 @@ impl RequestPort {
                 let result = match (&self.conversation, &device) {
                     (Some(conversation), device) => {
                         product
-                            .package_call(conversation, device.as_ref(), &operation, args, input, kind, &self.cancel)
+                            .package_call(conversation, device.as_ref(), None, &operation, args, input, kind, &self.cancel)
                             .await?
                     }
                     // A paired device is not woken, so the kind tells nothing.

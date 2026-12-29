@@ -198,6 +198,10 @@ pub struct ResidentBinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Introduction {
+    /// The backend's id for this introduction. The page cannot select
+    /// one on a channel. Losing it ends the controls it admitted.
+    #[garde(length(min = 1))]
+    pub peer: String,
     #[garde(dive)]
     pub streams: BTreeMap<String, ResidentBinding>,
     #[garde(dive)]
@@ -249,6 +253,50 @@ pub enum OfferRefusal {
     InvalidOffer,
 }
 
+/// A window control carries the arguments of one command, never its input stream.
+pub const CONTROL_ARGUMENT_BYTES: usize = jush_command_protocol::MAX_METADATA_BYTES;
+
+/// The only part of a control request the backend sees. An unnamed
+/// device means the primary at admission, not any reachable device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WindowControl {
+    #[garde(custom(conversation_name))]
+    pub conversation: String,
+    #[garde(length(min = 1))]
+    pub plugin: String,
+    #[garde(length(min = 1))]
+    pub method: String,
+    #[garde(skip)]
+    pub primary: bool,
+}
+
+/// A control first answers `Opened` when the backend has admitted it.
+/// Only then does the page send the JSON arguments and `WriteEnd`. The
+/// second answer counts the bytes of JSON or gives the plugin's refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ControlReply {
+    Result { length: u32 },
+    Refused { reason: String, message: String },
+    Failed {},
+}
+
+/// A document already held by the page needs only a content check. An
+/// image needs its bytes, up to the space left in the preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HtmlRead {
+    Document {
+        #[garde(skip)]
+        digest: jush_shared_types::BlobRef,
+    },
+    Image {
+        #[garde(range(min = 1, max = crate::wire::UPLOAD_CHUNK_BYTES))]
+        length: u64,
+    },
+}
+
 /// The page's first message on a channel: the operation, and the
 /// conversation it acts for with the directory its work starts in, as the
 /// conversation's summary names them (`crates/runner-direct/src/lib.rs`).
@@ -260,6 +308,10 @@ pub enum OfferRefusal {
     deny_unknown_fields
 )]
 pub enum ChannelHeader {
+    Control {
+        #[garde(dive)]
+        control: WindowControl,
+    },
     /// Opens the user stream `stream`; its input bytes follow. A live
     /// view's names the `video` channel opened for it on a live peer, which
     /// carries its pictures' chunks and their acknowledgements.
@@ -308,6 +360,18 @@ pub enum ChannelHeader {
         #[garde(dive)]
         proof: Option<ReadProof>,
     },
+    /// A local resource of an HTML document. Read the URL's decoded place
+    /// from the device root, not a relative path from the working directory.
+    Html {
+        #[garde(custom(conversation_name))]
+        conversation: String,
+        #[garde(length(min = 1), custom(without_nul))]
+        cwd: String,
+        #[garde(length(min = 1), custom(without_nul))]
+        place: String,
+        #[garde(dive)]
+        read: HtmlRead,
+    },
     /// Only the snapshot `copy` names can answer this request.
     Blob {
         #[garde(custom(conversation_name))]
@@ -340,29 +404,70 @@ pub enum ChannelHeader {
         #[garde(inner(length(min = 1)))]
         version: Option<String>,
     },
-    /// A directory's entries; the conversation's directory without a path.
-    List {
+    /// The conversation's Git read, optionally rooted at another working tree.
+    Git {
         #[garde(custom(conversation_name))]
         conversation: String,
         #[garde(length(min = 1), custom(without_nul))]
         cwd: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(skip)]
+        directory: Option<crate::files::AbsolutePath>,
+        #[garde(dive)]
+        query: crate::files::GitQuery,
+    },
+    /// A file at a revision or both sides of its change, as on the relay.
+    GitFile {
+        #[garde(custom(conversation_name))]
+        conversation: String,
+        #[garde(length(min = 1), custom(without_nul))]
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(skip)]
+        directory: Option<crate::files::AbsolutePath>,
+        #[garde(skip)]
+        file: crate::files::GitFile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(skip)]
+        range: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[garde(skip)]
+        head: bool,
+    },
+    /// A directory's entries. Without a path, list the conversation's
+    /// directory, or home for a device picker (no conversation or cwd).
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(custom(conversation_name)))]
+        conversation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(length(min = 1), custom(without_nul)))]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         #[garde(inner(length(min = 1), custom(without_nul)))]
         path: Option<String>,
+        /// Older pages need the entire listing in one message.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[garde(skip)]
+        body: bool,
     },
     /// The device's Windows logical drives; empty on Unix.
     Drives {
-        #[garde(custom(conversation_name))]
-        conversation: String,
-        #[garde(length(min = 1), custom(without_nul))]
-        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(custom(conversation_name)))]
+        conversation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(length(min = 1), custom(without_nul)))]
+        cwd: Option<String>,
     },
     /// Makes a directory with its parents.
     Mkdir {
-        #[garde(custom(conversation_name))]
-        conversation: String,
-        #[garde(length(min = 1), custom(without_nul))]
-        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(custom(conversation_name)))]
+        conversation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(length(min = 1), custom(without_nul)))]
+        cwd: Option<String>,
         #[garde(length(min = 1), custom(without_nul))]
         path: String,
     },
@@ -392,39 +497,17 @@ pub enum ChannelHeader {
     /// The file watch; `subscribe`, `unsubscribe` and `renew` messages
     /// follow, as on the relay.
     Watch {
-        #[garde(custom(conversation_name))]
-        conversation: String,
-        #[garde(length(min = 1), custom(without_nul))]
-        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(custom(conversation_name)))]
+        conversation: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(length(min = 1), custom(without_nul)))]
+        cwd: Option<String>,
         /// Outside a working tree, including a home directory on a second device.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[garde(skip)]
         outside: bool,
     },
-}
-
-impl ChannelHeader {
-    /// The conversation the operation acts for, and the directory its work
-    /// starts in on the device, as the conversation's summary names them.
-    /// The conversation and directory the operation acts in; none for a
-    /// `video` channel, whose stream names them.
-    pub fn scope(&self) -> Option<Scope<'_>> {
-        let (Self::Stream { conversation, cwd, .. }
-        | Self::Read { conversation, cwd, .. }
-        | Self::Blob { conversation, cwd, .. }
-        | Self::Write { conversation, cwd, .. }
-        | Self::Text { conversation, cwd, .. }
-        | Self::List { conversation, cwd, .. }
-        | Self::Drives { conversation, cwd }
-        | Self::Mkdir { conversation, cwd, .. }
-        | Self::Delete { conversation, cwd, .. }
-        | Self::Search { conversation, cwd, .. }
-        | Self::Watch { conversation, cwd, .. }) = self
-        else {
-            return None;
-        };
-        Some(Scope { conversation, cwd })
-    }
 }
 
 /// The original interval `[start, end)` and the evidence for joining
@@ -508,14 +591,7 @@ pub struct BlobOpened {
     pub source_size: Option<String>,
 }
 
-/// The conversation an operation acts for and its directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Scope<'a> {
-    pub conversation: &'a str,
-    pub cwd: &'a str,
-}
-
-/// The page's last message on a `write` channel: the bytes are complete.
+/// The page's last message on a `write` or `control` channel: the bytes are complete.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -578,6 +654,24 @@ impl ChannelError {
         }
     }
 
+    /// Git's wire codes have the same meaning on both paths. Only history
+    /// reads use not_found for a missing branch or commit.
+    pub fn git(code: &str, message: String, history: bool, at: ReadAt) -> Self {
+        use ChannelErrorCode::*;
+        let (code, status) = match code {
+            "ENOENT" if history => (NotFound, 404),
+            "ENOENT" => (FsError, 404),
+            "EACCES" | "EPERM" => (FsError, 403),
+            "timeout" => (ChangesTimeout, 503),
+            "not_repository" => (NotRepository, 409),
+            "ambiguous" => (Ambiguous, 409),
+            "too_large" => (FileTooLarge, 413),
+            "not_text" => (NotText, 415),
+            _ => (ChangesFailed, 500),
+        };
+        Self { read_at: Some(at), ..Self::new(code, status, message) }
+    }
+
     /// The failure as an answer of the file at `version`, read at `read_at`.
     pub fn of_file(mut self, version: String, read_at: ReadAt) -> Self {
         self.version = Some(version);
@@ -599,8 +693,16 @@ pub enum ChannelErrorCode {
     FileTooLarge,
     NotText,
     DirectoryTooLarge,
+    NotFound,
+    ChangesTimeout,
+    NotRepository,
+    Ambiguous,
+    ChangesFailed,
     DeviceOperationFailed,
     UnknownStream,
+    /// No control has run. Ask the ordinary route, which can give the
+    /// reason for refusal or serve a binding unavailable to this peer.
+    ControlUnavailable,
     StreamFailed,
     InvalidMessage,
     /// The answer is larger than one message on the channel carries; the
@@ -671,15 +773,34 @@ impl ReadOpened {
     }
 }
 
+/// A single answer sent in pieces. The receiver must see exactly `length`
+/// bytes, including for an empty file, before publishing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct BodyOpened {
+    pub ok: bool,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub length: u64,
+    /// The complete revision's size, including on HEAD and unsatisfiable ranges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub size: Option<u64>,
+    pub read_at: ReadAt,
+}
+
 /// A `text`'s answer: the file's version, whether it is the one the header
 /// named, in which case no text follows, and the device's number before it
 /// read, as the relay's `X-Jush-Read-At`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
 pub struct TextOpened {
     pub ok: bool,
     pub version: String,
     pub unchanged: bool,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub length: u64,
     pub read_at: ReadAt,
 }
 

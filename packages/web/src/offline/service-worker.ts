@@ -8,7 +8,9 @@ import {
   pushedNotification,
   type NotificationWords,
 } from './notifications'
-import { blobRoute, rawRoute } from '../direct/routes'
+import { DIRECT_CONNECT_MS, TRANSFER_IDLE_MS } from '@jush-ai/protocol'
+import { mediaHeaders } from '../direct/raw'
+import { blobRoute, fileFrame, gitRoute, rawRoute } from '../direct/routes'
 import { answerRead } from './transfers'
 
 /**
@@ -17,9 +19,10 @@ import { answerRead } from './transfers'
  *
  * - The direct channel's raw requests
  *   (`packages/web/src/direct/raw-bridge.ts`): a `GET` of a conversation's raw
- *   file route or a signed-in page's private blob route goes to the
+ *   file route, a Git revision (including `HEAD`), or a private blob goes to the
  *   page that made it. The page answers it over its direct channel when it has
  *   one to the conversation's device, or sends it to the network.
+ *   A native download or PDF frame names that page once, before opening.
  * - Opening offline: a navigation of the app goes to the network first and,
  *   only when the network fails, is answered with the page of the build that
  *   last ran. That build's hashed files are kept as its pages fetch them and
@@ -99,9 +102,19 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
-  if (event.request.method !== 'GET' || url.origin !== self.location.origin)
+  if (url.origin !== self.location.origin)
     return
-  if ((blobRoute(url.pathname) || rawRoute(url.pathname)) && event.clientId && event.request.credentials !== 'omit')
+  if (event.request.mode === 'navigate' && event.request.destination === 'iframe') {
+    const open = frames.get(url.href)
+    if (open && event.request.method === 'GET' && event.request.credentials !== 'omit') {
+      open(event)
+      return
+    }
+  }
+  const git = gitRoute(url.pathname)
+  if (event.request.method !== 'GET' && !(git && event.request.method === 'HEAD'))
+    return
+  if ((git || blobRoute(url.pathname) || rawRoute(url.pathname)) && event.clientId && event.request.credentials !== 'omit')
     event.respondWith(answerRead(event.request, self.clients.get(event.clientId)))
   else if (event.request.mode === 'navigate' && isAppPage(url.pathname))
     event.respondWith(navigate(event))
@@ -110,13 +123,100 @@ self.addEventListener('fetch', (event) => {
 })
 
 self.addEventListener('message', (event) => {
-  const said = readPage(event.data)
   const source = event.source
+  if (isRecord(event.data) && event.data.type === 'jush-file-frame') {
+    const port = event.ports[0]
+    if (port && source && 'id' in source && source.type === 'window'
+      && (source.frameType === 'top-level' || source.frameType === 'auxiliary')
+      && isAppPage(new URL(source.url).pathname))
+      event.waitUntil(reserveFrame(source.id, port, event.data.url, event.data.name))
+    return
+  }
+  const said = readPage(event.data)
   // A page is a client of the worker, the one source with an id.
   if (!said || !source || !('id' in source))
     return
   event.waitUntil(Promise.all([setClientBuild(source.id, Promise.resolve(said.build)), ran(said.build, said.files)]))
 })
+
+/** A fragment never goes to the server. Bind it to the whole URL, including
+ * the device, version, and query, not to the last tab to ask for this file. */
+const frames = new Map<string, (event: FetchEvent) => void>()
+
+async function reserveFrame(id: string, port: MessagePort, href: unknown, name: unknown): Promise<void> {
+  const url = typeof href === 'string' && URL.canParse(href) ? new URL(href) : null
+  if (!url || url.origin !== self.location.origin || (name !== null && typeof name !== 'string')
+    || fileFrame(url) !== (name === null ? 'pdf' : 'download')) {
+    port.postMessage(null)
+    port.close()
+    return
+  }
+  const key = `#${crypto.randomUUID()}`
+  const address = url.href + key
+  const claimed = Promise.withResolvers<void>()
+  const release = () => {
+    clearTimeout(timer)
+    frames.delete(address)
+    claimed.resolve()
+  }
+  // A pane can close before its frame opens. This wait is for navigation
+  // alone, not for any part of the file to arrive.
+  const timer = setTimeout(() => {
+    release()
+    port.close()
+  }, DIRECT_CONNECT_MS)
+  frames.set(address, (event) => {
+    release()
+    // A slow peer, then the relay, can take longer for their headers
+    // than either path's idle wait. The page needs to know we still
+    // own this navigation, not the progress of the body.
+    const waiting = () => port.postMessage('waiting')
+    waiting()
+    const timer = setInterval(waiting, TRANSFER_IDLE_MS / 2)
+    const answer = frameAnswer(event.request, url, id, name).catch(frameFailure)
+    event.respondWith(answer)
+    event.waitUntil(Promise.all([answer, event.handled]).then(
+      ([response]) => port.postMessage(response.ok),
+      () => port.postMessage(false),
+    ).finally(() => {
+      clearInterval(timer)
+      port.close()
+    }))
+  })
+  port.postMessage(key)
+  return claimed.promise
+}
+
+// Firefox can retry a navigation outside the worker on Response.error()
+// or rejection. An inert HTTP reply ends the navigation exactly once.
+function frameFailure(): Response {
+  return new Response(null, { status: 502, headers: {
+    'content-type': 'text/plain', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+  } })
+}
+
+/** The download link normally supplies an attachment's name. A frame
+ * needs it in the response instead. Never display an unexpected document. */
+async function frameAnswer(request: Request, url: URL, id: string, name: string | null): Promise<Response> {
+  const read = new Request(url, {
+    mode: 'same-origin', redirect: 'error', headers: request.headers, credentials: request.credentials,
+    signal: request.signal, cache: request.cache,
+  })
+  const response = await answerRead(read, self.clients.get(id), name !== null)
+  const headers = new Headers(response.headers)
+  const expected = name === null ? headers.get('content-type') === 'application/pdf'
+    : /^attachment(?:;|$)/i.test(headers.get('content-disposition') ?? '')
+  if (!response.ok || !expected) {
+    void response.body?.cancel().catch(() => {})
+    return frameFailure()
+  }
+  if (!name || !blobRoute(url.pathname))
+    return response
+  for (const [key, value] of Object.entries(mediaHeaders(null, true, name.toWellFormed())))
+    headers.set(key, value)
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
 
 self.addEventListener('push', (event) => {
   event.waitUntil(showPush(event.data))

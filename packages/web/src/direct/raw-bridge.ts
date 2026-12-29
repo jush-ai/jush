@@ -6,10 +6,11 @@ import { z } from 'zod'
 import { DIRECT_MESSAGE_BYTES, DIRECT_QUEUE_BYTES, TRANSFER_IDLE_MS } from '@jush-ai/protocol'
 import { readOpenedSchema, readProofSchema, type ReadOpened } from '../api/generated/web-api'
 import { directRouteOn, type DirectRoute } from '.'
-import { blobRoute, rawRoute } from './routes'
+import { blobRoute, gitRoute, rawRoute } from './routes'
+import { directBody } from './operations'
 import { blobWindow, copyPeers } from './blobs'
 import { ChannelFailed, failureReason, openOn, type DirectPeer, type OperationChannel } from './peer'
-import { rawAnswer, type RawRequest } from './raw'
+import { contentHeaders, rangeAnswer, rangeBytes, rangeHeaders, rangeStatus, rawAnswer, rawFileHeaders, type RawRequest } from './raw'
 import type { RelayReason } from './traffic'
 
 const requestSchema = z.object({
@@ -18,6 +19,7 @@ const requestSchema = z.object({
   range: z.string().nullable(),
   ifNoneMatch: z.string().nullable(),
   transfer: z.literal(true),
+  head: z.boolean().optional(),
   device: z.string().optional(),
   resume: z.object({ device: z.string(), proof: readProofSchema }).optional(),
 })
@@ -115,7 +117,8 @@ async function serve(url: URL, request: RequestOfPage, port: MessagePort): Promi
     }
     return
   }
-  const target = rawRoute(url.pathname)
+  const git = gitRoute(url.pathname)
+  const target = git ? { conversation: git, device: null } : rawRoute(url.pathname)
   const path = url.searchParams.get('path')
   const route = target && directRouteOn(target.conversation, target.device)
   if (!route || !path)
@@ -131,6 +134,41 @@ async function serve(url: URL, request: RequestOfPage, port: MessagePort): Promi
     range: request.range, ifNoneMatch: request.ifNoneMatch,
   }
   const usable = () => route.current() && route.device.current() === peer
+  if (git) {
+    const params = url.searchParams
+    if (request.resume || params.size !== new Set(params.keys()).size
+      || [...params.keys()].some((key) => !['path', 'directory', 'commit', 'download'].includes(key))
+      || ![null, 'true', 'false'].includes(params.get('download')))
+      return network('unsupported')
+    try {
+      const { bytes, readAt, size } = await directBody(peer, route, {
+        ...route.scope, op: 'git_file', directory: params.get('directory'),
+        file: { kind: 'contents', path, commit: params.get('commit') }, range: request.range, head: !!request.head,
+      }, signal, progress)
+      if (!usable() || size == null)
+        return network(route.current() ? 'failed' : 'changed')
+      const part = rangeAnswer(request.range, size)
+      const requested = rangeBytes(part)
+      if (bytes.length !== (request.head ? 0 : requested?.length ?? 0))
+        return network('failed')
+      const headers = {
+        ...rawFileHeaders(false), ...contentHeaders(path, raw.download), ...rangeHeaders(part),
+        'x-jush-read-at': `${readAt.epoch}.${readAt.number}`,
+        ...(requested && { 'content-length': String(requested.length) }),
+      }
+      const status = rangeStatus(part)
+      if (bytes.length)
+        port.postMessage({ type: 'window', status, headers, bytes, cached: false }, [bytes.buffer])
+      else
+        port.postMessage({ type: 'answer', status, headers, body: false })
+      port.close()
+    } catch (error) {
+      if (!signal.aborted && error instanceof ChannelFailed && usable())
+        route.device.failed(peer)
+      network(route.current() ? failureReason(error) : 'changed')
+    }
+    return
+  }
   let body: OperationChannel<ReadOpened> | undefined
   try {
     const file = await describe(peer, route, raw, signal)

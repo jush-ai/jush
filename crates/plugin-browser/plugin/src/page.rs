@@ -26,9 +26,9 @@
 
 use jush_command_declarations::NativeOperation;
 use jush_command_package_browser_protocol::PACKAGE;
+use jush_command_package_browser_protocol::window::{self, NavigateTab, StopTab, TabHistory};
 use jush_command_package_browser_protocol::browser::{
-    BackInput, BrowserCreatedBy, BrowserErrorCode, BrowserOperation, BrowserTab,
-    FailureDocument, ForwardInput, NavigationResult, OpenInput, PREFIX, ReloadInput, StopInput,
+    BrowserCreatedBy, BrowserErrorCode, BrowserOperation, BrowserTab, FailureDocument, PREFIX,
     TabCloseInput, TabId, TabListInput, TabMoved, TabNewInput, TabNewResult, TabPruneInput,
     TabPruneResult,
 };
@@ -93,45 +93,18 @@ pub struct TabOpened {
     pub list: u64,
 }
 
-/// `navigate { tab, url }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NavigateTab {
-    pub tab: String,
-    #[schemars(length(min = 1))]
-    pub url: String,
-}
-
-/// Where `history` moves a tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum HistoryAction {
-    Back,
-    Forward,
-    Reload,
-}
-
-/// `history { tab, action }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct TabHistory {
-    pub tab: String,
-    pub action: HistoryAction,
-}
-
-/// `stop { tab }`: the user's Stop.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StopTab {
-    pub tab: String,
-}
-
 /// The operation `operation` names, in the browser's package.
 fn operation(name: &str) -> NativeOperation {
     NativeOperation {
         package: PACKAGE.into(),
         operation: format!("{PREFIX}{name}"),
     }
+}
+
+fn control<P: JsonSchema>(name: &str, operation: &str) -> Method {
+    Method::control::<P, TabMoved>(name, NativeOperation {
+        package: PACKAGE.into(), operation: operation.into(),
+    }, CallKind::Operates, ControlReason::BrowserUnavailable)
 }
 
 /// The page: its tab list, its methods, each declared with the operations
@@ -145,20 +118,9 @@ pub(crate) fn page() -> Page {
             Method::new::<OpenTab, TabOpened>("open", Scope::Conversation)
                 .calls(operation("tab.new")),
         )
-        .method(
-            Method::new::<NavigateTab, TabMoved>("navigate", Scope::Conversation)
-                .calls(operation("open")),
-        )
-        .method(
-            Method::new::<TabHistory, TabMoved>("history", Scope::Conversation)
-                .calls(operation("back"))
-                .calls(operation("forward"))
-                .calls(operation("reload")),
-        )
-        .method(
-            Method::new::<StopTab, TabMoved>("stop", Scope::Conversation)
-                .calls(operation("stop")),
-        )
+        .method(control::<NavigateTab>("navigate", window::NAVIGATE))
+        .method(control::<TabHistory>("history", window::HISTORY))
+        .method(control::<StopTab>("stop", window::STOP))
         .reasons::<ControlReason>()
 }
 
@@ -290,22 +252,6 @@ pub(crate) async fn prune(port: &PluginPort) -> Result<TabPruneResult, PortFailu
     run(port, BrowserOperation::TabPrune, input, CallKind::Looks).await
 }
 
-/// Starts loading `url` in the browser's tab `tab`.
-pub(crate) async fn navigate(
-    port: &PluginPort,
-    tab: &str,
-    url: String,
-) -> Result<TabMoved, PluginError> {
-    let input = OpenInput {
-        tab: tab_id(tab.to_owned())?,
-        url,
-        load: None,
-        show: None,
-        timeout: None,
-    };
-    moved(run(port, BrowserOperation::Open, input, CallKind::Operates).await)
-}
-
 /// Answers the page call `method` with `params`, which its schema checked,
 /// for the request's `conversation`, whose tabs `work` follows. A method
 /// that opens, closes or moves a tab changes the list the device tells the
@@ -322,52 +268,6 @@ pub(crate) async fn call(
         "open" => {
             let OpenTab { url } = decode(params)?;
             to_value(work.open(conversation, port, url).await?)
-        }
-        "navigate" => {
-            let NavigateTab { tab, url } = decode(params)?;
-            to_value(navigate(port, &tab, url).await?)
-        }
-        "history" => {
-            let TabHistory { tab, action } = decode(params)?;
-            let tab = tab_id(tab)?;
-            let navigated = match action {
-                HistoryAction::Back => {
-                    let input = BackInput {
-                        tab,
-                        load: None,
-                        timeout: None,
-                    };
-                    run(port, BrowserOperation::Back, input, CallKind::Operates).await
-                }
-                HistoryAction::Forward => {
-                    let input = ForwardInput {
-                        tab,
-                        load: None,
-                        timeout: None,
-                    };
-                    run(port, BrowserOperation::Forward, input, CallKind::Operates).await
-                }
-                HistoryAction::Reload => {
-                    let input = ReloadInput {
-                        tab,
-                        load: None,
-                        timeout: None,
-                    };
-                    run(port, BrowserOperation::Reload, input, CallKind::Operates).await
-                }
-            };
-            to_value(moved(navigated)?)
-        }
-        "stop" => {
-            let StopTab { tab } = decode(params)?;
-            let input = StopInput {
-                tab: tab_id(tab)?,
-                timeout: None,
-            };
-            let stopped = run::<TabMoved, _>(port, BrowserOperation::Stop, input, CallKind::Operates)
-                .await
-                .map_err(refused)?;
-            to_value(stopped)
         }
         method => Err(PluginError::failed(format!(
             "the browser has no method {method}"
@@ -393,23 +293,6 @@ async fn run<T: DeserializeOwned, I: Serialize>(
             stderr: format!("the browser answered what the plugin cannot read: {error}"),
         })
     })
-}
-
-/// What a user's navigation of one tab answers: the number of the last tab
-/// list before it started, or its refusal; a stopped Cloud is refused as
-/// `device_stopped`, never woken.
-fn moved(navigated: Result<NavigationResult, PortFailure>) -> Result<TabMoved, PluginError> {
-    let navigated = navigated.map_err(refused)?;
-    let list = navigated.list.ok_or_else(|| {
-        PluginError::failed("the browser answered a user's navigation without its tab list")
-    })?;
-    Ok(TabMoved { list })
-}
-
-/// The tab a call names; one that is no tab's id is a tab the browser does
-/// not have.
-fn tab_id(tab: String) -> Result<TabId, PluginError> {
-    TabId::try_from(tab).map_err(|_| refusal(ControlReason::TabNotFound, "No such tab".to_owned()))
 }
 
 /// A refusal the page says in its words for `reason`.

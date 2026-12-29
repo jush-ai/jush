@@ -14,15 +14,16 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use jush_runner_client::{ConditionalRead, byte_stream};
 use jush_backend_runners::files::{
-    TEXT_RANGE, TextError, TextRefusal, browse_directory, text_of, text_of_stream,
+    TEXT_RANGE, TextError, browse_directory, text_of_stream,
 };
-use jush_device_interface::{FileStat, DeviceError, DeviceFs, MkdirOptions, RmOptions};
+use jush_device_interface::{FileStat, DeviceFs, MkdirOptions, RmOptions};
 use jush_shared_types::ReadAt;
-use jush_runner_protocol::files::protected_path;
+use jush_runner_protocol::files::{GitFile, GitQuery, protected_path};
+use jush_runner_protocol::wire::GitResult;
 use jush_shared_types::preview_media_type;
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
-    AbsolutePath, ChangeSides, ChangesQuery, CommitName, CommitQuery, CommittedFileQuery, CreateDirectory, CreatedDirectory, DeviceDrives, Directory, DirectoryLists, DirectoryQuery, ListedDirectories, ListedDirectory, LogQuery,
+    AbsolutePath, ChangesQuery, CommitQuery, CommittedFileQuery, CreateDirectory, CreatedDirectory, DeviceDrives, Directory, DirectoryLists, DirectoryQuery, ListedDirectories, ListedDirectory, LogQuery,
     FileQuery, FileText, RawFileQuery, RemoveQuery, RepositoriesRequest, SearchRequest, TreeFileQuery,
     UploadQuery, WorkingTreeChanges,
 };
@@ -40,7 +41,7 @@ use super::query::QueryParams;
 use super::transfer::{TRANSFER_IDLE, UploadEnd, copy_upload, paced_body};
 use jush_backend_device_access::access::{ConversationDevice, DeviceAccessError, Refusal};
 use jush_backend_device_access::transfer::{
-    Download, DownloadPath, DownloadRequest, OpenSearch, RangeAnswer,
+    Download, DownloadPath, DownloadRequest, OpenSearch, RangeAnswer, RangeResponse,
 };
 
 pub(super) async fn list(
@@ -603,11 +604,9 @@ pub(super) async fn changes(
 ) -> Result<Response, ApiError> {
     let (changes, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
         let root = tree_root(device, directory);
-        let (changes, read_at) = device
-            .device
-            .git_changes(&root)
-            .await
+        let (answer, read_at) = device.device.git(root.clone(), GitQuery::Changes {}).await
             .map_err(ApiError::working_tree)?;
+        let GitResult::Changes(changes) = answer else { unreachable!("the link checked the operation") };
         let changes = WorkingTreeChanges { root, changes };
         Ok((changes, read_at))
     })
@@ -625,7 +624,7 @@ pub(super) async fn branches(
 ) -> Result<Response, ApiError> {
     let (branches, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
         device.device
-            .git_branches(&tree_root(device, directory))
+            .git(tree_root(device, directory), GitQuery::Branches {})
             .await
             .map_err(ApiError::history)
     })
@@ -643,7 +642,7 @@ pub(super) async fn repositories(
 ) -> Result<Response, ApiError> {
     let (repositories, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
         device.device
-            .git_repositories(&device.root, paths)
+            .git(device.root.clone(), GitQuery::Repositories { paths })
             .await
             .map_err(ApiError::history)
     })
@@ -660,11 +659,9 @@ pub(super) async fn log(
 ) -> Result<Response, ApiError> {
     let (log, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
         device.device
-            .git_log(
-                &tree_root(device, directory),
-                branch.as_ref().map(|branch| branch.as_str()),
-                after.as_ref().map(CommitName::as_str),
-            )
+            .git(tree_root(device, directory), GitQuery::Log {
+                branch: branch.map(|branch| branch.as_str().to_owned()), after,
+            })
             .await
             .map_err(ApiError::history)
     })
@@ -681,60 +678,12 @@ pub(super) async fn commit(
 ) -> Result<Response, ApiError> {
     let (commit, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
         device.device
-            .git_commit(&tree_root(device, directory), commit.as_str())
+            .git(tree_root(device, directory), GitQuery::Commit { commit })
             .await
             .map_err(ApiError::history)
     })
     .await?;
     Ok(read_answer(&read_at, Json(commit)))
-}
-
-/// A commit's file's two sides as text: its first parent's at `before`, the
-/// earlier path of a file it renamed, empty for a file the commit added or
-/// a root commit, and the commit's at `path`, empty for a file it deleted.
-async fn commit_sides(
-    device: &ConversationDevice,
-    root: &str,
-    before: &str,
-    path: &str,
-    commit: &str,
-) -> Result<(ChangeSides, Option<ReadAt>), ApiError> {
-    // The page after the commit starts with its first parent.
-    let (log, log_at) = device
-        .device
-        .git_log(root, None, Some(commit))
-        .await
-        .map_err(ApiError::history)?;
-    let parent = log.commits.first().map(|parent| parent.id.clone());
-    let (before, after) = tokio::join!(
-        async {
-            match &parent {
-                Some(parent) => Some(device.device.git_show(root, before, Some(parent)).await),
-                None => None,
-            }
-        },
-        device.device.git_show(root, path, Some(commit)),
-    );
-    let side = |read: Result<(bytes::Bytes, ReadAt), DeviceError>| match read {
-        Ok((bytes, _)) => text_of(Vec::from(bytes)).map_err(ApiError::from),
-        Err(error) if error.code() == Some("ENOENT") => Ok(String::new()),
-        Err(error) => Err(ApiError::working_tree(error)),
-    };
-    let read_at = [Some(&log_at), before.as_ref().and_then(|read| read.as_ref().ok().map(|(_, at)| at)), after.as_ref().ok().map(|(_, at)| at)]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .reduce(ReadAt::earlier);
-    let answered = |error: ApiError| match &read_at {
-        Some(read_at) => error.with_read_at(read_at.clone()),
-        None => error,
-    };
-    let original = match before {
-        Some(read) => side(read).map_err(answered)?,
-        None => String::new(),
-    };
-    let modified = side(after).map_err(answered)?;
-    Ok((ChangeSides { original, modified }, read_at))
 }
 
 /// One changed file's two sides as text: the last commit's, at `from` for a
@@ -747,64 +696,12 @@ pub(super) async fn changed_file(
     QueryParams(TreeFileQuery { path, from, directory, commit }): QueryParams<TreeFileQuery>,
 ) -> Result<Response, ApiError> {
     let (sides, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
-        // A renamed file's old side is its content at its earlier path.
-        let before = from.as_ref().unwrap_or(&path).as_str();
-        if let Some(commit) = commit {
-            return commit_sides(device, &tree_root(device, directory), before, path.as_str(), commit.as_str()).await;
-        }
-        // The two sides do not wait for each other (`crates/runner-device/src/lib.rs`).
-        let root = tree_root(device, directory);
-        let working = format!("{root}/{}", path.as_str());
-        let (committed, working) = tokio::join!(
-            device.device.git_show(&root, before, None),
-            read_working_side(&device.device, &working),
-        );
-        // The answer holds what both reads hold from the earlier one on.
-        let committed_at = match &committed {
-            Ok((_, read_at)) => Some(read_at.clone()),
-            Err(error) => error.read_at.clone(),
-        };
-        let working_at = match &working {
-            Ok((_, read_at)) => Some(read_at.clone()),
-            Err(error) => error.read_at.clone(),
-        };
-        let read_at = committed_at.into_iter().chain(working_at).reduce(ReadAt::earlier);
-        let answered = |error: ApiError| match &read_at {
-            Some(read_at) => error.with_read_at(read_at.clone()),
-            None => error,
-        };
-        let original = match committed {
-            Ok((bytes, _)) => text_of(Vec::from(bytes)).map_err(|refusal| answered(refusal.into()))?,
-            Err(error) if error.code() == Some("ENOENT") => String::new(),
-            Err(error) => return Err(answered(ApiError::working_tree(error))),
-        };
-        let modified = match working {
-            Ok((text, _)) => text.map_err(|refusal| answered(refusal.into()))?,
-            Err(error) if error.code() == Some("ENOENT") => String::new(),
-            Err(error) => return Err(answered(ApiError::device_operation(error))),
-        };
-        Ok((ChangeSides { original, modified }, read_at))
-    })
-    .await?;
-    let answer = Json(sides).into_response();
-    Ok(match read_at {
-        Some(read_at) => read_answer(&read_at, answer),
-        None => answer,
-    })
-}
-
-/// The working tree's side of a changed file as text, or why it is not
-/// text, with the device's number before it read.
-async fn read_working_side(
-    device: &jush_runner_client::RemoteDevice,
-    path: &str,
-) -> Result<(Result<String, TextRefusal>, ReadAt), DeviceError> {
-    let opened = device.read_pipe(path, TEXT_RANGE).await?;
-    match text_of_stream(byte_stream(opened.body)).await {
-        Ok(text) => Ok((Ok(text), opened.read_at)),
-        Err(TextError::Refused(refusal)) => Ok((Err(refusal), opened.read_at)),
-        Err(TextError::Device(error)) => Err(error.with_read_at(opened.read_at)),
-    }
+        let history = commit.is_some();
+        device.device.git_sides(tree_root(device, directory), GitFile::Sides { path, from, commit })
+            .await
+            .map_err(if history { ApiError::history } else { ApiError::working_tree })
+    }).await?;
+    Ok(read_answer(&read_at, Json(sides)))
 }
 
 /// A changed file's last committed bytes, or a commit's, by range. Git's
@@ -818,13 +715,14 @@ pub(super) async fn committed(
     Path(id): Path<String>,
     QueryParams(CommittedFileQuery { path, directory, commit, download }): QueryParams<CommittedFileQuery>,
 ) -> Result<Response, ApiError> {
-    let tree_path = path.as_str().to_owned();
+    let tree_path = path.clone();
     let (bytes, read_at) = on_device(&state, &user.id, &id, None, async move |device| {
+        let history = commit.is_some();
         device.device
-            .git_show(&tree_root(device, directory), &tree_path, commit.as_ref().map(CommitName::as_str))
+            .git_show(tree_root(device, directory), GitFile::Contents { path: tree_path, commit })
             .await
             // A commit the repository lacks is not found, as the history says it.
-            .map_err(if commit.is_some() { ApiError::history } else { ApiError::working_tree })
+            .map_err(if history { ApiError::history } else { ApiError::working_tree })
     })
     .await?;
     let size = u64::try_from(bytes.len()).expect("a file held in memory fits u64");

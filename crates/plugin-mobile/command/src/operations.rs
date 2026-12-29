@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use jush_command_package_mobile_protocol::window::Saved;
 use jush_command_package_mobile_protocol::mobile::{
     Appearance, AppearanceChoice, ElementSummary, AppearanceResult, CloseResult, Direction, ElementRef, EraseResult,
     FLAT_DEGREES, FoldResult, FoldTo, InstallResult, LaunchResult, Posture,
@@ -244,6 +245,7 @@ pub async fn run(
                 if !settled {
                     notes.push(unsettled(call));
                 }
+                let control = input.output.is_none();
                 let output = match input.output {
                     Some(output) => Some((output, input.overwrite == Some(true))),
                     None => control_file(call, &open, "png")?.map(|path| (path, false)),
@@ -252,14 +254,14 @@ pub async fn run(
                     Some((output, overwrite)) => {
                         let path = save(call.cwd, &output, overwrite, &png.bytes).await?;
                         let text = format!("Saved {about} to {path}.\n");
-                        let json = ScreenshotResult {
-                            device: open.handle.clone(),
-                            path,
-                            width: png.width,
-                            height: png.height,
-                            settled,
-                        };
-                        Outcome::result(json, text)?.produced
+                        if control {
+                            Outcome::result(Saved { path }, text)?.produced
+                        } else {
+                            let json = ScreenshotResult {
+                                device: open.handle.clone(), path, width: png.width, height: png.height, settled,
+                            };
+                            Outcome::result(json, text)?.produced
+                        }
                     }
                     None => Produced::Bytes { bytes: png.bytes, about },
                 };

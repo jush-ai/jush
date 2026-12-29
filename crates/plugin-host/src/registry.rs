@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use jush_command_declarations::{LeafKind, NativeOperation, Node};
 use jush_device_interface::RegisterError;
 use jush_plugin_interface::{
-    Commands, JUSH_ROOT, Manifest, Page, Placement, PluginFactory, PluginFile, PluginId, Scope, State, Stream,
+    Commands, JUSH_ROOT, Manifest, Method, Page, Placement, PluginFactory, PluginFile, PluginId, Scope, State, Stream,
 };
 
 use crate::commands::{TAKEN_GROUPS, compose};
@@ -201,6 +201,13 @@ impl Registry {
         self.plugins
             .iter()
             .position(|registered| registered.owns_kind(kind))
+    }
+
+    /// A registered method, after the catalog has removed bindings it
+    /// doesn't serve. Looking it up alone grants no access.
+    pub fn method(&self, plugin: &str, method: &str, scope: Scope) -> Option<&Method> {
+        let (_, registered) = self.plugin(plugin)?;
+        registered.page.as_ref()?.methods.iter().find(|entry| entry.name == method && entry.scope == scope)
     }
 
     /// The file `name` the plugin `plugin`'s pages load

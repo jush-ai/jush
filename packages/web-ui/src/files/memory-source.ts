@@ -588,10 +588,10 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
         const node = fileAt(path, at)
         return { value: { size: node.size, modifiedAt: node.modifiedAt, version: node.modifiedAt }, readAt: at }
       },
-      async htmlUrl(path) {
+      async htmlPage(path) {
         await wait(path)
         const node = fileAt(path, readAt())
-        return `data:text/html;charset=utf-8,${encodeURIComponent(node.content ?? '')}`
+        return { url: `data:text/html;charset=utf-8,${encodeURIComponent(node.content ?? '')}` }
       },
       async readStart(path, length) {
         await wait(path)

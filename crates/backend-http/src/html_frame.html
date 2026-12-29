@@ -1,0 +1,36 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+// The opaque frame creates the port. A navigation between hello and the
+// answer cannot give the document to the next occupant of this window.
+(() => {
+  const url = location.href
+  const target = location.pathname.replace('/html-open/', '/html/')
+  try {
+    history.replaceState(null, '', target)
+    const { port1, port2 } = new MessageChannel()
+    port1.onmessage = ({ data: { text, images } }) => {
+      port1.close()
+      // Only this origin can create blob URLs usable by the sandbox. Keep
+      // the source verbatim outside the chosen attributes, in source order.
+      const parts = []
+      let offset = 0
+      const urls = new Map()
+      for (const { start, end, image } of images) {
+        if (!urls.has(image))
+          urls.set(image, URL.createObjectURL(image))
+        parts.push(text.slice(offset, start), 'src="', urls.get(image), '"')
+        offset = end
+      }
+      parts.push(text.slice(offset))
+      document.open()
+      document.write(parts.join(''))
+      document.close()
+    }
+    parent.postMessage({ type: 'jush-html-frame', url }, location.origin, [port2])
+  } catch {
+    // No document code has run. The parent can navigate normally.
+    parent.postMessage({ type: 'jush-html-frame', url }, location.origin)
+  }
+})()
+</script>

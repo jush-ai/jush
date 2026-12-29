@@ -3,7 +3,7 @@
  * has proved the next bytes. A failed direct read takes the same exit as
  * a new window of a snapshot that no longer has a local copy. */
 import { TRANSFER_IDLE_MS, UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
-import { blobRoute } from '../direct/routes'
+import { blobRoute, gitRoute } from '../direct/routes'
 import { Transfer, type Path, type RelayReason } from '../direct/traffic'
 import { Offer, pageRead, ReadFailed, type Answer, type Resume, type Sender } from './read-port'
 import { Receipt, span, type Span } from './receipt'
@@ -144,11 +144,12 @@ async function resumeAt(
   return { bytes, path: direct ? 'direct' : 'relay' }
 }
 
-function stream(read: Read, answer: Answer, initial: Path, part: Span | null, offer?: Offer): Response {
+function stream(
+  read: Read, answer: Answer, initial: Path, part: Span | null, receipt: Receipt | null = null, offer?: Offer,
+): Response {
   const { signal, cancel, transfer, file } = read
   const { response } = answer
   const { status, statusText, headers } = response
-  const receipt = file && part && initial !== 'cache' ? Receipt.of(response, part) : null
   const movable = part && initial !== 'cache' && (!file || receipt)
   let offset = part?.offset ?? 0
   const end = part ? offset + part.length : answer.window?.length ?? null
@@ -294,16 +295,19 @@ function stream(read: Read, answer: Answer, initial: Path, part: Span | null, of
   return new Response(body, { status, statusText, headers })
 }
 
-export async function answerRead(request: Request, source: Promise<Sender | undefined>): Promise<Response> {
+export async function answerRead(
+  request: Request, source: Promise<Sender | undefined>, nativeDownload = false,
+): Promise<Response> {
   const client = await source.catch(() => undefined)
   const url = new URL(request.url)
+  const git = gitRoute(url.pathname)
   const file = !blobRoute(url.pathname)
   if (!client || new URL(client.url).origin !== url.origin || new URL(client.url).pathname.startsWith('/s/')
     || request.headers.has('authorization') || request.credentials === 'omit' || request.headers.has('if-range')
     || request.headers.has('x-jush-resume') || request.cache === 'only-if-cached')
     return fetch(request)
   const preview = !file && url.searchParams.has('thumb')
-  const transfer = new Transfer(file ? 'file' : preview ? 'preview' : 'blob', (item) => {
+  const transfer = new Transfer(git ? 'git' : file ? 'file' : preview ? 'preview' : 'blob', (item) => {
     try { client.postMessage(item, []) } catch { /* The page has gone. */ }
   })
   const cancel = new AbortController()
@@ -312,7 +316,7 @@ export async function answerRead(request: Request, source: Promise<Sender | unde
   const range = request.headers.get('range')
   let offer: Offer | undefined
   try {
-    const hit = await cached(request, file)
+    const hit = !git && await cached(request, file)
     signal.throwIfAborted()
     if (hit)
       return stream(read, { response: hit }, 'cache', preview ? null : span(hit, range, file))
@@ -326,11 +330,31 @@ export async function answerRead(request: Request, source: Promise<Sender | unde
         waitingFor = first.device ?? device
         return
       }
+      // A revision is decoded once. Even a range at HEAD must not resume
+      // from a later commit after the answer has started.
+      if (git) {
+        const { response, window } = first
+        const empty = request.method === 'HEAD' || response.status === 416 || response.headers.get('content-length') === '0'
+        if (!response.body && (empty ? !window : !!window && span(response, range, false)?.length === window.length))
+          return stream(read, first, 'direct', null)
+        discard(response)
+        transfer.reason = 'failed'
+        return
+      }
       const part = span(first.response, preview && url.searchParams.get('thumb') === 'waveform' ? null : range, file)
       const valid = file ? !first.window && (!first.response.body || !!part)
         : first.window && part && (first.window.length === part.length || (!preview && first.window.length === UPLOAD_CHUNK_BYTES && first.window.length < part.length))
-      if (valid)
-        return stream(read, first, first.cached ? 'cache' : 'direct', preview ? null : part)
+      if (valid) {
+        const receipt = file && part ? Receipt.of(first.response, part) : null
+        // A disk download must outlive the tab that supplies its peer.
+        // Commit to a nonempty stream only if it can resume without it.
+        if (nativeDownload && file && first.response.body && !receipt) {
+          discard(first.response)
+          transfer.reason = 'unsupported'
+          return
+        }
+        return stream(read, first, first.cached ? 'cache' : 'direct', preview ? null : part, receipt)
+      }
       discard(first.response)
       transfer.reason = 'failed'
     }
@@ -338,7 +362,7 @@ export async function answerRead(request: Request, source: Promise<Sender | unde
     const first = await direct()
     if (first)
       return first
-    if (!preview && mayConnect(transfer.reason))
+    if (!git && !preview && mayConnect(transfer.reason))
       offer = new Offer(client, request.url, waitingFor)
     // A peer can become ready even before the relay sent its headers.
     // Nothing was delivered, so use a fresh direct read, not a receipt.
@@ -374,8 +398,8 @@ export async function answerRead(request: Request, source: Promise<Sender | unde
       response = await progress(offer ? offer.until(pending) : pending, signal)
     }
     signal.throwIfAborted()
-    const part = preview ? null : span(response, range, file)
-    return stream(read, { response }, 'relay', part, offer)
+    const part = git || preview ? null : span(response, range, file)
+    return stream(read, { response }, 'relay', part, file && part ? Receipt.of(response, part) : null, offer)
   } catch (error) {
     offer?.close()
     transfer.finish(signal.aborted ? 'cancelled' : 'failed', 'relay')

@@ -434,9 +434,40 @@ pub struct Method {
     /// as a command group is.
     #[serde(default)]
     pub operations: Vec<NativeOperation>,
+    /// Only controls may bypass a server plugin instance. The operation
+    /// accepts precisely the page's params and answers the page's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Control>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Control {
+    pub kind: crate::CallKind,
+    /// The plugin's reason when its resident cannot start.
+    pub unavailable: String,
 }
 
 impl Method {
+    /// A conversation window's single device operation. An operation
+    /// that starts work or uses server state always needs a server method.
+    pub fn control<P: JsonSchema, R: JsonSchema>(
+        name: &str, operation: NativeOperation, kind: crate::CallKind, unavailable: impl ToString,
+    ) -> Self {
+        let mut method = Self::new::<P, R>(name, Scope::Conversation).calls(operation);
+        method.control = Some(Control { kind, unavailable: unavailable.to_string() });
+        method
+    }
+
+    pub fn binding(&self) -> Option<(&NativeOperation, &Control)> {
+        match (self.scope, self.operations.as_slice(), self.control.as_ref()) {
+            (Scope::Conversation, [operation], Some(control)) if control.kind != crate::CallKind::Starts => {
+                Some((operation, control))
+            }
+            _ => None,
+        }
+    }
+
     /// The method `name` for `scope`, whose parameters decode into `P` and
     /// whose result is `R`.
     pub fn new<P: JsonSchema, R: JsonSchema>(name: impl Into<String>, scope: Scope) -> Self {
@@ -446,6 +477,7 @@ impl Method {
             params: schema_of::<P>(Direction::Deserializes),
             result: schema_of::<R>(Direction::Serializes),
             operations: Vec::new(),
+            control: None,
         }
     }
 

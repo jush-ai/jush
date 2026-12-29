@@ -450,9 +450,8 @@ impl FileTransfers {
         let Inbound::GitShow {
             id,
             root,
-            path,
+            file,
             output,
-            commit,
         } = message
         else {
             return Err(io::Error::other("not a git show"));
@@ -472,10 +471,7 @@ impl FileTransfers {
                 _ = transfer.cancelled() => return,
             };
             let decoded = match root {
-                // Out of open files, the request waits for one (`crates/command-sdk/src/descriptors.rs`).
-                Ok(root) => {
-                    jush_command_sdk::descriptors::retry(&transfer, || git.show(&root, &path, commit.as_deref(), &transfer)).await
-                }
+                Ok(root) => git.file(&root, &file, &transfer).await,
                 Err(error) => Err(crate::git::GitError::Io(error)),
             };
             // The decode is the admitted work; the upload is paced by the pipe.
@@ -554,6 +550,29 @@ pub async fn open_read(
         Source::Checked(bytes) => Box::pin(futures_util::stream::iter([Ok(bytes)])),
     });
     Ok(OpenedRead { opened, body })
+}
+
+/// The byte limit and the version of a text read belong to the same
+/// open handle, whether Files or a working-tree comparison asked.
+pub struct OpenText {
+    pub version: String,
+    pub bytes: Option<Vec<u8>>,
+}
+
+pub async fn open_text(target: io::Result<PathBuf>, held: Option<&str>, cancel: &CancellationToken) -> io::Result<OpenText> {
+    // One extra byte distinguishes a complete file at the limit from a prefix.
+    let limit = jush_command_protocol::EDIT_FILE_BYTES as u64 + 1;
+    let read = open_read(target, 0, Some(limit), held, None, cancel).await?;
+    let bytes = if let Some(mut body) = read.body {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            bytes.extend_from_slice(&chunk?);
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok(OpenText { version: read.opened.version, bytes })
 }
 
 /// Ordinary reads keep streaming the open file. Both paths expose only a
@@ -639,7 +658,12 @@ pub async fn hash(
     let target = tokio::task::spawn_blocking(move || dunce::canonicalize(target))
         .await
         .map_err(io::Error::other)??;
-    let size = fs::metadata(&target).await?.len();
+    // Opening a named pipe to find out it isn't a file could wait forever.
+    let metadata = fs::metadata(&target).await?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let size = metadata.len();
     if size > limit {
         return Ok(wire::FileHash::TooLarge { size });
     }

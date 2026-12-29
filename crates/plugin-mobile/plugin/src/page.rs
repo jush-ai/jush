@@ -14,12 +14,13 @@
 use jush_command_declarations::NativeOperation;
 use jush_command_package_mobile_protocol::PACKAGE;
 use jush_command_package_mobile_protocol::mobile::{
-    AppearanceChoice, AppearanceInput, AppearanceResult, CloseInput, CloseResult, ConnectInput, ConnectedPhone,
-    DeviceId, DeviceKind, DisconnectInput, DisconnectResult, FailureDocument, FoldInput, FoldResult, Key, KeyInput, KeyResult,
-    ListInput, ListResult, MobileErrorCode,
-    MobileOperation, OpenInput, OpenResult, PREFIX, PairInput, PairResult, RecordAction, RecordInput, RecordResult, RecordTarget,
-    RotateInput, RotateResult,
-    Rotation, ScanInput, ScanResult, ScreenshotInput, ScreenshotResult, Simulator,
+    AppearanceResult, CloseInput, CloseResult, ConnectInput, ConnectedPhone, DeviceId, DeviceKind,
+    DisconnectInput, DisconnectResult, FailureDocument, FoldResult, KeyResult, ListInput, ListResult,
+    MobileErrorCode, MobileOperation, OpenInput, OpenResult, PREFIX, PairInput, PairResult, RecordResult,
+    RotateResult, ScanInput, ScanResult, Simulator,
+};
+use jush_command_package_mobile_protocol::window::{
+    self, FoldDevice, OnDevice, PressButton, RecordDevice, RotateDevice, Saved,
 };
 use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope, State};
 use jush_web_api_protocol::error::ErrorCode;
@@ -106,84 +107,6 @@ pub struct DisconnectPhone {
     pub phone: String,
 }
 
-/// `close { device }`, `screenshot { device }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OnDevice {
-    pub device: String,
-}
-
-/// Which way Rotate Left and Rotate Right turn the device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Turn {
-    Left,
-    Right,
-}
-
-/// `rotate { device, turn }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RotateDevice {
-    pub device: String,
-    pub turn: Turn,
-}
-
-/// `fold { device, to }`: a posture, or a hinge's angle in degrees.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FoldDevice {
-    pub device: String,
-    pub to: String,
-}
-
-/// A button the controls press.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum ControlButton {
-    Home,
-    Back,
-    Lock,
-    VolumeUp,
-    VolumeDown,
-}
-
-impl From<ControlButton> for Key {
-    fn from(button: ControlButton) -> Self {
-        match button {
-            ControlButton::Home => Key::Home,
-            ControlButton::Back => Key::Back,
-            ControlButton::Lock => Key::Lock,
-            ControlButton::VolumeUp => Key::VolumeUp,
-            ControlButton::VolumeDown => Key::VolumeDown,
-        }
-    }
-}
-
-/// `press { device, button }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PressButton {
-    pub device: String,
-    pub button: ControlButton,
-}
-
-/// What the window's Record button does.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlRecord {
-    Start,
-    Stop,
-}
-
-/// `record { device, action }`.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RecordDevice {
-    pub device: String,
-    pub action: ControlRecord,
-}
-
 /// What `open` answers: the device and its tab, which the page selects once
 /// it arrives.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -193,12 +116,10 @@ pub struct Opened {
     pub tab: String,
 }
 
-/// What Screenshot and a stopped Record answer: the file on the device the
-/// page saves on the user's computer through the file route.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Saved {
-    pub path: String,
+fn control<P: JsonSchema, R: JsonSchema>(name: &str, operation: &str) -> Method {
+    Method::control::<P, R>(name, NativeOperation {
+        package: PACKAGE.into(), operation: operation.into(),
+    }, CallKind::Operates, ControlReason::MobileUnavailable)
 }
 
 /// The page: its controls, each declared with the operations it calls,
@@ -216,18 +137,21 @@ pub(crate) fn page() -> Page {
             Method::new::<DisconnectPhone, DisconnectResult>("disconnect_phone", Scope::User)
                 .calls(operation("disconnect")),
         )
-        .method(Method::new::<ListInput, ListResult>("list", Scope::Conversation).calls(operation("list")))
+        .method(Method::control::<ListInput, ListResult>(
+            "list", operation("list"), CallKind::Looks, ControlReason::MobileUnavailable,
+        ))
         .method(Method::new::<OpenInput, Opened>("open", Scope::Conversation).calls(operation("open")))
-        .method(Method::new::<OnDevice, CloseResult>("close", Scope::Conversation).calls(operation("close")))
-        .method(Method::new::<RotateDevice, RotateResult>("rotate", Scope::Conversation).calls(operation("rotate")))
-        .method(Method::new::<FoldDevice, FoldResult>("fold", Scope::Conversation).calls(operation("fold")))
-        .method(
-            Method::new::<OnDevice, AppearanceResult>("toggleAppearance", Scope::Conversation)
-                .calls(operation("appearance")),
-        )
-        .method(Method::new::<PressButton, KeyResult>("press", Scope::Conversation).calls(operation("key")))
-        .method(Method::new::<OnDevice, Saved>("screenshot", Scope::Conversation).calls(operation("screenshot")))
-        .method(Method::new::<RecordDevice, RecordResult>("record", Scope::Conversation).calls(operation("record")))
+        .method(Method::control::<OnDevice, CloseResult>(
+            "close", operation("close"), CallKind::Operates, ControlReason::MobileUnavailable,
+        ))
+        .method(control::<RotateDevice, RotateResult>("rotate", window::ROTATE))
+        .method(Method::control::<FoldDevice, FoldResult>(
+            "fold", operation("fold"), CallKind::Operates, ControlReason::MobileUnavailable,
+        ))
+        .method(control::<OnDevice, AppearanceResult>("toggleAppearance", window::APPEARANCE))
+        .method(control::<PressButton, KeyResult>("press", window::PRESS))
+        .method(control::<OnDevice, Saved>("screenshot", window::SCREENSHOT))
+        .method(control::<RecordDevice, RecordResult>("record", window::RECORD))
         .reasons::<ControlReason>()
 }
 
@@ -311,10 +235,6 @@ pub(crate) async fn call(
     port: &PluginPort,
 ) -> Result<Value, PluginError> {
     match method {
-        "list" => {
-            let input: ListInput = decode(params)?;
-            to_value(run::<ListResult, _>(port, MobileOperation::List, input, CallKind::Looks).await.map_err(refused)?)
-        }
         // The plugin's sync adds the device's tab, on the package's word that
         // the conversation's devices changed, as it does for the agent's open.
         "open" => {
@@ -323,81 +243,6 @@ pub(crate) async fn call(
             let on = port.device().await?.ok_or(PortFailure::Refused(PortRefusal::NotRunning))?;
             let tab = added_id(&on, opened.device.as_str());
             to_value(Opened { device: opened.device, tab })
-        }
-        "close" => {
-            let OnDevice { device } = decode(params)?;
-            let input = CloseInput { device: device_id(device)? };
-            to_value(operate::<CloseResult, _>(port, MobileOperation::Close, input).await?)
-        }
-        "rotate" => {
-            let RotateDevice { device, turn } = decode(params)?;
-            let orientation = match turn {
-                Turn::Left => Rotation::Left,
-                Turn::Right => Rotation::Right,
-            };
-            let input = RotateInput {
-                device: device_id(device)?,
-                orientation,
-            };
-            to_value(operate::<RotateResult, _>(port, MobileOperation::Rotate, input).await?)
-        }
-        "fold" => {
-            let FoldDevice { device, to } = decode(params)?;
-            let input = FoldInput { device: device_id(device)?, to };
-            to_value(operate::<FoldResult, _>(port, MobileOperation::Fold, input).await?)
-        }
-        "toggleAppearance" => {
-            let OnDevice { device } = decode(params)?;
-            let input = AppearanceInput {
-                device: device_id(device)?,
-                appearance: AppearanceChoice::Toggle,
-            };
-            to_value(operate::<AppearanceResult, _>(port, MobileOperation::Appearance, input).await?)
-        }
-        "press" => {
-            let PressButton { device, button } = decode(params)?;
-            let input = KeyInput {
-                device: device_id(device)?,
-                key: button.into(),
-            };
-            to_value(operate::<KeyResult, _>(port, MobileOperation::Key, input).await?)
-        }
-        // Without --output, the user's call saves the picture or the MP4 in
-        // the conversation's scratch directory and answers its path, which
-        // the page saves on the user's computer (`crates/plugin-mobile/plugin/src/lib.rs`).
-        "screenshot" => {
-            let OnDevice { device } = decode(params)?;
-            let input = ScreenshotInput {
-                device: device_id(device)?,
-                output: None,
-                overwrite: None,
-            };
-            let shot = operate::<ScreenshotResult, _>(port, MobileOperation::Screenshot, input).await?;
-            to_value(Saved { path: shot.path })
-        }
-        "record" => {
-            let RecordDevice { device, action } = decode(params)?;
-            let input = RecordInput {
-                target: RecordTarget::Device(device_id(device)?),
-                action: match action {
-                    ControlRecord::Start => RecordAction::Start,
-                    ControlRecord::Stop => RecordAction::Stop,
-                },
-                duration: None,
-                frames: None,
-                whole: None,
-                region: None,
-                mp4: None,
-                plain: None,
-                output: None,
-                overwrite: None,
-                fast_waits: None,
-                sheet: None,
-                every: None,
-                text: None,
-                at: None,
-            };
-            to_value(operate::<RecordResult, _>(port, MobileOperation::Record, input).await?)
         }
         method => Err(PluginError::failed(format!("the simulators have no method {method}"))),
     }
@@ -433,11 +278,6 @@ async fn run<T: DeserializeOwned, I: Serialize>(
 
 /// The simulator a call names; one that is no handle is a simulator the device
 /// does not have.
-fn device_id(device: String) -> Result<DeviceId, PluginError> {
-    DeviceId::try_from(device)
-        .map_err(|_| refusal(ControlReason::DeviceNotFound, "No such device".to_owned()))
-}
-
 fn refusal(reason: ControlReason, message: String) -> PluginError {
     PluginError::refused(reason.to_string(), message)
 }

@@ -79,7 +79,7 @@ use jush_command_package_browser_chrome::tabs::{
     registry::Closed,
 };
 use jush_command_package_browser_chrome::tabs::registry::Snapshot;
-use jush_command_package_browser_protocol::OperationError;
+use jush_command_package_browser_protocol::{OperationError, window};
 use jush_command_protocol::{
     ColorScheme, CommandError, CommandLocale, Completion, ConversationRequest, ConversationStatus,
 };
@@ -1820,6 +1820,10 @@ impl Conversations {
                 tab, command, &operation,
             )
             .await?;
+            if matches!(context.request.operation.as_str(), window::NAVIGATE | window::HISTORY) {
+                let list = result.list.ok_or_else(|| BrowserError::InvalidResult("navigation returned no tab list".into()))?;
+                return Ok(CommandOutput::Json(output::value(protocol::TabMoved { list })?));
+            }
             return Ok(CommandOutput::Json(output::value(result)?));
         }
         {

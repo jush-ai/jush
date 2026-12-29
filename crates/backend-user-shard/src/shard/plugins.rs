@@ -45,7 +45,7 @@ use crate::services::Services;
 /// The most bytes of a package call's JSON answer.
 ///
 /// Bounded because the answer is read into memory from a package's process.
-const CALL_ANSWER_MAX_BYTES: usize = 1024 * 1024;
+const CALL_ANSWER_MAX_BYTES: usize = jush_runner_protocol::wire::RESIDENT_ANSWER_BYTES;
 
 /// The shard as its plugins' port reaches it. Weak: the shard owns the
 /// plugins that hold it.
@@ -69,6 +69,7 @@ impl ProductPort for ShardPort {
         &'a self,
         conversation: &'a ConversationId,
         device: Option<&'a DeviceId>,
+        expected: Option<&'a DeviceId>,
         operation: &'a NativeOperation,
         args: Map<String, Value>,
         input: String,
@@ -78,14 +79,10 @@ impl ProductPort for ShardPort {
         Box::pin(async move {
             let shard = self.shard()?;
             let call = resident_call(&shard, operation, args, input)?;
-            let kind = match kind {
-                CallKind::Starts => UserCallKind::Starts,
-                CallKind::Operates => UserCallKind::Operates,
-                CallKind::Looks => UserCallKind::Looks,
-            };
+            let kind = user_kind(kind);
             let answer: Bytes = shard
                 .device_shard()
-                .user_call(conversation, device, kind, &call, cancel)
+                .user_call(conversation, device, expected, kind, &call, cancel)
                 .await
                 .map_err(call_failure)?;
             json(&answer)
@@ -373,6 +370,21 @@ impl ProductPort for ShardPort {
     }
 }
 
+pub(super) fn user_kind(kind: CallKind) -> UserCallKind {
+    match kind {
+        CallKind::Starts => UserCallKind::Starts,
+        CallKind::Operates => UserCallKind::Operates,
+        CallKind::Looks => UserCallKind::Looks,
+    }
+}
+
+pub(super) fn binding(shard: &Shard, operation: &NativeOperation) -> Result<ResidentBinding, PortFailure> {
+    let package = shard.services().native.package(&operation.package)
+        .filter(|package| package.operations.contains(&operation.operation))
+        .ok_or_else(|| failed("the catalog serves no such operation"))?.clone();
+    Ok(ResidentBinding { package, operation: operation.operation.clone() })
+}
+
 /// The call of `operation` with `args` and `input`.
 fn resident_call(
     shard: &Shard,
@@ -380,14 +392,8 @@ fn resident_call(
     args: Map<String, Value>,
     input: String,
 ) -> Result<ResidentCall, PortFailure> {
-    let package = shard
-        .services()
-        .native
-        .package(&operation.package)
-        .ok_or_else(|| failed("the catalog serves no such package"))?
-        .clone();
     Ok(ResidentCall {
-        binding: ResidentBinding { package, operation: operation.operation.clone() },
+        binding: binding(shard, operation)?,
         args,
         input: input.into(),
         max_bytes: CALL_ANSWER_MAX_BYTES,

@@ -45,14 +45,14 @@ use jush_backend_device_access::device_commands::reachable;
 use jush_backend_device_access::root_of;
 use jush_plugin_host::Lost;
 use jush_backend_database::server_log::ServerLog;
-use jush_runner_client::{CallStreams, CommandCatalog, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
+use jush_runner_client::{CallStreams, CommandCatalog, ControlAdmission, DirectAdmission, ForwardEvent, DeviceLog, JobOrigin, LinkPolicy, PackageEvent};
 use jush_runner_protocol::wire::{DeviceLogLine, LinkedWorktree};
 use jush_backend_runners::device_key::conversation_of;
 use jush_command_protocol::ResidentSequence;
 use jush_device_interface::{RpcError, RpcInvocation, RpcPort};
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{BlobRef, Sequence};
-use jush_web_api_protocol::devices::DeviceKind;
+use jush_web_api_protocol::devices::{DeviceKind, DeviceRoute};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use futures_util::future::LocalBoxFuture;
 
@@ -330,6 +330,44 @@ impl LinkPolicy for ShardPolicy {
                 lease,
                 package,
                 resolver: services.native.resolver(&services.public_url),
+            })
+        })
+    }
+
+    fn direct_control(
+        &self,
+        control: jush_runner_protocol::direct::WindowControl,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> LocalBoxFuture<'static, Option<ControlAdmission>> {
+        let shard = self.shard();
+        let device = self.device.clone();
+        Box::pin(async move {
+            let shard = shard.ok()?;
+            let conversation = ConversationId::try_from(control.conversation).ok()?;
+            let record = shard.services().control.device(device.clone()).await.ok()??;
+            if record.user != *shard.user() || record.kind != DeviceKind::User || record.restricted
+                || record.route == DeviceRoute::Server || shard.devices().jobs(&device).is_restricted() {
+                return None;
+            }
+            let (operation, method, disabled) = shard.plugins().control(&control.plugin, &control.method).await.ok()?;
+            let binding = super::plugins::binding(&shard, operation).ok()?;
+            let kind = super::plugins::user_kind(method.kind);
+            let (open, request) = shard.device_shard().direct_control(
+                &conversation, &device, control.primary, kind, &binding, &cancel,
+            ).await.ok()?;
+            Some(ControlAdmission {
+                grant: jush_runner_protocol::wire::ControlGrant {
+                    context: request.context, cwd: request.cwd, binding,
+                    unavailable: method.unavailable.clone(),
+                },
+                resolver: request.resolver,
+                ended: Box::pin(async move {
+                    tokio::select! {
+                        () = open.ended.cancelled() => {}
+                        () = disabled.cancelled() => {}
+                    }
+                    drop(open);
+                }),
             })
         })
     }

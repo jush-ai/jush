@@ -272,9 +272,9 @@ export interface PageHost {
    * `device`, and answers its JSON result. A refusal rejects with a
    * `PluginCallError`.
    *
-   * - A call that cannot reach the backend, as while it restarts, waits until it can
-   *   and goes then, so it never rejects for the connection.
-   * - One whose `signal` aborts meanwhile rejects with the abort and is never sent.
+   * - Server methods wait for the backend. A control of one device can use
+   *   a direct channel; a write sent without an answer must never be repeated.
+   * - An abort ends the call but cannot undo a write already sent.
    */
   call(
     plugin: string,

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { usePaneReady } from '../agent/pane-ready'
 import RegionStatus from '../ui/RegionStatus.vue'
 import FileCard from './FileCard.vue'
+import { pdfAddress } from './download'
 import ImagePreview from './ImagePreview.vue'
 import MediaPreview from './MediaPreview.vue'
 import { baseName } from '@jush-ai/utils'
@@ -89,6 +90,18 @@ const src = computed(() => state.value.phase === 'ready'
   ? props.contents.url(props.path, state.value.description.version === null ? {} : { version: state.value.description.version })
   : '')
 
+const pdf = ref('')
+watch(() => props.kind === 'pdf' ? src.value : '', async (url, _, cleanup) => {
+  pdf.value = ''
+  if (!url)
+    return
+  let current = true
+  cleanup(() => { current = false })
+  const address = await pdfAddress(url)
+  if (current)
+    pdf.value = address
+}, { immediate: true })
+
 watch(() => props.path, () => {
   dimensions.value = null
   zoom.value = null
@@ -143,7 +156,7 @@ defineExpose({
           @failed="failed"
         />
         <!-- The web browser's PDF viewer refuses a sandboxed frame. -->
-        <iframe v-else :src="src" :title="name" class="h-full w-full border-0" />
+        <iframe v-else-if="pdf" :key="pdf" :src="pdf" :title="name" class="h-full w-full border-0" />
       </div>
       <div v-if="caption && facts" class="shrink-0 px-3 pb-2 text-center text-caption tabular-nums text-fg-muted">
         {{ mediaFactParts(facts).join(' · ') }}

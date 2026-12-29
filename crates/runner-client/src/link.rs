@@ -42,7 +42,7 @@ use jush_device_interface::{
     DeviceError, DeviceErrorKind, DeviceIdentity, DeviceKey, JobCaller, ProcessEnd, ProcessOutput,
     RpcError, RpcInvocation, RpcPort, SpawnError, SpawnErrorKind,
 };
-use jush_runner_protocol::direct::{DialRefusal, Introduced, OfferRefusal, StunUrl};
+use jush_runner_protocol::direct::{DialRefusal, Introduced, OfferRefusal, StunUrl, WindowControl};
 use jush_runner_protocol::forward::{Forward, ForwardRunState};
 use jush_runner_protocol::wire::{LinkedWorktree, 
     self, ArtifactOwner, FileRead, FsResult, GitResult, DeviceArtifact, DeviceDownload, DeviceLogLine, Inbound, Outbound,
@@ -143,6 +143,12 @@ pub trait LinkPolicy {
         name: String,
     ) -> LocalBoxFuture<'static, Result<DirectAdmission, String>>;
 
+    /// Unlike a live stream, a control must wait for this decision. The
+    /// page supplies neither a working directory nor an operation name.
+    fn direct_control(
+        &self, control: WindowControl, cancel: CancellationToken,
+    ) -> LocalBoxFuture<'static, Option<ControlAdmission>>;
+
     /// The page watches an admitted direct stream of `conversation` again,
     /// after it said nobody did: the lease that holds the conversation
     /// active again, as the stream's admission's did, or why there is none.
@@ -241,6 +247,19 @@ pub struct DirectAdmission {
     pub lease: GateLease,
     pub package: Option<PackageDescriptor>,
     pub resolver: Rc<dyn crate::ArtifactResolver>,
+}
+
+/// One control's permission. Holding `ended` keeps the call registered
+/// with the conversation until the page finishes or access ends.
+pub struct ControlAdmission {
+    pub grant: wire::ControlGrant,
+    pub resolver: Rc<dyn crate::ArtifactResolver>,
+    pub ended: LocalBoxFuture<'static, ()>,
+}
+
+struct DirectControl {
+    cancel: CancellationToken,
+    grant: Option<Grant>,
 }
 
 /// Whose a job is, recorded when it starts and read by its calls.
@@ -436,6 +455,9 @@ struct State {
     /// The direct streams open on the device, by the id the runner gave
     /// each.
     direct_streams: HashMap<String, DirectStream>,
+    /// Only a page's current file peer can request a window control.
+    control_peers: HashMap<String, CancellationToken>,
+    controls: HashMap<String, DirectControl>,
     /// Where what the runner says of each peer goes: to the page's
     /// signaling lane, by the peer's id.
     direct_peers: HashMap<String, mpsc::UnboundedSender<PeerEvent>>,
@@ -1260,6 +1282,8 @@ impl Link {
         introduction: Introduced,
         stun: Vec<StunUrl>,
     ) -> Result<DirectAnswer, DeviceError> {
+        self.withdraw_controls(peer);
+        let page = matches!(&introduction, Introduced::Page { page, live: false } if page.peer == peer);
         let answer = self
             .call(Expected::DirectOffer, |id| Inbound::DirectOffer {
                 id,
@@ -1270,7 +1294,15 @@ impl Link {
             })
             .await?;
         match answer {
-            Answer::Direct(answer) => Ok(answer),
+            Answer::Direct(answer) => {
+                if page && matches!(answer, DirectAnswer::Answer(_)) {
+                    let mut state = self.0.state.borrow_mut();
+                    if state.direct_peers.get(peer).is_some_and(|lane| !lane.is_closed()) {
+                        state.control_peers.insert(peer.to_owned(), self.0.closed.child_token());
+                    }
+                }
+                Ok(answer)
+            }
             _ => Err(DeviceError::new(
                 DeviceErrorKind::Protocol,
                 "the runner answered an offer with another reply",
@@ -1320,6 +1352,7 @@ impl Link {
     /// The runner closes peer `peer`: its page went, or the introduction
     /// it was made with is out of date.
     pub fn direct_close(&self, peer: &str) {
+        self.withdraw_controls(peer);
         self.post(&Inbound::DirectClose {
             peer: peer.to_owned(),
         });
@@ -1328,6 +1361,7 @@ impl Link {
     /// The page's signaling lane of peer `peer` closed: nothing the
     /// runner says of the peer has anywhere to go.
     pub fn direct_forget(&self, peer: &str) {
+        self.withdraw_controls(peer);
         self.0.state.borrow_mut().direct_peers.remove(peer);
     }
 
@@ -1440,6 +1474,8 @@ impl Link {
             .is_some_and(|page| page.send(event).is_err());
         if gone {
             state.direct_peers.remove(peer);
+            drop(state);
+            self.withdraw_controls(peer);
         }
     }
 
@@ -1733,6 +1769,8 @@ impl Link {
                 let answer = Answer::Direct(DirectAnswer::Answer(sdp));
                 self.answer(&id, Expected::DirectOffer, answer);
             }
+            Outbound::DirectControl { stream_id, peer, control } => self.direct_control(stream_id, peer, control),
+            Outbound::ControlClosed { stream_id } => self.close_control(&stream_id),
             Outbound::DirectStream {
                 stream,
                 name,
@@ -2191,6 +2229,79 @@ impl Link {
         });
     }
 
+    fn withdraw_controls(&self, peer: &str) {
+        if let Some(live) = self.0.state.borrow_mut().control_peers.remove(peer) {
+            live.cancel();
+        }
+    }
+
+    fn close_control(&self, stream: &str) {
+        if let Some(call) = self.0.state.borrow_mut().controls.remove(stream) {
+            call.cancel.cancel();
+        }
+    }
+
+    fn direct_control(&self, stream_id: String, peer: String, control: WindowControl) {
+        let (cancel, owner) = {
+            let mut state = self.0.state.borrow_mut();
+            let Some(owner) = state.control_peers.get(&peer).cloned().filter(|_| {
+                state.direct_peers.get(&peer).is_some_and(|lane| !lane.is_closed())
+            }) else {
+                drop(state);
+                self.post(&Inbound::ControlAdmission { stream_id, grant: None });
+                return;
+            };
+            if state.controls.contains_key(&stream_id) || state.residents.contains_key(&stream_id)
+                || state.direct_streams.contains_key(&stream_id) {
+                return;
+            }
+            let cancel = self.0.closed.child_token();
+            state.controls.insert(stream_id.clone(), DirectControl { cancel: cancel.clone(), grant: None });
+            (cancel, owner)
+        };
+        let admission = self.0.policy.direct_control(control, cancel.clone());
+        let link = self.clone();
+        self.spawn("window control", async move {
+            let admitted = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = owner.cancelled() => None,
+                permission = admission => permission,
+            };
+            // The runner can have closed the channel during admission. Do
+            // not hand a late answer to a later use of its id.
+            if cancel.is_cancelled() { return; }
+            let Some(ControlAdmission { grant, resolver, mut ended }) = admitted else {
+                link.close_control(&stream_id);
+                link.post(&Inbound::ControlAdmission { stream_id, grant: None });
+                return;
+            };
+            let permission = Grant {
+                packages: vec![grant.binding.package.clone()], resolver, cancel: cancel.clone(),
+            };
+            let serve = async {
+                if let Some(call) = link.0.state.borrow_mut().controls.get_mut(&stream_id) {
+                    call.grant = Some(permission);
+                }
+                let message = Inbound::ControlAdmission { stream_id: stream_id.clone(), grant: Some(Box::new(grant)) };
+                if link.send(&message).is_ok() {
+                    cancel.cancelled().await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                () = owner.cancelled() => {}
+                () = &mut ended => {}
+                () = serve => {}
+            }
+            if !cancel.is_cancelled() {
+                link.close_control(&stream_id);
+                link.post(&Inbound::ResidentClose { stream_id });
+            }
+        });
+    }
+
     /// Keeps the direct streams the runner reports open, by their ids, as
     /// streams the backend opened (`crates/runner-protocol/src/direct.rs`).
     ///
@@ -2375,6 +2486,9 @@ impl Link {
                 }))
             }
             ArtifactOwner::Stream(owner) => {
+                if let Some(call) = state.controls.get(&owner.stream_id) {
+                    return call.grant.clone().map(Granted::Now);
+                }
                 if let Some(direct) = state.direct_streams.get(&owner.stream_id) {
                     return Some(Granted::Admitting(direct.admitted.subscribe()));
                 }

@@ -301,3 +301,14 @@ fn escaped(text: &str) -> String {
     }
     escaped
 }
+
+/// The two fields of a window control's JSON failure shared by the
+/// package protocols. A diagnostic on stderr alone is not a refusal.
+pub fn control_failure(stderr: &str) -> Option<(String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Document { error: Failure }
+    #[derive(serde::Deserialize)]
+    struct Failure { code: String, message: String }
+    let Document { error } = serde_json::from_str(stderr).ok()?;
+    Some((error.code, error.message))
+}

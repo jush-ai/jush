@@ -15,6 +15,7 @@ extern crate jush_shared_types;
 
 pub mod live;
 pub mod mobile;
+pub mod window;
 
 use jush_shared_types::DecodeError;
 
@@ -54,6 +55,9 @@ impl Operation {
                 .map(|_| Self::Live)
                 .map_err(OperationError::Invalid);
         }
+        if window::OPERATIONS.contains(&name) {
+            return window::parse(name, args).map(|operation| Self::Mobile(Box::new(operation)));
+        }
         match name.strip_prefix(mobile::PREFIX) {
             Some(operation) => mobile::MobileOperation::parse(operation, args)
                 .map(|operation| Self::Mobile(Box::new(operation))),
@@ -65,6 +69,7 @@ impl Operation {
     pub fn names() -> impl Iterator<Item = &'static str> {
         mobile::OPERATIONS
             .iter()
+            .chain(window::OPERATIONS)
             .chain([&live::OPERATION])
             .copied()
     }

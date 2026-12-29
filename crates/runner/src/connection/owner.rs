@@ -49,7 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Transport, kept::Kept};
 use crate::{
-    direct::DeviceOperations,
+    direct::{Controls, DeviceOperations},
     device_log::{self, DeviceLogFollower},
     management::{Management, Phase, Revocation},
     state::{RunnerConfig, RunnerState},
@@ -191,6 +191,7 @@ struct Owner<'r> {
     work: JoinSet<Work>,
     device: DeviceServer,
     streams: ResidentStreams,
+    controls: Controls,
     volumes: Volumes,
     /// What the artifact cache holds.
     cached: watch::Receiver<Vec<wire::DeviceArtifact>>,
@@ -263,11 +264,14 @@ pub async fn serve(
     );
     let (listed, forwards) = crate::forward::forward_list();
     let inbound = crate::pairs::InboundPipes::default();
+    let controls = Controls::default();
     let operations = DeviceOperations {
+        controls: controls.clone(),
         forwards,
         pipes: inbound.clone(),
         home: registered.runner.identity.home_dir.clone(),
         watches: device.watches().clone(),
+        requests: device.page_requests(),
         streams: streams.opener(),
         control: tokio::runtime::Handle::current(),
         backend: transport.control.clone(),
@@ -304,6 +308,7 @@ pub async fn serve(
         prefetching: None,
         device,
         streams,
+        controls,
         volumes: Volumes::new(
             registered.volumes.clone(),
             transport.control.clone(),
@@ -977,7 +982,10 @@ impl Owner<'_> {
                 self.device.handle_watch(message)?
             }
             Inbound::ResidentOpen { .. } => self.streams.handle_open(message)?,
-            Inbound::ResidentClose { ref stream_id } => self.streams.handle_close(stream_id),
+            Inbound::ControlAdmission { stream_id, grant } => self.controls.admit(&stream_id, grant),
+            Inbound::ResidentClose { ref stream_id } => {
+                if !self.controls.close(stream_id) { self.streams.handle_close(stream_id); }
+            }
             Inbound::DirectOffer {
                 id,
                 peer,

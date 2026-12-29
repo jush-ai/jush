@@ -3,6 +3,8 @@ import {
   type FileBrowserPlaceGroup,
   type FileBrowserSource,
 } from '@jush-ai/web-ui/files/types'
+import { folderRoute } from '../direct'
+import { directFolderReads, directWatchLink } from '../direct/operations'
 import { fileSource } from '../api/files'
 import { deviceWatch } from '../conversation/file-watch'
 import { followDevice } from '../conversation/files'
@@ -16,12 +18,14 @@ import { t } from './locales/text'
  */
 export function fileSourceFor(device: Device | null): FileBrowserSource {
   const base = device ? `/devices/${encodeURIComponent(device.id)}/fs` : null
+  const route = () => device && folderRoute(device.id)
   return fileSource({
     directory: base,
     ...(base ? { drives: `${base}/drives` } : {}),
   }, device, {
     details: true,
-    watch: (files) => device ? deviceWatch(device.id, files, followDevice) : null,
+    through: (reads) => directFolderReads(route, reads),
+    watch: (files) => device ? deviceWatch(device.id, files, followDevice, (relay, move) => directWatchLink(route, relay, move)) : null,
   })
 }
 

@@ -149,6 +149,7 @@ pub(super) async fn user_call(
         params,
         conversation: None,
         device: None,
+        expected: None,
     };
     page_call(&state, &user.id, call).await
 }
@@ -160,6 +161,7 @@ pub(super) async fn conversation_call(
     AuthUser(user): AuthUser,
     Path((id, plugin, method)): Path<(String, String, String)>,
     QueryParams(query): QueryParams<PluginCallQuery>,
+    super::device_writes::ControlWrite(expected): super::device_writes::ControlWrite,
     JsonValueBody(params): JsonValueBody,
 ) -> Result<Json<Value>, ApiError> {
     let record = owned(&state.services, &user.id, &id).await?;
@@ -169,6 +171,7 @@ pub(super) async fn conversation_call(
         params,
         conversation: Some(record.id),
         device: query.device,
+        expected,
     };
     page_call(&state, &user.id, call).await
 }

@@ -28,6 +28,21 @@ fn answer_fits(value: &WireBytes, _: &()) -> garde::Result {
     Ok(())
 }
 
+/// The permission for one control on one peer. Only the backend picks
+/// a binding and directory, just as for a `resident_open`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ControlGrant {
+    #[garde(dive)]
+    pub context: CommandContext,
+    #[garde(dive)]
+    pub binding: crate::direct::ResidentBinding,
+    #[garde(length(min = 1))]
+    pub cwd: String,
+    #[garde(length(min = 1))]
+    pub unavailable: String,
+}
+
 /// A message from the backend to the runner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, garde::Validate)]
 #[serde(
@@ -385,6 +400,15 @@ pub enum Inbound {
             with = "unwrap_or_skip"
         )]
         output: Option<PipeRef>,
+    },
+    /// The runner may now accept this control's arguments. No grant
+    /// refuses it. A later `resident_close` revokes it.
+    ControlAdmission {
+        #[garde(length(min = 1))]
+        stream_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+        #[garde(dive)]
+        grant: Option<Box<ControlGrant>>,
     },
     /// The backend gave up the user stream `stream_id`, opened or still
     /// opening: the runner ends it.
@@ -808,62 +832,20 @@ pub enum Inbound {
         )]
         cwd: Option<String>,
     },
-    /// The working tree's changes under `root`.
-    GitChanges {
+    /// A working-tree read that answers in one reply.
+    Git {
         id: String,
         root: String,
+        #[garde(dive)]
+        query: crate::files::GitQuery,
     },
-    /// The file as the last commit has it, or as `commit` has it, streamed
-    /// whole into `output` after the reply.
+    /// A file at a revision or both sides of a change, streamed into
+    /// `output` after the reply.
     GitShow {
         id: String,
         root: String,
-        path: String,
+        file: crate::files::GitFile,
         output: PipeRef,
-        /// An id or an abbreviation of at least 7 hex digits; HEAD without one.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "unwrap_or_skip"
-        )]
-        commit: Option<String>,
-    },
-    /// The local branches of `root`'s repository and the one checked out.
-    GitBranches {
-        id: String,
-        root: String,
-    },
-    /// The repositories that hold `root`, lie below it, or hold one of
-    /// `paths`, directories inside it.
-    GitRepositories {
-        id: String,
-        root: String,
-        paths: Vec<String>,
-    },
-    /// One page of a branch's first-parent history, HEAD's without
-    /// `branch`, continuing after the commit `after` names.
-    GitLog {
-        id: String,
-        root: String,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "unwrap_or_skip"
-        )]
-        branch: Option<String>,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "unwrap_or_skip"
-        )]
-        after: Option<String>,
-    },
-    /// One commit: its entry, its files against its first parent and the
-    /// local branches it is on.
-    GitCommit {
-        id: String,
-        root: String,
-        commit: String,
     },
     /// Subscribes `id` to what `kind` says of `path` (`crates/runner-device/src/subscriptions.rs`): `fs_live` answers once the watch behind it runs, or
     /// `fs_failed` when it cannot, and `fs_changed` names it when its
@@ -1100,6 +1082,7 @@ impl Inbound {
             | Self::JobStart { .. }
             | Self::JobRead { .. }
             | Self::JobMediaRead { .. }
+            | Self::ControlAdmission { .. }
             | Self::ResidentOpen { .. }
             | Self::ResidentClose { .. }
             | Self::LogFollow { .. }
@@ -1131,12 +1114,8 @@ impl Inbound {
             | Self::FsRealpath { .. }
             | Self::FsDirectory { .. }
             | Self::FsUtimes { .. }
-            | Self::GitChanges { .. }
+            | Self::Git { .. }
             | Self::GitShow { .. }
-            | Self::GitBranches { .. }
-            | Self::GitRepositories { .. }
-            | Self::GitLog { .. }
-            | Self::GitCommit { .. }
             | Self::FsSubscribe { .. }
             | Self::FsUnsubscribe { .. }
             | Self::FsRenew { .. }
@@ -1193,12 +1172,7 @@ impl Inbound {
     /// The id of a working-tree call, which its reply carries.
     pub fn git_request_id(&self) -> Option<&str> {
         match self {
-            Self::GitChanges { id, .. }
-            | Self::GitShow { id, .. }
-            | Self::GitBranches { id, .. }
-            | Self::GitRepositories { id, .. }
-            | Self::GitLog { id, .. }
-            | Self::GitCommit { id, .. } => Some(id),
+            Self::Git { id, .. } | Self::GitShow { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -1624,6 +1598,19 @@ pub enum Outbound {
         id: String,
         code: crate::direct::OfferRefusal,
         message: String,
+    },
+    /// A direct window control waits for permission before it can start.
+    DirectControl {
+        #[garde(length(min = 1))]
+        stream_id: String,
+        #[garde(length(min = 1))]
+        peer: String,
+        #[garde(dive)]
+        control: crate::direct::WindowControl,
+    },
+    ControlClosed {
+        #[garde(length(min = 1))]
+        stream_id: String,
     },
     /// A direct channel's `stream` of `conversation`, named by the id the
     /// runner gave it, of the user stream `name` its header asked for, opened,
@@ -3009,6 +2996,8 @@ impl Outbound {
             | Self::DirectPong { .. }
             | Self::PairPing { .. }
             | Self::DirectRefused { .. }
+            | Self::DirectControl { .. }
+            | Self::ControlClosed { .. }
             | Self::DirectStream { .. }
             | Self::DirectStreamWatched { .. }
             | Self::DirectDial { .. }

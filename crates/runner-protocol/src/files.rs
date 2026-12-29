@@ -19,6 +19,176 @@ use serde::{Deserialize, Serialize};
 use serde_with::rust::unwrap_or_skip;
 use typed_path::Utf8TypedPath;
 
+/// `GET .../changes`: the runner's list of uncommitted changes, and the
+/// directory its paths are relative to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkingTreeChanges {
+    pub root: String,
+    #[serde(flatten)]
+    pub changes: crate::wire::GitChanges,
+}
+
+/// One changed file's two sides: `original` as the last commit or the edit
+/// has it, empty for a new file; `modified` as the working tree or the edit
+/// has it, empty for a deleted one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangeSides {
+    pub original: String,
+    pub modified: String,
+}
+
+/// A path on a device that names its root: `/…` on Unix, `C:\…` on Windows.
+/// The device decides what it names, so the meaning never depends on where a
+/// runner stands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+#[schemars(with = "String")]
+pub struct AbsolutePath(String);
+
+impl AbsolutePath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for AbsolutePath {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, &'static str> {
+        if Utf8TypedPath::derive(&path).is_absolute() {
+            Ok(Self(path))
+        } else {
+            Err("path must be an absolute path on the device")
+        }
+    }
+}
+
+/// A path under a working tree's root: nonempty, not absolute, and without
+/// a `..` segment, so it stays inside the root.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+#[schemars(with = "String")]
+pub struct TreePath(String);
+
+impl TreePath {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for TreePath {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, &'static str> {
+        let inside = !path.is_empty()
+            && !path.starts_with('/')
+            && !path.split('/').any(|segment| segment == "..");
+        if inside {
+            Ok(Self(path))
+        } else {
+            Err("path must be a relative path inside the working tree")
+        }
+    }
+}
+
+/// A commit's id or an abbreviation of it: 7 to 64 hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "String")]
+#[schemars(with = "String")]
+pub struct CommitName(String);
+
+impl CommitName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CommitName {
+    type Error = &'static str;
+
+    fn try_from(name: String) -> Result<Self, &'static str> {
+        if (7..=64).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(Self(name))
+        } else {
+            Err("commit must be 7 to 64 hex digits")
+        }
+    }
+}
+
+/// The same Git request arrives on the backend link or a direct channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GitQuery {
+    Changes {},
+    Branches {},
+    Repositories {
+        #[garde(inner(length(chars, min = 1), custom(jush_command_protocol::without_nul)))]
+        paths: Vec<String>,
+    },
+    Log {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(inner(length(min = 1)))]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(skip)]
+        after: Option<CommitName>,
+    },
+    Commit {
+        #[garde(skip)]
+        commit: CommitName,
+    },
+}
+
+impl GitQuery {
+    pub fn op(&self) -> &'static str {
+        match self {
+            Self::Changes {} => "changes",
+            Self::Branches {} => "branches",
+            Self::Repositories { .. } => "repositories",
+            Self::Log { .. } => "log",
+            Self::Commit { .. } => "commit",
+        }
+    }
+}
+
+/// Bytes of a single revision or both sides of a change. A missing `commit`
+/// compares HEAD with the working file; a named one compares its first
+/// parent with the commit. Only the original side follows a rename.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GitFile {
+    Contents {
+        path: TreePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<CommitName>,
+    },
+    Sides {
+        path: TreePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<TreePath>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<CommitName>,
+    },
+}
+
+/// A revision fits in memory on the device and in a preview on the page.
+pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+
+/// In a JSON string each input byte can expand to a six-byte escape.
+/// Include both sides and the enclosing object.
+pub const GIT_SIDES_BYTES: usize = 2 * 6 * jush_command_protocol::EDIT_FILE_BYTES
+    + r#"{"original":"","modified":""}"#.len();
+
+impl GitFile {
+    /// Never collect unbounded data from a device.
+    pub fn limit(&self) -> usize {
+        match self {
+            Self::Contents { .. } => MAX_BLOB_BYTES as usize,
+            Self::Sides { .. } => GIT_SIDES_BYTES,
+        }
+    }
+}
+
 /// What kind of volume a Windows drive letter refers to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -620,4 +790,81 @@ impl PageSubscriptions {
     pub fn subjects(&self) -> impl Iterator<Item = &Subject> {
         self.subjects.keys()
     }
+}
+
+/// The part of a file of `size` bytes an answer sends (RFC 9110 § 14).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeAnswer {
+    /// No range, one that does not parse, several, or a reversed one: the
+    /// whole file, 200.
+    Whole { size: u64 },
+    /// One satisfiable range, clamped to the end: 206.
+    Part { start: u64, length: u64, size: u64 },
+    /// A range that starts past the end, or an empty suffix: 416.
+    Unsatisfiable { size: u64 },
+}
+
+impl RangeAnswer {
+    /// What a request for `size` bytes answers, given its `Range` header:
+    /// `bytes=a-b`, `bytes=a-` or the suffix `bytes=-n`. A start too large
+    /// for a number starts past the end; an end too large for one ends at
+    /// the file's end.
+    pub fn of(header: Option<&str>, size: u64) -> Self {
+        let whole = Self::Whole { size };
+        let Some((first, last)) =
+            header.and_then(|header| header.trim().strip_prefix("bytes=")?.split_once('-'))
+        else {
+            return whole;
+        };
+        let digits = |text: &str| text.chars().all(|char| char.is_ascii_digit());
+        if !digits(first) || !digits(last) || (first.is_empty() && last.is_empty()) {
+            return whole;
+        }
+        let (start, end) = if first.is_empty() {
+            // The digits are ASCII, so they only fail to parse by overflowing.
+            let suffix = last.parse::<u64>().unwrap_or(u64::MAX);
+            if suffix == 0 {
+                return Self::Unsatisfiable { size };
+            }
+            (size.saturating_sub(suffix), size.checked_sub(1))
+        } else {
+            let Ok(start) = first.parse::<u64>() else {
+                return Self::Unsatisfiable { size };
+            };
+            let end = if last.is_empty() {
+                size.checked_sub(1)
+            } else {
+                let last = last.parse::<u64>().unwrap_or(u64::MAX);
+                // A last byte before the first is no range at all.
+                if last < start {
+                    return whole;
+                }
+                Some(last.min(size.saturating_sub(1)))
+            };
+            (start, end)
+        };
+        match end {
+            Some(end) if start < size => Self::Part {
+                start,
+                length: end - start + 1,
+                size,
+            },
+            _ => Self::Unsatisfiable { size },
+        }
+    }
+
+    /// The part of `bytes`, held whole, that the answer sends; none for a
+    /// refusal. `bytes` are the `size` the answer was made for.
+    pub fn part_of(&self, bytes: &bytes::Bytes) -> Option<bytes::Bytes> {
+        match *self {
+            Self::Whole { .. } => Some(bytes.clone()),
+            Self::Part { start, length, .. } => {
+                let start = usize::try_from(start).expect("a part of held bytes fits usize");
+                let length = usize::try_from(length).expect("a part of held bytes fits usize");
+                Some(bytes.slice(start..start + length))
+            }
+            Self::Unsatisfiable { .. } => None,
+        }
+    }
+
 }

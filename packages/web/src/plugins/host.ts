@@ -11,6 +11,8 @@ import { apiRequest, jsonBody, readResponse } from '../api/client'
 import { sourceBlockAnswerSchema } from '../api/generated/web-api'
 import { conversationFiles } from '../conversation/files'
 import { directRouteOn } from '../direct'
+import { windowControl } from '../direct/control'
+import { controls } from './generated/controls'
 import { directStream } from '../direct/operations'
 import { useWork } from '../conversation/work'
 import { useConversations } from '../conversation/store'
@@ -33,8 +35,8 @@ import { usePluginSettings } from '../settings/plugins'
  * - Each plugin's user state, from the product state the sync channel keeps,
  *   which drops a plugin the user turned off.
  * - Its conversation states, by revision.
- * - Its calls, over the plugin call routes. These calls and the states' reads
- *   wait in the HTTP client while the backend cannot be reached.
+ * - Device controls on either path. Other calls and state reads use the
+ *   ordinary plugin routes, waiting for the backend if it is away.
  * - Its user streams, on a device of the conversation.
  * - What a device of a conversation holds of its packages, from that device's
  *   in the product state, and whether that device is a Cloud that does not
@@ -144,8 +146,9 @@ export function productPageHost(): PageHost {
       const device = on?.device == null ? '' : `?device=${encodeURIComponent(on.device)}`
       const path = `${scope}/plugins/${encodeURIComponent(plugin)}/calls/${encodeURIComponent(method)}${device}`
       try {
-        // A call that cannot reach the backend waits for it in the HTTP client and goes then
-        // (`packages/web-ui/src/plugins/page.ts`).
+        const kind = controls.get(plugin)?.get(method)
+        if (on && kind)
+          return await windowControl(plugin, method, params, on, kind, path, options)
         const response = await apiRequest(path, {
           method: 'POST',
           signal: options?.signal,

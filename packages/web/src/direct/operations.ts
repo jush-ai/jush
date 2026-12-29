@@ -7,13 +7,13 @@
  * the operation to the relay (`busy`, `too_large`).
  */
 import { watch } from 'vue'
-import type { Read } from '@jush-ai/web-ui/files/file-cache'
+import type { Answered, Read } from '@jush-ai/web-ui/files/file-cache'
 import type { FileReads } from '@jush-ai/web-ui/files/kept-source'
-import type { FileSearchEvent, FileText, FileUploadOptions } from '@jush-ai/web-ui/files/types'
+import type { FileBrowserEntry, FileSearchEvent, FileText, FileUploadOptions } from '@jush-ai/web-ui/files/types'
 import type { OpenUserStream, StreamBytes, UserStream, UserStreamHandlers } from '@jush-ai/web-ui/plugins/streams'
 import { LiveFrameSplitter, frameKind } from '@jush-ai/web-ui/live/frames'
 import { REFUSED_FRAME } from '@jush-ai/web-ui/live/link'
-import { LIVE_ACK_FRAME, type StreamWatched } from '@jush-ai/protocol'
+import { DIRECT_ANSWER_BYTES, DIRECT_TEXT_BYTES, GIT_FILE_BYTES, GIT_SIDES_BYTES, LIVE_ACK_FRAME, type StreamWatched } from '@jush-ai/protocol'
 import type { OpenWatchLink, WatchLink } from '@jush-ai/web-ui/files/watch-channel'
 import { reconnectNow } from '@jush-ai/web-ui/transport/liveness'
 import { watchReceiver, watchText } from '../conversation/file-watch'
@@ -23,7 +23,8 @@ import { searchEvents, type FileSearch } from '../api/file-search'
 import { errorCodeSchema } from '@jush-ai/protocol'
 import {
   drivesListedSchema,
-  listedSchema,
+  bodyOpenedSchema,
+  directoryEntrySchema,
   openedSchema,
   readOpenedSchema,
   textOpenedSchema,
@@ -32,9 +33,10 @@ import {
   type Opened,
   type WriteEnd,
 } from '../api/generated/web-api'
-import type { DirectRoute } from '.'
+import type { DirectRoute, FolderRoute } from '.'
 import { Transfer, type Operation, type Path, type Traffic } from './traffic'
 import { recordTraffic } from './totals'
+import { directHtml } from './html'
 import { ChannelFailed, ChannelRefused, failureReason, openOn, relayAnswers, type DirectPeer, type OperationChannel } from './peer'
 
 /**
@@ -54,11 +56,11 @@ export function relayError(refused: ChannelRefused): ApiError {
 }
 
 /** The direct route of an operation as it starts; none while the conversation has none. */
-export type RouteOf = () => DirectRoute | null
+export type RouteOf<R extends FolderRoute = DirectRoute> = () => R | null
 
 /** Call `sent` after the message that can change the device was queued.
  * Losing an answer after that point does not undo the operation. */
-type Attempt<T> = (peer: DirectPeer, route: DirectRoute, sent: () => void) => Promise<T>
+type Attempt<T, R extends FolderRoute = DirectRoute> = (peer: DirectPeer, route: R, sent: () => void) => Promise<T>
 
 /** An operation can outlive the request that opens it, as a search does. */
 class OperationRequest {
@@ -74,7 +76,7 @@ class OperationRequest {
   }
 }
 
-async function select<T>(request: OperationRequest, routeOf: RouteOf, direct: Attempt<T>, relay: () => Promise<T>): Promise<T> {
+async function select<T, R extends FolderRoute>(request: OperationRequest, routeOf: RouteOf<R>, direct: Attempt<T, R>, relay: () => Promise<T>): Promise<T> {
   const route = routeOf()
   const peer = route?.device.current()
   request.path = peer ? 'direct' : 'relay'
@@ -109,9 +111,9 @@ function failureOf(error: unknown) {
 
 /** Count a payload once the consumer has it, not when we know its
  * length. In particular, a queued upload isn't yet a written file. */
-export async function eitherPath<T>(
-  routeOf: RouteOf,
-  direct: Attempt<T>,
+export async function eitherPath<T, R extends FolderRoute = DirectRoute>(
+  routeOf: RouteOf<R>,
+  direct: Attempt<T, R>,
   relay: () => Promise<T>,
   operation: Operation,
   size?: (answer: T) => number,
@@ -166,7 +168,8 @@ export async function bytesToEnd(
       throw new ChannelFailed('The channel exceeded its answer length')
     if (message.bytes.length)
       progress?.()
-    parts.push(message.bytes)
+    if (message.bytes.length)
+      parts.push(message.bytes)
   }
   if (expected !== undefined && length !== expected)
     throw new ChannelFailed('The channel closed before its answer was complete')
@@ -179,29 +182,51 @@ export async function bytesToEnd(
   return bytes
 }
 
-/**
- * A conversation's file reads over either path: `relay` are the relay's
- * reads, which the direct channel's stand in for while the choice is
- * `direct`. A preview's bytes keep the relay's URL, which the service
- * worker answers directly.
- */
-export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
-  const failure = (error: unknown) => fileBrowserError(error)
-  const either = async <T>(operation: Operation, direct: Attempt<T>, onRelay: () => Promise<T>, size?: (value: T) => number) => {
+/** A complete, length-checked response, including answers too large for
+ * one data channel message. Never parse a truncated prefix. */
+export async function directBody(peer: DirectPeer, route: FolderRoute, header: ChannelHeader, signal?: AbortSignal, progress?: () => void) {
+  const channel = await openOn(peer, route, header, bodyOpenedSchema, true, signal)
+  try {
+    const { length, readAt, size } = await channel.answer()
+    if (header.op === 'git_file') {
+      const revision = header.file.kind === 'contents'
+      if (revision ? size == null || size > GIT_FILE_BYTES || length > size : length > GIT_SIDES_BYTES)
+        throw new ChannelFailed('The Git answer exceeds the size of the file')
+    } else if (length > DIRECT_ANSWER_BYTES) {
+      throw new ChannelRefused('too_large', 413, 'The answer exceeds the device message limit')
+    }
+    const bytes = await bytesToEnd(() => channel.next(), length, progress)
+    signal?.throwIfAborted()
+    return { bytes, readAt, size }
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
+  } finally {
+    channel.close()
+  }
+}
+
+function fileOperation<R extends FolderRoute>(routeOf: RouteOf<R>) {
+  return async <T>(operation: Operation, direct: Attempt<T, R>, onRelay: () => Promise<T>, size?: (value: T) => number) => {
     try {
       return await eitherPath(routeOf, direct, onRelay, operation, size)
     } catch (error) {
-      throw failure(error)
+      throw fileBrowserError(error)
     }
   }
+}
+
+/** Only these reads and the one write can stand alone on a paired device. */
+export function directFolderReads(routeOf: RouteOf<FolderRoute>, relay: FileReads): FileReads {
+  const either = fileOperation(routeOf)
   return {
     ...relay,
     list: (path) =>
-      either('list', async (peer, route) => {
-        const channel = await openOn(peer, route, { ...route.scope, op: 'list', path }, listedSchema)
-        const listed = await channel.answer()
-        return { value: listed.entries.map(fileBrowserEntry), readAt: listed.readAt }
-      }, () => relay.list(path)),
+      either<Answered<FileBrowserEntry[]> & { bytes?: number }>('list', async (peer, route) => {
+        const { bytes, readAt } = await directBody(peer, route, { ...route.scope, op: 'list', path, body: true })
+        const entries = directoryEntrySchema.array().parse(JSON.parse(new TextDecoder().decode(bytes)))
+        return { value: entries.map(fileBrowserEntry), readAt, bytes: bytes.length }
+      }, () => relay.list(path), (answer) => answer.bytes ?? 0),
     ...(relay.listDrives
       ? {
           listDrives: () =>
@@ -212,10 +237,34 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
             }, () => relay.listDrives!()),
         }
       : {}),
+    ...(relay.createDirectory
+      ? {
+          createDirectory: (path: string, signal?: AbortSignal) =>
+            either('mkdir', async (peer, route, sent) => {
+              const channel = await openOn(peer, route, { ...route.scope, op: 'mkdir', path }, openedSchema, true, signal)
+              sent()
+              await channel.answer()
+            }, () => relay.createDirectory!(path, signal)),
+        }
+      : {}),
+  }
+}
+
+/**
+ * A conversation's file reads over either path: `relay` are the relay's
+ * reads, which the direct channel's stand in for while the choice is
+ * `direct`. A preview's bytes keep the relay's URL, which the service
+ * worker answers directly.
+ */
+export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
+  const either = fileOperation(routeOf)
+  return {
+    ...directFolderReads(routeOf, relay),
     ...(relay.contents
       ? {
           contents: {
             ...relay.contents,
+            ...(relay.contents.htmlPage ? { htmlPage: directHtml(routeOf, relay.contents.htmlPage) } : {}),
             // What a preview shows of the file: its size, time and version,
             // from a read of none of its bytes.
             describe: (path: string) =>
@@ -234,23 +283,21 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
                 ? { ...route.scope, op: 'text', path }
                 : { ...route.scope, op: 'text', path, version: held }
               const channel = await openOn(peer, route, text, textOpenedSchema)
-              const opened = await channel.answer()
-              if (opened.unchanged)
-                return { unchanged: true, readAt: opened.readAt }
-              const bytes = await bytesToEnd(() => channel.next())
-              return { value: { text: new TextDecoder().decode(bytes), version: opened.version }, readAt: opened.readAt }
+              try {
+                const opened = await channel.answer()
+                if (opened.unchanged && held === opened.version && opened.length === 0)
+                  return { unchanged: true, readAt: opened.readAt }
+                if (opened.unchanged || opened.length > DIRECT_TEXT_BYTES)
+                  throw new ChannelFailed('The file did not match the text request')
+                const bytes = await bytesToEnd(() => channel.next(), opened.length)
+                // Keep a leading BOM as text, just as the relay's JSON does.
+                const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes)
+                return { value: { text, version: opened.version }, readAt: opened.readAt }
+              } finally {
+                channel.close()
+              }
             }, () => relay.readText!(path, held),
             (answer) => 'value' in answer ? new TextEncoder().encode(answer.value.text).length : 0),
-        }
-      : {}),
-    ...(relay.createDirectory
-      ? {
-          createDirectory: (path: string, signal?: AbortSignal) =>
-            either('mkdir', async (peer, route, sent) => {
-              const channel = await openOn(peer, route, { ...route.scope, op: 'mkdir', path }, openedSchema, true, signal)
-              sent()
-              await channel.answer()
-            }, () => relay.createDirectory!(path, signal)),
         }
       : {}),
     ...(relay.remove
@@ -296,7 +343,7 @@ async function* searchEitherPath(
   let outcome: Traffic['outcome'] = 'cancelled'
   let channel: OperationChannel<unknown> | undefined
   try {
-    channel = await select<OperationChannel<unknown> | undefined>(request, routeOf, async (peer, route) => {
+    channel = await select<OperationChannel<unknown> | undefined, DirectRoute>(request, routeOf, async (peer, route) => {
       const opened = await openOn(peer, route, { ...route.scope, op: 'search', root, query: { text } }, openedSchema, true, signal)
       try {
         await opened.answer()
@@ -691,7 +738,21 @@ function openDirect(
  * the relay's lane otherwise or when the runner refuses it. The watch
  * moves when the choice changes, even if it started on the relay.
  */
-export const directWatchLink = (routeOf: RouteOf, relay: OpenWatchLink): OpenWatchLink => (handlers) => {
+export function directWatchLink(routeOf: RouteOf<FolderRoute>, relay: OpenWatchLink, move: () => void): OpenWatchLink {
+  return (handlers) => {
+    const stop = routeOf()?.device.onChange(move)
+    const link = watchOnPath(routeOf, relay, handlers)
+    return {
+      send: link.send,
+      close() {
+        stop?.()
+        link.close()
+      },
+    }
+  }
+}
+
+function watchOnPath(routeOf: RouteOf<FolderRoute>, relay: OpenWatchLink, handlers: Parameters<OpenWatchLink>[0]): WatchLink {
   const route = routeOf()
   const peer = route?.device.current()
   if (!route || !peer)

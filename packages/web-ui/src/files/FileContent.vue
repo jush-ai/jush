@@ -126,7 +126,7 @@ const kind = computed(() => props.path === null ? 'text' : previewKind(props.pat
 /** The file's contents, when they show it as a page: an HTML file's, where the source shows pages. */
 const htmlContents = computed(() => {
   const contents = props.source.contents
-  return props.path !== null && isHtml(props.path) && contents?.htmlUrl ? { ...contents, htmlUrl: contents.htmlUrl } : null
+  return props.path !== null && isHtml(props.path) && contents?.htmlPage ? { ...contents, htmlPage: contents.htmlPage } : null
 })
 const sourceView = computed(() => props.path !== null && (hasSourceView(props.path) || htmlContents.value !== null))
 /** An image, video, audio file or PDF shown from its bytes, SVG only while Preview shows. */
@@ -366,7 +366,7 @@ const htmlShown = computed(() => {
   const entry = shown.entry.value
   if (contents === null || mode.value !== 'preview' || state.value.phase !== 'ready')
     return null
-  return { contents, version: entry?.value?.version ?? null }
+  return { contents, text: state.value.text, version: entry?.value?.version ?? null }
 })
 /** Whether the view shows the file's text in the editor, unless the editor failed to load, which the region's note says. */
 const editorShown = computed(() => !markdown.value && htmlShown.value === null && props.path !== null && editorLoad.value.phase !== 'failed' && (state.value.phase === 'ready' || start.value?.phase === 'ready'))
@@ -469,6 +469,7 @@ defineExpose({ readOpenedLink, revealLine })
     <HtmlView
       v-if="editorReady && htmlShown && path"
       :path="path"
+      :text="htmlShown.text"
       :version="htmlShown.version"
       :contents="htmlShown.contents"
     />

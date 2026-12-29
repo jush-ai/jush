@@ -76,11 +76,17 @@ const meters = reactive(new Map<string, MeterState>())
 /** The browser's local network permission, where it reports one. */
 const permission = ref<Permission | null>(null)
 
-/** Where a conversation's operations go directly: its device's path, and the conversation and directory each header names. */
-export interface DirectRoute {
+/** A folder picker does not borrow a conversation, even if it shares a peer. */
+export interface FolderRoute {
   deviceId: string
   device: DeviceDirect
   primary: boolean
+  scope: { conversation: string; cwd: string } | { conversation?: never; cwd?: never }
+  current(): boolean
+}
+
+/** A conversation also has a working directory and a live peer. */
+export interface DirectRoute extends FolderRoute {
   /** The device's peer for live views, used while the device's choice is `direct`. */
   live: DeviceLive
   scope: { conversation: string; cwd: string }
@@ -113,6 +119,22 @@ export function directOwner(): string | null {
   return id && !session.leaving && holds(id) ? id : null
 }
 
+function onlinePair(deviceId: string) {
+  const device = useProduct().snapshot?.devices?.find((candidate) => candidate.id === deviceId)
+  return device?.kind === 'user' && device.state === 'online'
+}
+
+export function folderRoute(deviceId: string): FolderRoute | null {
+  const owner = directOwner()
+  if (!owner || !onlinePair(deviceId))
+    return null
+  const { direct } = use(deviceId)
+  return {
+    deviceId, device: direct, primary: false, scope: {},
+    current: () => directOwner() === owner && onlinePair(deviceId),
+  }
+}
+
 /** A route keeps track of the choice even on Relay Only, so an open stream can follow a later change. */
 export function directRouteOn(conversation: string, deviceId: string | null): DirectRoute | null {
   const store = useConversations()
@@ -141,8 +163,7 @@ export function directRouteOn(conversation: string, deviceId: string | null): Di
  * before a conversation used it.
  */
 export function watchDirect(deviceId: string): void {
-  const device = useProduct().snapshot?.devices?.find((candidate) => candidate.id === deviceId)
-  if (device?.kind === 'user' && device.state === 'online')
+  if (onlinePair(deviceId))
     use(deviceId)
 }
 

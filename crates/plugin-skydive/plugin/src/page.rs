@@ -6,11 +6,11 @@ use jush_command_package_skydive_protocol::PACKAGE;
 use jush_command_package_skydive_protocol::skydive::{
     FailureDocument, PREFIX, SendInput, SkydiveOperation, StopInput, Task,
 };
-use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal, Scope};
+use jush_plugin_interface::{CallKind, Method, Page, PluginError, PluginPort, PortFailure, PortRefusal};
 use jush_web_api_protocol::error::ErrorCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::reason::ControlReason;
 use crate::tabs::KIND;
@@ -25,23 +25,15 @@ pub(crate) fn operation(name: &str) -> NativeOperation {
 pub(crate) fn page() -> Page {
     Page::new("@jush-ai/plugin-skydive")
         .tab_kind(KIND)
-        .method(Method::new::<SendInput, Task>("send", Scope::Conversation).calls(operation("send")))
-        .method(Method::new::<StopInput, Task>("stop", Scope::Conversation).calls(operation("stop")))
+        .method(Method::control::<SendInput, Task>(
+            "send", operation("send"), CallKind::Operates, ControlReason::SkydiveUnavailable,
+        ))
+        .method(Method::control::<StopInput, Task>(
+            "stop", operation("stop"), CallKind::Operates, ControlReason::SkydiveUnavailable,
+        ))
         .reasons::<ControlReason>()
 }
 
-/// Answers the page call `method` with `params`.
-pub(crate) async fn call(method: &str, params: Map<String, Value>, port: &PluginPort) -> Result<Value, PluginError> {
-    let task: Task = match method {
-        "send" => run(port, SkydiveOperation::Send, decode::<SendInput>(params)?, CallKind::Operates).await?,
-        "stop" => run(port, SkydiveOperation::Stop, decode::<StopInput>(params)?, CallKind::Operates).await?,
-        method => return Err(PluginError::failed(format!("Skydive's window has no method {method}"))),
-    };
-    serde_json::to_value(task).map_err(PluginError::failed)
-}
-
-/// Runs the operation `variant` with `input` and decodes its answer; a
-/// failure is the page's.
 pub(crate) async fn run<T: DeserializeOwned, I: Serialize>(
     port: &PluginPort,
     variant: fn(I) -> SkydiveOperation,
@@ -110,8 +102,4 @@ pub(crate) fn refused(failure: PortFailure) -> PluginError {
         PortFailure::Refused(PortRefusal::Resident { message }) => refusal(ControlReason::SkydiveUnavailable, message),
         failure => failure.into(),
     }
-}
-
-fn decode<T: DeserializeOwned>(params: Map<String, Value>) -> Result<T, PluginError> {
-    serde_json::from_value(Value::Object(params)).map_err(|error| PluginError::Usage { message: error.to_string() })
 }

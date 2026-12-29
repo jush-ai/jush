@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
 use jush_backend_blobs::blobs::UserBlobs;
 use jush_backend_blobs::thumbnails::PreviewOutcome;
-use jush_backend_device_access::transfer::RangeAnswer;
+use jush_backend_device_access::transfer::{RangeAnswer, RangeResponse};
 use jush_backend_user_shard::services::Services;
 use jush_shared_types::BlobRef;
 use jush_web_api_protocol::attachments::BlobPreview;

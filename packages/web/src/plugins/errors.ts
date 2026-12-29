@@ -24,7 +24,7 @@ function unreadable(error: UnreadableResponse): PluginCallError {
 /**
  * A failed call as a page sees it: a refusal with its reason, an answer the
  * page could not read, and anything else, such as an abort, as it was. A
- * call never fails for the connection: it waits for the backend instead.
+ * control already sent can lose its answer if the connection breaks.
  */
 export function callFailure(error: unknown): unknown {
   if (error instanceof ApiError) {

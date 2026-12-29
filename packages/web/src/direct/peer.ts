@@ -75,7 +75,7 @@ export class ChannelRefused extends Error {
  */
 export function relayAnswers(error: unknown): boolean {
   return error instanceof ChannelFailed
-    || (error instanceof ChannelRefused && (error.code === 'busy' || error.code === 'too_large'))
+    || (error instanceof ChannelRefused && (error.code === 'busy' || error.code === 'too_large' || error.code === 'control_unavailable'))
 }
 
 export function failureReason(error: unknown): RelayReason {
@@ -650,7 +650,8 @@ async function channelOn<T>(
     inbox.finish(new ChannelFailed('The direct channel was closed'))
     channel.close()
   }
-  const receive = async (limit: number) => {
+  const receive = async (limit?: number) => {
+    signal?.throwIfAborted()
     // An upload's end is queued behind its last bytes. A decreasing
     // queue is progress even before the runner can send its answer.
     let queued = channel.bufferedAmount
@@ -663,16 +664,23 @@ async function channelOn<T>(
       inbox.finish(new ChannelStalled())
       close()
     }
-    let timer = setTimeout(idle, limit)
+    let timer = limit === undefined ? undefined : setTimeout(idle, limit)
     try {
-      return await inbox.next()
+      const message = await inbox.next()
+      signal?.throwIfAborted()
+      return message
+    } catch (error) {
+      // Canceling this channel wakes the same waiter as a broken link.
+      // Only the latter should take down the device's other channels.
+      signal?.throwIfAborted()
+      throw error
     } finally {
       clearTimeout(timer)
     }
   }
   let answered: Promise<T> | null = null
   const answer = () => {
-    answered ??= receive(header.op === 'write' || (header.op === 'read' && header.proof) ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS).then((first) => {
+    answered ??= receive(header.op === 'write' || header.op === 'git' || header.op === 'git_file' || (header.op === 'read' && header.proof) ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS).then((first) => {
       if (first === null || first.kind !== 'text')
         throw new ChannelFailed('The direct channel ended before its answer')
       return parseAnswer(first.text, answerSchema)
@@ -681,6 +689,7 @@ async function channelOn<T>(
   }
   const room = async () => {
     while (channel.bufferedAmount > DIRECT_QUEUE_BYTES) {
+      signal?.throwIfAborted()
       if (channel.readyState !== 'open')
         throw new ChannelFailed('The direct channel closed')
       const before = channel.bufferedAmount
@@ -689,7 +698,10 @@ async function channelOn<T>(
           clearTimeout(timer)
           channel.removeEventListener('bufferedamountlow', finish)
           channel.removeEventListener('close', finish)
-          if (channel.bufferedAmount >= before && channel.readyState === 'open') {
+          signal?.removeEventListener('abort', finish)
+          if (signal?.aborted) {
+            reject(signal.reason)
+          } else if (channel.bufferedAmount >= before && channel.readyState === 'open') {
             close()
             reject(new ChannelStalled())
           } else {
@@ -699,12 +711,15 @@ async function channelOn<T>(
         const timer = setTimeout(finish, header.op === 'write' ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS)
         channel.addEventListener('bufferedamountlow', finish)
         channel.addEventListener('close', finish)
+        signal?.addEventListener('abort', finish, { once: true })
       })
     }
+    signal?.throwIfAborted()
     if (channel.readyState !== 'open')
       throw new ChannelFailed('The direct channel closed')
   }
   const send = (message: string | Uint8Array<ArrayBuffer>) => {
+    signal?.throwIfAborted()
     try {
       if (typeof message === 'string')
         channel.send(message)
@@ -723,7 +738,7 @@ async function channelOn<T>(
       // Watches and live views have their own heartbeat. A quiet file
       // search may be scanning a large directory before its next match.
       return header.op === 'watch' || header.op === 'stream' || header.op === 'video'
-        ? inbox.next() : receive(header.op === 'search' ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS)
+        ? receive() : receive(header.op === 'search' || header.op === 'control' ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS)
     },
     async sendText(text) {
       await room()

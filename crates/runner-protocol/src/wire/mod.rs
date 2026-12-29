@@ -119,7 +119,7 @@ pub use kept::{
     encode_record,
 };
 pub use messages::{
-    ArtifactOwner, AutostartUnavailable, ChangeKind, Elevation, ElevationOutcome, Descriptor, DirEntry, DirectoryFile, FileHash, FileRead, FileStat, OpenedFile, file_version, names_version, GitBranches, GitChange, GitChanges,
+    ArtifactOwner, AutostartUnavailable, ControlGrant, ChangeKind, Elevation, ElevationOutcome, Descriptor, DirEntry, DirectoryFile, FileHash, FileRead, FileStat, OpenedFile, file_version, names_version, GitBranches, GitChange, GitChanges,
     GitCommit, GitCommitEntry, GitCommitFile, GitLog, GitLogEntry, GitRepositories, commit_time,
     HelloErrorCode, DeviceArtifact, DeviceDownload, DeviceIdentity, Inbound, JobArtifactOwner, ProgramsArtifactOwner, JobFileChange, JobPathChange, KeptEnd, KeptJob, Kernel, LinkTarget, LinkedWorktree,
     LookPath, Looked, SymbolicLink, OperatingSystem, Outbound, Hardware, Gpu, Usage, OutputLengths, OutputStream, PipeRef, FileOffer,
@@ -147,7 +147,7 @@ use serde::de::DeserializeOwned;
 
 /// The wire's version, which a runner's hello names. A hello of another
 /// version is refused, whatever release headers the socket opened with.
-pub const VERSION: u32 = 78;
+pub const VERSION: u32 = 80;
 /// How long a stopped job has after `TERM` before a stop sends `KILL`, the
 /// backend's stop and the runner's own alike (`crates/runner-shell/src/job.rs`).
 pub const STOP_GRACE: Duration = Duration::from_secs(5);

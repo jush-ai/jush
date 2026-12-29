@@ -2,13 +2,13 @@
 //! working tree.
 
 pub use jush_runner_protocol::files::{
-    DirectoryEntry, Drive, DriveKind, FileWatchMessage, FileWatchRequest,
+    AbsolutePath, ChangeSides, CommitName, DirectoryEntry, Drive, DriveKind, FileWatchMessage, FileWatchRequest,
+    TreePath, WorkingTreeChanges,
     MAX_OUTSIDE_SUBSCRIPTIONS, MAX_PAGE_SUBSCRIPTIONS, PageSubscription, RefusedReason,
     SubscriptionKind,
 };
 pub use jush_runner_protocol::search::{FoundLine, SearchLine, SearchQuery, TextRange};
 pub use jush_runner_protocol::wire::{GitBranches, GitCommit, GitLog, GitRepositories};
-use jush_runner_protocol::wire::GitChanges;
 use jush_shared_types::Nullable;
 use garde::Validate;
 use schemars::JsonSchema;
@@ -184,6 +184,9 @@ pub struct HtmlRequest {
 #[serde(deny_unknown_fields)]
 pub struct HtmlUrl {
     pub url: String,
+    /// The device whose file the page may already have read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceId>,
 }
 
 /// `POST .../fs { path }`: a directory to make, with its parents.
@@ -216,50 +219,6 @@ pub struct FileText {
     pub text: String,
 }
 
-/// `GET .../changes`: the runner's list of uncommitted changes, and the
-/// directory its paths are relative to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WorkingTreeChanges {
-    pub root: String,
-    #[serde(flatten)]
-    pub changes: GitChanges,
-}
-
-/// One changed file's two sides: `original` as the last commit or the edit
-/// has it, empty for a new file; `modified` as the working tree or the edit
-/// has it, empty for a deleted one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct ChangeSides {
-    pub original: String,
-    pub modified: String,
-}
-
-/// A path on a device that names its root: `/…` on Unix, `C:\…` on Windows.
-/// The device decides what it names, so the meaning never depends on where a
-/// runner stands.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(try_from = "String")]
-#[schemars(with = "String")]
-pub struct AbsolutePath(String);
-
-impl AbsolutePath {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for AbsolutePath {
-    type Error = &'static str;
-
-    fn try_from(path: String) -> Result<Self, &'static str> {
-        if Utf8TypedPath::derive(&path).is_absolute() {
-            Ok(Self(path))
-        } else {
-            Err("path must be an absolute path on the device")
-        }
-    }
-}
-
 /// A path on a device from its root, as an [`AbsolutePath`] is, or from its
 /// home: `~` or `~/…`, which the device's home reads. Neither depends on where
 /// a runner stands. `/` separates on every device, so `~/` is the one form
@@ -284,33 +243,6 @@ impl TryFrom<String> for RootedPath {
             Ok(Self(path))
         } else {
             Err("path must be an absolute path on the device or one from ~")
-        }
-    }
-}
-
-/// A path under a working tree's root: nonempty, not absolute, and without
-/// a `..` segment, so it stays inside the root.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub struct TreePath(String);
-
-impl TreePath {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for TreePath {
-    type Error = &'static str;
-
-    fn try_from(path: String) -> Result<Self, &'static str> {
-        let inside = !path.is_empty()
-            && !path.starts_with('/')
-            && !path.split('/').any(|segment| segment == "..");
-        if inside {
-            Ok(Self(path))
-        } else {
-            Err("path must be a relative path inside the working tree")
         }
     }
 }
@@ -429,29 +361,6 @@ pub struct CommitQuery {
     #[serde(default)]
     pub directory: Option<AbsolutePath>,
     pub commit: CommitName,
-}
-
-/// A commit's id or an abbreviation of it: 7 to 64 hex digits.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub struct CommitName(String);
-
-impl CommitName {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for CommitName {
-    type Error = &'static str;
-
-    fn try_from(name: String) -> Result<Self, &'static str> {
-        if (7..=64).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            Ok(Self(name))
-        } else {
-            Err("commit must be 7 to 64 hex digits")
-        }
-    }
 }
 
 /// A nonempty query text, such as a path or an ETag.

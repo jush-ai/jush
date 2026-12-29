@@ -23,6 +23,7 @@ pub mod browser;
 pub mod capture;
 pub mod live;
 pub mod release;
+pub mod window;
 
 use jush_shared_types::DecodeError;
 
@@ -58,6 +59,9 @@ impl Operation {
                 .map(|_| Self::Live)
                 .map_err(OperationError::Invalid);
         }
+        if window::OPERATIONS.contains(&name) {
+            return window::parse(name, args).map(|operation| Self::Browser(Box::new(operation)));
+        }
         match name.strip_prefix(browser::PREFIX) {
             Some(browser) => browser::BrowserOperation::parse(browser, args)
                 .map(|operation| Self::Browser(Box::new(operation))),
@@ -70,6 +74,7 @@ impl Operation {
     pub fn names() -> impl Iterator<Item = &'static str> {
         browser::OPERATIONS
             .iter()
+            .chain(window::OPERATIONS)
             .chain([&live::OPERATION])
             .copied()
     }

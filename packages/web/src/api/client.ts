@@ -261,7 +261,7 @@ export function apiUrl(path: string): string {
 }
 
 /** How long a request may take unless it says otherwise. */
-const REQUEST_TIMEOUT_MS = 60_000
+export const REQUEST_TIMEOUT_MS = 60_000
 
 /**
  * Resolves once the backend is worth asking again after `attempt` tries that

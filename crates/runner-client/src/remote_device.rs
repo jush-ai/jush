@@ -19,9 +19,10 @@ use jush_device_interface::{
 };
 use jush_device_paths::DevicePaths;
 use jush_runner_protocol::direct::{ReadMark, ReadProof};
+use jush_runner_protocol::files::{ChangeSides, GitFile, GitQuery};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::{
-    self, FsResult, GitBranches, GitChanges, GitCommit, GitLog, GitRepositories, GitResult, Inbound, PipeRef, ReadAt, STDIN_CHUNK_BYTES,
+    self, FsResult, GitResult, Inbound, PipeRef, ReadAt, STDIN_CHUNK_BYTES,
     WireBytes,
 };
 use jush_shared_gates::GateLease;
@@ -755,127 +756,37 @@ impl RemoteDevice {
         Ok((looks, read_at))
     }
 
-    /// The uncommitted changes under `root` (`crates/runner-device/src/git.rs`),
-    /// and the device's number before it read them.
-    pub async fn git_changes(&self, root: &str) -> Result<(GitChanges, ReadAt), DeviceError> {
+    /// A Git answer small enough for a control message. The link checks
+    /// that its operation is the one requested.
+    pub async fn git(&self, root: String, query: GitQuery) -> Result<(GitResult, ReadAt), DeviceError> {
         let link = self.link()?;
-        let reply = link
-            .call(Expected::Git("changes"), |id| Inbound::GitChanges {
-                id,
-                root: root.into(),
-            })
-            .await?;
+        let reply = link.call(Expected::Git(query.op()), |id| Inbound::Git { id, root, query }).await?;
         match reply {
-            Answer::Git(GitResult::Changes(changes), read_at) => Ok((changes, read_at)),
-            _ => Err(protocol(
-                "the runner answered another working-tree operation",
-            )),
-        }
-    }
-
-    /// The local branches of `root`'s repository and the one checked out
-    /// (`crates/runner-device/src/git.rs`), and the device's number before it read
-    /// them.
-    pub async fn git_branches(&self, root: &str) -> Result<(GitBranches, ReadAt), DeviceError> {
-        let link = self.link()?;
-        let reply = link
-            .call(Expected::Git("branches"), |id| Inbound::GitBranches {
-                id,
-                root: root.into(),
-            })
-            .await?;
-        match reply {
-            Answer::Git(GitResult::Branches(branches), read_at) => Ok((branches, read_at)),
+            Answer::Git(result, read_at) => Ok((result, read_at)),
             _ => Err(mismatch()),
         }
     }
 
-    /// The repositories `root` is in or holds, and those holding `paths`
-    /// (`crates/runner-device/src/repositories.rs`), and the device's number
-    /// before it looked.
-    pub async fn git_repositories(
-        &self,
-        root: &str,
-        paths: Vec<String>,
-    ) -> Result<(GitRepositories, ReadAt), DeviceError> {
-        let link = self.link()?;
-        let reply = link
-            .call(Expected::Git("repositories"), |id| Inbound::GitRepositories {
-                id,
-                root: root.into(),
-                paths,
-            })
-            .await?;
-        match reply {
-            Answer::Git(GitResult::Repositories(repositories), read_at) => Ok((repositories, read_at)),
-            _ => Err(mismatch()),
-        }
+    /// Both sides are text. Validate the device's answer before serving it
+    /// as JSON, including when the device isn't trusted.
+    pub async fn git_sides(&self, root: String, file: GitFile) -> Result<(ChangeSides, ReadAt), DeviceError> {
+        let (bytes, at) = self.git_show(root, file).await?;
+        let sides = serde_json::from_slice(&bytes).map_err(|_| mismatch())?;
+        Ok((sides, at))
     }
 
-    /// One page of `branch`'s first-parent history, HEAD's without one,
-    /// after the commit `after` names.
-    pub async fn git_log(
-        &self,
-        root: &str,
-        branch: Option<&str>,
-        after: Option<&str>,
-    ) -> Result<(GitLog, ReadAt), DeviceError> {
+    /// A revision or a comparison travels through a pipe, not the link's
+    /// control messages.
+    pub async fn git_show(&self, root: String, file: GitFile) -> Result<(Bytes, ReadAt), DeviceError> {
         let link = self.link()?;
-        let reply = link
-            .call(Expected::Git("log"), |id| Inbound::GitLog {
-                id,
-                root: root.into(),
-                branch: branch.map(str::to_owned),
-                after: after.map(str::to_owned),
-            })
-            .await?;
-        match reply {
-            Answer::Git(GitResult::Log(log), read_at) => Ok((log, read_at)),
-            _ => Err(mismatch()),
-        }
-    }
-
-    /// The commit `commit` names, with its files against its first parent
-    /// and the local branches it is on.
-    pub async fn git_commit(&self, root: &str, commit: &str) -> Result<(GitCommit, ReadAt), DeviceError> {
-        let link = self.link()?;
-        let reply = link
-            .call(Expected::Git("commit"), |id| Inbound::GitCommit {
-                id,
-                root: root.into(),
-                commit: commit.into(),
-            })
-            .await?;
-        match reply {
-            Answer::Git(GitResult::Commit(commit), read_at) => Ok((commit, read_at)),
-            _ => Err(mismatch()),
-        }
-    }
-
-    /// `path`, relative to `root`, as the last commit has it, or as
-    /// `commit` has it, and the device's number before it read it.
-    pub async fn git_show(
-        &self,
-        root: &str,
-        path: &str,
-        commit: Option<&str>,
-    ) -> Result<(Bytes, ReadAt), DeviceError> {
-        let link = self.link()?;
+        let limit = file.limit();
         let (answer, reader) = answered(&link, Expected::Git("show"), |id, output| {
-            Inbound::GitShow {
-                id,
-                root: root.into(),
-                path: path.into(),
-                // The Changes window waits to show it.
-                output: PipeRef { shown: true, ..output },
-                commit: commit.map(str::to_owned),
-            }
-        })
-        .await?;
+            Inbound::GitShow { id, root, file, output: PipeRef { shown: true, ..output } }
+        }).await?;
         let Answer::Git(GitResult::Show, read_at) = answer else {
             return Err(mismatch());
         };
-        Ok((collect_pipe(reader, usize::MAX).await?, read_at))
+        Ok((collect_pipe(reader, limit).await?, read_at))
     }
 
     /// Opens a user stream: `request`'s operation in the resident

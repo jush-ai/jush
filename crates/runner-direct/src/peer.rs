@@ -889,6 +889,7 @@ impl Served {
                 };
                 let kind = match header {
                     ChannelHeader::Write { .. } => Kind::Write,
+                    ChannelHeader::Control { .. } => Kind::Admitting,
                     ChannelHeader::Stream { .. } => Kind::Stream,
                     ChannelHeader::Watch { .. } => Kind::Watch,
                     _ => Kind::Request,

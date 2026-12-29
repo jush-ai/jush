@@ -38,20 +38,9 @@ function conversationWatch(conversation: string, device: string): WatchChannel {
     return known
   const binding = () => bindingOn(conversation, device)
   const route = () => directRouteOn(conversation, device)
-  const open = directWatchLink(route, (handlers) => relayWatchLink(conversation, device, handlers))
   const channel: WatchChannel = new WatchChannel(
     deviceFiles(device),
-    (handlers) => {
-      const stop = route()?.device.onChange(() => channel.move())
-      const link = open(handlers)
-      return {
-        send: link.send,
-        close() {
-          stop?.()
-          link.close()
-        },
-      }
-    },
+    directWatchLink(route, (handlers) => relayWatchLink(conversation, device, handlers), () => channel.move()),
     undefined,
     () => binding()?.device.state === 'online',
   )

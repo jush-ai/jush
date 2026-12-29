@@ -23,12 +23,12 @@ use axum::http::header::{
     RANGE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::{IntoResponse, Response};
-use jush_backend_database::accounts::TokenHash;
+use axum::response::{Html, IntoResponse, Response};
+use jush_backend_database::accounts::{ResolvedSession, TokenHash};
 use jush_backend_device_access::transfer::{Download, DownloadPath, DownloadRequest};
 use jush_shared_types::{HTML_SANDBOX, html_view_media_type};
 use jush_web_api_protocol::files::{HtmlRequest, HtmlUrl};
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 
 use super::AppState;
@@ -125,7 +125,7 @@ pub(super) async fn grant(
 ) -> Result<Json<HtmlUrl>, ApiError> {
     let conversation = conversation_id(&id)?;
     let asked = conversation.clone();
-    let place = state
+    let (place, device) = state
         .shards
         .of(&user.id)
         .call(move |shard, cancel| async move {
@@ -142,7 +142,44 @@ pub(super) async fn grant(
         .collect();
     Ok(Json(HtmlUrl {
         url: format!("/api/html/{token}/{}", place.join("/")),
+        device,
     }))
+}
+
+async fn authorized(state: &AppState, token: &str) -> Result<(Grant, ResolvedSession), ApiError> {
+    let grant = state.html.grant(token).ok_or_else(not_found)?;
+    let Some(session) = state.services.sessions.check(&grant.session).await? else {
+        state.html.end(&grant.session);
+        return Err(not_found());
+    };
+    Ok((grant, session))
+}
+
+/// The parent already has the document. Serve only the frame that can
+/// receive it, under the same grant and policies as a normal navigation.
+pub(super) async fn frame(
+    State(state): State<AppState>,
+    Path((token, place)): Path<(String, String)>,
+    axum::extract::Query(device): axum::extract::Query<Frame>,
+) -> Result<Response, ApiError> {
+    let (grant, session) = authorized(&state, &token).await?;
+    if html_view_media_type(&place) != Some("text/html; charset=utf-8") {
+        return Err(not_found());
+    }
+    state.shards.of(&session.user.id).call(move |shard, cancel| async move {
+        shard.device_shard().with_unheld_device(&grant.conversation, None, &cancel, async |current| {
+            current.require_device(&device.device)
+        }).await?
+    }).await??;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Html(include_str!("html_frame.html")),
+    ).into_response())
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct Frame {
+    device: DeviceId,
 }
 
 /// `GET` and `HEAD /api/html/:token/*place`: the file at `place` on the device
@@ -178,11 +215,7 @@ async fn answer(
     token: String,
     mut place: String,
 ) -> Result<Response, ApiError> {
-    let grant = state.html.grant(&token).ok_or_else(not_found)?;
-    let Some(session) = state.services.sessions.check(&grant.session).await? else {
-        state.html.end(&grant.session);
-        return Err(not_found());
-    };
+    let (grant, session) = authorized(&state, &token).await?;
     // A folder is its `index.html`, once: a folder named so is no file.
     for _ in 0..2 {
         let conversation = grant.conversation.clone();

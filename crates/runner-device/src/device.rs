@@ -17,10 +17,22 @@ use tokio_util::{
 
 use crate::{
     files::FileTransfers,
+    fs::ListingReports,
     git::{GitService, MAX_FILES},
     subscriptions::{Report, Subscriptions},
     watches::Watches,
 };
+
+/// A direct peer shares the connection's pools, Git watches and worktree
+/// reporting. It does not own the connection or its message loop.
+#[derive(Clone)]
+pub struct PageRequests {
+    pub git: GitService,
+    pub git_capacity: Arc<Semaphore>,
+    pub filesystem_capacity: Arc<Semaphore>,
+    pub listings: ListingReports,
+    pub cwd: PathBuf,
+}
 
 pub struct DeviceServer {
     default_cwd: PathBuf,
@@ -40,8 +52,7 @@ pub struct DeviceServer {
     subscriptions: Mutex<Option<Subscriptions>>,
     /// Sends their reports as messages.
     _reports: AbortOnDropHandle<()>,
-    /// The link's backlog, which reports the projects' worktrees.
-    backlog: wire::Backlog,
+    listings: ListingReports,
     cancel: CancellationToken,
 }
 
@@ -73,7 +84,7 @@ impl DeviceServer {
             filesystem_capacity: Arc::new(Semaphore::new(32)),
             git: GitService::new(watches, MAX_FILES),
             git_capacity: Arc::new(Semaphore::new(8)),
-            backlog,
+            listings: ListingReports::new(backlog),
             cancel,
         }
     }
@@ -104,17 +115,11 @@ impl DeviceServer {
         }
         let cwd = self.default_cwd.clone();
         let cancel = self.cancel.clone();
-        let backlog = matches!(message, Inbound::FsReaddir { .. }).then(|| self.backlog.clone());
+        let listings = self.listings.clone();
         self.admit(&self.filesystem_capacity, "filesystem", async move {
-            let answer = crate::fs::handle(&message, &cwd, &cancel)
+            crate::fs::handle(&message, &cwd, &cancel, &listings)
                 .await
-                .expect("validated filesystem request");
-            // A worktree the listing shows is reported before it, so a move
-            // to it the user picks finds its project.
-            if let Some(backlog) = backlog {
-                backlog.report();
-            }
-            answer
+                .expect("validated filesystem request")
         })
     }
 
@@ -211,9 +216,14 @@ impl DeviceServer {
         &self.shared_watches
     }
 
-    /// The connection's working-tree service.
-    pub fn git(&self) -> &GitService {
-        &self.git
+    pub fn page_requests(&self) -> PageRequests {
+        PageRequests {
+            git: self.git.clone(),
+            git_capacity: self.git_capacity.clone(),
+            filesystem_capacity: self.filesystem_capacity.clone(),
+            listings: self.listings.clone(),
+            cwd: self.default_cwd.clone(),
+        }
     }
 
     pub async fn close(&self) {

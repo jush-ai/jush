@@ -102,6 +102,14 @@ export interface FileDescription {
   version: string | null
 }
 
+/** An ordinary navigation, or a frame that also accepts the text already
+ * read for Source. The host owns the frame's channel until it is replaced. */
+export interface HtmlPage {
+  url: string
+  device?: string | null
+  connect?(frame: HTMLIFrameElement, signal: AbortSignal, failed: () => void): void
+}
+
 /** A file's bytes as the page loads them. */
 export interface FileContents {
   /**
@@ -123,7 +131,7 @@ export interface FileContents {
    * Where the HTML file at `path` loads as a page, in a frame sandboxed with
    * `HTML_SANDBOX`; absent when the source shows none.
    */
-  htmlUrl?(path: string): Promise<string>
+  htmlPage?(path: string, file: FileText, signal: AbortSignal): Promise<HtmlPage>
 }
 
 /** A file's text and the version it was read at; null when its source has no versions. */

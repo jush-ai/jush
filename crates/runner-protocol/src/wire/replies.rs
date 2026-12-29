@@ -109,7 +109,8 @@ pub struct GitOk {
     pub result: GitResult,
 }
 
-#[derive(Debug, Clone, PartialEq, garde::Validate)]
+#[derive(Debug, Clone, PartialEq, Serialize, garde::Validate)]
+#[serde(untagged)]
 pub enum GitResult {
     Changes(#[garde(dive)] GitChanges),
     /// The file streams into the call's output pipe after the reply.
@@ -179,14 +180,7 @@ impl Serialize for GitOk {
         reply.serialize_field("id", &self.id)?;
         reply.serialize_field("readAt", &self.read_at)?;
         reply.serialize_field("op", self.result.op())?;
-        match &self.result {
-            GitResult::Changes(changes) => reply.serialize_field("result", changes)?,
-            GitResult::Show => reply.serialize_field("result", &())?,
-            GitResult::Branches(branches) => reply.serialize_field("result", branches)?,
-            GitResult::Repositories(repositories) => reply.serialize_field("result", repositories)?,
-            GitResult::Log(log) => reply.serialize_field("result", log)?,
-            GitResult::Commit(commit) => reply.serialize_field("result", commit)?,
-        }
+        reply.serialize_field("result", &self.result)?;
         reply.end()
     }
 }

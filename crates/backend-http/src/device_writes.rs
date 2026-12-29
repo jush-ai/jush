@@ -1,7 +1,7 @@
 //! A lost response on a reused HTTP connection can make the browser
 //! resend even a POST. Only the first request with a ticket can proceed.
 //! This is not authorization: the session gate and device admission still
-//! apply. Issue no ticket on a direct path, which needs no HTTP request.
+//! apply. A direct channel delivers its final message at most once.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -83,5 +83,26 @@ impl FromRequestParts<AppState> for WriteOn {
             StatusCode::CONFLICT, ErrorCode::DeviceOperationFailed,
             "The device write has no unused ticket for this session",
         ))
+    }
+}
+
+/// Only a declared control that changes a device spends a ticket. Resolve
+/// it at the header, before the request body can block or be replayed.
+pub(super) struct ControlWrite(pub(super) Option<DeviceId>);
+
+impl FromRequestParts<AppState> for ControlWrite {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        use jush_plugin_interface::{CallKind, Scope};
+        let axum::extract::Path((_, plugin, name)) = axum::extract::Path::<(String, String, String)>::from_request_parts(parts, state)
+            .await.map_err(|_| ApiError::invalid_body("Invalid control path"))?;
+        let binding = state.services.plugins.method(&plugin, &name, Scope::Conversation)
+            .and_then(|method| method.binding());
+        if matches!(binding, Some((_, control)) if control.kind == CallKind::Operates) {
+            let WriteOn(expected) = WriteOn::from_request_parts(parts, state).await?;
+            return Ok(Self(Some(expected)));
+        }
+        Ok(Self(None))
     }
 }

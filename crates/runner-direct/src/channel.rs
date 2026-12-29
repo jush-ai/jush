@@ -35,6 +35,10 @@ const GRANT_EVERY: usize = QUEUE_BYTES / 4;
 /// What a channel's consumer takes after the first message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
+    /// No arguments until the channel has sent the admission.
+    Admitting,
+    /// The bytes left for one control, then `{ end: true }`.
+    Control(usize),
     /// Bytes, then `{ end: true }`.
     Write,
     /// Bytes only.
@@ -261,10 +265,23 @@ impl Channel {
     /// One message of the other side's after the header: false when the
     /// channel's consumer cannot read it, which ends the channel.
     pub(crate) fn receive(&mut self, binary: bool, data: Vec<u8>) -> bool {
-        let Phase::Running { kind, input } = &self.phase else {
+        let Phase::Running { kind, input } = &mut self.phase else {
             return true;
         };
-        let message = match (kind, binary) {
+        let message = match (*kind, binary) {
+            (Kind::Admitting, _) => None,
+            (Kind::Control(left), true) => {
+                if data.is_empty() || data.len() > left {
+                    None
+                } else {
+                    *kind = Kind::Control(left - data.len());
+                    Some(Input::Bytes(Bytes::from(data)))
+                }
+            }
+            (Kind::Control(_), false) => {
+                *kind = Kind::Request;
+                crate::operation::text_input(Kind::Write, &data)
+            }
             (Kind::Pair | Kind::Write | Kind::Stream, true) => {
                 Some(Input::Bytes(Bytes::from(data)))
             }
@@ -380,11 +397,16 @@ impl Channel {
                 break;
             }
             let written = match message {
-                Output::Text(text) => sending.write(false, text.as_bytes()),
+                Output::Text(text) | Output::Admitted(text) => sending.write(false, text.as_bytes()),
                 Output::Binary(bytes) => sending.write(true, bytes),
             };
             match written {
                 Ok(true) => {
+                    if matches!(message, Output::Admitted(_))
+                        && let Phase::Running { kind, .. } = &mut self.phase
+                    {
+                        *kind = Kind::Control(jush_runner_protocol::direct::CONTROL_ARGUMENT_BYTES);
+                    }
                     if binary && let Some(credit) = &mut self.credit {
                         credit.window -= message.len();
                     }

@@ -1,14 +1,14 @@
 //! Working-tree requests answered in process with gitoxide, so the device needs
 //! no git executable.
 //!
-//! - `git_changes` lists the uncommitted changes under a directory.
-//! - `git_show` sends a file as a commit has it.
+//! - `git` lists changes, repositories, branches, history, or a commit.
+//! - `git_show` sends a file as a commit has it or both sides of a change.
 //!
 //! A computation stops at its next check when the connection closes or after
 //! thirty seconds. A failure in the git library answers `internal` for that
 //! request alone.
 //!
-//! # What `git_changes` lists
+//! # What a changes request lists
 //!
 //! It lists what `git status --porcelain --untracked-files=all` lists, but
 //! compares `kind` and the line counts with `head` whatever the index holds. A
@@ -68,7 +68,8 @@ use tokio::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use jush_command_sdk::paths::resolve;
-use jush_command_protocol::line_counts;
+use jush_command_protocol::{TextRefusal, line_counts, text_of};
+use jush_runner_protocol::files::{ChangeSides, CommitName, GitFile, GitQuery};
 use jush_runner_protocol::wire::{self, ChangeKind, Frame, Inbound};
 
 use crate::tree_watch::{Change as Seen, Event, Reach};
@@ -79,7 +80,7 @@ use crate::watches::{Follower, Key, Status, Watches};
 pub const MAX_FILES: usize = 5_000;
 /// Files beyond this size count no lines; `git_show` refuses them: a blob is
 /// read into memory whole.
-pub const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024;
+pub use jush_runner_protocol::files::MAX_BLOB_BYTES;
 /// Beyond this many recorded paths a whole walk is cheaper: a walk over some
 /// paths checks every index entry against each of them.
 const MAX_TOUCHED: usize = 100;
@@ -137,6 +138,8 @@ pub enum GitError {
     Timeout,
     #[error("the file is too large")]
     TooLarge,
+    #[error(transparent)]
+    Text(#[from] TextRefusal),
     #[error("the abbreviation names more than one commit")]
     Ambiguous,
     #[error("the working-tree request was cancelled")]
@@ -152,7 +155,8 @@ impl GitError {
         match self {
             GitError::NotRepository => "not_repository",
             GitError::Timeout => "timeout",
-            GitError::TooLarge => "too_large",
+            GitError::TooLarge | GitError::Text(TextRefusal::TooLarge) => "too_large",
+            GitError::Text(TextRefusal::NotText) => "not_text",
             GitError::Ambiguous => "ambiguous",
             GitError::Cancelled => "cancelled",
             GitError::Internal(_) => "internal",
@@ -174,6 +178,7 @@ impl Clone for GitError {
             GitError::NotRepository => GitError::NotRepository,
             GitError::Timeout => GitError::Timeout,
             GitError::TooLarge => GitError::TooLarge,
+            GitError::Text(error) => GitError::Text(*error),
             GitError::Ambiguous => GitError::Ambiguous,
             GitError::Cancelled => GitError::Cancelled,
             GitError::Internal(message) => GitError::Internal(message.clone()),
@@ -1577,14 +1582,10 @@ pub async fn handle(
     default_cwd: &Path,
     cancel: &CancellationToken,
 ) -> Option<Result<Frame, wire::WireError>> {
-    let id = message.git_request_id()?;
-    // Before anything is read (`crates/runner-device/src/numbers.rs`).
+    let Inbound::Git { id, root, query } = message else { return None };
     let read_at = crate::numbers::read_at();
-    // Out of open files, the request waits for one (`crates/command-sdk/src/descriptors.rs`).
-    let result = jush_command_sdk::descriptors::retry(cancel, || {
-        call(service, message, default_cwd, &read_at, cancel)
-    })
-    .await;
+    let result = service.query(default_cwd, root, query, cancel).await
+        .and_then(|result| reply(id, &read_at, result));
     Some(match result {
         Ok(reply) => wire::within_limit(reply, |reason| {
             wire::encode(&wire::Outbound::GitError {
@@ -1603,53 +1604,88 @@ pub async fn handle(
     })
 }
 
-async fn call(
-    service: &GitService,
-    message: &Inbound,
-    default_cwd: &Path,
-    read_at: &wire::ReadAt,
-    cancel: &CancellationToken,
-) -> Result<Frame, GitError> {
-    match message {
-        Inbound::GitChanges { id, root } => {
-            let root = resolve(default_cwd, root).map_err(GitError::Io)?;
-            let changes = service.changes(&root, cancel).await?;
-            reply(id, read_at, wire::GitResult::Changes(to_wire(changes)))
-        }
-        Inbound::GitBranches { id, root } => {
-            let root = resolve(default_cwd, root).map_err(GitError::Io)?;
-            let branches = service.branches(&root, cancel).await?;
-            reply(id, read_at, wire::GitResult::Branches(branches))
-        }
-        Inbound::GitRepositories { id, root, paths } => {
-            let root = resolve(default_cwd, root).map_err(GitError::Io)?;
-            let paths = paths
-                .iter()
-                .map(|path| resolve(&root, path))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(GitError::Io)?;
-            let repositories = service.repositories(&root, paths, cancel).await?;
-            reply(id, read_at, wire::GitResult::Repositories(repositories))
-        }
-        Inbound::GitLog {
-            id,
-            root,
-            branch,
-            after,
-        } => {
-            let root = resolve(default_cwd, root).map_err(GitError::Io)?;
-            let log = service
-                .log(&root, branch.as_deref(), after.as_deref(), cancel)
-                .await?;
-            reply(id, read_at, wire::GitResult::Log(log))
-        }
-        Inbound::GitCommit { id, root, commit } => {
-            let root = resolve(default_cwd, root).map_err(GitError::Io)?;
-            let commit = service.commit(&root, commit, cancel).await?;
-            reply(id, read_at, wire::GitResult::Commit(commit))
-        }
-        _ => Err(GitError::Internal("not a working-tree request".into())),
+impl GitService {
+    /// Both transports use the same service, including its watch and its
+    /// retry after the process runs out of descriptors.
+    pub async fn query(
+        &self,
+        cwd: &Path,
+        root: &str,
+        query: &GitQuery,
+        cancel: &CancellationToken,
+    ) -> Result<wire::GitResult, GitError> {
+        let root = resolve(cwd, root)?;
+        jush_command_sdk::descriptors::retry(cancel, || async {
+            Ok(match query {
+                GitQuery::Changes {} => wire::GitResult::Changes(to_wire(self.changes(&root, cancel).await?)),
+                GitQuery::Branches {} => wire::GitResult::Branches(self.branches(&root, cancel).await?),
+                GitQuery::Repositories { paths } => {
+                    let paths = paths.iter().map(|path| resolve(&root, path)).collect::<io::Result<_>>()?;
+                    wire::GitResult::Repositories(self.repositories(&root, paths, cancel).await?)
+                }
+                GitQuery::Log { branch, after } => wire::GitResult::Log(
+                    self.log(&root, branch.as_deref(), after.as_ref().map(CommitName::as_str), cancel).await?,
+                ),
+                GitQuery::Commit { commit } => wire::GitResult::Commit(self.commit(&root, commit.as_str(), cancel).await?),
+            })
+        }).await
     }
+
+    /// The caller takes the device's number before either side starts.
+    /// No side crosses the network separately, so a retry cannot combine a
+    /// pair from different reads.
+    pub async fn file(&self, root: &Path, file: &GitFile, cancel: &CancellationToken) -> Result<Vec<u8>, GitError> {
+        jush_command_sdk::descriptors::retry(cancel, || async {
+            match file {
+                GitFile::Contents { path, commit } => {
+                    self.show(root, path.as_str(), commit.as_ref().map(CommitName::as_str), cancel).await
+                }
+                GitFile::Sides { path, from, commit } => {
+                    let before = from.as_ref().unwrap_or(path).as_str();
+                    let path = path.as_str();
+                    let (original, modified) = match commit {
+                        Some(commit) => {
+                            let id = commit.as_str();
+                            // The log after a commit starts with its first parent.
+                            let log = self.log(root, None, Some(id), cancel).await?;
+                            tokio::join!(async {
+                                match log.commits.first() {
+                                    Some(parent) => self.show(root, before, Some(&parent.id), cancel).await,
+                                    None => Ok(Vec::new()),
+                                }
+                            }, self.show(root, path, Some(id), cancel))
+                        }
+                        None => tokio::join!(
+                            self.show(root, before, None, cancel),
+                            working_side(root, path, cancel),
+                        ),
+                    };
+                    let sides = ChangeSides { original: side(original)?, modified: side(modified)? };
+                    serde_json::to_vec(&sides).map_err(internal)
+                }
+            }
+        }).await
+    }
+}
+
+/// A new file has no original, a deleted file no modified side.
+fn side(read: Result<Vec<u8>, GitError>) -> Result<String, GitError> {
+    match read {
+        Err(GitError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        other => Ok(text_of(other?)?),
+    }
+}
+
+async fn working_side(root: &Path, path: &str, cancel: &CancellationToken) -> Result<Vec<u8>, GitError> {
+    // Git separates components with `/` even on Windows. Check in the
+    // device's dialect too: a drive prefix or a backslash can change the
+    // root there but is an ordinary name on Unix.
+    if Path::new(path).components().any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Not a working-tree path").into());
+    }
+    let working = root.join(path);
+    let read = crate::files::open_text(Ok(working), None, cancel).await?;
+    Ok(read.bytes.expect("a read without a held version returns bytes"))
 }
 
 fn reply(id: &str, read_at: &wire::ReadAt, result: wire::GitResult) -> Result<Frame, GitError> {

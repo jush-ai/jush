@@ -21,18 +21,20 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
 
 use bytes::Bytes;
-use jush_command_protocol::{CommandCaller, CommandContext, EDIT_FILE_BYTES, TextRefusal, text_of};
+use jush_command_protocol::{CommandCaller, CommandContext, TextRefusal, text_of};
 use jush_command_sdk::{InputSource, paths::resolve};
 use jush_runner_direct::{
-    Answer, ByteStream, DrivesListing, FileRange, FileText, Listing, Operations, Scope,
-    StreamActivity, StreamRequest, WatchStream,
+    Answer, ByteStream, DrivesListing, FileRange, FileText, GitBody, GitRead, Listing, Operations, Scope,
+    PreparedControl, StreamActivity, StreamRequest, WatchStream,
 };
 use jush_runner_device::{
+    device::PageRequests,
     files::{open_read, write_file},
     fs,
     search::Search,
@@ -41,16 +43,16 @@ use jush_runner_device::{
 };
 use jush_runner_jobs::commands::streams::{StreamOpener, StreamRefusal, StreamStart};
 use jush_runner_protocol::{
-    direct::{BlobCopy, BlobOpened, ChannelError, ChannelErrorCode},
+    direct::{BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ControlReply, WindowControl},
     search::SearchQuery,
     files::{
-        DirectoryEntry, Effect, FileWatchMessage, FileWatchRequest, FsFailure, PageSubscriptions,
+        DirectoryEntry, Effect, FileWatchMessage, FileWatchRequest, FsFailure, GitFile, GitQuery, PageSubscriptions,
         Subject, protected_path,
     },
     wire::{self, FsResult, Inbound, Outbound, ResidentErrorCode},
 };
 use futures_util::{StreamExt, future::BoxFuture};
-use tokio::{runtime::Handle, sync::mpsc};
+use tokio::{runtime::Handle, sync::{mpsc, oneshot}};
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 /// What a stream's invocation may send ahead of the page taking it: its output
@@ -64,7 +66,9 @@ const STREAM_OUTPUT: usize = 4;
 pub struct DeviceOperations {
     pub home: String,
     pub watches: Watches,
+    pub requests: PageRequests,
     pub streams: StreamOpener,
+    pub controls: Controls,
     /// The connection's runtime, where a stream's invocation runs as the
     /// backend's do.
     pub control: Handle,
@@ -78,6 +82,50 @@ pub struct DeviceOperations {
     /// Where the pipe channels the other runners open wait for their
     /// readers.
     pub pipes: crate::pairs::InboundPipes,
+}
+
+/// A channel may be dropped while permission is still in flight. Its id
+/// belongs to this connection only; a late grant has no recipient.
+#[derive(Clone, Default)]
+pub struct Controls(Arc<Mutex<HashMap<String, PendingControl>>>);
+
+struct PendingControl {
+    grant: Option<oneshot::Sender<Box<wire::ControlGrant>>>,
+    cancel: CancellationToken,
+}
+
+impl Controls {
+    pub fn admit(&self, id: &str, grant: Option<Box<wire::ControlGrant>>) {
+        let mut calls = self.0.lock().expect("the control table is intact");
+        if let Some(call) = calls.get_mut(id)
+            && let Some(answer) = call.grant.take()
+            && let Some(grant) = grant
+        {
+            let _ = answer.send(grant);
+        }
+    }
+
+    pub fn close(&self, id: &str) -> bool {
+        let calls = self.0.lock().expect("the control table is intact");
+        let Some(call) = calls.get(id) else { return false; };
+        call.cancel.cancel();
+        true
+    }
+}
+
+struct ControlChannel {
+    id: String,
+    calls: Controls,
+    backend: mpsc::UnboundedSender<wire::Frame>,
+}
+
+impl Drop for ControlChannel {
+    fn drop(&mut self) {
+        let call = self.calls.0.lock().expect("the control table is intact").remove(&self.id);
+        let Some(call) = call else { return; };
+        call.cancel.cancel();
+        send_report(Outbound::ControlClosed { stream_id: self.id.clone() }, &self.backend);
+    }
 }
 
 /// An open direct stream as the backend knows it: reported open before it
@@ -133,7 +181,51 @@ impl Drop for ReportedStream {
     }
 }
 
+impl DeviceOperations {
+    fn folder(&self, cwd: Option<String>, request: Inbound) -> Answer<(FsResult, wire::ReadAt)> {
+        let capacity = self.requests.filesystem_capacity.clone();
+        let listings = self.requests.listings.clone();
+        let home = self.home.clone();
+        let cancel = self.closed.child_token();
+        Box::pin(async move {
+            let _guard = cancel.clone().drop_guard();
+            let _permit = capacity.acquire_owned().await.expect("request capacity stays open");
+            let read_at = jush_runner_device::numbers::read_at();
+            let answer = fs::call(&request, Path::new(cwd.as_ref().unwrap_or(&home)), &cancel, &listings).await;
+            answer.map_err(|error| {
+                let mut error = if cwd.is_some() {
+                    failed(error)
+                } else {
+                    let status = if error.kind() == io::ErrorKind::NotFound { 404 } else { 400 };
+                    ChannelError::new(ChannelErrorCode::FsError, status, error.to_string())
+                };
+                error.read_at = Some(read_at.clone());
+                error
+            }).map(|answer| (answer, read_at))
+        })
+    }
+
+}
+
 impl Operations for DeviceOperations {
+    fn at_place(&self, place: &str) -> Option<String> {
+        crate::PLATFORM.paths().at_place(place)
+    }
+
+    fn html_hash(&self, path: String) -> Answer<wire::FileHash> {
+        let cancel = self.closed.child_token();
+        let guard = cancel.clone().drop_guard();
+        let task = AbortOnDropHandle::new(self.control.spawn(async move {
+            jush_runner_device::files::hash(
+                Ok(PathBuf::from(path)), jush_command_protocol::EDIT_FILE_BYTES as u64, &cancel,
+            ).await
+        }));
+        Box::pin(async move {
+            let _guard = guard;
+            task.await.map_err(|error| failed(io::Error::other(error)))?.map_err(failed)
+        })
+    }
+
     fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>, proof: Option<jush_runner_protocol::direct::ReadProof>) -> Answer<FileRange> {
         let cancel = self.closed.child_token();
         Box::pin(async move {
@@ -207,24 +299,11 @@ impl Operations for DeviceOperations {
             // Before anything is read (`crates/runner-device/src/subscriptions.rs`).
             let read_at = jush_runner_device::numbers::read_at();
             let target = resolve(&scope.cwd, &path);
-            // One byte more than the limit, so a file past it is refused
-            // once that byte arrives.
-            let limit = Some(EDIT_FILE_BYTES as u64 + 1);
-            let read = open_read(target, 0, limit, held.as_deref(), None, &cancel)
-                .await
-                .map_err(failed)?;
-            let version = read.opened.version;
-            let Some(mut body) = read.body else {
-                return Ok(FileText {
-                    version,
-                    text: None,
-                    read_at,
-                });
+            let read = jush_runner_device::files::open_text(target, held.as_deref(), &cancel).await.map_err(failed)?;
+            let version = read.version;
+            let Some(bytes) = read.bytes else {
+                return Ok(FileText { version, text: None, read_at });
             };
-            let mut bytes = Vec::new();
-            while let Some(chunk) = body.next().await {
-                bytes.extend_from_slice(&chunk.map_err(failed)?);
-            }
             let text = text_of(bytes).map_err(|refusal| {
                 let error = match refusal {
                     TextRefusal::TooLarge => {
@@ -245,22 +324,43 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn list(&self, scope: Scope, path: Option<String>) -> Answer<Listing> {
-        let cancel = self.closed.clone();
-        let home = self.home.clone();
-        Box::pin(async move {
-            // Before anything is read (`crates/runner-device/src/subscriptions.rs`).
+    fn git(&self, root: String, request: GitRead) -> Answer<GitBody> {
+        let PageRequests { git, git_capacity, cwd, .. } = self.requests.clone();
+        let cancel = self.closed.child_token();
+        // Git may walk a tree and encode a large response. Never monopolize
+        // the thread that also drives ICE, video, and acknowledgments.
+        let task = AbortOnDropHandle::new(self.control.spawn(async move {
+            let _guard = cancel.clone().drop_guard();
+            let permit = git_capacity.acquire_owned().await.expect("request capacity stays open");
             let read_at = jush_runner_device::numbers::read_at();
-            let path = path.unwrap_or_else(|| scope.cwd.clone());
-            let request = Inbound::FsReaddir {
-                id: String::new(),
-                path: path.clone(),
-                cwd: None,
+            let history = !matches!(request, GitRead::Query(GitQuery::Changes {})
+                | GitRead::File(GitFile::Contents { commit: None, .. } | GitFile::Sides { commit: None, .. }));
+            let answer = match request {
+                GitRead::Query(query) => git.query(&cwd, &root, &query, &cancel).await.map(|answer| {
+                    match answer {
+                        wire::GitResult::Changes(changes) => serde_json::to_vec(
+                            &jush_runner_protocol::files::WorkingTreeChanges { root, changes },
+                        ),
+                        other => serde_json::to_vec(&other),
+                    }.expect("Git answers serialize")
+                }),
+                GitRead::File(file) => match resolve(&cwd, &root) {
+                    Ok(root) => git.file(&root, &file, &cancel).await,
+                    Err(error) => Err(error.into()),
+                },
             };
-            let FsResult::Readdir(entries) = fs::call(&request, Path::new(&scope.cwd), &cancel)
-                .await
-                .map_err(failed)?
-            else {
+            let bytes = answer.map_err(|error| ChannelError::git(error.code(), error.message(), history, read_at.clone()))?;
+            Ok(GitBody { bytes: bytes.into(), read_at, permit })
+        }));
+        Box::pin(async move { task.await.map_err(|error| failed(io::Error::other(error)))? })
+    }
+
+    fn list(&self, cwd: Option<String>, path: Option<String>) -> Answer<Listing> {
+        let home = self.home.clone();
+        let path = path.unwrap_or_else(|| cwd.as_ref().unwrap_or(&home).clone());
+        let answer = self.folder(cwd, Inbound::FsReaddir { id: String::new(), path: path.clone(), cwd: None });
+        Box::pin(async move {
+            let (FsResult::Readdir(entries), read_at) = answer.await? else {
                 unreachable!("a listing answers its entries");
             };
             Ok(Listing {
@@ -272,38 +372,25 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn drives(&self, scope: Scope) -> Answer<DrivesListing> {
-        let cancel = self.closed.clone();
+    fn drives(&self, cwd: Option<String>) -> Answer<DrivesListing> {
+        let answer = self.folder(cwd, Inbound::FsDrives { id: String::new() });
         Box::pin(async move {
-            let read_at = jush_runner_device::numbers::read_at();
-            let request = Inbound::FsDrives { id: String::new() };
-            let FsResult::Drives(drives) = fs::call(&request, Path::new(&scope.cwd), &cancel)
-                .await
-                .map_err(failed)?
-            else {
+            let (FsResult::Drives(drives), read_at) = answer.await? else {
                 unreachable!("a drives call answers its drives");
             };
             Ok(DrivesListing { drives, read_at })
         })
     }
 
-    fn mkdir(&self, scope: Scope, path: String) -> Answer<()> {
-        let cancel = self.closed.clone();
-        Box::pin(async move {
-            let request = Inbound::FsMkdir {
-                id: String::new(),
-                path,
-                cwd: None,
-                recursive: Some(true),
-            };
-            fs::call(&request, Path::new(&scope.cwd), &cancel)
-                .await
-                .map_err(failed)?;
-            Ok(())
-        })
+    fn mkdir(&self, cwd: Option<String>, path: String) -> Answer<()> {
+        let answer = self.folder(cwd, Inbound::FsMkdir {
+            id: String::new(), path, cwd: None, recursive: Some(true),
+        });
+        Box::pin(async move { answer.await.map(|_| ()) })
     }
 
     fn delete(&self, scope: Scope, path: String) -> Answer<()> {
+        let listings = self.requests.listings.clone();
         let cancel = self.closed.clone();
         let home = self.home.clone();
         Box::pin(async move {
@@ -321,7 +408,7 @@ impl Operations for DeviceOperations {
                 recursive: Some(true),
                 force: Some(true),
             };
-            fs::call(&request, Path::new(&scope.cwd), &cancel)
+            fs::call(&request, Path::new(&scope.cwd), &cancel, &listings)
                 .await
                 .map_err(failed)?;
             Ok(())
@@ -341,12 +428,12 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn watch(&self, scope: Scope, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream {
+    fn watch(&self, cwd: Option<String>, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream {
         let (messages, said) = mpsc::unbounded_channel();
         let watch = PageWatchTask {
-            outside,
+            outside: outside || cwd.is_none(),
             watches: self.watches.clone(),
-            cwd: PathBuf::from(&scope.cwd),
+            cwd: PathBuf::from(cwd.as_ref().unwrap_or(&self.home)),
             cancel: self.closed.clone(),
             messages,
         };
@@ -356,6 +443,36 @@ impl Operations for DeviceOperations {
             (said, task),
             |(mut said, task)| async move { said.recv().await.map(|message| (message, (said, task))) },
         ))
+    }
+
+    fn control(&self, peer: String, control: WindowControl) -> Answer<PreparedControl> {
+        let held = ControlChannel {
+            id: uuid::Uuid::new_v4().simple().to_string(),
+            calls: self.controls.clone(), backend: self.backend.clone(),
+        };
+        let cancel = self.closed.child_token();
+        let opener = self.streams.clone();
+        let runtime = self.control.clone();
+        Box::pin(async move {
+            let (send, admission) = oneshot::channel();
+            let pending = PendingControl { grant: Some(send), cancel: cancel.clone() };
+            held.calls.0.lock().expect("the control table is intact").insert(held.id.clone(), pending);
+            send_report(Outbound::DirectControl { peer, stream_id: held.id.clone(), control }, &held.backend);
+            let refused = || ChannelError::new(ChannelErrorCode::ControlUnavailable, 409, "No direct control");
+            let grant = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(refused()),
+                grant = admission => grant.map_err(|_| refused())?,
+            };
+            let running = cancel.clone();
+            Ok(PreparedControl {
+                cancel,
+                submit: Box::new(move |body| Box::pin(async move {
+                    let result = run_control(&held, *grant, opener, runtime, body, running).await;
+                    result.unwrap_or((ControlReply::Failed {}, Bytes::new()))
+                })),
+            })
+        })
     }
 
     fn stream(&self, scope: Scope, request: StreamRequest) -> Answer<ByteStream> {
@@ -477,6 +594,49 @@ impl Operations for DeviceOperations {
     fn pipe(&self, from: String, pipe: String, at: u64, channel: jush_runner_direct::PairChannel) {
         self.pipes.arrived(from, pipe, at, channel, &self.control);
     }
+}
+
+/// Read through the explicit end before opening a resident. A short write,
+/// even of a complete JSON object, must have no effect. The command protocol
+/// already bounds its metadata; don't collect more than it can take.
+async fn run_control(
+    channel: &ControlChannel,
+    grant: wire::ControlGrant,
+    opener: StreamOpener,
+    runtime: Handle,
+    mut body: ByteStream,
+    cancel: CancellationToken,
+) -> Option<(ControlReply, Bytes)> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.ok()?;
+        if bytes.len() + chunk.len() > jush_command_protocol::MAX_METADATA_BYTES { return None; }
+        bytes.extend_from_slice(&chunk);
+    }
+    let start = StreamStart {
+        stream_id: channel.id.clone(), context: grant.context, cwd: grant.cwd,
+        package: grant.binding.package, operation: grant.binding.operation,
+        args: Some(serde_json::from_slice(&bytes).ok()?), json: Some(true),
+    };
+    if cancel.is_cancelled() { return None; }
+    let task = AbortOnDropHandle::new(runtime.spawn(async move {
+        let refusal = |reason, message| Some((ControlReply::Refused { reason, message }, Bytes::new()));
+        let invocation = match opener.open(start, &cancel).await {
+            Ok(invocation) => invocation,
+            Err(StreamRefusal::Refused { message, .. }) => return refusal(grant.unavailable, message),
+            Err(StreamRefusal::Cancelled) => return None,
+        };
+        let source = PageSource { input: Box::pin(futures_util::stream::empty()), pending: Bytes::new() };
+        let (read, result) = invocation.call(source, &cancel).await;
+        read.ok()?;
+        let (done, bytes) = result.ok()?;
+        if done.exit_code != 0 {
+            let (code, message) = jush_shared_types::control_failure(&done.stderr)?;
+            return refusal(code, message);
+        }
+        Some((ControlReply::Result { length: u32::try_from(bytes.len()).ok()? }, bytes))
+    }));
+    task.await.ok()?
 }
 
 /// The page's bytes as the invocation asks for them, each chunk within the

@@ -79,6 +79,7 @@ mod content;
 mod cost;
 mod context_limit;
 mod failure;
+
 mod file_types;
 mod ids;
 mod idle_compaction;
@@ -134,6 +135,7 @@ pub use content::{
     PixelSize, ToolMediaSource, ToolResultContentBlock, UserContentBlock, attachment_tag,
     char_offset, is_blank, push_escaped, thousands, trim, xml_escaped,
 };
+pub use output::control_failure;
 pub use failure::{
     ContinueWith, FailureSource, OfflineDevice, ProviderErrorDiagnostics, ProviderFailureFacts, SignedOutAccount,
     VendorTrace,

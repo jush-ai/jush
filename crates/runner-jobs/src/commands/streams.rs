@@ -192,7 +192,6 @@ impl ResidentStreams {
             // Input pipe → the invocation, one chunk per pull; its standard
             // output → the output pipe, which only its completion ends
             // cleanly, or the one-shot call's answer.
-            let (uploads, uploaded) = mpsc::channel::<io::Result<Bytes>>(OUTPUT_QUEUE);
             let source = PipeSource {
                 pipes: pipes.clone(),
                 pipe: input.clone(),
@@ -201,42 +200,23 @@ impl ResidentStreams {
                 pending: Bytes::new(),
             };
             let Some(output) = output else {
-                // An answer too long ends the invocation at once, not at its
-                // next write, which may never come.
-                let call = stream.child_token();
-                let (ended, answer) =
-                    tokio::join!(opened.run(source, uploads, &call), answer(uploaded, &call));
-                // Read before the stream's own end below: only the backend
-                // gives the call up, by `resident_close` or its connection.
+                let (read, result) = opened.call(source, &stream).await;
                 let given_up = stream.is_cancelled();
-                if ended.input.is_err() {
+                if read.is_err() {
                     stream.cancel();
                 }
-                report_pipe(&reply, input.id, ended.input);
-                let end = match (ended.done, answer) {
-                    (_, Err(Unanswered::TooLarge)) => Err((
-                        ResidentErrorCode::AnswerTooLarge,
-                        format!("the answer is longer than {} bytes", wire::RESIDENT_ANSWER_BYTES),
-                    )),
-                    (Some(Outcome { exit_code, stderr }), Ok(stdout)) => Ok(wire::Outbound::ResidentDone {
-                        stream_id: stream_id.clone(),
-                        exit_code,
-                        stderr,
-                        stdout: wire::WireBytes(stdout.into()),
-                    }),
-                    // The backend that gave the stream up waits for nothing.
-                    _ if given_up => return,
-                    _ => Err((
-                        ResidentErrorCode::ResidentFailed,
-                        "the invocation ended before it completed".to_owned(),
-                    )),
-                };
+                report_pipe(&reply, input.id, read);
+                if given_up { return; }
+                let end = result.map(|(Outcome { exit_code, stderr }, stdout)| wire::Outbound::ResidentDone {
+                    stream_id: stream_id.clone(), exit_code, stderr, stdout: wire::WireBytes(stdout.into()),
+                });
                 match end {
                     Ok(done) => send_done(&reply, &done),
                     Err((code, message)) => send_error(&reply, stream_id, code, message),
                 }
                 return;
             };
+            let (uploads, uploaded) = mpsc::channel::<io::Result<Bytes>>(OUTPUT_QUEUE);
             let body = futures_util::stream::unfold(uploaded, |mut uploaded| async move {
                 uploaded.recv().await.map(|item| (item, uploaded))
             });
@@ -490,6 +470,28 @@ pub struct StreamEnded {
 }
 
 impl OpenedStream {
+    /// A single answer, with the same limit on a direct channel as over
+    /// the link. Drain it concurrently: a resident can write more than a
+    /// queue before it answers. Oversize cancels even a silent invocation.
+    pub async fn call(
+        self,
+        source: impl InputSource<Error = io::Error>,
+        stream: &CancellationToken,
+    ) -> (io::Result<()>, Result<(Outcome, Bytes), (ResidentErrorCode, String)>) {
+        let (uploads, uploaded) = mpsc::channel(OUTPUT_QUEUE);
+        let call = stream.child_token();
+        let (ended, answer) = tokio::join!(self.run(source, uploads, &call), answer(uploaded, &call));
+        let result = match (ended.done, answer) {
+            (_, Err(Unanswered::TooLarge)) => Err((
+                ResidentErrorCode::AnswerTooLarge,
+                format!("the answer is longer than {} bytes", wire::RESIDENT_ANSWER_BYTES),
+            )),
+            (Some(done), Ok(stdout)) => Ok((done, stdout)),
+            _ => Err((ResidentErrorCode::ResidentFailed, "the invocation ended before it completed".into())),
+        };
+        (ended.input, result)
+    }
+
     /// Carries the stream's bytes: `source`'s to the invocation as it asks
     /// for them, and its standard output to `uploads`, whose receiver ends
     /// cleanly only when the invocation completed; its standard error goes

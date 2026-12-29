@@ -1,92 +1,92 @@
 import { z } from 'zod'
 import type { ReadCallChange } from '@jush-ai/web-ui/files/changes'
 import type { ChangeReads, HistoryReads } from '@jush-ai/web-ui/files/kept-source'
-import { ApiError, apiRequest, jsonBody, readResponse } from '../api/client'
-import { changeSidesSchema, gitBranchesSchema, gitCommitSchema, gitLogSchema, gitRepositoriesSchema, repositoriesRequestSchema, workingTreeChangesSchema, type GitRepositories } from '../api/generated/web-api'
+import { ApiError, apiRequest, jsonBody, readSizedResponse } from '../api/client'
+import { directRouteOn } from '../direct'
+import { directBody, eitherPath } from '../direct/operations'
+import { ChannelFailed } from '../direct/peer'
+import { changeSidesSchema, gitBranchesSchema, gitCommitSchema, gitLogSchema, gitRepositoriesSchema, repositoriesRequestSchema, workingTreeChangesSchema, type GitFile, type GitQuery, type GitRepositories } from '../api/generated/web-api'
 import { fileBrowserError, rawFileContents, readAtOf } from '../api/files'
 
-/**
- * How the page reads the uncommitted changes of a working tree, the
- * conversation's execution directory or the `directory` a child works in,
- * each a request: the list, both sides of one file, and the committed side's
- * bytes. The conversation's files service keeps what they answer.
- */
-export function workingTreeReads(conversationId: string, directory?: string): ChangeReads {
-  const id = encodeURIComponent(conversationId)
-  // The routes read the conversation's directory unless a request names another.
+/** A working tree on the primary device. Both paths use the same query
+ * and answer schemas; only the relay spells fields in a URL. */
+function treeReads(conversation: string, directory?: string) {
+  const base = `/conversations/${encodeURIComponent(conversation)}/changes`
   const tree: Record<string, string> = directory === undefined ? {} : { directory }
-  return {
-    async list() {
-      try {
-        const response = await apiRequest(`/conversations/${id}/changes${directory === undefined ? '' : `?${new URLSearchParams(tree)}`}`)
-        const readAt = readAtOf(response.headers)
-        const changes = await readResponse(response, workingTreeChangesSchema)
-        const list = {
-          files: changes.files,
-          truncated: changes.truncated,
-          repository: changes.repository,
-        }
-        return { value: list, readAt }
-      } catch (error) {
-        throw fileBrowserError(error)
-      }
-    },
-    async sides(path, from) {
-      try {
-        const query = new URLSearchParams({ path, ...(from === undefined ? {} : { from }), ...tree })
-        const response = await apiRequest(`/conversations/${id}/changes/file?${query}`)
-        const readAt = readAtOf(response.headers)
-        const sides = await readResponse(response, changeSidesSchema)
-        return { value: sides, readAt }
-      } catch (error) {
-        // A side that is not text is an answer, which the views show another way.
-        throw fileBrowserError(error)
-      }
-    },
-    committed: rawFileContents(`/conversations/${id}/changes/raw`, tree),
-  }
-}
+  const routeOf = () => directRouteOn(conversation, null)
+  type Query = GitQuery | Extract<GitFile, { kind: 'sides' }>
 
-/**
- * How the page reads the history of the repository a working tree is in,
- * the conversation's execution directory or the `directory` a child works
- * in, each a request: its branches, a page of a branch's commits, one commit,
- * one of its files' two sides, and a commit's files' bytes.
- */
-export function historyReads(conversationId: string, directory?: string): HistoryReads {
-  const id = encodeURIComponent(conversationId)
-  const tree: Record<string, string> = directory === undefined ? {} : { directory }
-  async function read<T>(route: string, query: Record<string, string>, schema: z.ZodType<T>) {
+  async function read<T>(query: Query, schema: z.ZodType<T>, signal?: AbortSignal) {
     try {
-      const search = new URLSearchParams({ ...query, ...tree })
-      const response = await apiRequest(`/conversations/${id}/changes/${route}${search.size > 0 ? `?${search}` : ''}`)
-      return { value: await readResponse(response, schema), readAt: readAtOf(response.headers) }
+      return await eitherPath(routeOf, async (peer, route) => {
+        const scope = { ...route.scope, ...tree }
+        const { readAt, bytes } = await directBody(peer, route, query.kind === 'sides'
+          ? { ...scope, op: 'git_file', file: query }
+          : { ...scope, op: 'git', query }, signal)
+        try {
+          return { value: schema.parse(JSON.parse(new TextDecoder().decode(bytes))), readAt, bytes: bytes.length }
+        } catch {
+          throw new ChannelFailed('The Git answer did not match the request')
+        }
+      }, async () => {
+        const relay = () => {
+          if (query.kind === 'repositories') {
+            const body = repositoriesRequestSchema.parse({ paths: query.paths })
+            return apiRequest(`${base}/repositories`, { method: 'POST', ...jsonBody(body), signal })
+          }
+          const { kind, ...fields } = query
+          const path = kind === 'changes' ? '' : kind === 'sides' ? '/file' : `/${kind}`
+          const params = new URLSearchParams(tree)
+          for (const [key, value] of Object.entries(fields)) {
+            if (typeof value === 'string')
+              params.set(key, value)
+          }
+          return apiRequest(`${base}${path}${params.size ? `?${params}` : ''}`, { signal })
+        }
+        const response = await relay()
+        return { ...await readSizedResponse(response, schema), readAt: readAtOf(response.headers) }
+      }, 'git', (answer) => answer.bytes)
     } catch (error) {
-      // A branch deleted or a commit the repository lacks is an answer, not found.
       throw fileBrowserError(error)
     }
   }
+
   return {
-    branches: () => read('branches', {}, gitBranchesSchema),
-    log: (branch, after) => read('log', { ...(branch === null ? {} : { branch }), ...(after === '' ? {} : { after }) }, gitLogSchema),
-    commit: (commit) => read('commit', { commit }, gitCommitSchema),
-    sides: (commit, path, from) => read('file', { commit, path, ...(from === undefined ? {} : { from }) }, changeSidesSchema),
-    contents: (commit) => rawFileContents(`/conversations/${id}/changes/raw`, { ...tree, commit }),
+    read,
+    sides: (path: string, from?: string, commit?: string) => read({
+      kind: 'sides', path, ...(from !== undefined && { from }), ...(commit !== undefined && { commit }),
+    }, changeSidesSchema),
+    contents: (commit?: string) => rawFileContents(`${base}/raw`, { ...tree, ...(commit !== undefined && { commit }) }),
   }
 }
 
-/**
- * The repositories the conversation's directory is in or holds, and those
- * holding `directories`, where its agents changed files.
- */
-export async function readRepositories(conversationId: string, directories: readonly string[], signal: AbortSignal): Promise<GitRepositories> {
-  const body = repositoriesRequestSchema.parse({ paths: directories })
-  const response = await apiRequest(`/conversations/${encodeURIComponent(conversationId)}/changes/repositories`, {
-    method: 'POST',
-    ...jsonBody(body),
-    signal,
-  })
-  return readResponse(response, gitRepositoriesSchema)
+export function workingTreeReads(conversation: string, directory?: string): ChangeReads {
+  const { read, sides, contents } = treeReads(conversation, directory)
+  return {
+    async list() {
+      const { value: { files, truncated, repository }, readAt } = await read({ kind: 'changes' }, workingTreeChangesSchema)
+      return { value: { files, truncated, repository }, readAt }
+    },
+    sides,
+    committed: contents(),
+  }
+}
+
+export function historyReads(conversation: string, directory?: string): HistoryReads {
+  const { read, sides, contents } = treeReads(conversation, directory)
+  return {
+    branches: () => read({ kind: 'branches' }, gitBranchesSchema),
+    log: (branch, after) => read({ kind: 'log', ...(branch !== null && { branch }), ...(after && { after }) }, gitLogSchema),
+    commit: (commit) => read({ kind: 'commit', commit }, gitCommitSchema),
+    sides: (commit, path, from) => sides(path, from, commit),
+    contents,
+  }
+}
+
+/** Repositories in the working tree and those holding the agents' directories. */
+export async function readRepositories(conversation: string, directories: readonly string[], signal: AbortSignal): Promise<GitRepositories> {
+  const { value } = await treeReads(conversation).read({ kind: 'repositories', paths: [...directories] }, gitRepositoriesSchema, signal)
+  return value
 }
 
 /**

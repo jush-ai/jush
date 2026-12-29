@@ -253,51 +253,22 @@ impl ApiError {
         }
     }
 
-    /// A device's failure of a history read: a commit or a branch the repository
-    /// does not have is 404 `not_found`, and otherwise as a working-tree
-    /// operation's.
     pub(crate) fn history(error: DeviceError) -> Self {
-        if error.code() != Some("ENOENT") {
-            return Self::working_tree(error);
-        }
-        let answered = Self::new(StatusCode::NOT_FOUND, ErrorCode::NotFound, error.message);
-        match error.read_at {
-            Some(read_at) => answered.with_read_at(read_at),
-            None => answered,
-        }
+        Self::git(error, true)
     }
 
-    /// A device's failure of a working-tree operation: the runner's git codes,
-    /// and otherwise as a file operation's.
     pub(crate) fn working_tree(error: DeviceError) -> Self {
-        let message = error.message.clone();
-        let read_at = error.read_at.clone();
-        let answered = match error.code() {
-            Some("timeout") => Self::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::ChangesTimeout,
-                message,
-            ),
-            Some("not_repository") => {
-                Self::new(StatusCode::CONFLICT, ErrorCode::NotRepository, message)
-            }
-            Some("ambiguous") => Self::new(StatusCode::CONFLICT, ErrorCode::Ambiguous, message),
-            Some("too_large") => Self::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                ErrorCode::FileTooLarge,
-                message,
-            ),
-            Some("ENOENT" | "EACCES" | "EPERM") | None => Self::device_operation(error),
-            Some(_) => Self::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                ErrorCode::ChangesFailed,
-                message,
-            ),
+        Self::git(error, false)
+    }
+
+    fn git(error: DeviceError, history: bool) -> Self {
+        let (Some(code), Some(at)) = (error.code(), error.read_at.as_ref()) else {
+            return Self::device_operation(error);
         };
-        match read_at {
-            Some(read_at) => answered.with_read_at(read_at),
-            None => answered,
-        }
+        let answer = jush_runner_protocol::direct::ChannelError::git(code, error.message.clone(), history, at.clone());
+        let code = serde_json::from_value(serde_json::Value::String(answer.code.to_string()))
+            .expect("a Git channel refusal has a web error code");
+        Self::new(status_of(answer.status), code, answer.message).with_read_at(at.clone())
     }
 
     /// A conversation's database that could not be read: logged with its

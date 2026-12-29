@@ -217,6 +217,36 @@ pub fn module(header: &str) -> String {
             count(direct::MESSAGE_BYTES),
         ),
         (
+            "DIRECT_ANSWER_BYTES",
+            "The relay's limit on one non-file answer, also used when receiving it in pieces.",
+            count(jush_runner_protocol::wire::MAX_MESSAGE_BYTES),
+        ),
+        (
+            "CONTROL_ARGUMENT_BYTES",
+            "The most bytes of arguments a direct window control can carry.",
+            count(direct::CONTROL_ARGUMENT_BYTES),
+        ),
+        (
+            "CONTROL_ANSWER_BYTES",
+            "The most bytes in a window control's answer, on either path.",
+            count(jush_runner_protocol::wire::RESIDENT_ANSWER_BYTES),
+        ),
+        (
+            "DIRECT_TEXT_BYTES",
+            "A file shown as text, when every byte becomes a three-byte replacement character.",
+            count(3 * jush_command_protocol::EDIT_FILE_BYTES),
+        ),
+        (
+            "GIT_FILE_BYTES",
+            "The most bytes in one revision of a file.",
+            jush_runner_protocol::files::MAX_BLOB_BYTES,
+        ),
+        (
+            "GIT_SIDES_BYTES",
+            "The largest JSON comparison of two text files.",
+            count(jush_runner_protocol::files::GIT_SIDES_BYTES),
+        ),
+        (
             "DIRECT_QUEUE_BYTES",
             "The most bytes either end keeps queued on one direct channel.",
             count(direct::QUEUE_BYTES),

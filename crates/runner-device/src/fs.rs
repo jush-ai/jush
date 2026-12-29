@@ -1,6 +1,7 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 
@@ -13,6 +14,25 @@ use tokio_util::sync::CancellationToken;
 
 use jush_command_sdk::paths::resolve;
 
+/// A move to a worktree chosen from a listing needs the project report
+/// first. Checking every project can block on an unrelated disk. Queue
+/// behind one such check per connection outside the blocking pool, and
+/// hold its slot even if the caller goes away once the check starts.
+#[derive(Clone)]
+pub struct ListingReports(Arc<tokio::sync::Mutex<wire::Backlog>>);
+
+impl ListingReports {
+    pub fn new(backlog: wire::Backlog) -> Self {
+        Self(Arc::new(tokio::sync::Mutex::new(backlog)))
+    }
+
+    async fn before_reply(&self, cancel: &CancellationToken) -> io::Result<()> {
+        let backlog = self.0.clone().lock_owned().await;
+        check_cancelled(cancel)?;
+        tokio::task::spawn_blocking(move || backlog.report()).await.map_err(io::Error::other)
+    }
+}
+
 /// Returns None for messages owned by other runner subsystems. A file's
 /// contents are not answered here: they travel through pipes
 /// (`crate::files`).
@@ -20,6 +40,7 @@ pub async fn handle(
     message: &Inbound,
     default_cwd: &Path,
     cancel: &CancellationToken,
+    reports: &ListingReports,
 ) -> Option<Result<Frame, wire::WireError>> {
     let id = message.fs_request_id()?;
     // Before anything is read (`crates/runner-device/src/numbers.rs`).
@@ -32,7 +53,7 @@ pub async fn handle(
             message,
         })
     };
-    Some(match call(message, default_cwd, cancel).await {
+    Some(match call(message, default_cwd, cancel, reports).await {
         Ok(result) => wire::encode(&Outbound::FsOk(FsOk {
             id: id.to_owned(),
             read_at: read_at.clone(),
@@ -51,6 +72,7 @@ pub async fn call(
     message: &Inbound,
     default_cwd: &Path,
     cancel: &CancellationToken,
+    reports: &ListingReports,
 ) -> io::Result<FsResult> {
     use Inbound::*;
     check_cancelled(cancel)?;
@@ -83,7 +105,9 @@ pub async fn call(
         FsReaddir {
             path: value, cwd, ..
         } => {
-            FsResult::Readdir(list(&path(value, cwd)?, cancel).await?)
+            let entries = list(&path(value, cwd)?, cancel).await?;
+            reports.before_reply(cancel).await?;
+            FsResult::Readdir(entries)
         }
         FsDrives { .. } => FsResult::Drives(drives(cancel).await?),
         FsMkdir {

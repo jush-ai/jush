@@ -89,8 +89,8 @@ fn commands() -> CommandPlugin {
     CommandPlugin::new(Placement::Jush, vec![commands::skydive_group()]).expect("the skydive group is a valid declaration")
 }
 
-/// One user's skydive plugin: its commands are all native, so only its page
-/// calls, its kind's tabs and the package's messages reach it.
+/// The plugin follows its kind's tabs and its package's messages. The
+/// window controls go to the package without calling the instance.
 struct Instance {
     commands: CommandPlugin,
     work: tabs::Work,
@@ -102,11 +102,7 @@ impl Plugin for Instance {
         Box::pin(async move {
             match request {
                 Request::Command { invocation, .. } => self.commands.command(*invocation, &port).await,
-                Request::PageCall { method, params, conversation: Some(_), .. } => {
-                    let result = page::call(&method, params, &port).await?;
-                    Ok(Reply::Result { result })
-                }
-                Request::PageCall { conversation: None, .. } => Err(PluginError::undeclared("user method")),
+                Request::PageCall { .. } => Err(PluginError::undeclared("server method")),
                 // The user closed a task's window, which stops the task.
                 Request::TabClosed { conversation, tab, .. } => {
                     self.work.removed(&conversation, &port, &tab).await;

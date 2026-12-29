@@ -882,6 +882,7 @@ fn debug_links() -> Router<AppState> {
 /// its only key, each answer in the sandbox.
 fn html_views() -> Router<AppState> {
     Router::new()
+        .route("/api/html-open/{token}/{*place}", get(html_view::frame))
         .route("/api/html/{token}/", get(html_view::serve_root))
         .route("/api/html/{token}/{*place}", get(html_view::serve))
         .layer(middleware::map_response(html_view::headers))

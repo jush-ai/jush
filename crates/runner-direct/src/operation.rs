@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use jush_runner_protocol::direct::{
-    BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
-    Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadMark, ReadOpened, ReadProof, ResidentBinding, StreamWatched,
-    TextOpened, WATCH_HEARTBEAT, WriteEnd,
+    BlobCopy, BlobOpened, BodyOpened, ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
+    HtmlRead, Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadMark, ReadOpened, ReadProof, ResidentBinding, StreamWatched,
+    TextOpened, WATCH_HEARTBEAT, WriteEnd, WindowControl, ControlReply,
 };
 use jush_live_view_protocol::{FrameSplitter, VIDEO_FRAME, raw_kind};
-use jush_runner_protocol::files::{DirectoryEntry, Drive, FileWatchMessage, FileWatchRequest};
+use jush_runner_protocol::files::{AbsolutePath, DirectoryEntry, Drive, FileWatchMessage, FileWatchRequest, GitFile, GitQuery};
 use jush_runner_protocol::search::SearchQuery;
-use jush_runner_protocol::wire::ReadAt;
+use jush_runner_protocol::wire::{FileHash, ReadAt};
 use futures_util::{Stream, StreamExt, future::BoxFuture};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +34,13 @@ pub struct StreamActivity {
     pub stream: String,
     pub held: Box<dyn Send>,
     pub watched: Box<dyn Fn(bool) + Send + Sync>,
+}
+
+/// A control the backend admitted. A channel can submit it only once.
+/// Dropping it before the final input message discards the entire call.
+pub struct PreparedControl {
+    pub cancel: CancellationToken,
+    pub submit: Box<dyn FnOnce(ByteStream) -> BoxFuture<'static, (ControlReply, Bytes)> + Send>,
 }
 
 /// The conversation an operation acts for, and the directory its work
@@ -61,6 +68,19 @@ pub struct FileText {
     pub version: String,
     pub text: Option<String>,
     pub read_at: ReadAt,
+}
+
+pub enum GitRead {
+    Query(GitQuery),
+    File(GitFile),
+}
+
+/// A Git response is one answer, whether sent in one message or a
+/// hundred. Keep its admission until the channel takes the last piece.
+pub struct GitBody {
+    pub read_at: ReadAt,
+    pub bytes: Bytes,
+    pub permit: tokio::sync::OwnedSemaphorePermit,
 }
 
 /// A directory's listing, with the device's number before it listed.
@@ -98,6 +118,10 @@ pub trait Operations: Send + Sync + 'static {
     /// A file's bytes from `offset`, `length` of them or to its end.
     fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>, proof: Option<ReadProof>)
     -> Answer<FileRange>;
+    /// What the HTML grant's decoded URL means on this system.
+    fn at_place(&self, place: &str) -> Option<String>;
+    /// A weak file version isn't sufficient to run a kept document's scripts.
+    fn html_hash(&self, path: String) -> Answer<FileHash>;
     /// A verified part of a snapshot or a preview made from it.
     fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)>;
     /// Writes `body` to `path`, in place whole once `body` ends cleanly, and
@@ -106,11 +130,12 @@ pub trait Operations: Send + Sync + 'static {
     /// A file's text, unless it still has version `held`; a file that is
     /// binary or too large refuses with its version and number.
     fn text(&self, scope: Scope, path: String, held: Option<String>) -> Answer<FileText>;
-    /// A directory's entries; the conversation's directory without a path.
-    fn list(&self, scope: Scope, path: Option<String>) -> Answer<Listing>;
+    fn git(&self, root: String, request: GitRead) -> Answer<GitBody>;
+    /// Outside a conversation, the device picker has no working directory.
+    fn list(&self, cwd: Option<String>, path: Option<String>) -> Answer<Listing>;
     /// The device's Windows logical drives; empty on Unix.
-    fn drives(&self, scope: Scope) -> Answer<DrivesListing>;
-    fn mkdir(&self, scope: Scope, path: String) -> Answer<()>;
+    fn drives(&self, cwd: Option<String>) -> Answer<DrivesListing>;
+    fn mkdir(&self, cwd: Option<String>, path: String) -> Answer<()>;
     fn delete(&self, scope: Scope, path: String) -> Answer<()>;
     /// Searches the text of the files under `root`
     /// (`crates/runner-protocol/src/search.rs`): the search's lines, once its
@@ -119,7 +144,9 @@ pub trait Operations: Send + Sync + 'static {
     /// The page's file watch: its `subscribe`, `unsubscribe` and `renew`
     /// messages come through `requests`, and the watch says what the
     /// relay's would.
-    fn watch(&self, scope: Scope, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream;
+    fn watch(&self, cwd: Option<String>, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream;
+    /// Ask the backend to admit a single call on the given peer.
+    fn control(&self, peer: String, control: WindowControl) -> Answer<PreparedControl>;
     /// Opens a user stream: its output bytes, once it opened.
     fn stream(&self, scope: Scope, request: StreamRequest) -> Answer<ByteStream>;
     /// A `stream` channel of `conversation` opened the user stream `name`.
@@ -171,13 +198,14 @@ pub(crate) fn text_input(kind: crate::channel::Kind, data: &[u8]) -> Option<Inpu
         Kind::Stream => serde_json::from_slice::<StreamWatched>(data)
             .ok()
             .map(|watched| Input::Watched(watched.watched)),
-        Kind::Request => None,
+        Kind::Admitting | Kind::Control(_) | Kind::Request => None,
     }
 }
 
 /// A message for the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Output {
+    Admitted(String),
     Text(String),
     Binary(Bytes),
 }
@@ -185,7 +213,7 @@ pub(crate) enum Output {
 impl Output {
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Text(text) => text.len(),
+            Self::Text(text) | Self::Admitted(text) => text.len(),
             Self::Binary(bytes) => bytes.len(),
         }
     }
@@ -222,6 +250,7 @@ pub(crate) async fn run(
 ) {
     let out = Out(output);
     tokio::select! {
+        biased;
         () = cancel.cancelled() => {}
         () = carry_out(operations, introduction, header, input, video, &out) => {}
     }
@@ -254,6 +283,28 @@ impl Out {
 
     async fn refuse(&self, error: ChannelError) -> bool {
         self.send(refusal(error)).await
+    }
+
+    async fn body(&self, read_at: ReadAt, bytes: Bytes, size: Option<u64>) {
+        let opened = BodyOpened { ok: true, length: bytes.len() as u64, size, read_at };
+        if self.answer(&opened).await {
+            self.bytes(Box::pin(futures_util::stream::once(async move { Ok(bytes) }))).await;
+        }
+    }
+
+    async fn git(&self, answer: Answer<GitBody>, revision: Option<(Option<String>, bool)>) {
+        match answer.await {
+            Ok(body) => match revision {
+                Some((range, head)) => {
+                    let size = body.bytes.len() as u64;
+                    let part = jush_runner_protocol::files::RangeAnswer::of(range.as_deref(), size);
+                    let bytes = if head { Bytes::new() } else { part.part_of(&body.bytes).unwrap_or_default() };
+                    self.body(body.read_at, bytes, Some(size)).await;
+                }
+                None => self.body(body.read_at, body.bytes, None).await,
+            },
+            Err(error) => { self.refuse(error).await; }
+        }
     }
 
     /// `body`'s bytes in messages of at most [`MESSAGE_BYTES`]. A body that
@@ -320,24 +371,74 @@ async fn carry_out(
     video: Option<VideoEnds>,
     out: &Out,
 ) {
-    // A `video` channel carries no operation of its own; its stream's does.
-    let Some(scope) = header.scope() else {
-        return;
+    // Only the four folder operations allow a request outside a
+    // conversation. Never give a picker a page-supplied working directory.
+    let folders = match &header {
+        ChannelHeader::List { conversation, cwd, path, .. } => Some((conversation, cwd, path.as_ref())),
+        ChannelHeader::Mkdir { conversation, cwd, path } => Some((conversation, cwd, Some(path))),
+        ChannelHeader::Drives { conversation, cwd }
+        | ChannelHeader::Watch { conversation, cwd, .. } => Some((conversation, cwd, None)),
+        _ => None,
     };
-    let scope = Scope {
-        conversation: scope.conversation.to_owned(),
-        cwd: scope.cwd.to_owned(),
+    if let Some((conversation, cwd, path)) = folders
+        && (conversation.is_some() != cwd.is_some()
+            || (cwd.is_none() && path.is_some_and(|path| AbsolutePath::try_from(path.clone()).is_err())))
+    {
+        out.refuse(ChannelError::new(ChannelErrorCode::InvalidMessage, 400, "Invalid folder scope or path")).await;
+        return;
+    }
+    let header = match header {
+        ChannelHeader::Html { conversation, cwd, place, read } => {
+            let Some(path) = operations.at_place(&place) else {
+                out.refuse(ChannelError::new(ChannelErrorCode::NotFound, 404, "No such file")).await;
+                return;
+            };
+            match read {
+                HtmlRead::Document { digest } => {
+                    match operations.html_hash(path).await {
+                        Ok(FileHash::Hashed { sha256, .. }) if sha256 == digest => out.answer(&Opened::new()).await,
+                        Ok(_) => out.refuse(ChannelError::new(
+                            ChannelErrorCode::FileChanged, 412, "The document changed",
+                        )).await,
+                        Err(error) => out.refuse(error).await,
+                    };
+                    return;
+                }
+                HtmlRead::Image { length } => ChannelHeader::Read {
+                    conversation, cwd, path, offset: None, length: Some(length),
+                    version: None, credit: false, proof: None,
+                },
+            }
+        }
+        header => header,
     };
     match header {
+        ChannelHeader::Html { .. } => unreachable!("resolved above"),
+        ChannelHeader::Control { control } => {
+            let prepared = match operations.control(introduction.peer.clone(), control).await {
+                Ok(prepared) => prepared,
+                Err(error) => { out.refuse(error).await; return; }
+            };
+            let yes = serde_json::to_string(&Opened::new()).expect("an opening serializes");
+            if !out.send(Output::Admitted(yes)).await { return; }
+            let (reply, bytes) = tokio::select! {
+                biased;
+                () = prepared.cancel.cancelled() => return,
+                answer = (prepared.submit)(write_body(input)) => answer,
+            };
+            if out.answer(&reply).await && !bytes.is_empty() {
+                out.bytes(Box::pin(futures_util::stream::once(async move { Ok(bytes) }))).await;
+            }
+        }
         ChannelHeader::Read {
-            path,
+            conversation, cwd, path,
             offset,
             length,
             version,
             proof,
             ..
         } => {
-            let range = match operations.read(scope, path, offset.unwrap_or(0), length, proof).await {
+            let range = match operations.read(Scope { conversation, cwd }, path, offset.unwrap_or(0), length, proof).await {
                 Ok(range) => range,
                 Err(error) => {
                     out.refuse(error).await;
@@ -376,15 +477,15 @@ async fn carry_out(
             }
             Err(error) => { out.refuse(error).await; }
         },
-        ChannelHeader::Write { path, replace, .. } => {
+        ChannelHeader::Write { conversation, cwd, path, replace } => {
             let body = write_body(input);
-            match operations.write(scope, path, replace, body).await {
+            match operations.write(Scope { conversation, cwd }, path, replace, body).await {
                 Ok(()) => out.answer(&Opened::new()).await,
                 Err(error) => out.refuse(error).await,
             };
         }
-        ChannelHeader::Text { path, version, .. } => {
-            let read = match operations.text(scope, path, version).await {
+        ChannelHeader::Text { conversation, cwd, path, version } => {
+            let read = match operations.text(Scope { conversation, cwd }, path, version).await {
                 Ok(read) => read,
                 Err(error) => {
                     out.refuse(error).await;
@@ -395,6 +496,7 @@ async fn carry_out(
                 ok: true,
                 version: read.version,
                 unchanged: read.text.is_none(),
+                length: read.text.as_ref().map_or(0, |text| text.len() as u64),
                 read_at: read.read_at,
             };
             if out.answer(&opened).await
@@ -404,7 +506,20 @@ async fn carry_out(
                 out.bytes(Box::pin(body)).await;
             }
         }
-        ChannelHeader::List { path, .. } => match operations.list(scope, path).await {
+        ChannelHeader::Git { cwd, directory, query, .. } => {
+            let root = directory.map_or(cwd, |path| path.as_str().to_owned());
+            out.git(operations.git(root, GitRead::Query(query)), None).await;
+        }
+        ChannelHeader::GitFile { cwd, directory, file, range, head, .. } => {
+            let root = directory.map_or(cwd, |path| path.as_str().to_owned());
+            let revision = matches!(file, GitFile::Contents { .. }).then_some((range, head));
+            out.git(operations.git(root, GitRead::File(file)), revision).await;
+        }
+        ChannelHeader::List { cwd, path, body, .. } => match operations.list(cwd, path).await {
+            Ok(listing) if body => {
+                let bytes = serde_json::to_vec(&listing.entries).expect("directory entries serialize");
+                out.body(listing.read_at, bytes.into(), None).await;
+            }
             Ok(listing) => {
                 let listed = Listed {
                     ok: true,
@@ -419,7 +534,7 @@ async fn carry_out(
                 out.refuse(error).await;
             }
         },
-        ChannelHeader::Drives { .. } => match operations.drives(scope).await {
+        ChannelHeader::Drives { cwd, .. } => match operations.drives(cwd).await {
             Ok(listing) => {
                 let listed = DrivesListed {
                     ok: true,
@@ -432,19 +547,19 @@ async fn carry_out(
                 out.refuse(error).await;
             }
         },
-        ChannelHeader::Mkdir { path, .. } => {
-            match operations.mkdir(scope, path).await {
+        ChannelHeader::Mkdir { cwd, path, .. } => {
+            match operations.mkdir(cwd, path).await {
                 Ok(()) => out.answer(&Opened::new()).await,
                 Err(error) => out.refuse(error).await,
             };
         }
-        ChannelHeader::Delete { path, .. } => {
-            match operations.delete(scope, path).await {
+        ChannelHeader::Delete { conversation, cwd, path } => {
+            match operations.delete(Scope { conversation, cwd }, path).await {
                 Ok(()) => out.answer(&Opened::new()).await,
                 Err(error) => out.refuse(error).await,
             };
         }
-        ChannelHeader::Search { root, query, .. } => match operations.search(scope, root, query).await {
+        ChannelHeader::Search { conversation, cwd, root, query } => match operations.search(Scope { conversation, cwd }, root, query).await {
             Ok(lines) => {
                 if out.answer(&Opened::new()).await {
                     out.bytes(lines).await;
@@ -454,17 +569,18 @@ async fn carry_out(
                 out.refuse(error).await;
             }
         },
-        ChannelHeader::Watch { outside, .. } => {
+        ChannelHeader::Watch { cwd, outside, .. } => {
             if !out.answer(&Opened::new()).await {
                 return;
             }
             let (requests, requested) = mpsc::unbounded_channel();
-            let watch = operations.watch(scope, outside, requested);
+            let watch = operations.watch(cwd, outside, requested);
             watch_messages(watch, input, requests, out).await;
         }
         // The peer answers it, and the stream that names it carries it.
         ChannelHeader::Video {} => {}
-        ChannelHeader::Stream { stream, args, .. } => {
+        ChannelHeader::Stream { conversation, cwd, stream, args, .. } => {
+            let scope = Scope { conversation, cwd };
             let Some(binding) = introduction.streams.get(&stream).cloned() else {
                 let error =
                     ChannelError::new(ChannelErrorCode::UnknownStream, 404, "No such stream");

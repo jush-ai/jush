@@ -46,7 +46,6 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
-use bytes::Bytes;
 use jush_runner_client::{ConditionalRead, OpenedRead, PipeReader, PipeWriter};
 use jush_device_interface::{ByteRange, FileStat, Device as _, DeviceError, WhenExists, WriteOptions};
 use jush_runner_protocol::direct::{ReadMark, ReadProof};
@@ -278,17 +277,23 @@ impl dyn DeviceShard + '_ {
         })
     }
 
-    /// The place of the file at `path` on the conversation's primary device, as
-    /// an HTML view's URL names it.
+    /// The place of the file on the conversation's primary device. Only an
+    /// exact round trip can reuse the file view's text: normalizing `..`
+    /// across a symbolic link can change which file the URL serves.
     pub async fn html_place(
         &self,
         id: &ConversationId,
         path: &str,
         cancel: &CancellationToken,
-    ) -> Result<String, DeviceAccessError> {
+    ) -> Result<(String, Option<DeviceId>), DeviceAccessError> {
         let place = self.with_unheld_device(id, None, cancel, async |device| {
             let path = device.rooted(path)?;
-            Ok::<_, Refusal>(device.device.identity().paths.place(&path))
+            let paths = device.device.identity().paths;
+            let place = paths.place(&path);
+            let source = device.device.device_id()
+                .filter(|_| paths.at_place(&place).as_deref() == Some(&path))
+                .and_then(|id| DeviceId::try_from(id).ok());
+            Ok::<_, Refusal>((place, source))
         });
         Ok(place.await??)
     }
@@ -605,70 +610,20 @@ impl Drop for TransfersClosed {
     }
 }
 
-/// The part of a file of `size` bytes an answer sends (RFC 9110 § 14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeAnswer {
-    /// No range, one that does not parse, several, or a reversed one: the
-    /// whole file, 200.
-    Whole { size: u64 },
-    /// One satisfiable range, clamped to the end: 206.
-    Part { start: u64, length: u64, size: u64 },
-    /// A range that starts past the end, or an empty suffix: 416.
-    Unsatisfiable { size: u64 },
+pub use jush_runner_protocol::files::RangeAnswer;
+
+/// The HTTP and device representations of the range both paths compute.
+pub trait RangeResponse {
+    fn before_size(header: Option<&str>) -> Option<ByteRange>;
+    fn status(&self) -> StatusCode;
+    fn range(&self) -> Option<ByteRange>;
+    fn headers(&self) -> HeaderMap;
 }
 
-impl RangeAnswer {
-    /// What a request for `size` bytes answers, given its `Range` header:
-    /// `bytes=a-b`, `bytes=a-` or the suffix `bytes=-n`. A start too large
-    /// for a number starts past the end; an end too large for one ends at
-    /// the file's end.
-    pub fn of(header: Option<&str>, size: u64) -> Self {
-        let whole = Self::Whole { size };
-        let Some((first, last)) =
-            header.and_then(|header| header.trim().strip_prefix("bytes=")?.split_once('-'))
-        else {
-            return whole;
-        };
-        let digits = |text: &str| text.chars().all(|char| char.is_ascii_digit());
-        if !digits(first) || !digits(last) || (first.is_empty() && last.is_empty()) {
-            return whole;
-        }
-        let (start, end) = if first.is_empty() {
-            // The digits are ASCII, so they only fail to parse by overflowing.
-            let suffix = last.parse::<u64>().unwrap_or(u64::MAX);
-            if suffix == 0 {
-                return Self::Unsatisfiable { size };
-            }
-            (size.saturating_sub(suffix), size.checked_sub(1))
-        } else {
-            let Ok(start) = first.parse::<u64>() else {
-                return Self::Unsatisfiable { size };
-            };
-            let end = if last.is_empty() {
-                size.checked_sub(1)
-            } else {
-                let last = last.parse::<u64>().unwrap_or(u64::MAX);
-                // A last byte before the first is no range at all.
-                if last < start {
-                    return whole;
-                }
-                Some(last.min(size.saturating_sub(1)))
-            };
-            (start, end)
-        };
-        match end {
-            Some(end) if start < size => Self::Part {
-                start,
-                length: end - start + 1,
-                size,
-            },
-            _ => Self::Unsatisfiable { size },
-        }
-    }
-
+impl RangeResponse for RangeAnswer {
     /// The bytes a request asks for before the file's size is known: none
     /// for a part counted from the end, which the size decides.
-    pub fn before_size(header: Option<&str>) -> Option<ByteRange> {
+    fn before_size(header: Option<&str>) -> Option<ByteRange> {
         let from_end = header
             .and_then(|header| header.trim().strip_prefix("bytes="))
             .is_some_and(|spec| spec.starts_with('-'));
@@ -678,7 +633,7 @@ impl RangeAnswer {
         Self::of(header, u64::MAX).range()
     }
 
-    pub fn status(&self) -> StatusCode {
+    fn status(&self) -> StatusCode {
         match self {
             Self::Whole { .. } => StatusCode::OK,
             Self::Part { .. } => StatusCode::PARTIAL_CONTENT,
@@ -687,7 +642,7 @@ impl RangeAnswer {
     }
 
     /// The bytes to send; none for a refusal.
-    pub fn range(&self) -> Option<ByteRange> {
+    fn range(&self) -> Option<ByteRange> {
         match *self {
             Self::Whole { size } => Some(ByteRange {
                 offset: 0,
@@ -701,23 +656,9 @@ impl RangeAnswer {
         }
     }
 
-    /// The part of `bytes`, held whole, that the answer sends; none for a
-    /// refusal. `bytes` are the `size` the answer was made for.
-    pub fn part_of(&self, bytes: &Bytes) -> Option<Bytes> {
-        match *self {
-            Self::Whole { .. } => Some(bytes.clone()),
-            Self::Part { start, length, .. } => {
-                let start = usize::try_from(start).expect("a part of held bytes fits usize");
-                let length = usize::try_from(length).expect("a part of held bytes fits usize");
-                Some(bytes.slice(start..start + length))
-            }
-            Self::Unsatisfiable { .. } => None,
-        }
-    }
-
     /// The headers that describe the answer's part. A streamed body's
     /// length is left out by the edge, which sends it chunked.
-    pub fn headers(&self) -> HeaderMap {
+    fn headers(&self) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
         match *self {

@@ -56,7 +56,7 @@ mod stops;
 mod web;
 
 pub use manifest::{
-    Commands, Constant, JUSH_ROOT, JUSH_SUMMARY, EXECUTION_SOURCE, Feature, Manifest, Method, OAuth, Page,
+    Commands, Constant, Control, JUSH_ROOT, JUSH_SUMMARY, EXECUTION_SOURCE, Feature, Manifest, Method, OAuth, Page,
     Placement, PluginId, PluginIdError, ReplyBlock, Scope, State, Stream,
 };
 pub use web::{

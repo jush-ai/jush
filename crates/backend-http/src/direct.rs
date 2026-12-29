@@ -360,6 +360,7 @@ impl Signaling {
                     }
                 }
                 let introduction = Introduction {
+                    peer: peer.clone(),
                     streams: bound,
                     locale,
                     color_scheme,

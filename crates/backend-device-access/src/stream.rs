@@ -232,40 +232,29 @@ impl dyn DeviceShard + '_ {
         &self,
         id: &ConversationId,
         device: Option<&DeviceId>,
+        expected: Option<&DeviceId>,
         kind: UserCallKind,
         call: &ResidentCall,
         cancel: &CancellationToken,
     ) -> Result<Bytes, UserCallError> {
-        let attention = match kind {
-            UserCallKind::Starts => {
-                let record = self.owned_conversation(id).await?;
-                return self
-                    .with_reading_device(&record.id, device, cancel, async |device| {
-                        let request = self
-                            .resident_request(&record.id, device, &call.binding, Some(&call.args))
-                            .await?;
-                        let answer = device
-                            .device
-                            .call_resident(request, call.input.clone(), call.max_bytes)
-                            .await?;
-                        Ok::<_, UserCallError>(answer)
-                    })
-                    .await?;
-            }
-            UserCallKind::Operates => Attention::Operates,
-            UserCallKind::Looks => Attention::Looks,
-        };
-        // Registered with the conversation's transfers until the answer is
-        // in, so a transition ends the call.
-        let access = self.stream_for(id, device, attention, cancel, crate::access::Reach::Page).await?;
-        let request = self
-            .resident_request(
-                &access.conversation,
-                &access.admitted,
-                &call.binding,
-                Some(&call.args),
-            )
-            .await?;
+        if kind == UserCallKind::Starts {
+            let record = self.owned_conversation(id).await?;
+            return self
+                .with_reading_device(&record.id, device, cancel, async |device| {
+                    let request = self
+                        .resident_request(&record.id, device, &call.binding, Some(&call.args))
+                        .await?;
+                    let answer = device
+                        .device
+                        .call_resident(request, call.input.clone(), call.max_bytes)
+                        .await?;
+                    Ok::<_, UserCallError>(answer)
+                })
+                .await?;
+        }
+        let (access, request) = self.control_access(
+            id, device, expected, kind, &call.binding, Some(&call.args), cancel,
+        ).await?;
         let waits = Waits::until_ended(cancel, &access.open.ended);
         let answer = waits
             .wait(
@@ -276,6 +265,51 @@ impl dyn DeviceShard + '_ {
             )
             .await??;
         Ok(answer)
+    }
+
+    /// Register the call as a transfer on either path. A direct call
+    /// asks from the device itself: never look up another runner, even
+    /// if the conversation has moved to a different primary.
+    pub async fn direct_control(
+        &self,
+        id: &ConversationId,
+        device: &DeviceId,
+        primary: bool,
+        kind: UserCallKind,
+        binding: &ResidentBinding,
+        cancel: &CancellationToken,
+    ) -> Result<(OpenTransfer, ResidentRequest), DeviceAccessError> {
+        let (access, request) = self.control_access(
+            id, Some(device), Some(device), kind, binding, None, cancel,
+        ).await?;
+        if primary && !access.primary {
+            return Err(Refusal::NotAttached.into());
+        }
+        Ok((access.open, request))
+    }
+
+    async fn control_access(
+        &self,
+        id: &ConversationId,
+        device: Option<&DeviceId>,
+        expected: Option<&DeviceId>,
+        kind: UserCallKind,
+        binding: &ResidentBinding,
+        args: Option<&Map<String, Value>>,
+        cancel: &CancellationToken,
+    ) -> Result<(crate::access::StreamAccess, ResidentRequest), DeviceAccessError> {
+        let attention = match kind {
+            UserCallKind::Operates => Attention::Operates,
+            UserCallKind::Looks => Attention::Looks,
+            UserCallKind::Starts => return Err(Refusal::NotAttached.into()),
+        };
+        let access = self.stream_for(id, device, attention, cancel, crate::access::Reach::Page).await?;
+        if let Some(expected) = expected {
+            access.admitted.require_device(expected)?;
+        }
+        let request = Waits::until_ended(cancel, &access.open.ended)
+            .wait(self.resident_request(&access.conversation, &access.admitted, binding, args)).await??;
+        Ok((access, request))
     }
 
     /// Runs a one-shot call of the user's on their paired device `device`,

@@ -3,7 +3,25 @@ import { pageLog } from '../infra/log'
 import { WEB_LINK_REL } from '../markdown/filePath'
 import { t } from './locales/text'
 
+export interface FileFrame {
+  url: string
+  /** Whether the worker handed the response to the browser. Unknown for
+   * a navigation the browser handled on its own. */
+  handled: Promise<boolean | undefined>
+}
+
+type PrepareFrame = (url: string, downloadName: string | null) => Promise<FileFrame | null> | undefined
+let prepareFrame: PrepareFrame | undefined
 let browserAddress = (url: string): string => url
+
+/** A host can give its worker the initiating page of a download or PDF. */
+export function configureFileFrames(prepare: PrepareFrame): void {
+  prepareFrame = prepare
+}
+
+export async function pdfAddress(url: string): Promise<string> {
+  return (await prepareFrame?.(url, null))?.url ?? url
+}
 
 /** How the page asks its server for a download rather than an inline preview. */
 export function configureBrowserDownloads(address: (url: string) => string): void {
@@ -34,7 +52,29 @@ export function downloadUrl(url: string, name = ''): void {
     link.target = '_blank'
     link.rel = WEB_LINK_REL
   }
-  link.click()
+  const pending = prepareFrame?.(link.href, name)
+  if (pending)
+    void saveInFrame(link, pending)
+  else
+    link.click()
+}
+
+async function saveInFrame(link: HTMLAnchorElement, pending: Promise<FileFrame | null>): Promise<void> {
+  const ready = await pending
+  if (!ready) {
+    link.click()
+    return
+  }
+  const frame = document.createElement('iframe')
+  frame.hidden = true
+  frame.src = ready.url
+  document.body.append(frame)
+  if (await ready.handled === false)
+    showToast({ title: t('download.failed'), message: link.download || undefined, tone: 'danger' })
+  // Removing the frame in the worker's answer task can cancel the save
+  // before the browser's download manager has taken it. Leave it through
+  // a paint. A hidden tab will paint again when brought forward.
+  requestAnimationFrame(() => requestAnimationFrame(() => frame.remove()))
 }
 
 /** Whether the page is Jush added to the Home Screen of an iPhone or an iPad, Safari's `navigator.standalone`. */

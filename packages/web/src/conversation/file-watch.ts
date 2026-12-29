@@ -3,12 +3,13 @@
  *
  * - A conversation's, its `file_watch` lane or its direct channel's `watch`,
  *   which also carries an attached device's subscriptions under their `device`.
- * - A device's folder dialog's, its `device_watch` lane.
+ * - A device's folder dialog's, its `device_watch` lane or direct watch.
  *
  * Each carries the subscriptions of what the page keeps of one device's files
  * (`WatchChannel`). This module opens their connections and reads what they
  * bring against its schema.
  */
+import type { OpenWatchLink } from '@jush-ai/web-ui/files/watch-channel'
 import { schemaRefusal } from '@jush-ai/protocol'
 import type { DeviceFiles } from '@jush-ai/web-ui/files/file-cache'
 import { WatchChannel, type WatchLink, type WatchLinkHandlers, type WatchRequest } from '@jush-ai/web-ui/files/watch-channel'
@@ -101,13 +102,16 @@ const deviceWatches = new Map<string, WatchChannel>()
  * once when the device comes online; the first call's `followDevice` follows
  * the device for the page's lifetime.
  */
-export function deviceWatch(deviceId: string, files: DeviceFiles, followDevice: FollowDevice): WatchChannel {
+export function deviceWatch(
+  deviceId: string, files: DeviceFiles, followDevice: FollowDevice,
+  through: (relay: OpenWatchLink, move: () => void) => OpenWatchLink,
+): WatchChannel {
   let channel = deviceWatches.get(deviceId)
   if (!channel) {
     let online: (() => boolean) | null = null
-    const opened = new WatchChannel(
+    const opened: WatchChannel = new WatchChannel(
       files,
-      (handlers) => laneWatchLink({ kind: 'device_watch', device: deviceId }, handlers),
+      through((handlers) => laneWatchLink({ kind: 'device_watch', device: deviceId }, handlers), () => opened.move()),
       undefined,
       () => (online ??= followDevice(deviceId, () => opened.online()))(),
     )

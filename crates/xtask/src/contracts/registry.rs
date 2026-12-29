@@ -53,6 +53,24 @@ pub fn modules(repository: &Path, header: &str) -> Result<Vec<Directory>, Error>
             let pages = pages_of(repository, app, &registered)?;
             let mut files = vec![("pages.ts", module(header, &pages, "PLUGIN_PAGES", "The plugin pages this app shows"))];
             if *app == "packages/web" {
+                let mut controls = String::from(header);
+                controls.push_str("/** Window controls by plugin and method. A look alone can be repeated. */\n");
+                controls.push_str("export const controls = new Map<string, Map<string, 'looks' | 'operates'>>([\n");
+                for (manifest, page) in &all {
+                    let mut entries = Vec::new();
+                    for method in &page.methods {
+                        if let Some((_, control)) = method.binding() {
+                            let kind = serde_json::to_string(&control.kind).expect("a call kind serializes");
+                            entries.push(format!("[{:?}, {kind}]", method.name));
+                        }
+                    }
+                    if !entries.is_empty() {
+                        writeln!(controls, "  [{:?}, new Map([{}])],", manifest.id.as_str(), entries.join(", "))
+                            .expect("writing to a string");
+                    }
+                }
+                controls.push_str("])\n");
+                files.push(("controls.ts", controls));
                 let blocks = pages_of(repository, app, &drawing)?;
                 files.push(("blocks.ts", module(header, &blocks, "BLOCK_PAGES", "The plugin pages that draw blocks in replies, which a shared conversation's page shows")));
             }
