@@ -582,6 +582,35 @@ impl Build<'_> {
         linux.into_iter().flatten().chain(server.into_iter().flatten())
     }
 
+    /// Cargo's environment in the checkout that runs the build, here or
+    /// mounted in the container.
+    fn environment(
+        &self,
+        target: &str,
+        executables: &[Executable],
+        checkout: &Path,
+        artifacts: &Path,
+    ) -> Vec<(String, OsString)> {
+        let mut environment: Vec<(String, OsString)> = self
+            .pins(target, executables)
+            .into_iter()
+            .chain(Self::profile(target, executables))
+            .map(|(name, value)| (name.to_owned(), value.into()))
+            .collect();
+        environment.push(("CARGO_TARGET_DIR".into(), artifacts.into()));
+        environment.push(("XWIN_CACHE_DIR".into(), Self::xwin_cache(checkout).into()));
+        if Tool::of(self.host, target) == Tool::Xwin {
+            // cc-rs checks the hyphenated target before the underscored
+            // one cargo-xwin sets. Keep its clang-cl and SDK flags, but
+            // supply the flags that only individual source files need.
+            environment.push((format!("CC_{target}"), checkout.join("scripts/native/clang-cl.sh").into()));
+        }
+        if let Some(flags) = self.rustflags(target, checkout) {
+            environment.push(("RUSTFLAGS".into(), flags));
+        }
+        environment
+    }
+
     /// The build with this machine's cross tools.
     fn here(&self, target: &str, executables: &[Executable]) -> Command {
         // `cargo run` names the toolchain's cargo; `bun xtask` takes the one
@@ -591,14 +620,8 @@ impl Build<'_> {
         command
             .args(self.arguments(target, executables))
             .current_dir(self.repository)
-            .envs(self.pins(target, executables))
-            .envs(Self::profile(target, executables))
-            .env("CARGO_TARGET_DIR", self.artifacts)
-            .env("XWIN_CACHE_DIR", Self::xwin_cache(self.repository));
-        match self.rustflags(target, self.repository) {
-            Some(flags) => command.env("RUSTFLAGS", flags),
-            None => command.env_remove("RUSTFLAGS"),
-        };
+            .env_remove("RUSTFLAGS")
+            .envs(self.environment(target, executables, self.repository, self.artifacts));
         match self.sdk.filter(|_| apple(target)) {
             Some(sdk) => command.env("SDKROOT", sdk),
             None => command.env_remove("SDKROOT"),
@@ -620,22 +643,12 @@ impl Build<'_> {
         std::fs::create_dir_all(&registry)?;
         std::fs::create_dir_all(&git)?;
         let checkout = Path::new(CONTAINER_CHECKOUT);
-        let mut environment: Vec<(&str, OsString)> = self
-            .pins(target, executables)
-            .into_iter()
-            .chain(Self::profile(target, executables))
-            .map(|(name, value)| (name, value.into()))
-            .collect();
-        environment.push(("CARGO_TARGET_DIR", CONTAINER_ARTIFACTS.into()));
-        environment.push(("XWIN_CACHE_DIR", Self::xwin_cache(checkout).into()));
-        environment.push(("CARGO_BUILD_JOBS", "4".into()));
+        let mut environment = self.environment(target, executables, checkout, Path::new(CONTAINER_ARTIFACTS));
+        environment.push(("CARGO_BUILD_JOBS".into(), "4".into()));
         environment.push((
-            "ZIG_GLOBAL_CACHE_DIR",
+            "ZIG_GLOBAL_CACHE_DIR".into(),
             checkout.join(".cache/native-zig").into(),
         ));
-        if let Some(flags) = self.rustflags(target, checkout) {
-            environment.push(("RUSTFLAGS", flags));
-        }
         let mount = |source: &Path, destination: &str| {
             let mut volume = source.as_os_str().to_owned();
             volume.push(":");
