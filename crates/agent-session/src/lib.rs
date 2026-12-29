@@ -48,6 +48,11 @@
 //!
 //! # Taking input
 //!
+//! `core::mail` commits an ordinary agent message in the checkpoint queue
+//! before publishing it to the session. Rejecting it leaves nothing for
+//! another turn to take. An assignment append, report, requested reply
+//! or product notice keeps its own recovery rules.
+//!
 //! The worker asks `turn::opening` to send, continue, retry, resume, or
 //! edit. Only the turn module can enter its request loop. A new action
 //! must account for work already in the history, not just what the loop
@@ -131,7 +136,7 @@ use jush_provider_common::{Ahead, ProviderFailure, ProviderRuntime, RequestLimit
 use jush_shared_gates::SerialGate;
 use jush_shared_types::{
     MessageComment,
-    AgentMessage, ScheduleMark, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
+    ScheduleMark, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
     PendingSteer, PictureCopy, ProviderErrorDiagnostics, QueuedMessage, SessionPhase, ShellToolView, ShellViewStatus,
     TextBlock, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
 };
@@ -382,7 +387,7 @@ pub enum AgentMessageError {
     Closed,
     #[error("A message edit is being prepared")]
     Editing,
-    /// The admission is not durable: its save failed.
+    /// The session could not check or save the message.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -1355,45 +1360,6 @@ impl AgentSession {
     /// transcript block is never withdrawn.
     pub fn retain_replies(&self, scope: &jush_agent_store::ReplyScope) {
         self.shared.update(|core| core.retain_replies(scope));
-    }
-
-    /// Admits a message from another agent of the tree; it returns once the
-    /// admission is saved (`crates/agent-session/src/input.rs`).
-    pub async fn accept_agent_message(
-        &self,
-        notice: Notice<'_>,
-        message: AgentMessage,
-    ) -> Result<AgentMessageDelivery, AgentMessageError> {
-        if let Err(report) = garde::Validate::validate(&message) {
-            return Err(AgentMessageError::Invalid(report.to_string()));
-        }
-        let asked = notice.admit(&message, |turn, path| self.shared.runtime.holds_assignment(turn, path))?;
-        // A message whose block is before the window is admitted once too:
-        // its block is read from the store, while the save order keeps the
-        // window where it is.
-        let delivery = if self.shared.read(|core| core.transcript.start()) == 0 {
-            self.shared.update(|core| core.admit_agent_message(message, asked, None))?
-        } else {
-            let _turn = self.shared.persist_gate.acquire().await;
-            let unheld = self.shared.read(|core| {
-                core.transcript.start() > 0
-                    && core.transcript.position(&message.id).is_none()
-                    && !core.inputs().contains(message.id.as_str())
-            });
-            let stored = match unheld {
-                true => match self.shared.store.position(&message.id).await? {
-                    Some(at) => self.shared.store.blocks(at..at + 1).await?.blocks.pop(),
-                    None => None,
-                },
-                false => None,
-            };
-            self.shared
-                .update(|core| core.admit_agent_message(message, asked, stored.as_ref()))?
-        };
-        // A message admitted before is saved already, or its save is under
-        // way ahead of this one; either way it is durable when this returns.
-        self.flush().await?;
-        Ok(delivery)
     }
 
     /// What the session knows of an edit request before its uploads are

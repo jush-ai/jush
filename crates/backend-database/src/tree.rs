@@ -1154,10 +1154,13 @@ fn write_checkpoint(
             .changed_blocks
             .iter()
             .any(|(_, block)| is_output(block));
-    transaction.execute(
+    let written = transaction.execute(
         "UPDATE nodes SET state = ?2, cut = ?3, output_revision = output_revision + ?4 WHERE id = ?1",
         params![node.as_str(), to_json(&update.state), replaced, i64::from(output)],
     )?;
+    if written != 1 {
+        return Ok(Err(StoreError::Failed(format!("the checkpoint of node {node} was not saved"))));
+    }
     for input in &update.withdrawn_schedules {
         transaction.execute(
             "INSERT INTO schedule_withdrawals (node_id, input_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",

@@ -103,7 +103,7 @@ impl PersistMarks {
 /// back the rows if the store refused them.
 struct Save {
     update: CheckpointUpdate,
-    rows: DirtyRows,
+    rows: Option<DirtyRows>,
     stops: u64,
 }
 
@@ -128,7 +128,9 @@ async fn write(s: &SessionShared, Save { update, rows, stops }: Save) -> Result<
             core.persist.withdrawn_schedules.drain(..sent);
             core.release_settled();
         }),
-        Err(_) => s.update(|core| core.restore_marks(rows)),
+        Err(_) => {
+            if let Some(rows) = rows { s.update(|core| core.restore_marks(rows)) }
+        }
     }
     saved
 }

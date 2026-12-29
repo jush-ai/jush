@@ -137,9 +137,8 @@ pub struct SenderConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub title: Option<String>,
-    /// The sending agent wakes when the turn this message starts or joins
-    /// ends (`jush conversation send --wake-when-done`), with that turn's
-    /// last answer.
+    /// The sender asked for the last answer (`--wake-when-done`). The
+    /// request is registered separately, after delivery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[garde(skip)]
     pub wakes: bool,

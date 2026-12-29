@@ -48,6 +48,12 @@ pub enum Notice<'a> {
 }
 
 impl Notice<'_> {
+    /// An ordinary send needs its own commit before the recipient can
+    /// take it. An append, a reply or a product event has its own owner.
+    pub fn ordinary(&self, message: &AgentMessage) -> bool {
+        matches!(self, Self::Message) && !message.event.is_from_product()
+    }
+
     pub(super) fn admit(
         self, message: &AgentMessage,
         held: impl FnOnce(&AssignmentPermit, Option<&GateLease>) -> bool,

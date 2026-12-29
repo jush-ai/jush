@@ -8,6 +8,7 @@
 //! module can take input. `SessionShared` waits between changes, never in one.
 
 mod intake;
+mod mail;
 mod publication;
 
 pub(crate) use intake::{Conclusion, InputBoundary};
@@ -43,7 +44,7 @@ use jush_provider_common::{
 };
 use jush_shared_types::{
     ScheduleMark, MessageComment,
-    AgentAccount, AgentMessage, BlobRef, Block, BlockId, Clock, CommandId, CommandReport, FailureSource, ReportEvent,
+    AgentAccount, BlobRef, Block, BlockId, Clock, CommandId, CommandReport, FailureSource, ReportEvent,
     ModelSelection, NodeId, PendingCall, PendingSteer, ProviderErrorDiagnostics, QueuedMessage, SessionPhase,
     ShellToolView, ShellViewStatus, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
     WakeupPlacement,
@@ -51,7 +52,7 @@ use jush_shared_types::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ActionEnd, ActionHandle, ActionReply, AdmissionError, AgentMessageDelivery, AgentMessageError, ErrorReport,
+    ActionEnd, ActionHandle, ActionReply, AdmissionError, AgentMessageDelivery, ErrorReport,
     Execution, IdleCompactionDue, ModelSwitch, SessionEvent, Settle, Status, SteerError,
     cancel::{CancelReason, TurnCancel},
     compaction::{IDLE_COMPACTION_SHARE, IDLE_COMPACTION_WINDOW},
@@ -105,6 +106,9 @@ pub(crate) struct SessionCore {
     /// The actions waiting, in the order they run; the queue is its sends.
     pending: Observed<VecDeque<PendingAction>>,
     inputs: Observed<InputQueue>,
+    /// Reserved under the save order. An edit must not replace the path
+    /// between the checkpoint and publication of this message.
+    posting: Option<Box<PendingAgentInput>>,
     /// The commands the session's calls left running, which report to it.
     pub(super) watched: Observed<Watched>,
     /// The command each running call started, by the call's id, which the
@@ -775,6 +779,7 @@ impl SessionCore {
             tools: parts.tools,
             pending: Observed::new(VecDeque::new()),
             inputs: Observed::new(parts.inputs),
+            posting: None,
             runtime: parts.runtime,
             watched: Observed::new(parts.watched),
             calls: HashMap::new(),
@@ -899,7 +904,7 @@ impl SessionCore {
         let Activity::Running(run) = &self.activity else {
             return None;
         };
-        let waiting = self.inputs.has_agent_input()
+        let waiting = self.posting.is_some() || self.inputs.has_agent_input()
             || self.inputs.has_report()
             || self.inputs.has_any_steer()
             || !self.pending.is_empty()
@@ -959,7 +964,7 @@ impl SessionCore {
         if self.disposing {
             return Err(EditError::Closed);
         }
-        let waiting = self.inputs.has_agent_input()
+        let waiting = self.posting.is_some() || self.inputs.has_agent_input()
             || self.inputs.has_report()
             || self.inputs.has_any_steer();
         if self.settle() != Settle::Settled || self.editing.is_some() || waiting {
@@ -2368,93 +2373,6 @@ impl SessionCore {
             Activity::Running(run) => run.send_now.take(),
             _ => None,
         }
-    }
-
-    /// Admits an agent message for the next boundary.
-    ///
-    /// A message the session already has, pending or written, is admitted once:
-    /// the same content counts as admitted, other content under its id is
-    /// refused. `stored` is the block of the message's id before the window, as
-    /// the store holds it, when there is one.
-    pub(super) fn admit_agent_message(
-        &mut self,
-        message: AgentMessage,
-        reply_to: Option<jush_agent_store::ReplyAddress>,
-        stored: Option<&Block>,
-    ) -> Result<AgentMessageDelivery, AgentMessageError> {
-        if message.recipient_id != self.id {
-            return Err(AgentMessageError::Recipient);
-        }
-        if self.disposing {
-            return Err(AgentMessageError::Closed);
-        }
-        if self.preparing_edit() {
-            return Err(AgentMessageError::Editing);
-        }
-        let written = self.transcript.find(&message.id).or(stored);
-        let existing = self.inputs.agent_message(&message.id).or_else(|| {
-            written.and_then(|block| match block {
-                Block::AgentMessage(block) => Some(&block.message),
-                _ => None,
-            })
-        });
-        if let Some(existing) = existing {
-            if existing != &message {
-                return Err(AgentMessageError::DifferentContent);
-            }
-            let still_pending = self.inputs.agent_message(&message.id).is_some();
-            self.wake();
-            if still_pending {
-                return Ok(self.agent_message_delivery());
-            }
-            if self.no_turn_follows()
-                && let Some(failure) = self.transcript.turn_failure()
-                && self.written_after(&failure.id, &message.id)
-            {
-                return Ok(AgentMessageDelivery::HeldByFailure {
-                    error: failure.message.clone(),
-                });
-            }
-            return Ok(AgentMessageDelivery::Woke);
-        }
-        if self.inputs.contains(message.id.as_str()) || written.is_some() {
-            return Err(AgentMessageError::Conflict);
-        }
-        let turn_id = match &self.activity {
-            Activity::Running(run) => run.turn.clone(),
-            _ => TurnId::try_from(message.id.as_str()).expect("a message id is never empty"),
-        };
-        let from_product = message.event.is_from_product();
-        session_log!(
-            self,
-            info,
-            event = "input.admitted",
-            node = %self.id,
-            turn = %turn_id,
-            input = %message.id,
-            kind = "agent_message",
-            from_node = message.sender.as_ref().map(|sender| sender.id.to_string()),
-            path = match (&self.activity, !from_product && self.failed_turn_holds()) {
-                (Activity::Running(run), _) if !matches!(run.kind.as_ref(), ActionKind::Compact { .. }) => "pending_for_boundary",
-                (_, true) => "failed_turn",
-                (_, false) => "starts_turn",
-            },
-            held = self.held,
-            "an agent message was admitted"
-        );
-        self.inputs.note_admitted(message.id.as_str(), self.clock.now());
-        self.inputs.add(Input::Agent(PendingAgentInput {
-            turn_id,
-            reply_to,
-            model: self.model.clone(),
-            message,
-        }));
-        if from_product {
-            self.wake_for_product();
-        } else {
-            self.wake();
-        }
-        Ok(self.agent_message_delivery())
     }
 
     pub(super) fn inputs(&self) -> &InputQueue {
@@ -3965,10 +3883,11 @@ impl SessionCore {
         self.persist.dirty
     }
 
-    /// The next save, when one is due: the changed rows and the state row,
-    /// with the rows it took, for putting back when it fails.
-    pub(super) fn prepare_checkpoint(&mut self) -> Option<(CheckpointUpdate, DirtyRows)> {
-        if !self.checkpoint_due() {
+    /// A reservation alone also needs a write. Only earlier changes go
+    /// back on refusal, never the reserved message.
+    pub(super) fn prepare_checkpoint(&mut self) -> Option<(CheckpointUpdate, Option<DirtyRows>)> {
+        let dirty = self.checkpoint_due();
+        if !dirty && self.posting.is_none() {
             return None;
         }
         self.persist.dirty = false;
@@ -3982,7 +3901,10 @@ impl SessionCore {
                 (index, block.clone())
             })
             .collect();
-        let state = self.checkpoint_state();
+        let mut state = self.checkpoint_state();
+        if let Some(input) = &self.posting {
+            state.agent_inputs.push((**input).clone());
+        }
         self.persist.recorded = state.phase;
         let update = CheckpointUpdate {
             state,
@@ -3992,7 +3914,7 @@ impl SessionCore {
             moved_from: rows.floor(),
             version: false,
         };
-        Some((update, rows))
+        Some((update, dirty.then_some(rows)))
     }
 
     /// Lets go of the blocks before the last `compaction_boundary` or `clear`

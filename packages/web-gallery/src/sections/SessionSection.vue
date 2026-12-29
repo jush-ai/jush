@@ -172,6 +172,7 @@ import {
   demoModel,
   changesDemoBlocks,
   editingShellTool,
+  sendFailures,
   fileChangeCases,
   binaryStdoutTool,
   fullPageTool,
@@ -2810,6 +2811,11 @@ onBeforeUnmount(() => {
             <GallerySpecimen variant="ends · narrow" wide>
               <div class="flex w-[300px] flex-col">
                 <ToolCallBlock v-for="block in endBlocks" :key="block.id" :block="block" />
+              </div>
+            </GallerySpecimen>
+            <GallerySpecimen variant="send · rejected, then delivered without a reply request" wide>
+              <div class="flex flex-col">
+                <ToolCallBlock v-for="block in sendFailures" :key="block.id" :block="block" />
               </div>
             </GallerySpecimen>
             <GallerySpecimen variant="calls of removed tools" wide>

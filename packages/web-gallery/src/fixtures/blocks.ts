@@ -1177,22 +1177,28 @@ export const stopTool = toolCall({
   }),
 })
 
-/**
- * A command that failed: its result is an error to the model, and its row
- * says so with its tag, and in words above its output once opened.
- */
-export const errorTool = toolCall({
-  id: 'tool-error',
-  toolName: 'shell',
-  status: 'error',
-  input: JSON.stringify({ script: 'rm /tmp/jush.lock', description: 'Remove the stale lock file' }),
-  output: [{ type: 'text', text: "status: exited\nexitCode: 1\ncommandId: 23\noutput:\nrm: cannot remove '/tmp/jush.lock': Permission denied\n" }],
-  view: shellView({
-    commandId: '23',
-    exitCode: 1,
-    chunks: [{ stream: 'stderr', text: "rm: cannot remove '/tmp/jush.lock': Permission denied\n" }],
-  }),
-})
+function failedCommand(id: string, commandId: string, description: string, script: string, stderr: string): ToolCallBlock {
+  return toolCall({
+    id,
+    toolName: 'shell',
+    status: 'error',
+    input: JSON.stringify({ script, description }),
+    output: [{ type: 'text', text: `status: exited\nexitCode: 1\ncommandId: ${commandId}\noutput:\n${stderr}\n` }],
+    view: shellView({ commandId, exitCode: 1, chunks: [{ stream: 'stderr', text: `${stderr}\n` }] }),
+  })
+}
+
+export const errorTool = failedCommand('tool-error', '23', 'Remove the stale lock file', 'rm /tmp/jush.lock',
+  "rm: cannot remove '/tmp/jush.lock': Permission denied")
+
+const sendProof = "jush conversation send 00000000-0000-4000-8000-000000000041 --wake-when-done <<'END'\nCheck the page count.\nEND"
+
+export const sendFailures = [
+  failedCommand('send-refused', '41', 'Ask the printer to check the page count', sendProof,
+    'jush conversation send: message not sent. You can retry after fixing the problem: SQLite failed: database is locked'),
+  failedCommand('reply-refused', '42', 'Send the request again after the database is available', sendProof,
+    "jush conversation send: the message was delivered. Don't send it again: the request for a reply could not be saved: SQLite failed: database is locked"),
+]
 
 /**
  * The calls the end specimens show:

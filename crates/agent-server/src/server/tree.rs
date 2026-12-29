@@ -107,8 +107,8 @@ pub enum Wake<'a> {
     /// A message that is no agent's, such as a schedule's run's or the one a
     /// subagent starts with: a running turn takes it at its next step.
     Message(QueuedMessage),
-    /// An agent message, which the function makes for the root that takes it.
-    Notice(Notice<'a>, &'a dyn Fn(&NodeId) -> AgentMessage),
+    /// An agent message addressed to this tree's root.
+    Notice(Notice<'a>, AgentMessage),
 }
 
 /// A conversation's live tree (its root session and any side questions).
@@ -1018,21 +1018,18 @@ impl<H: DeviceResolver> Tree<H> {
                 }),
                 Err(SteerError::Closed) => Err(OWNER_CLOSING.to_owned()),
             },
-            Wake::Notice(notice, make) => {
-                let message = make(&root_id);
-                match session.accept_agent_message(notice, message).await {
-                    Ok(AgentMessageDelivery::Woke) => Ok(WakeReceipt {
-                        node: root_id,
-                        held_by_failure: None,
-                    }),
-                    Ok(AgentMessageDelivery::HeldByFailure { error }) => Ok(WakeReceipt {
-                        node: root_id,
-                        held_by_failure: Some(error),
-                    }),
-                    Err(AgentMessageError::Closed) => Err(OWNER_CLOSING.to_owned()),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
+            Wake::Notice(notice, message) => match session.accept_agent_message(notice, message).await {
+                Ok(AgentMessageDelivery::Woke) => Ok(WakeReceipt {
+                    node: root_id,
+                    held_by_failure: None,
+                }),
+                Ok(AgentMessageDelivery::HeldByFailure { error }) => Ok(WakeReceipt {
+                    node: root_id,
+                    held_by_failure: Some(error),
+                }),
+                Err(AgentMessageError::Closed) => Err(OWNER_CLOSING.to_owned()),
+                Err(error) => Err(error.to_string()),
+            },
         }
     }
 
