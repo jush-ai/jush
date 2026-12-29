@@ -669,7 +669,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Credentials"
-        note="About two hundred credentials in a wide rail beside the one selected. The rail searches names, notes and visible values; Sort By orders it by name, use or addition, under letter or age headings that stay at the top while the list scrolls. An entry’s second line is its first visible value, else its note. ⌘-click and Shift-click select several, which the detail deletes together; on a phone, Select does. New Credential creates one at once, with a missing password, and opens it. Every field saves as it is left: a field’s name is edited in place, a secret takes a new value and never shows it, and a field emptied is missing again. A name another credential has is refused under Name. Every write waits a beat."
+        note="About two hundred credentials in a wide rail beside the one selected. The rail searches names, notes and visible values; Sort By orders it by name, use or addition, under letter or age headings that stay at the top while the list scrolls. An entry’s second line is its first visible value, else its note. ⌘-click and Shift-click select several, which the detail deletes together; on a phone, Select does. New Credential creates one at once, with a missing password, and opens it. Every field saves as it is left. Edit a field’s name in place. Show reveals only the secret you’re typing. A stored secret shows dots without a Show button, and a field emptied is missing again. A name another credential has is refused under Name. Every write waits a beat."
       >
         <div class="h-[36rem] max-w-4xl rounded-xl border border-line bg-surface p-6">
           <GalleryCredentials :state="full.credentials" />
