@@ -5,6 +5,7 @@ import { useEscapeClose } from '../composables/useEscapeClose'
 import type { OverlayStore } from '../overlay/overlayStore'
 import { useOverlay } from '../composables/useOverlay'
 import { useFocusReturn } from '../overlay/focusReturn'
+import { leavePanel } from '../overlay/leave'
 import { createOverlayFamily, overlayFamilyKey, overlayOwnerKey } from '../overlay/overlayFamily'
 import { useBackClose } from '../overlay/back-close'
 import { dragCloses, dragVelocity } from './drag-close'
@@ -203,6 +204,7 @@ function onTouchEnd(event: TouchEvent): void {
  * is no longer patched to drop, so it eases down from where it stands.
  */
 function onLeaving(element: Element): void {
+  leavePanel(element)
   element.classList.remove('sheet-dragging')
 }
 function onPointerDown(event: PointerEvent): void {

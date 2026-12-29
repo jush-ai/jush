@@ -830,7 +830,7 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
           </GallerySpecimen>
           <GallerySpecimen variant="ghost · md · choice">
             <Dropdown variant="ghost" :overlay-store="appOverlayStore">
-              <template #trigger>claude-sonnet</template>
+              <template #trigger>{{ itemLabel(dropdownChoiceSelected) }}</template>
               <template #content="{ close }">
                 <Menu>
                   <MenuItem
