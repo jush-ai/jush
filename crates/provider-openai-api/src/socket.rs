@@ -18,7 +18,7 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 use http::{HeaderMap, StatusCode, header::AUTHORIZATION};
 use jush_provider_common::{
     ProviderFailure, ProviderHttp, SendError, Socket, SocketError, DeviceRefusal, read_http_failure,
-    responses_socket::{Encoded, Events, KeptSocket, Missed, Wire},
+    responses_socket::{Encoded, Events, KeptSocket, Missed, Wire, log_fallback},
     wire::{WireError, responses::{Received, ResponsesEvent, decode_frame}},
 };
 use serde::Deserialize;
@@ -88,6 +88,7 @@ pub(crate) async fn offer(shared: &Shared, http: &ProviderHttp, kept: &KeptSocke
         Err(_) if ask.cancel.is_cancelled() => return Offered::NotTaken,
         // It would treat its next answers or requests alike.
         Err(Missed::Forgotten | Missed::Silent) => {
+            log_fallback();
             shared.socket_pause.start(clock);
             return Offered::NotTaken;
         }
@@ -105,6 +106,7 @@ pub(crate) async fn offer(shared: &Shared, http: &ProviderHttp, kept: &KeptSocke
                 Ok(answer) => answer,
                 Err(_) => {
                     if !ask.cancel.is_cancelled() {
+                        log_fallback();
                         kept.drop_socket("unanswered");
                         shared.socket_pause.start(clock);
                     }

@@ -31,11 +31,12 @@ use reqwest::{IntoUrl, Url};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
     tungstenite::{self, client::IntoClientRequest as _},
 };
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::{InspectReader, InspectWriter, ReaderStream, StreamReader};
 use tower_service::Service as _;
 
 /// A request an entry makes through a device, as the route hands it on.
@@ -90,8 +91,13 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
 /// A connection to an endpoint, from the backend or through a device.
 pub type Connection = Box<dyn Duplex>;
 
-/// An open WebSocket to an endpoint.
-pub type Socket = WebSocketStream<MaybeTlsStream<Connection>>;
+/// An open WebSocket to an endpoint. A large frame can take minutes on a
+/// slow link. Only the connection below it sees the bytes still moving.
+pub struct Socket {
+    pub(crate) stream: WebSocketStream<MaybeTlsStream<Connection>>,
+    pub(crate) read: watch::Receiver<()>,
+    pub(crate) written: watch::Receiver<()>,
+}
 
 /// The backend's way to the user's devices.
 pub trait DeviceRoute: Send + Sync + 'static {
@@ -245,8 +251,16 @@ impl ProviderHttp {
                 through.route.connect(&through.owner, to).await.map_err(SocketError::Device)?
             }
         };
+        let (reads, read) = watch::channel(());
+        let (writes, written) = watch::channel(());
+        let connection = InspectReader::new(connection, move |bytes| {
+            if !bytes.is_empty() {
+                reads.send_replace(());
+            }
+        });
+        let connection: Connection = Box::new(InspectWriter::new(connection, move |_| writes.send_replace(())));
         match tokio_tungstenite::client_async_tls_with_config(request, connection, None, None).await {
-            Ok((socket, answer)) => Ok((socket, answer.map(|_| ()))),
+            Ok((stream, answer)) => Ok((Socket { stream, read, written }, answer.map(|_| ()))),
             Err(tungstenite::Error::Http(answer)) => Err(SocketError::Refused((*answer).map(Option::unwrap_or_default))),
             Err(error) => Err(failed(error)),
         }
