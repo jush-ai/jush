@@ -1097,8 +1097,7 @@ const PAGES_AT_ONCE: i64 = 25_000;
 /// short is finished.
 fn delete_legacy_nodes_on(conn: &mut Connection) -> Result<(), StorageError> {
     while delete_legacy_blocks(conn)? {}
-    // Left to the first content removed later, the pages would all go back in
-    // that one transaction, while the conversation is in use.
+    // Make room for the next database before extracting more children.
     while super::sqlite::give_back(conn, PAGES_AT_ONCE)? {}
     // Their path_runs and running_commands go with them.
     conn.execute("DELETE FROM nodes WHERE number > 0", [])?;
@@ -1129,7 +1128,7 @@ fn delete_legacy_blocks(conn: &mut Connection) -> Result<bool, StorageError> {
     }
     named.sort_unstable();
     named.dedup();
-    super::contents::delete_unnamed(&tx, named)?;
+    super::contents::remove_unnamed(&tx, named)?;
     tx.commit()?;
     Ok(!records.is_empty())
 }

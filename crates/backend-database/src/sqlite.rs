@@ -68,17 +68,12 @@ pub(crate) fn give_back(connection: &Connection, pages: i64) -> Result<bool, Sto
     if before == 0 {
         return Ok(false);
     }
-    vacuum(connection, &format!("PRAGMA main.incremental_vacuum({pages})"))?;
-    let left = free_pages(connection)?;
-    Ok(left > 0 && left < before)
-}
-
-pub(crate) fn vacuum(connection: &Connection, pragma: &str) -> Result<(), StorageError> {
     // Each step frees one page. execute_batch stops at the first row.
-    let mut vacuum = connection.prepare_cached(pragma)?;
+    let mut vacuum = connection.prepare_cached(&format!("PRAGMA main.incremental_vacuum({pages})"))?;
     let mut steps = vacuum.query([])?;
     while steps.next()?.is_some() {}
-    Ok(())
+    let left = free_pages(connection)?;
+    Ok(left > 0 && left < before)
 }
 
 /// The error of work that ran on a connection's thread.

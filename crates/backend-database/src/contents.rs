@@ -77,28 +77,18 @@ pub(crate) fn read(connection: &Connection, hash: &Hash) -> Result<Vec<u8>, Stor
     decompress(&stored, None)
 }
 
-/// Removes those of `contents` that no record names any longer, and gives
-/// the pages the transaction freed back to the file system.
+/// Removes the contents no record names. Returning free pages to the disk
+/// is separate from the transaction that drops the last reference.
 pub(crate) fn remove_unnamed(transaction: &Connection, contents: impl IntoIterator<Item = i64>) -> Result<(), StorageError> {
-    if delete_unnamed(transaction, contents)? > 0 {
-        super::sqlite::vacuum(transaction, "PRAGMA incremental_vacuum")?;
-    }
-    Ok(())
-}
-
-/// Deletes those of `contents` that no record names any longer, and answers
-/// how many; their pages stay in the file.
-pub(crate) fn delete_unnamed(transaction: &Connection, contents: impl IntoIterator<Item = i64>) -> Result<usize, StorageError> {
     let mut remove = transaction.prepare_cached(
         "DELETE FROM contents WHERE id = ?1
            AND NOT EXISTS (SELECT 1 FROM block_contents WHERE content = ?1)
            AND NOT EXISTS (SELECT 1 FROM share_contents WHERE content = ?1)",
     )?;
-    let mut removed = 0;
     for content in contents {
-        removed += remove.execute([content])?;
+        remove.execute([content])?;
     }
-    Ok(removed)
+    Ok(())
 }
 
 /// `stored` decompressed, with the dictionary it was compressed with.

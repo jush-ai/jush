@@ -2,12 +2,15 @@
 //! holding its agent tree.
 //!
 //! - A conversation's handle is stable. The writer connection behind it opens on
-//!   demand, on a thread of its own. A held writer (`ConversationDb::hold`), a
-//!   live conversation's, stays open while the hold lasts; of the others, at
-//!   most a fixed number are open at once, the least recently used closing
-//!   first. Closing one loses nothing: the next call opens it again.
+//!   demand, on a thread of its own. A live tree or outstanding call holds
+//!   its writer open (`ConversationDb::hold`). Of the others, at most a fixed
+//!   number are open at once, the least recently used closing first. Closing
+//!   one loses nothing: the next call opens it again.
 //! - A read that needs no live session takes a short-lived read-only connection
 //!   on the blocking pool instead, which takes no writer and never creates a file.
+//! - Reads and writes that find enough free pages leave the file for one
+//!   background task. It gives the pages back in batches while the writer
+//!   is idle (`reclaim`).
 //! - A database of an earlier release is brought to the current schema by its
 //!   migration, which the backend runs for every conversation before it
 //!   serves, and which the first open or read of one that failed tries again,
@@ -15,7 +18,9 @@
 //! - A test may hold the commits of the checkpoints (`CommitHold`) and the
 //!   migrations of the databases (`MigrationHold`).
 
-use std::collections::HashMap;
+mod reclaim;
+
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,6 +31,7 @@ use jush_shared_types::BlobRef;
 use jush_web_api_protocol::ids::ConversationId;
 use hashlink::LruCache;
 use rusqlite::{Connection, OpenFlags};
+use tokio::sync::watch;
 
 use super::update::{self, Update};
 use super::{StorageError, schema, sqlite};
@@ -33,8 +39,8 @@ use super::{StorageError, schema, sqlite};
 /// The most writer connections open at once that no one holds.
 ///
 /// Bounded because each writer is an open database connection, and the
-/// operating system limits open files; the held ones are bounded by the live
-/// conversations that hold them.
+/// operating system limits open files. The others are bounded by the live
+/// trees and outstanding calls that hold them.
 pub const MAX_WRITERS: NonZeroUsize = NonZeroUsize::new(64).expect("64 is not zero");
 
 /// How a migration of a conversation's database reads a blob its values
@@ -77,6 +83,8 @@ struct Stores {
     /// Opening a database takes its file's turn, so two first calls cannot
     /// both create it and give it its schema.
     opening: KeyedSerialGate<DatabaseFile>,
+    /// The only receiver belongs to the task that returns free pages.
+    wake: watch::Sender<()>,
 }
 
 struct Writers {
@@ -85,6 +93,8 @@ struct Writers {
     held: HashMap<DatabaseFile, Held>,
     /// The writers of the files no one holds.
     open: LruCache<DatabaseFile, tokio_rusqlite::Connection>,
+    /// Files with space to reclaim, including any waiting for their last hold.
+    pending: HashSet<DatabaseFile>,
     closed: bool,
 }
 
@@ -104,10 +114,8 @@ impl Writers {
     fn insert(&mut self, file: DatabaseFile, writer: tokio_rusqlite::Connection) {
         match self.held.get_mut(&file) {
             Some(held) => held.writer = Some(writer),
-            // Beyond the limit, this drops the least recently used writer:
-            // calls already queued on it finish on its thread, which then
-            // closes the database, and the busy timeout covers their brief
-            // overlap with a writer opened again.
+            // Only idle writers can be evicted. An outstanding call holds
+            // its writer until the work on its thread ends.
             None => {
                 self.open.insert(file, writer);
             }
@@ -115,6 +123,7 @@ impl Writers {
     }
 
     fn remove(&mut self, file: &DatabaseFile) -> Option<tokio_rusqlite::Connection> {
+        self.pending.remove(file);
         match self.held.get_mut(file) {
             Some(held) => held.writer.take(),
             None => self.open.remove(file),
@@ -142,6 +151,9 @@ impl Drop for WriterHold {
         let writer = writers.held.remove(&self.file).and_then(|held| held.writer);
         if let (Some(writer), false) = (writer, writers.closed) {
             writers.insert(self.file.clone(), writer);
+        }
+        if writers.pending.contains(&self.file) {
+            self.stores.wake.send_replace(());
         }
     }
 }
@@ -174,23 +186,28 @@ pub struct ConversationDb {
 
 impl ConversationStores {
     /// The databases in `directory`, which is created if it is missing, with
-    /// at most `max_writers` writers open at once.
+    /// at most `max_writers` idle writers open at once.
     pub async fn open(
         directory: PathBuf,
         max_writers: NonZeroUsize,
         blobs: Arc<dyn ConversationBlobs>,
     ) -> Result<Self, StorageError> {
         tokio::fs::create_dir_all(&directory).await?;
-        Ok(Self(Arc::new(Stores {
+        let (wake, waiting) = watch::channel(());
+        let stores = Arc::new(Stores {
             directory,
             blobs,
             writers: Mutex::new(Writers {
                 held: HashMap::new(),
                 open: LruCache::new(max_writers.get()),
+                pending: HashSet::new(),
                 closed: false,
             }),
             opening: KeyedSerialGate::new(),
-        })))
+            wake,
+        });
+        tokio::spawn(reclaim::run(Arc::downgrade(&stores), waiting));
+        Ok(Self(stores))
     }
 
     pub fn directory(&self) -> &Path {
@@ -226,6 +243,9 @@ impl ConversationStores {
             let held: Vec<_> = writers.held.values_mut().filter_map(|held| held.writer.take()).collect();
             writers.open.drain().map(|(_, writer)| writer).chain(held).collect()
         };
+        // A batch may be using one of the writers or a file of its own.
+        self.0.wake.send_replace(());
+        self.0.wake.closed().await;
         let mut failures = Vec::new();
         for writer in writers {
             if let Err(error) = sqlite::close(writer).await {
@@ -369,8 +389,19 @@ impl ConversationDb {
         &self,
         work: impl FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
+        // An evicted writer can still have a transaction on its thread.
+        // Keep it out of the cache even if the caller stops waiting: a
+        // second writer reclaiming pages could invalidate its snapshot.
+        let hold = self.hold();
         let writer = self.writer().await?;
-        writer.call(work).await.map_err(sqlite::flatten)
+        writer.call(move |connection| {
+            let before = connection.total_changes();
+            let value = work(connection)?;
+            if connection.total_changes() != before {
+                hold.stores.notice_space(&hold.file, connection, None);
+            }
+            Ok(value)
+        }).await.map_err(sqlite::flatten)
     }
 
     async fn writer(&self) -> Result<tokio_rusqlite::Connection, StorageError> {
@@ -427,6 +458,12 @@ impl ConversationDb {
         if self.stores.lock().closed {
             return Err(StorageError::Closed);
         }
+        let (stores, file) = (self.stores.clone(), self.file.clone());
+        let work = move |connection: &Connection, file_bytes| {
+            let value = work(connection)?;
+            stores.notice_space(&file, connection, file_bytes);
+            Ok(value)
+        };
         let path = self.file.path(&self.stores.directory);
         let first = {
             let path = path.clone();
@@ -529,11 +566,13 @@ enum Cold<T, W> {
 /// holds the current schema; answers `None` when it holds nothing yet.
 fn read_current<T, W>(path: &Path, work: W) -> Result<Cold<T, W>, StorageError>
 where
-    W: FnOnce(&Connection) -> Result<T, StorageError>,
+    W: FnOnce(&Connection, Option<u64>) -> Result<T, StorageError>,
 {
-    if !path.try_exists()? {
-        return Ok(Cold::Read(None));
-    }
+    let bytes = match path.metadata() {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Cold::Read(None)),
+        Err(error) => return Err(error.into()),
+    };
     let mut connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -547,7 +586,7 @@ where
         return Ok(Cold::Read(None));
     }
     match schema::CONVERSATION.current(version) {
-        Some(true) => work(&transaction).map(|value| Cold::Read(Some(value))),
+        Some(true) => work(&transaction, Some(bytes)).map(|value| Cold::Read(Some(value))),
         Some(false) => Ok(Cold::Stale(work)),
         None => Err(StorageError::OtherSchema {
             path: path.to_owned(),
@@ -567,7 +606,7 @@ fn migrate_and_read<T, W>(
     work: W,
 ) -> Result<Option<T>, StorageError>
 where
-    W: FnOnce(&Connection) -> Result<T, StorageError>,
+    W: FnOnce(&Connection, Option<u64>) -> Result<T, StorageError>,
 {
     let work = match read_current(path, work)? {
         Cold::Read(value) => return Ok(value),
@@ -579,7 +618,7 @@ where
     )?;
     migrate(&mut connection, path, blobs)?;
     let transaction = connection.transaction()?;
-    work(&transaction).map(Some)
+    work(&transaction, None).map(Some)
 }
 
 /// Removes the database at `path` with the journal and logs beside it; one
