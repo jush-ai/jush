@@ -378,20 +378,29 @@ impl Shard {
             let disclose = Vault::manages(&user.id, entry);
             let started = Instant::now();
             let details = match services.provider_registry.details(entry, disclose).await {
-                Ok(details) => ProviderReading::Read(Box::new(details)),
-                Err(error) => ProviderReading::Failed {
-                    message: error.to_string(),
-                },
+                Ok(details) => {
+                    // The entries are read at once: the slowest one is what
+                    // the state's read waits for.
+                    tracing::debug!(
+                        event = "provider_details.read",
+                        provider = %entry.id,
+                        family = %entry.family,
+                        ms = millis(started),
+                        "an entry's details were read"
+                    );
+                    ProviderReading::Read(Box::new(details))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        event = "provider_details.read_failed",
+                        provider = %entry.id,
+                        family = %entry.family,
+                        ms = millis(started),
+                        "an entry's details could not be read"
+                    );
+                    ProviderReading::Failed { message: error.to_string() }
+                }
             };
-            // The entries are read at once: the slowest one is what the
-            // state's read waits for.
-            tracing::info!(
-                event = "provider_details.read",
-                provider = %entry.id,
-                family = %entry.family,
-                ms = millis(started),
-                "an entry's details were read"
-            );
             ProviderState {
                 provider: services.provider_registry.provider_dto(entry),
                 details,
