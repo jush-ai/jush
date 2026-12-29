@@ -15,7 +15,7 @@ use jush_provider_common::{
 };
 use jush_shared_types::{CacheTtl, Clock, Entry, FailureSource, OpaqueStatus, OpaqueView, ProviderErrorDiagnostics};
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, CONTENT_TYPE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use serde::Deserialize;
 
 use crate::{
@@ -44,6 +44,11 @@ pub(crate) fn run(
         }
         let model = request.model_id.clone();
         let conversation = request.conversation.clone();
+        let session = if shared.messages_url.host_str() != Some("api.anthropic.com") && conversation.is_some() {
+            HeaderValue::from_str(request.gateway_session()).ok()
+        } else {
+            None
+        };
         // Only a session's request marks what it caches.
         let lifetime = shared
             .cache_ttl
@@ -72,6 +77,9 @@ pub(crate) fn run(
             let mut post = http.post(shared.messages_url.clone()).for_conversation(conversation.as_deref());
             if let Some(key) = &shared.api_key {
                 post = post.header("x-api-key", key.clone());
+            }
+            if let Some(id) = &session {
+                post = post.header("x-claude-code-session-id", id.clone());
             }
             post.header("anthropic-version", ANTHROPIC_VERSION)
                 .header(CONTENT_TYPE, "application/json")

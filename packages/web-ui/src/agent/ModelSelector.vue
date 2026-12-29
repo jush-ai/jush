@@ -9,9 +9,9 @@ import IndeterminateSpinner from '../ui/IndeterminateSpinner.vue'
 import Dropdown from '@jush-ai/web-ui/ui/Dropdown.vue'
 import Tooltip from '@jush-ai/web-ui/ui/Tooltip.vue'
 import { isFastMode } from './fast-mode'
-import { composerModel, type ModelSettings, type ModelSettingsChange } from './model-selection'
+import { composerModel, PERSISTENT_EFFORT, type ModelSettings, type ModelSettingsChange } from './model-selection'
 import type { ContextLimitChange } from './context-limit'
-import { buildReasoningState, reasoningOptionLabel } from './reasoning'
+import { buildReasoningState, effortWord, reasoningOptionLabel } from './reasoning'
 import ModelMenu from './ModelMenu.vue'
 
 const props = defineProps<{
@@ -33,14 +33,7 @@ const emit = defineEmits<{
   contextLimit: [change: ContextLimitChange]
 }>()
 
-const state = computed(() =>
-  composerModel(
-    props.providers,
-    props.models,
-    props.settings?.providerId,
-    props.settings?.modelId,
-  ),
-)
+const state = computed(() => composerModel(props.providers, props.models, props.settings))
 // The menu marks the model the chip shows. Where nothing is chosen the chip
 // shows the first usable model, which the menu would not otherwise mark.
 const menuSettings = computed(() => {
@@ -50,9 +43,13 @@ const menuSettings = computed(() => {
   return { thinkingEffort: null, serviceTierId: null, ...props.settings, providerId: shown.providerId, modelId: shown.modelId }
 })
 const icons = useIconPx()
-const unavailable = computed(() => state.value.kind === 'unavailable')
+const unavailable = computed(() => {
+  if (state.value.kind === 'effort-unavailable')
+    return t('models.effortUnavailable')
+  return state.value.kind === 'unavailable' ? t('models.unavailable') : null
+})
 const selected = computed(() =>
-  state.value.kind === 'ready' ? state.value.selected : null,
+  state.value.kind === 'ready' || state.value.kind === 'effort-unavailable' ? state.value.selected : null,
 )
 const fast = computed(() =>
   isFastMode(selected.value?.model, props.settings?.serviceTierId),
@@ -60,6 +57,8 @@ const fast = computed(() =>
 // The chip names the reasoning level beside the model, quieter than the name,
 // so the current effort is visible without opening the menu.
 const reasoningLabel = computed(() => {
+  if (state.value.kind === 'effort-unavailable')
+    return effortWord(PERSISTENT_EFFORT)
   const reasoning = buildReasoningState(selected.value?.model ?? null)
   return reasoning ? reasoningOptionLabel(reasoning, props.settings?.thinkingEffort ?? null) : ''
 })
@@ -92,7 +91,7 @@ const labelText = computed(() => {
       <span class="min-w-0 truncate pl-1.5">{{ labelText }}</span>
     </span>
     <Dropdown
-      v-else-if="state.kind === 'ready' || state.kind === 'unavailable'"
+      v-else-if="state.kind !== 'none'"
       :overlay-store="appOverlayStore"
       variant="ghost"
       width="shrink"
@@ -114,7 +113,7 @@ const labelText = computed(() => {
             >{{ reasoningLabel }}</span>
           </span>
           <Zap v-if="fast" :size="icons.chip" class="ml-1 shrink-0" />
-          <Tooltip v-if="unavailable" :content="t('models.unavailable')">
+          <Tooltip v-if="unavailable" :content="unavailable">
             <TriangleAlert
               :size="icons.chip"
               class="ml-1 shrink-0 text-on-warning"

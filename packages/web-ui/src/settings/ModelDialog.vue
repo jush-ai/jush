@@ -56,8 +56,8 @@ const props = defineProps<{
   model: SettingsModelDraft
   /** The ids of the entry's other models, which this one's id may not take. */
   takenIds?: readonly string[]
-  /** The API a compatible entry speaks; null or absent for a vendor's entry. */
-  compatibleApi?: SettingsWireApi | null
+  /** The protocol whose options this model's operator can set. */
+  editableApi?: SettingsWireApi | null
 }>()
 
 const emit = defineEmits<{
@@ -97,6 +97,16 @@ const text = computed(() => (draft.value.kind ?? 'text') === 'text')
 const title = computed(() =>
   props.mode === 'edit' ? t('modelDialog.edit') : draft.value.name || draft.value.id,
 )
+
+// A switch away from Responses keeps saved fixed efforts. Offer Extra High
+// until Save, so the operator can deselect it and undo that edit too.
+const efforts = computed(() => THINKING_EFFORTS.filter((effort) => {
+  if (props.editableApi === 'openai-responses')
+    return true
+  if (effort === 'xhigh')
+    return props.model.efforts.includes(effort)
+  return effort !== 'persistent'
+}))
 
 const thinkingForms = computed(() => (['effort', 'budget'] as const).map((value) => ({
   value,
@@ -256,13 +266,13 @@ function save(): void {
             :description="editable ? t('modelDialog.reasoningDescription') : undefined"
             :compact="!editable"
           >
-            <!-- On a phone the efforts wrap rather than run past the row's start. -->
-            <span v-if="editable" class="flex justify-end gap-2 phone:flex-wrap">
+            <span v-if="editable" class="flex flex-wrap justify-end gap-2">
               <button
-                v-for="effort in THINKING_EFFORTS"
+                v-for="effort in efforts"
                 :key="effort"
                 type="button"
-                class="h-6 cursor-default select-none rounded-md px-2 text-control-sm transition-colors duration-200 ease-out phone:h-hit-sm phone:px-3"
+                class="h-6 cursor-default select-none whitespace-nowrap rounded-md px-2 text-control-sm transition-colors duration-200 ease-out phone:h-hit-sm phone:px-3"
+                :aria-pressed="draft.efforts.includes(effort)"
                 data-drawn-target
                 :class="
                   draft.efforts.includes(effort)
@@ -280,14 +290,14 @@ function save(): void {
           </SettingsRow>
           <!-- A compatible API's model alone, which is always its list's to edit. -->
           <SettingsRow
-            v-if="editable && compatibleApi === 'anthropic-messages'"
+            v-if="editable && editableApi === 'anthropic-messages'"
             :label="t('modelDialog.thinking')"
             :description="t('modelDialog.thinkingDescription')"
           >
             <Segmented v-model="thinkingForm" size="sm" :options="thinkingForms" />
           </SettingsRow>
           <SettingsRow
-            v-if="editable && compatibleApi === 'openai-chat'"
+            v-if="editable && editableApi === 'openai-chat'"
             :label="t('modelDialog.interleavedThinking')"
             :description="t('modelDialog.interleavedThinkingDescription')"
           >

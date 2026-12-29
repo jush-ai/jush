@@ -874,12 +874,14 @@ async fn pass(
                 facts.summary_tokens = Some(summary_tokens);
                 s.update(|core| {
                     let model = core.model.clone();
+                    let turn = core.running_turn();
                     let boundary = core.transcript.insert_compaction_boundary(
                         view.start + cut,
                         &model,
                         summary,
                         summary_tokens,
                         kept,
+                        turn.as_ref(),
                     );
                     core.transcript
                         .push_compaction_marker(&model, boundary, compacted_tokens, idle, began);

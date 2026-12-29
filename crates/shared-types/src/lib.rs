@@ -115,7 +115,7 @@ pub use board::{
     ConversationBoard,
 };
 pub use block::{
-    AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
+    AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, ScheduleMark, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry, TurnEntry,
     CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, SKILLS_SOURCE, INSTRUCTIONS_SOURCE, InstructionEntry, NODE_CAPABILITIES_SOURCE, PERSISTENT_MODE_SOURCE, PINNED_DOCUMENTS_SOURCE, PROJECT_PEERS_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
     WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
     TextBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus, UserBlock, WakeupBlock, client_block,
@@ -160,7 +160,7 @@ pub use media::{
     model_media_type_for, model_reads_images, parse_aspect_ratio,
 };
 pub use model::{
-    ATTACHMENT_FILE_EXTENSIONS, AUDIO_FILE_EXTENSIONS, FileExtension, IMAGE_FILE_EXTENSIONS, modality_extensions, Model, ModelSelection, PERSISTENT_EFFORT, THINKING_OFF,
+    ATTACHMENT_FILE_EXTENSIONS, AUDIO_FILE_EXTENSIONS, FileExtension, IMAGE_FILE_EXTENSIONS, modality_extensions, Model, ModelSelection, DEFAULT_PERSISTENT_BUDGET_SECONDS, PERSISTENT_EFFORT, THINKING_OFF,
     ModelWire, ThinkingCapability, ThinkingConfig, ThinkingForm, ThinkingSummary, TokenUsage, VIDEO_FILE_EXTENSIONS,
     file_extension_support, model_accepts_images, model_accepts_video,
 };

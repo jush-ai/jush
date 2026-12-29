@@ -358,8 +358,7 @@ const modelEditors: {
   mode: 'edit' | 'view'
   model: SettingsModelDraft
   error?: ShownError
-  /** The API of the compatible entry the model is of; absent for a vendor's. */
-  compatibleApi?: 'anthropic-messages' | 'openai-chat'
+  editableApi?: 'anthropic-messages' | 'openai-chat' | 'openai-responses'
 }[] = [
   { variant: 'view', mode: 'view', model },
   { variant: 'edit · Save works a moment', mode: 'edit', model },
@@ -373,13 +372,28 @@ const modelEditors: {
     variant: 'edit · a compatible API on Messages: Thinking',
     mode: 'edit',
     model: { ...model, id: 'gateway-large', name: 'Gateway Large', thinkingForm: 'budget' },
-    compatibleApi: 'anthropic-messages',
+    editableApi: 'anthropic-messages',
+  },
+  {
+    variant: 'edit · Responses: Persistent reasoning',
+    mode: 'edit',
+    model: {
+      ...model, id: 'gateway-reasoner', name: 'Gateway Reasoner',
+      efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'],
+    },
+    editableApi: 'openai-responses',
   },
   {
     variant: 'edit · a compatible API on Chat Completions: Interleaved thinking',
     mode: 'edit',
     model: { ...model, id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', extensions: [], interleavedThinking: true },
-    compatibleApi: 'openai-chat',
+    editableApi: 'openai-chat',
+  },
+  {
+    variant: 'edit · Chat Completions after Responses: remove Extra High',
+    mode: 'edit',
+    model: { ...model, id: 'gateway-reasoner', name: 'Gateway Reasoner', efforts: ['low', 'xhigh'] },
+    editableApi: 'openai-chat',
   },
   { variant: 'edit · an ID another model has', mode: 'edit', model: { ...model, id: 'claude-opus-5-5' } },
   {
@@ -744,7 +758,7 @@ const resetPhases: {
                 :model="editor.model"
                 :error="editor.error"
                 :taken-ids="otherIds"
-                :compatible-api="editor.compatibleApi"
+                :editable-api="editor.editableApi"
                 @close="close"
                 @save="(saved) => finishSlowly(close, `Save ${saved.name || saved.id}`)"
                 @delete="finish(close, `Ask Before Deleting ${editor.model.name || editor.model.id}`)"

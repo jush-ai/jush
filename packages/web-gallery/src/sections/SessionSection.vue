@@ -1339,6 +1339,7 @@ const persistentSettings = ref<ModelSettings>({
   thinkingEffort: 'persistent',
   serviceTierId: null,
 })
+const unavailableEffort = ref<ModelSettings>({ ...persistentSettings.value, modelId: 'gpt-5' })
 const persistentMenuSettings = ref<ModelSettings>({
   providerId: 'openai',
   modelId: 'gpt-6-astra',
@@ -2301,7 +2302,7 @@ onBeforeUnmount(() => {
 
       <GallerySection
         title="ModelSelector"
-        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. When a model offers Persistent reasoning, it sits at the bottom of the Reasoning submenu below a divider with an infinity icon. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
+        note="The model dropdown aligns to the trigger’s right edge, extending to the left. A new conversation inherits the saved model, reasoning and Fast Mode; the product adapter persists this preference to the backend. When a model offers Persistent reasoning, it sits at the bottom of the Reasoning submenu below a divider with an infinity icon. When it no longer does, the chip warns and Send waits for a choice. Pick the same model again to use its current default. A model of 500K or more offers a Context row: the limit is the user’s for that model in every conversation, so the context specimens share one store, and the usage indicator counts against the limit."
       >
         <div class="specimen-stack">
           <GallerySpecimen variant="new conversation · saved choice">
@@ -2331,6 +2332,15 @@ onBeforeUnmount(() => {
               :models="composerModels"
               :settings="persistentSettings"
               @change="changePersistent"
+              @context-limit="setGalleryContextLimit"
+            />
+          </GallerySpecimen>
+          <GallerySpecimen variant="persistent no longer available · select the same model again">
+            <ModelSelector
+              :providers="demoProviders"
+              :models="composerModels"
+              :settings="unavailableEffort"
+              @change="(change) => unavailableEffort = applyModelChange(unavailableEffort, change)"
               @context-limit="setGalleryContextLimit"
             />
           </GallerySpecimen>

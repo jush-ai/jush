@@ -131,7 +131,7 @@ pub(crate) fn run(
             model,
         };
         let received = responses::sse_events(response.bytes_stream(), LABEL, cancel.clone());
-        let mut events = std::pin::pin!(responses::map_events(received, vendor, RecordOwner { tag: SIGNATURE_TAG.into(), name: LABEL.into() }, cancel));
+        let mut events = std::pin::pin!(responses::map_events(received, vendor, RecordOwner { tag: SIGNATURE_TAG.into(), name: LABEL.into() }, cancel, None));
         while let Some(event) = events.next().await {
             yield event;
         }

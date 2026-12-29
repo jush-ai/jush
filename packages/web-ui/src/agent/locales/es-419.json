@@ -381,6 +381,7 @@
       "persistent": "Persistente"
     },
     "loading": "Cargando modelos…",
+    "effortUnavailable": "La opción Persistente no está disponible. Vuelve a elegir el modelo para usar su configuración predeterminada.",
     "unavailable": "Este modelo no está disponible. Elige otro para enviar."
   },
   "workflows": {

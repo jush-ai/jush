@@ -141,6 +141,11 @@ impl ApiKeyConfig {
     pub fn is_compatible(&self) -> bool {
         self.vendor_id.is_none()
     }
+
+    /// A missing wire means Responses only in the OpenAI family.
+    pub fn speaks_responses(&self, family: &str) -> bool {
+        family == "openai" && self.wire_api.unwrap_or_default() == WireApi::Responses
+    }
 }
 
 impl ProviderEntry {

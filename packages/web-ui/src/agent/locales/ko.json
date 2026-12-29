@@ -381,6 +381,7 @@
       "persistent": "지속"
     },
     "loading": "모델을 불러오는 중…",
+    "effortUnavailable": "‘지속’을 사용할 수 없습니다. 기본 설정을 사용하려면 모델을 다시 선택하십시오.",
     "unavailable": "이 모델을 사용할 수 없습니다. 다른 모델을 선택한 후 보내십시오."
   },
   "workflows": {

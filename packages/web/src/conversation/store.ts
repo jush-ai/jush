@@ -591,12 +591,7 @@ export const useConversations = defineStore('conversations', () => {
    * usable model while it has none chosen.
    */
   function shownSettings(conversation: Conversation): ModelSettings {
-    const pick = composerModel(
-      resources.providerInfos,
-      resources.models,
-      conversation.model.providerId,
-      conversation.model.modelId,
-    )
+    const pick = composerModel(resources.providerInfos, resources.models, conversation.model)
     if (!pick.providerId || !pick.modelId) {
       return conversation.model
     }

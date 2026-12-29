@@ -132,6 +132,11 @@ function changeProvider(
   if (patch.wireApi !== undefined && patch.cacheTtl === undefined) {
     entry.cacheTtl = galleryCacheTtl(entry as MockProvider, kept)
   }
+  if (patch.wireApi !== undefined && patch.wireApi !== 'openai-responses') {
+    for (const model of entry.models) {
+      model.efforts = model.efforts.filter((effort) => effort !== 'persistent')
+    }
+  }
   if (patch.apiKey !== undefined) {
     // As in the product, the page never gets a stored key back: only whether
     // one exists, none once the field was emptied.

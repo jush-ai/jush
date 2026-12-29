@@ -443,14 +443,7 @@ function saveKey(event: KeyboardEvent) {
   }
 }
 
-const modelState = computed(() =>
-  composerModel(
-    props.providers,
-    props.models,
-    props.modelSettings?.providerId,
-    props.modelSettings?.modelId,
-  ),
-)
+const modelState = computed(() => composerModel(props.providers, props.models, props.modelSettings))
 /**
  * The models are still loading. The page cannot tell yet whether the message
  * can go.
@@ -476,6 +469,9 @@ const sendDisabled = computed(
 const sendBlockReason = computed(() => {
   if (modelState.value.kind === 'unavailable') {
     return t('composer.modelUnavailable')
+  }
+  if (modelState.value.kind === 'effort-unavailable') {
+    return t('models.effortUnavailable')
   }
   if (modelsLoading.value) {
     return t('composer.modelsLoading')

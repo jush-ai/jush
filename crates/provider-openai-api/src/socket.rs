@@ -15,7 +15,7 @@
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use http::{HeaderMap, StatusCode, header::AUTHORIZATION};
+use http::{HeaderMap, StatusCode};
 use jush_provider_common::{
     ProviderFailure, ProviderHttp, SendError, Socket, SocketError, DeviceRefusal, read_http_failure,
     responses_socket::{Encoded, Events, KeptSocket, Missed, Wire, log_fallback},
@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{Shared, run::LABEL};
 
 /// How long a WebSocket may take to open.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long an endpoint may take to say anything of a request, the first word
 /// that it took it included. One that takes the handshake and then says
@@ -93,7 +93,7 @@ pub(crate) async fn offer(shared: &Shared, http: &ProviderHttp, kept: &KeptSocke
             return Offered::NotTaken;
         }
         Err(Missed::NoSocket | Missed::Lost) => {
-            let socket = match connect(shared, http, ask.conversation).await {
+            let socket = match connect(shared, http, ask.scope[0], ask.conversation).await {
                 Ok(socket) => socket,
                 Err(NotOpen::Device(failure)) => return Offered::Refused(failure),
                 Err(NotOpen::Unable) => {
@@ -141,11 +141,8 @@ enum NotOpen {
     Key,
 }
 
-async fn connect(shared: &Shared, http: &ProviderHttp, conversation: Option<&str>) -> Result<Socket, NotOpen> {
-    let mut headers = HeaderMap::new();
-    if let Some(authorization) = &shared.authorization {
-        headers.insert(AUTHORIZATION, authorization.clone());
-    }
+async fn connect(shared: &Shared, http: &ProviderHttp, cache_session: &str, conversation: Option<&str>) -> Result<Socket, NotOpen> {
+    let headers = shared.inference_headers(cache_session);
     let opening = http.websocket(&shared.url, &headers, conversation);
     let error = match tokio::time::timeout(CONNECT_TIMEOUT, opening).await {
         Ok(Ok((socket, _))) => return Ok(socket),

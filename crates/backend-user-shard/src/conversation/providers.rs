@@ -30,7 +30,7 @@ use jush_provider_common::{
 use jush_provider_registry::rotation::{Candidate, Choice, ReadAgain, Running, USED_UP_FOR_MS, window_used_up};
 use jush_shared_types::{
     AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, ModelWire, NodeId,
-    QuotaWindowName, Rotation, Timestamp, UnavailableSetting, session_context_window,
+    PERSISTENT_EFFORT, QuotaWindowName, Rotation, ThinkingCapability, Timestamp, UnavailableSetting, session_context_window,
 };
 use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
@@ -533,6 +533,18 @@ impl ConversationRuntime {
         let (selection, wire) = current_selection_with_wire(&self.scope.services, &entry, requested)
             .await
             .map_err(|error| refused(error.to_string(), None))?;
+        // A protocol or catalog edit can retire Persistent. Refuse the
+        // request, not the open: the user needs the menu to choose again.
+        if selection.thinking_effort() == Some(PERSISTENT_EFFORT)
+            && let EntryCredential::ApiKey(config) = &entry.credential
+            && !self.scope.services.provider_registry.reads_directory(&entry)
+            && (!config.speaks_responses(&entry.family) || !selection.model.thinking.iter().any(|capability| {
+                matches!(capability, ThinkingCapability::Adaptive { efforts } | ThinkingCapability::Effort { efforts, .. }
+                    if efforts.iter().any(|effort| effort == PERSISTENT_EFFORT))
+            }))
+        {
+            return Err(refused("Persistent is unavailable. Select the model again to use its default.", None));
+        }
         let rotation = entry.rotation();
         let (account, announce) = match rotation {
             Rotation::Manual => {

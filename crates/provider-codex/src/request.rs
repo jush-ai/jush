@@ -8,7 +8,7 @@ use jush_provider_common::{
     InferenceRequest, Searches,
     openai_request::{
         AssistantReplay, InputItem, Reasoning, ReasoningReplay, ResponsesDialect, ResponsesTool,
-        SummaryOff, ToolMedia, prompt_cache_key, responses_input, responses_reasoning,
+        CODEX_PERSISTENT_EFFORT, SummaryOff, ToolMedia, prompt_cache_key, responses_input, responses_reasoning, session_header,
     },
     responses_socket::Encoded,
 };
@@ -20,10 +20,6 @@ use jush_shared_types::{PERSISTENT_EFFORT, ThinkingConfig, is_blank};
 use serde::Serialize;
 
 use crate::{SIGNATURE_TAG, auth::Credentials, session::TURN_STATE_HEADER};
-
-/// The wire value the Codex Responses endpoint expects for persistent
-/// reasoning to lift the per-turn effort cap.
-const PERSISTENT_WIRE_EFFORT: &str = "disabled";
 
 /// Legacy Codex CLI alias dropped from the catalog. Pre-upgrade conversations
 /// or restored subagents that still hold `"ultra"` resolve to `"xhigh"` on the
@@ -53,7 +49,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Encoded 
         .baseline_thinking
         .as_ref()
         .or(request.thinking.as_ref());
-    let mut input = responses_input(&request.items, &dialect);
+    let mut input = responses_input(request, &dialect);
     if !is_blank(&request.system_prompt) {
         input.insert(0, InputItem::developer(&request.system_prompt));
     }
@@ -85,7 +81,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Encoded 
 /// `configuration_update` items.
 fn wire_effort(effort: &str) -> &str {
     match effort {
-        PERSISTENT_EFFORT => PERSISTENT_WIRE_EFFORT,
+        PERSISTENT_EFFORT => CODEX_PERSISTENT_EFFORT,
         LEGACY_ULTRA_EFFORT => LEGACY_ULTRA_WIRE_EFFORT,
         other => other,
     }
@@ -173,9 +169,7 @@ pub(crate) fn inference_headers(
     );
     headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    // An id that is not header text cannot name the session in a header; the
-    // body's cache key still does.
-    if let Ok(session) = HeaderValue::from_str(&prompt_cache_key(cache_session)) {
+    if let Some(session) = session_header(cache_session) {
         headers.insert("session-id", session);
     }
     if let Ok(thread) = HeaderValue::from_str(&prompt_cache_key(thread_id)) {

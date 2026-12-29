@@ -490,8 +490,30 @@ impl TranscriptLog {
         summary: String,
         summary_tokens: u64,
         kept: Vec<KeptMessage>,
+        turn: Option<&TurnId>,
     ) -> BlockId {
         let (id, created_at) = self.stamp();
+        // The vendor may have recorded state that belongs to this turn,
+        // independent of the history a summary replaces. This also carries
+        // a previous boundary's copy through a second pass.
+        let mut entries = Vec::new();
+        if let Some(turn) = turn {
+            let mut seen = std::collections::HashSet::new();
+            for at in (self.replay_start() - self.start..index - self.start).rev() {
+                let block = &self.blocks[at];
+                for entry in block.entries().iter().rev() {
+                    let Some(state) = entry.turn() else { continue };
+                    if !seen.insert(state.owner) { continue }
+                    let mut entry = entry.clone();
+                    if super::replay::replay_turn_entry(&mut entry, block, &self.blocks[at + 1..])
+                        && entry.turn().is_some_and(|state| state.turn == turn.as_str())
+                    {
+                        entries.push(entry);
+                    }
+                }
+            }
+            entries.reverse();
+        }
         // It continues the request of the block before it; at the window's
         // start, the request the block after it continues.
         let offset = index - self.start;
@@ -511,7 +533,7 @@ impl TranscriptLog {
             summary,
             summary_tokens,
             kept,
-            entries: Vec::new(),
+            entries,
         });
         // The blocks it moves past the boundary keep their versions;
         // the boundary shows none.

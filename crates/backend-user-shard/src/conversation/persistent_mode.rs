@@ -14,11 +14,7 @@
 use futures_util::future::LocalBoxFuture;
 use jiff::{SignedDuration, tz::TimeZone};
 use jush_agent_tools::{ContextAnswer, ContextSource, NodeContext, SeenBlock};
-use jush_shared_types::{PERSISTENT_EFFORT, PERSISTENT_MODE_SOURCE, Timestamp, TurnId};
-
-/// Default turn time budget (24 hours) when the catalog does not advertise a
-/// model-specific persistent budget.
-const DEFAULT_PERSISTENT_BUDGET_SECONDS: u32 = 86_400;
+use jush_shared_types::{DEFAULT_PERSISTENT_BUDGET_SECONDS, PERSISTENT_EFFORT, PERSISTENT_MODE_SOURCE, Timestamp, TurnId};
 
 /// Marker present only in retirement notices so `seen` distinguishes active
 /// persistent blocks from disabled ones without extra stored metadata.

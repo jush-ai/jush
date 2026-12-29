@@ -820,10 +820,10 @@ const takenIds = computed(() => {
   const provider = props.providers.find((entry) => entry.id === editor?.providerId)
   return provider?.models.map((m) => m.id).filter((id) => id !== editor?.original?.id) ?? []
 })
-/** The API the edited model's entry speaks, when the entry is a compatible API's. */
-const compatibleApi = computed(() => {
+/** A manual Responses list can set efforts on vendor entries too. */
+const editableApi = computed(() => {
   const provider = props.providers.find((entry) => entry.id === modelEditor.value?.providerId)
-  return provider?.compatible ? provider.wireApi : null
+  return provider?.compatible || provider?.wireApi === 'openai-responses' ? provider.wireApi : null
 })
 
 /** Add Model, a search over models.dev, for the entry `providerId`. */
@@ -2336,7 +2336,7 @@ a vendor entry's switch and its vendor's
       :operation="modelSaving(modelEditor)"
       :model="modelEditor.model"
       :taken-ids="takenIds"
-      :compatible-api="compatibleApi"
+      :editable-api="editableApi"
       @close="modelEditor.open = false"
       @save="saveModel"
       @delete="deleteEditedModel"

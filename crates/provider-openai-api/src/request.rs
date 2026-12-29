@@ -7,15 +7,26 @@ use std::borrow::Cow;
 use jush_provider_common::{
     InferenceRequest, json_body,
     openai_request::{
-        AssistantReplay, ChatMessage, ChatTool, Reasoning,
+        AssistantReplay, ChatMessage, ChatTool, CODEX_PERSISTENT_EFFORT, InputItem, Reasoning,
         ReasoningReplay, ResponsesDialect, ResponsesTool, SummaryOff, ToolMedia, chat_messages,
         PromptCacheOptions, prompt_cache_key, reasoning_effort, responses_input, responses_reasoning,
     },
     files::Named,
     responses_socket::Encoded,
+    wire::responses::persistent::Protocol,
 };
-use jush_shared_types::is_blank;
+use jush_shared_types::{ThinkingSummary, is_blank};
 use serde::Serialize;
+
+/// Starting with GPT-6.2 the vendor renders `instructions` after the input,
+/// beyond every cache breakpoint. Other vendors may need that field.
+fn instructions_last(model: &str) -> bool {
+    let Some(version) = model.strip_prefix("gpt-").and_then(|id| id.split('-').next()) else {
+        return false;
+    };
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    matches!((major.parse::<u32>(), minor.parse::<u32>()), (Ok(a), Ok(b)) if (a, b) >= (6, 2))
+}
 
 /// The body of a Responses request, for HTTP or a WebSocket.
 /// `signature_tag` names the entry's vendor, whose reasoning alone is
@@ -23,19 +34,44 @@ use serde::Serialize;
 pub(crate) fn responses(
     request: &InferenceRequest,
     signature_tag: &str,
+    persistent: Option<Protocol>,
+    cache_session: &str,
     cache_ttl: Option<&str>,
     files: Option<&Named>,
 ) -> Encoded {
+    let hosted = persistent == Some(Protocol::Hosted);
     let dialect = ResponsesDialect {
         signature_tag,
-        assistant: AssistantReplay::Minimal,
-        reasoning: ReasoningReplay::Replayable,
+        assistant: if hosted { AssistantReplay::Hosted } else { AssistantReplay::Minimal },
+        reasoning: if hosted { ReasoningReplay::Whole } else { ReasoningReplay::Replayable },
         tool_media: ToolMedia::FollowUp,
         searches: None,
         reasoning_updates: None,
         files,
     };
-    let has_tools = !request.tools.is_empty();
+    let mut input = responses_input(request, &dialect);
+    let mut instructions = (!is_blank(&request.system_prompt)).then_some(request.system_prompt.as_str());
+    if (persistent.is_some() || instructions_last(&request.model_id)) && let Some(prompt) = instructions.take() {
+        input.insert(0, InputItem::developer_context(prompt));
+    }
+    let tools: Vec<_> = request.tools.iter()
+        .map(|tool| Tool::Function(ResponsesTool::new(tool, false)))
+        .chain(hosted.then_some(Tool::Hosted(Hosted::Clock)))
+        .collect();
+    let has_tools = !tools.is_empty();
+    let reasoning = responses_reasoning(request.thinking.as_ref(), SummaryOff::Omitted).map(|mut fixed| {
+        match persistent {
+            Some(Protocol::Hosted) => Choice::Persistent {
+                experimental: Experimental { persistent: Persistent { deadline: "24h" } },
+                summary: fixed.summary,
+            },
+            Some(Protocol::Codex) => {
+                fixed.effort = CODEX_PERSISTENT_EFFORT;
+                Choice::Effort(fixed)
+            }
+            None => Choice::Effort(fixed),
+        }
+    });
     // The key routes a session's requests together, and the vendor caches by
     // prefix on its own, finding an earlier entry at most 20 message endings
     // back. Replay puts each call's result right after its call, so a turn that
@@ -51,22 +87,52 @@ pub(crate) fn responses(
         model: &request.model_id,
         store: false,
         include: ["reasoning.encrypted_content"],
-        prompt_cache_key: prompt_cache_key(request.cache_session()),
+        prompt_cache_key: prompt_cache_key(cache_session),
         prompt_cache_options: PromptCacheOptions::of(request, cache_ttl),
         max_output_tokens: request.max_output_tokens().map(|limit| limit.get()),
-        instructions: (!is_blank(&request.system_prompt)).then_some(request.system_prompt.as_str()),
-        tools: request
-            .tools
-            .iter()
-            .map(|tool| ResponsesTool::new(tool, false))
-            .collect(),
+        instructions,
+        tools,
         tool_choice: has_tools.then_some("auto"),
         parallel_tool_calls: has_tools.then_some(true),
-        reasoning: responses_reasoning(request.thinking.as_ref(), SummaryOff::Omitted),
+        reasoning,
         service_tier: request.service_tier_id.as_deref(),
     };
     // A socket's messages always stream, and take no field that says so.
-    Encoded::new(&body, responses_input(&request.items, &dialect), "\"stream\":true")
+    Encoded::new(&body, input, "\"stream\":true")
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Tool<'a> {
+    Function(ResponsesTool<'a>),
+    Hosted(Hosted),
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Hosted {
+    Clock,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Choice<'a> {
+    Effort(Reasoning<'a>),
+    Persistent {
+        experimental: Experimental,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        summary: Option<ThinkingSummary>,
+    },
+}
+
+#[derive(Serialize)]
+struct Experimental {
+    persistent: Persistent,
+}
+
+#[derive(Serialize)]
+struct Persistent {
+    deadline: &'static str,
 }
 
 /// Every field of a Responses request but `input`.
@@ -85,13 +151,13 @@ struct ResponsesBody<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    tools: Vec<ResponsesTool<'a>>,
+    tools: Vec<Tool<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_choice: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<Reasoning<'a>>,
+    reasoning: Option<Choice<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     service_tier: Option<&'a str>,
 }

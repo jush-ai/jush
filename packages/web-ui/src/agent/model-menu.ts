@@ -5,18 +5,18 @@ import { contextLimitOptions, contextOptionLabels, type ContextLimitOption } fro
 import { fastServiceTier, isFastMode } from './fast-mode'
 import {
   composerModel,
-  resolveSelectedModel,
+  PERSISTENT_EFFORT,
   type ModelSettings,
   type SelectedModel,
 } from './model-selection'
-import { buildReasoningState, reasoningOptionIndex, reasoningOptionLabel } from './reasoning'
+import { buildReasoningState, effortWord, reasoningOptionIndex, reasoningOptionLabel } from './reasoning'
 
 /**
  * What the model menu offers for `settings`: each row it shows, null for one it
  * leaves out.
  */
 export interface ModelMenuRows {
-  /** The model the settings name, when the menu can send with it. */
+  /** The available model the settings name, even if its saved effort is gone. */
   selected: SelectedModel | null
   /**
    * The choice of no model of its own at the top, chosen while the settings
@@ -83,15 +83,15 @@ export function modelMenuRows(
   standIn: boolean,
 ): ModelMenuRows {
   const standInChosen = standIn && !settings
-  const selected = standInChosen
-    ? null
-    : resolveSelectedModel(providers, models, settings?.providerId, settings?.modelId)
+  const choice = settings?.providerId && settings.modelId ? composerModel(providers, models, settings) : null
+  const reset = choice?.kind === 'effort-unavailable'
+  const selected = choice && (choice.kind === 'ready' || reset) ? choice.selected : null
   const model = selected?.model ?? null
   const effort = settings?.thinkingEffort ?? null
 
   const tier = fastServiceTier(model)
   const reasoning = buildReasoningState(model)
-  const reasoningIndex = reasoning ? reasoningOptionIndex(reasoning, effort) : -1
+  const reasoningIndex = reasoning && !reset ? reasoningOptionIndex(reasoning, effort) : -1
   const limit = model?.contextLimit ?? null
   const contextOptions = model ? contextLimitOptions(model, limit) : []
 
@@ -101,7 +101,7 @@ export function modelMenuRows(
     fast: tier ? { tier, on: isFastMode(model, settings?.serviceTierId) } : null,
     reasoning: reasoning
       ? {
-          value: reasoningOptionLabel(reasoning, effort),
+          value: reset ? effortWord(PERSISTENT_EFFORT) : reasoningOptionLabel(reasoning, effort),
           options: reasoning.options.map((option, index) => ({ ...option, selected: index === reasoningIndex })),
         }
       : null,
@@ -111,9 +111,7 @@ export function modelMenuRows(
     model: {
       // A choice the menu cannot send with still names itself, as the
       // composer's chip does; settings that name no model show none.
-      value: standInChosen || !settings?.providerId || !settings.modelId
-        ? ''
-        : model?.name ?? composerModel(providers, models, settings.providerId, settings.modelId).label,
+      value: choice?.label ?? '',
       groups: providers
         .filter((provider) => (provider.isAvailable || provider.setupReason !== undefined) && (models[provider.id]?.length ?? 0) > 0)
         .map((provider) => ({
@@ -121,7 +119,8 @@ export function modelMenuRows(
           unchoosable: provider.isAvailable ? null : provider.setupReason ?? null,
           models: (models[provider.id] ?? []).map((candidate) => ({
             model: candidate,
-            selected: selected?.providerId === provider.id && selected.modelId === candidate.id,
+            // Selecting this same model again restores its current default.
+            selected: !reset && selected?.providerId === provider.id && selected.modelId === candidate.id,
           })),
         })),
     },

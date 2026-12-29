@@ -213,6 +213,18 @@ impl Entry {
         })
     }
 
+    /// State for the turn rather than for the contents of a block. Keep
+    /// the envelope inside the same opaque value on disk and in transit.
+    pub fn for_turn(owner: &str, turn: &str, value: &impl Serialize) -> serde_json::Result<Self> {
+        let value = serde_json::value::to_raw_value(value)?;
+        Self::new(TurnEntry::TAG, &TurnEntry { owner: owner.into(), turn: turn.into(), value: &value })
+    }
+
+    /// A turn entry's envelope, without decoding the vendor's value.
+    pub fn turn(&self) -> Option<TurnEntry<'_>> {
+        if self.owner() == TurnEntry::TAG { self.decode().ok() } else { None }
+    }
+
     /// The tag of the provider that owns the entry.
     pub fn owner(&self) -> &str {
         &self.owner
@@ -233,6 +245,22 @@ impl Entry {
     pub fn decode<'a, T: Deserialize<'a>>(&'a self) -> serde_json::Result<T> {
         serde_json::from_str(self.value.get())
     }
+}
+
+/// A vendor's state for a turn. Only the latest value per owner survives
+/// a summary of the blocks it was written on.
+#[derive(Serialize, Deserialize)]
+pub struct TurnEntry<'a> {
+    #[serde(borrow)]
+    pub owner: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    pub turn: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    pub value: &'a serde_json::value::RawValue,
+}
+
+impl TurnEntry<'_> {
+    const TAG: &str = "jush:turn:";
 }
 
 /// Two entries are one when their owners and texts are: an entry is always

@@ -36,7 +36,7 @@ use jush_provider_common::{
     videos::VideoMaker,
 };
 use jush_shared_types::{
-    AuthState, CacheTtl, Clock, Model, ProviderErrorDiagnostics, ProviderFailureFacts,
+    AuthState, CacheTtl, Clock, Model, PERSISTENT_EFFORT, ProviderModel, ProviderErrorDiagnostics, ProviderFailureFacts,
     RuntimeState, Timestamp, WireApi,
 };
 use futures_util::{
@@ -105,6 +105,22 @@ impl OpenAiConfig {
 
     /// The lifetimes a Chat Completions request asks for: Kimi's.
     pub const CHAT_CACHE_TTLS: [&str; 2] = ["5m", "1h"];
+
+    /// Persistent is a separate mode, not among the fixed efforts models.dev
+    /// lists. Offer it last so it never replaces the default fixed effort.
+    pub fn complete_openai_catalog(model: &mut ProviderModel) {
+        const ASTRA: &str = "gpt-6.3-astra";
+        if model.id != ASTRA && !jush_provider_common::is_snapshot(&model.id, ASTRA) {
+            return;
+        }
+        model.supports_reasoning = Some(true);
+        let efforts = model.supported_thinking_efforts.get_or_insert_default();
+        efforts.retain(|effort| effort != PERSISTENT_EFFORT);
+        if efforts.is_empty() {
+            efforts.extend(["low", "medium", "high", "xhigh", "max"].map(String::from));
+        }
+        efforts.push(PERSISTENT_EFFORT.to_owned());
+    }
 }
 
 /// An `openai` entry, shared by every user and request of the entry.
@@ -123,6 +139,9 @@ struct Shared {
     authorization: Option<HeaderValue>,
     /// `…/models`, for an endpoint that lists the key's models.
     models_url: Option<Url>,
+    /// Only nonstandard Responses endpoints can use Codex routing and
+    /// advertise its persistent wire. A configuration change replaces this.
+    gateway: Option<models::Gateway>,
     /// `<vendor>:`, the prefix of the reasoning items it receives.
     signature_tag: Arc<str>,
     /// The entry's name, which a step its vendor ran shows under.
@@ -146,6 +165,8 @@ impl OpenAiProvider {
         let base = config.base_url.unwrap_or_else(|| {
             Url::parse(OpenAiConfig::DEFAULT_BASE_URL).expect("the default base URL parses")
         });
+        let gateway = (config.wire == WireApi::Responses && base.host_str() != Some("api.openai.com"))
+            .then(models::Gateway::default);
         let path = match config.wire {
             WireApi::Responses => "/responses",
             WireApi::ChatCompletions => "/chat/completions",
@@ -183,7 +204,8 @@ impl OpenAiProvider {
         Self {
             shared: Arc::new(Shared {
                 authorization,
-                models_url: config.lists_models.then(|| endpoint_url(&base, "/models")),
+                models_url: config.lists_models.then(|| models::url(&base)),
+                gateway,
                 signature_tag,
                 label,
                 form: BodyForm::at(&endpoint_url(&base, path)),

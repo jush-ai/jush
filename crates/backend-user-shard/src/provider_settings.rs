@@ -36,7 +36,7 @@ use jush_provider_common::credentials::MemoryCredentialPool;
 use jush_provider_common::{ProviderHttp, Secret, SecretError};
 use jush_provider_relay::borrow::{Borrowed, FAMILY as BORROWED, server_name};
 use jush_provider_relay::key::{NotAKey, ShareKey};
-use jush_shared_types::{AudioShape, CacheTtl, MediaKind, MediaShapes, WireApi};
+use jush_shared_types::{AudioShape, CacheTtl, MediaKind, MediaShapes, PERSISTENT_EFFORT, WireApi};
 use jush_web_api_protocol::auth::UserDto;
 use jush_web_api_protocol::ids::{DeviceId, ProviderId, UserId};
 use jush_web_api_protocol::providers::{
@@ -257,7 +257,7 @@ impl Services {
             _ => CredentialKind::ApiKey,
         };
         self.may_add(&user.id, kind).await?;
-        let (family, label, config) = match body {
+        let (family, label, mut config) = match body {
             CreateProvider::Subscription {
                 provider_type,
                 through_device,
@@ -346,6 +346,7 @@ impl Services {
             }
         };
         distinct_models(config.models.as_ref())?;
+        keep_supported_efforts(&family, &mut config);
         let cache_ttl = self
             .provider_registry
             .families()
@@ -498,6 +499,9 @@ impl Services {
             if let Some(models) = patch.models {
                 distinct_models(models.as_ref())?;
                 config.models = models;
+            }
+            if protocol || lists {
+                keep_supported_efforts(family.as_deref().unwrap_or(&entry.family), &mut config);
             }
             // A vendor entry makes media as its vendor does.
             if let Some(shape) = audio_shape {
@@ -987,6 +991,16 @@ const BORROWED_LABEL: &str = "Another Jush";
 
 /// The name a compatible entry takes when it is given none.
 const COMPATIBLE_LABEL: &str = "Compatible API";
+
+/// A manual list survives an API switch. Persistent isn't a fixed effort
+/// another API can accept. Keep the operator's order: the first is the default.
+fn keep_supported_efforts(family: &str, config: &mut ApiKeyConfig) {
+    if !config.speaks_responses(family) && let Some(models) = &mut config.models {
+        for model in &mut models.0 {
+            model.thinking_efforts.retain(|effort| effort != PERSISTENT_EFFORT);
+        }
+    }
+}
 
 /// Refuses a model list that names one id twice.
 fn distinct_models(models: Option<&ConfiguredModels>) -> Result<(), ProviderRefusal> {

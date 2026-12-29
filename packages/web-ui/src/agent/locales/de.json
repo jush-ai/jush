@@ -381,6 +381,7 @@
       "persistent": "Dauerhaft"
     },
     "loading": "Modelle werden geladen …",
+    "effortUnavailable": "„Dauerhaft“ ist nicht verfügbar. Wähle das Modell erneut aus, um die Standardeinstellung zu verwenden.",
     "unavailable": "Dieses Modell ist nicht verfügbar. Wähle zum Senden ein anderes."
   },
   "workflows": {

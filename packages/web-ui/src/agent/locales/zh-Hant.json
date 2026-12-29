@@ -381,6 +381,7 @@
       "persistent": "持久"
     },
     "loading": "正在載入模型…",
+    "effortUnavailable": "持久推理無法使用。重新選取此模型即可使用預設設定。",
     "unavailable": "此模型無法使用。請選擇其他模型後再傳送。"
   },
   "workflows": {

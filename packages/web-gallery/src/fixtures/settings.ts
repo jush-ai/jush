@@ -1006,6 +1006,11 @@ export function mockProviders(): MockProvider[] {
       ] } },
       state: 'error', detail: '401 · Incorrect API key provided', catalogFetched: ago(3 * DAY),
       models: [
+        model({
+          id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', contextWindow: 1_050_000, outputLimit: 128_000,
+          tools: true, extensions: ['.png', '.jpg', '.webp', '.pdf'], fastTier: 'priority',
+          efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'persistent'],
+        }),
         model(
           {
             id: 'gpt-5',

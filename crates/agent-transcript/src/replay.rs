@@ -32,7 +32,7 @@ use jush_provider_common::{
 };
 use jush_shared_types::{
     comments_content, is_developer_context, is_shared_prefix_source, is_user_context, sent_whole,
-    AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome,
+    AgentMessage, AgentMessageEvent, B64Bytes, BlobRef, Block, BlockId, CommandReport, CompletionOutcome, Entry,
     DocumentSource, OpaqueView, PermissionOutcome, Sender, SenderConversation,
     FileExtension, MediaSource, Model, ModelMediaKind, ThinkingConfig, Timestamp, model_accepts_images, model_accepts_video, ToolCallStatus, ToolMediaSource,
     ToolCallBlock, ToolResultContentBlock, UserContentBlock, WakeupPlacement,
@@ -42,7 +42,7 @@ use jush_shared_types::{
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{CLEAR_NOTE, COMPACTION_NOTE, gone_text, latest_answer, replay_start, summary_text};
+use super::{CLEAR_NOTE, COMPACTION_NOTE, cut::ends_turn, gone_text, latest_answer, replay_start, summary_text, turn_of};
 
 /// What the model receives for a `resume` block.
 pub const RESUME_TEXT: &str = "Continue from where you left off.";
@@ -343,6 +343,37 @@ pub fn reasoning_window(blocks: &[Block], provider_id: &str, model_id: &str) -> 
     }
 }
 
+/// A resume after visible output has a new action ID but continues the
+/// interrupted input. Keep the state with that action. A different input
+/// leaves only the history of completed turns: neither an abandoned attempt
+/// nor a summary's copy can establish state for the next task.
+pub(super) fn replay_turn_entry(entry: &mut Entry, block: &Block, following: &[Block]) -> bool {
+    let Some(state) = entry.turn() else { return true };
+    let mut turn = state.turn.as_ref();
+    let mut completed = false;
+    let mut previous = block;
+    for next in following {
+        if let Some(input) = turn_of(next) && input.as_str() != turn {
+            if !matches!(next, Block::Resume(_)) {
+                return completed && !matches!(block, Block::CompactionBoundary(_));
+            }
+            turn = input.as_str();
+        }
+        if ends_turn(next) {
+            // A tool round has a response too. It doesn't end the task
+            // when the user sends the next queued message immediately.
+            completed = matches!(next, Block::Response(_))
+                && jush_agent_store::Kind::CompletedText.holds(previous);
+        }
+        previous = next;
+    }
+    if turn != state.turn {
+        *entry = Entry::for_turn(&state.owner, turn, &state.value)
+            .expect("a recorded turn entry serializes");
+    }
+    true
+}
+
 /// What `request` carries of its model's view.
 pub fn replay(request: &RequestView) -> Replay {
     let blocks = request.blocks();
@@ -516,8 +547,9 @@ pub fn replay(request: &RequestView) -> Replay {
             }
         }
         if items.len() > first {
-            let entries = if request.audio_altered_block(block.id()) {
-                Vec::new()
+            let mut entries = if request.audio_altered_block(block.id()) {
+                // The old bytes no longer match, but the turn is unchanged.
+                block.entries().iter().filter(|entry| entry.turn().is_some()).cloned().collect()
             } else if request.retires_reasoning(block.id()) && matches!(block, Block::Opaque(_)) {
                 block
                     .entries()
@@ -528,6 +560,7 @@ pub fn replay(request: &RequestView) -> Replay {
             } else {
                 block.entries().to_vec()
             };
+            entries.retain_mut(|entry| replay_turn_entry(entry, block, &blocks[index + 1..]));
             replayed.push(ReplayedBlock {
                 id: block.id().clone(),
                 items: first..items.len(),

@@ -37,7 +37,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Vec<u8> 
     let has_tools = !request.tools.is_empty() || !hosted.is_empty();
     let body = Body {
         model: &request.model_id,
-        input: responses_input(&request.items, &dialect),
+        input: responses_input(request, &dialect),
         stream: true,
         store: false,
         include: ["reasoning.encrypted_content"],

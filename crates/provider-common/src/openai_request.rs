@@ -22,7 +22,7 @@ use serde::Serialize;
 use crate::{
     InferenceItem, InferenceRequest, MediaBytes, Medium, ResultPart, Searches, ToolDefinition, UserPart,
     files::Named,
-    wire::responses::{ReasoningItem, split_tool_use_id},
+    wire::responses::{ReasoningItem, persistent::{self, Record}, split_tool_use_id},
 };
 
 /// The audio extensions accepted inline by OpenAI's Responses API and the
@@ -60,6 +60,15 @@ pub fn prompt_cache_key(session_id: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("session_{}", short_hash(session_id)))
     }
+}
+
+/// On the Codex wire, Persistent lifts the fixed effort cap. A user turning
+/// thinking off is a different choice and sends no reasoning field.
+pub const CODEX_PERSISTENT_EFFORT: &str = "disabled";
+
+/// An id that isn't header text can still name the session in the body.
+pub fn session_header(cache_session: &str) -> Option<http::HeaderValue> {
+    http::HeaderValue::from_str(&prompt_cache_key(cache_session)).ok()
 }
 
 /// The `prompt_cache_options` of a session's request that asks for a cache
@@ -196,6 +205,9 @@ pub struct ResponsesDialect<'a> {
 pub enum AssistantReplay {
     /// Type, role and content only: relay gateways refuse anything else.
     Minimal,
+    /// The hosted clock's timing items and assistant message phases are
+    /// part of the input, including after a lost WebSocket continuation.
+    Hosted,
     /// With `status: completed` and an id derived from the item's position,
     /// model and text, as the Codex backend receives it.
     Identified,
@@ -315,6 +327,8 @@ pub struct AssistantInput<'a> {
     id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phase: Option<&'a str>,
     content: [OutputText<'a>; 1],
 }
 
@@ -386,11 +400,49 @@ pub enum ImageSource<'a> {
 
 /// The transcript as a Responses request's `input`, in `dialect`.
 pub fn responses_input<'a>(
-    items: &'a [InferenceItem],
+    request: &'a InferenceRequest,
     dialect: &ResponsesDialect<'_>,
 ) -> Vec<InputItem<'a>> {
-    let mut input = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
+    let hosted = dialect.assistant == AssistantReplay::Hosted;
+    let clock = hosted.then(|| persistent::owner(dialect.signature_tag, &request.model_id));
+    let mut blocks = request.blocks.iter().filter(|block| !block.entries.is_empty()).peekable();
+    let mut input = Vec::with_capacity(request.items.len());
+    // Jush pairs each call with its result. Stateless hosted replay instead
+    // appends the model's complete output before answering any of its calls.
+    let mut held: Option<Vec<InputItem<'a>>> = None;
+    for (index, item) in request.items.iter().enumerate() {
+        // A transcript edit may have removed the end of a response.
+        if held.is_some() && matches!(item, InferenceItem::UserMessage { .. } | InferenceItem::UserSteer { .. } | InferenceItem::DeveloperContext { .. }) {
+            input.extend(held.take().into_iter().flatten());
+        }
+        let mut release = false;
+        let mut text = match item {
+            InferenceItem::AssistantText { text, .. } => text.as_str(),
+            _ => "",
+        };
+        let mut after = Vec::new();
+        if let Some(owner) = &clock
+            && let Some(block) = blocks.peek().filter(|block| block.items.start == index)
+        {
+            for entry in block.entries.iter().filter(|entry| entry.owner() == owner) {
+                match entry.decode::<Record>() {
+                    Ok(Record::HoldResults) => { held.get_or_insert_with(Vec::new); }
+                    Ok(Record::ReleaseResults) => release = true,
+                    Ok(Record::Before(raw)) => input.push(InputItem::Recorded(Recorded(raw))),
+                    Ok(Record::After(raw)) => after.push(InputItem::Recorded(Recorded(raw))),
+                    Ok(Record::Message { bytes, phase }) => {
+                        // Adjacent assistant messages share a text block. A
+                        // clipped block can end before a recorded boundary.
+                        if !text.is_empty() {
+                            let (part, rest) = text.split_at_checked(bytes).unwrap_or((text, ""));
+                            input.push(assistant(part, None, None, phase));
+                            text = rest;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         match item {
             InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
                 input.push(InputItem::User(UserInput {
@@ -411,25 +463,17 @@ pub fn responses_input<'a>(
                     }));
                 }
             }
-            InferenceItem::AssistantText { model_id, text } => {
-                let (id, status) = match dialect.assistant {
-                    AssistantReplay::Minimal => (None, None),
-                    AssistantReplay::Identified => {
-                        let hash = short_hash(&format!("{index}:{model_id}:{text}"));
-                        (Some(format!("msg_{hash}")), Some("completed"))
-                    }
-                };
-                input.push(InputItem::Assistant(AssistantInput {
-                    kind: "message",
-                    role: "assistant",
-                    id,
-                    status,
-                    content: [OutputText {
-                        kind: "output_text",
-                        text,
-                        annotations: [],
-                    }],
-                }));
+            InferenceItem::AssistantText { model_id, .. } => {
+                if !text.is_empty() || !hosted {
+                    let (id, status) = match dialect.assistant {
+                        AssistantReplay::Minimal | AssistantReplay::Hosted => (None, None),
+                        AssistantReplay::Identified => {
+                            let hash = short_hash(&format!("{index}:{model_id}:{text}"));
+                            (Some(format!("msg_{hash}")), Some("completed"))
+                        }
+                    };
+                    input.push(assistant(text, id, status, None));
+                }
             }
             InferenceItem::AssistantThinking { signature, .. } => {
                 let reasoning = signature
@@ -472,11 +516,42 @@ pub fn responses_input<'a>(
                 ..
             } => {
                 let (call_id, _) = split_tool_use_id(tool_use_id);
-                push_tool_result(&mut input, call_id, output, dialect);
+                push_tool_result(held.as_mut().unwrap_or(&mut input), call_id, output, dialect);
+            }
+        }
+        input.append(&mut after);
+        if release && let Some(mut results) = held.take() {
+            input.append(&mut results);
+        }
+        // A deadline follows the whole input, including a call's result or
+        // the last message of a summary.
+        if let Some(owner) = &clock
+            && let Some(block) = blocks.next_if(|block| block.items.end == index + 1)
+        {
+            for state in block.entries.iter().filter_map(jush_shared_types::Entry::turn) {
+                if state.owner == *owner
+                    && let Ok(persistent::State::Deadline(raw)) = serde_json::from_str(state.value.get())
+                {
+                    input.push(InputItem::Recorded(Recorded(raw)));
+                }
             }
         }
     }
+    if let Some(mut results) = held {
+        input.append(&mut results);
+    }
     input
+}
+
+fn assistant<'a>(text: &'a str, id: Option<String>, status: Option<&'static str>, phase: Option<&'a str>) -> InputItem<'a> {
+    InputItem::Assistant(AssistantInput {
+        kind: "message",
+        role: "assistant",
+        id,
+        status,
+        phase,
+        content: [OutputText { kind: "output_text", text, annotations: [] }],
+    })
 }
 
 /// Whether a recorded item is no search, or one of `searches`: OpenAI's and

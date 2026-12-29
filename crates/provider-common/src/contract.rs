@@ -608,10 +608,19 @@ pub struct InferenceRequest {
 }
 
 impl InferenceRequest {
-    /// The session the provider keys its prompt cache, its routing and its
-    /// conversation headers by: the affinity, else the session itself.
+    /// The session the provider keys its prompt cache and routing by.
     pub fn cache_session(&self) -> &str {
         self.affinity.as_deref().unwrap_or(&self.session_id)
+    }
+
+    /// A gateway can serialize requests with the same cache key. Parallel
+    /// agents each get their own, even if they share a prompt prefix. A
+    /// side question still reads the prefix of the conversation it asks in.
+    pub fn gateway_session(&self) -> &str {
+        match self.agent {
+            Some(_) => &self.session_id,
+            None => self.cache_session(),
+        }
     }
 
     /// The hashes of the system prompt (including any provider-injected

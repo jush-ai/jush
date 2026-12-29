@@ -195,6 +195,9 @@ pub const THINKING_OFF: &str = "disabled";
 /// The catalog effort name for persistent reasoning.
 pub const PERSISTENT_EFFORT: &str = "persistent";
 
+/// The 24-hour turn budget unless the model advertises another.
+pub const DEFAULT_PERSISTENT_BUDGET_SECONDS: u32 = 86_400;
+
 /// Preferred fixed effort when clamping a persistent selection for an internal
 /// compaction summary request; falls back to the lowest non-persistent effort
 /// in the model's capabilities when not offered.

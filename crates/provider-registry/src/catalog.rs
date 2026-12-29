@@ -32,6 +32,7 @@
 use std::sync::Arc;
 
 use jush_provider_common::{Provider, is_snapshot};
+use jush_provider_openai_api::OpenAiConfig;
 use jush_shared_types::{ModelCost, ModelSelection, ModelWire, ProviderModel, ProviderModelList, ServiceTier, Timestamp};
 use jush_web_api_protocol::providers::{CatalogModel, CatalogProvider, ConfiguredModel, ModelKind};
 use futures_util::future::join_all;
@@ -215,7 +216,15 @@ impl ProviderRegistry {
             Reading::Known => self.catalogs().known(&entry.id, key, revision, fetch).await,
         };
         match answer {
-            Ok(Some(catalog)) => catalog,
+            Ok(Some(mut catalog)) => {
+                if let EntryCredential::ApiKey(config) = &entry.credential
+                    && config.vendor_id.as_deref() == Some("openai")
+                    && config.speaks_responses(&entry.family)
+                {
+                    catalog.models.iter_mut().for_each(OpenAiConfig::complete_openai_catalog);
+                }
+                catalog
+            }
             Ok(None) => unfetched(Vec::new(), Vec::new()),
             Err(failure) => unfetched(Vec::new(), vec![failure]),
         }

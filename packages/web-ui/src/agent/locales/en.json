@@ -381,6 +381,7 @@
       "persistent": "Persistent"
     },
     "loading": "Loading models…",
+    "effortUnavailable": "Persistent is unavailable. Select the model again to use its default.",
     "unavailable": "This model is unavailable. Choose another to send."
   },
   "workflows": {

@@ -641,13 +641,7 @@ export function cacheTtlLabel(value: string): string {
     : t('providers.cacheTtl.minutes', { count })
 }
 
-export const THINKING_EFFORTS = [
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'max',
-] as const
+export const THINKING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'persistent'] as const
 
 export const EXTENSION_PRESETS: {
   id: string

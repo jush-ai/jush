@@ -8,6 +8,8 @@
 //! The types describe only the fields Jush reads. A reasoning item keeps every
 //! other field, because it is sent back to the vendor with the transcript.
 
+pub mod persistent;
+
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -314,6 +316,8 @@ impl ReasoningItem {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct MessageItem {
     #[serde(default)]
+    pub phase: Option<String>,
+    #[serde(default)]
     pub content: Option<Vec<Tagged<MessagePart>>>,
 }
 
@@ -521,6 +525,7 @@ pub fn map_events<'a, S>(
     vendor: Vendor,
     owner: RecordOwner,
     cancel: CancellationToken,
+    mut clock: Option<persistent::Recorder>,
 ) -> impl Stream<Item = ProviderEvent> + 'a
 where
     S: Stream<Item = Result<Received, ProviderFailure>> + 'a,
@@ -537,7 +542,17 @@ where
                     return;
                 }
             };
+            if clock.as_mut().is_some_and(|clock| clock.take(&received, &mut out)) {
+                for event in out.drain(..) {
+                    yield event;
+                }
+                continue;
+            }
+            let phase = clock.as_ref().and_then(|_| persistent::message_phase(&received.event));
             let ended = mapper.event(received, &mut out);
+            if let Some(clock) = &mut clock {
+                clock.record(phase, ended, &mut out);
+            }
             // The run's one call ends with it, under the response's id and
             // with its own counts, for the usage ledger.
             if ended
@@ -572,7 +587,7 @@ struct Mapper {
     /// The tool-use id of each call whose start was reported, by item id,
     /// for its argument deltas.
     writing: HashMap<String, String>,
-    reasoning_streamed: bool,
+    reasoning: ReasoningStream,
     text_streamed: bool,
     /// The response's id and the counts it reported, once its last event
     /// named them.
@@ -585,6 +600,15 @@ struct Mapper {
     steps: HashMap<String, (Option<String>, OpaqueView, OpaqueStatus)>,
 }
 
+/// Some gateways send only the completed encrypted item. Its signature
+/// still needs a block of its own, not the previous request's thinking.
+#[derive(PartialEq, Eq)]
+enum ReasoningStream {
+    Absent,
+    Started,
+    Streaming,
+}
+
 impl Mapper {
     fn new(vendor: Vendor, owner: RecordOwner) -> Self {
         Self {
@@ -593,7 +617,7 @@ impl Mapper {
             current_call: None,
             arguments: HashMap::new(),
             writing: HashMap::new(),
-            reasoning_streamed: false,
+            reasoning: ReasoningStream::Absent,
             text_streamed: false,
             vendor_id: None,
             usage: None,
@@ -610,7 +634,10 @@ impl Mapper {
                     // A server call's encrypted output is its step's, and no
                     // reasoning of the model's.
                     Some(ResponsesItem::Reasoning(item)) if self.output_of(&item).is_some() => {}
-                    Some(ResponsesItem::Reasoning(_)) => out.push(ProviderEvent::ThinkingStart),
+                    Some(ResponsesItem::Reasoning(_)) => {
+                        self.reasoning = ReasoningStream::Started;
+                        out.push(ProviderEvent::ThinkingStart);
+                    }
                     Some(ResponsesItem::FunctionCall(call)) => {
                         if let Some(id) = call.id {
                             // The call's start is for display; it is whole
@@ -639,8 +666,8 @@ impl Mapper {
             }
             ResponsesEvent::ReasoningSummaryDelta(delta)
             | ResponsesEvent::ReasoningTextDelta(delta) => {
-                self.reasoning_streamed = true;
                 if !delta.delta.is_empty() {
+                    self.reasoning = ReasoningStream::Streaming;
                     out.push(ProviderEvent::ThinkingDelta(delta.delta));
                 }
                 false
@@ -805,10 +832,12 @@ impl Mapper {
             Some(ResponsesItem::Reasoning(item)) => {
                 // The finished text only when no delta carried it (a
                 // response that did not stream), or it would arrive twice.
-                if !self.reasoning_streamed {
+                if self.reasoning != ReasoningStream::Streaming {
                     let text = item.text();
                     if !text.is_empty() {
                         out.push(ProviderEvent::ThinkingDelta(text));
+                    } else if self.reasoning == ReasoningStream::Absent {
+                        out.push(ProviderEvent::ThinkingStart);
                     }
                 }
                 // A reasoning item is strings and JSON values, which always
@@ -818,7 +847,7 @@ impl Mapper {
                     "{}{json}",
                     &*self.owner.tag
                 )));
-                self.reasoning_streamed = false;
+                self.reasoning = ReasoningStream::Absent;
             }
             Some(ResponsesItem::Message(item)) => {
                 if !self.text_streamed {
