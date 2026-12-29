@@ -242,7 +242,8 @@ impl Rate {
         let (_, sequence, _, padding) = id;
         let probe = padding.then_some(sequence);
         if !padding {
-            self.probes.picture(now, self.estimate.estimate(), self.alr.started());
+            let reduced = self.rate != 0 || self.scale != 0;
+            self.probes.picture(now, bytes, reduced, self.estimate.estimate(), self.alr.started());
         }
         if let Some(replaced) = self.flight.insert(id, Sent { at: now, bytes, order, probe }) {
             self.in_flight -= replaced.bytes;
@@ -264,6 +265,7 @@ impl Rate {
 
     /// The page acknowledged `acks` in one message, which arrived at `now`.
     pub fn acknowledged(&mut self, acks: &[ChunkAck], now: Instant) {
+        self.probe_estimator.handle_timeout(now);
         let mut acked = Vec::with_capacity(acks.len());
         // What the latest probe among them measured.
         let mut probed = None;
@@ -290,9 +292,10 @@ impl Rate {
                 local_recv_time: now,
             };
             if let Some(id) = sent.probe
-                && let Some(found) = self.probe_estimator.update(id, &packet)
+                && let Some((cluster, sent, measured)) = self.probe_estimator.update(id, &packet)
+                && self.probes.measurement(&cluster, sent, measured, now)
             {
-                probed = Some(found);
+                probed = Some((cluster, measured));
             }
             acked.push(packet);
         }
@@ -319,7 +322,6 @@ impl Rate {
             );
             self.probes.result(&cluster, measured, now);
         }
-        self.probe_estimator.handle_timeout(now);
         if now >= self.estimate.poll_timeout() {
             self.estimate.handle_timeout(now);
         }

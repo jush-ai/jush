@@ -7,7 +7,11 @@
 //! - While the sender is application-limited (`bwe::alr`), a probe at twice
 //!   the estimate 5 seconds after it became so or after the last probe,
 //!   whichever is later, sent after a picture, which probes further as the
-//!   first ones do.
+//!   first ones do. Unlike a video track with a standing allocation, a
+//!   full-size, full-rate screen only asks for more when its recent pictures
+//!   cost at least as much as the burst. Otherwise, or near the codec limit,
+//!   a small check looks for a slower path before motion resumes. The search
+//!   it replaced can start as soon as the pictures need it.
 //! - After a large drop: when the estimate fell below 66% of what it was and
 //!   the path recovers within 5 seconds, while the sender is
 //!   application-limited or was until 3 seconds ago, one probe at 85% of the
@@ -19,7 +23,7 @@
 //! A text's pictures rarely spend their budget, and the delay-based estimate
 //! rises only to 1.5 times what they spend, so without probes it stays where
 //! it started even on a loopback path. A probe is padding sent at its rate
-//! for 15 ms, in 5 chunks at the least, which the page acknowledges and drops
+//! for up to 15 ms, in at least 5 chunks, which the page acknowledges and drops
 //! (`bwe::probe` measures it). A still screen sends no pictures, so it sends
 //! no periodic probes either.
 
@@ -30,7 +34,10 @@ use std::{
 
 use jush_live_view_protocol::{CHUNK_BYTES, VIDEO_MAX_BITRATE};
 
-use crate::bwe::{Bitrate, probe::ProbeCluster};
+use crate::{
+    bwe::{Bitrate, alr, probe::{ProbeCluster, Purpose}},
+    rate::INITIAL_BITRATE,
+};
 
 /// The first probes, as multiples of the estimate.
 const START: [f64; 2] = [3.0, 6.0];
@@ -65,55 +72,128 @@ const DURATION: Duration = Duration::from_millis(15);
 /// (`bwe::probe` needs 4 of them received).
 const MIN_CHUNKS: usize = 5;
 
+/// What can trigger another probe after the most recent one.
+#[derive(Debug, Default)]
+enum Next {
+    #[default]
+    Periodic,
+    Result(Instant),
+    Confirm { at: Instant, rate: Bitrate },
+}
+
+/// A quiet picture can defer a search across a check and its confirmation.
+/// A falling estimate can make the same picture look busy, and a delayed
+/// page can spoil the search itself. In either case only a recovery signal
+/// from the delay controller can give motion another chance.
+#[derive(Debug, Default)]
+enum DeferredSearch {
+    #[default]
+    None,
+    OnMotion,
+    OnRecovery(Instant),
+}
+
 /// When the rate control probes, and the probes planned.
 #[derive(Debug, Default)]
 pub(crate) struct Probes {
     next_id: u32,
-    started: bool,
-    /// The probe whose result decides whether another follows, its rate,
-    /// and until when it is waited for.
-    awaiting: Option<(u32, Bitrate, Instant)>,
+    last_picture: Option<Instant>,
+    /// Picture bytes over the sender's budget window, exponentially weighted.
+    picture_bytes: f64,
+    deferred: DeferredSearch,
+    next: Next,
     /// When the last probe was planned.
     last_probe: Option<Instant>,
     /// The estimate as it last was.
     estimate: Option<Bitrate>,
     /// The last large drop: when, and the estimate before it.
     drop: Option<(Instant, Bitrate)>,
-    /// When the last probe back after a drop was planned.
+    /// When a recovery last allowed a probe.
     probed_back: Option<Instant>,
     planned: VecDeque<ProbeCluster>,
 }
 
 impl Probes {
-    /// A picture's chunk left at `now`, with the path's estimate and since
-    /// when the sender is application-limited, if it is.
-    pub fn picture(&mut self, now: Instant, estimate: Bitrate, limited: Option<Instant>) {
-        if !self.started {
-            self.started = true;
+    /// A picture's chunk left at `now`. A reduced frame rate or resolution
+    /// needs a chance to recover even when the screen is nearly still.
+    pub fn picture(&mut self, now: Instant, bytes: usize, reduced: bool, estimate: Bitrate, limited: Option<Instant>) {
+        let Some(last) = self.last_picture.replace(now) else {
+            self.picture_bytes = bytes as f64;
             for scale in START {
-                let (id, target) = self.plan(estimate * scale, now);
-                self.awaiting = Some((id, target, now + RESULT_WAIT));
+                self.plan(estimate * scale, Purpose::Search, now);
             }
             return;
-        }
-        self.expire(now);
-        let Some(since) = limited else {
-            return;
         };
-        let due = self.last_probe.map_or(since, |last| last.max(since)) + ALR_INTERVAL;
-        if self.probing() || now < due {
+        // The sender can be idle for minutes between two chunks. Age the
+        // pictures, not the padding: a probe must never justify the next one.
+        let elapsed = now.saturating_duration_since(last).as_secs_f64();
+        self.picture_bytes = self.picture_bytes * (-elapsed / alr::WINDOW.as_secs_f64()).exp() + bytes as f64;
+        self.expire(now);
+        if self.probing() {
             return;
         }
-        let (id, target) = self.plan(estimate * ALR_SCALE, now);
-        self.awaiting = Some((id, target, now + RESULT_WAIT));
+        if let Next::Confirm { at, rate } = self.next {
+            if now < at {
+                return;
+            }
+            if now.saturating_duration_since(at) < DROP_TIMEOUT {
+                self.plan(estimate.min(rate), Purpose::ConfirmDrop, now);
+                return;
+            }
+            self.next = Next::Periodic;
+        }
+        let target = (estimate * ALR_SCALE).min(Self::ceiling());
+        let can_grow = estimate < Self::ceiling() * (1.0 - PROBE_UNCERTAINTY);
+        let busy = self.picture_bytes >= (target * DURATION).as_bytes_f64();
+        // Motion can consume the spare capacity before the next periodic probe.
+        let resumed = busy && matches!(self.deferred, DeferredSearch::OnMotion);
+        let due = limited.is_some_and(|since| {
+            now >= self.last_probe.map_or(since, |last| last.max(since)) + ALR_INTERVAL
+        });
+        if can_grow && (resumed || (due && (reduced || busy))) {
+            self.plan(target, Purpose::Search, now);
+            if resumed {
+                self.deferred = DeferredSearch::OnRecovery(now);
+            }
+        } else if due {
+            self.plan(estimate, Purpose::CheckForDrop, now);
+            if can_grow {
+                self.deferred = DeferredSearch::OnMotion;
+            }
+        }
+    }
+
+    /// A small check cannot measure the peak. Only two large drops relative
+    /// to the actual send rate say the path slowed, rather than the page's
+    /// main thread briefly falling behind while it received one burst.
+    pub fn measurement(&mut self, cluster: &ProbeCluster, sent: Bitrate, measured: Bitrate, now: Instant) -> bool {
+        if !matches!(cluster.purpose, Purpose::CheckForDrop | Purpose::ConfirmDrop) {
+            return true;
+        }
+        if cluster.id != self.next_id {
+            return false;
+        }
+        self.next = Next::Periodic;
+        if measured >= sent.min(cluster.target) * DROP_THRESHOLD || self.estimate.is_some_and(|rate| measured >= rate) {
+            return false;
+        }
+        if cluster.purpose == Purpose::CheckForDrop {
+            self.next = Next::Confirm { at: now + RESULT_WAIT, rate: measured * ALR_SCALE };
+            return false;
+        }
+        self.deferred = DeferredSearch::None;
+        true
     }
 
     /// The estimate is `estimate` at `now`.
     pub fn estimate(&mut self, estimate: Bitrate, now: Instant) {
-        if let Some(before) = self.estimate
-            && estimate.as_f64() < before.as_f64() * DROP_THRESHOLD
-        {
-            self.drop = Some((now, before));
+        if let Some(before) = self.estimate {
+            if estimate < before && matches!(self.deferred, DeferredSearch::OnMotion) {
+                self.deferred = DeferredSearch::OnRecovery(now);
+            }
+            if estimate < before * DROP_THRESHOLD {
+                self.drop = Some((now, before));
+            }
         }
         self.estimate = Some(estimate);
     }
@@ -123,6 +203,16 @@ impl Probes {
     /// stopped being so.
     pub fn recovered(&mut self, now: Instant, limited: bool, limited_until: Option<Instant>) {
         self.expire(now);
+        if self.probed_back.is_some_and(|at| now.saturating_duration_since(at) <= DROP_PROBE_INTERVAL) {
+            return;
+        }
+        if let DeferredSearch::OnRecovery(since) = self.deferred
+            && now.saturating_duration_since(since) < DROP_TIMEOUT
+        {
+            self.deferred = DeferredSearch::OnMotion;
+            self.probed_back = Some(now);
+            return;
+        }
         let (Some((dropped, before)), Some(estimate)) = (self.drop, self.estimate) else {
             return;
         };
@@ -133,28 +223,20 @@ impl Probes {
         let back = before * AFTER_DROP;
         if back.as_f64() * (1.0 - PROBE_UNCERTAINTY) > estimate.as_f64()
             && now.saturating_duration_since(dropped) < DROP_TIMEOUT
-            && self.probed_back.is_none_or(|at| now.saturating_duration_since(at) > DROP_PROBE_INTERVAL)
         {
             self.probed_back = Some(now);
-            // One probe, which probes no further.
-            self.plan(back, now);
+            self.plan(back, Purpose::Recovery, now);
         }
     }
 
     /// Probe `cluster` found the path carries `measured` at `now`.
     pub fn result(&mut self, cluster: &ProbeCluster, measured: Bitrate, now: Instant) {
-        let Some((id, target, _)) = self.awaiting else {
-            return;
-        };
-        if id != cluster.id {
+        if cluster.id != self.next_id || !matches!(self.next, Next::Result(_)) {
             return;
         }
-        self.awaiting = None;
-        if measured.as_f64() >= target.as_f64() * FURTHER_THRESHOLD
-            && target.as_f64() < f64::from(VIDEO_MAX_BITRATE)
-        {
-            let (id, target) = self.plan(measured * FURTHER_SCALE, now);
-            self.awaiting = Some((id, target, now + RESULT_WAIT));
+        self.next = Next::Periodic;
+        if measured >= cluster.target * FURTHER_THRESHOLD && cluster.target < Self::ceiling() {
+            self.plan(measured * FURTHER_SCALE, Purpose::Search, now);
         }
     }
 
@@ -165,32 +247,48 @@ impl Probes {
 
     /// Whether a probe is planned or its result awaited.
     fn probing(&self) -> bool {
-        self.awaiting.is_some() || !self.planned.is_empty()
+        matches!(self.next, Next::Result(_)) || !self.planned.is_empty()
     }
 
     /// Stops waiting for a result that is late at `now`.
     fn expire(&mut self, now: Instant) {
-        if self.awaiting.is_some_and(|(_, _, until)| now >= until) {
-            self.awaiting = None;
+        if matches!(self.next, Next::Result(until) if now >= until) {
+            self.next = Next::Periodic;
         }
     }
 
-    /// Plans a probe at `rate`, at most the codec level's, at `now`; answers
-    /// its ID and rate. Any probe puts the next periodic one
-    /// [`ALR_INTERVAL`] off, as libwebrtc's does, so that a periodic probe
+    fn ceiling() -> Bitrate {
+        Bitrate::bps(u64::from(VIDEO_MAX_BITRATE))
+    }
+
+    /// Plans a probe at `rate`, at most the codec level's. Any probe puts
+    /// the next periodic one [`ALR_INTERVAL`] off, so that a periodic probe
     /// at a dropped estimate does not follow a probe back at once.
-    fn plan(&mut self, rate: Bitrate, now: Instant) -> (u32, Bitrate) {
+    fn plan(&mut self, rate: Bitrate, purpose: Purpose, now: Instant) {
         self.last_probe = Some(now);
-        let target = rate.min(Bitrate::bps(u64::from(VIDEO_MAX_BITRATE)));
-        let bytes = target * DURATION;
+        let target = rate.min(Self::ceiling());
+        // Probe at the estimate: a lower rate misses a drop above it. Limit
+        // the first check to the bytes of the smaller startup probe. Confirm
+        // over the full span: a relay can batch two short bursts alike.
+        let bytes = match purpose {
+            Purpose::CheckForDrop => target.min(Bitrate::bps(u64::from(INITIAL_BITRATE)) * START[0]) * DURATION,
+            _ => target * DURATION,
+        };
+        if purpose != Purpose::ConfirmDrop {
+            self.deferred = DeferredSearch::None;
+        }
         let chunks = (bytes.as_bytes_usize().div_ceil(CHUNK_BYTES)).max(MIN_CHUNKS);
         self.next_id = self.next_id.wrapping_add(1);
         self.planned.push_back(ProbeCluster {
             id: self.next_id,
+            purpose,
             target,
             chunks,
             bytes,
         });
-        (self.next_id, target)
+        self.next = match purpose {
+            Purpose::Search | Purpose::CheckForDrop | Purpose::ConfirmDrop => Next::Result(now + RESULT_WAIT),
+            Purpose::Recovery => Next::Periodic,
+        };
     }
 }

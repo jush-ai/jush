@@ -14,7 +14,7 @@ const START_LEVEL: f64 = 0.80;
 /// The budget's unused share below which it no longer is.
 const STOP_LEVEL: f64 = 0.50;
 /// How much sending the budget holds, at its rate.
-const WINDOW: Duration = Duration::from_millis(500);
+pub(crate) const WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Default)]
 pub struct AlrDetector {
