@@ -12,16 +12,16 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, RawQuery, State};
-use axum::http::header::{CACHE_CONTROL, RANGE, VARY};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RANGE, VARY, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
 use jush_backend_blobs::blobs::UserBlobs;
-use jush_backend_blobs::thumbnails::ThumbnailOutcome;
+use jush_backend_blobs::thumbnails::PreviewOutcome;
 use jush_backend_device_access::transfer::RangeAnswer;
 use jush_backend_user_shard::services::Services;
 use jush_shared_types::BlobRef;
-use jush_web_api_protocol::attachments::ThumbnailSize;
+use jush_web_api_protocol::attachments::BlobPreview;
 use jush_web_api_protocol::error::ErrorCode;
 
 use super::content::content_headers;
@@ -44,17 +44,20 @@ pub(super) async fn blob(
     let mut answer = stream_blob_answer(&blobs, &blob, query.as_deref(), &request)
         .await?
         .ok_or_else(no_such_blob)?;
+    let cache = if answer.status() == StatusCode::NO_CONTENT {
+        // A later read may find the decoder installed.
+        "private, no-store"
+    } else {
+        "private, max-age=31536000, immutable"
+    };
     let headers = answer.headers_mut();
-    headers.insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static("private, max-age=31536000, immutable"),
-    );
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static(cache));
     headers.insert(VARY, HeaderValue::from_static("Cookie"));
     Ok(answer)
 }
 
 /// Streams a blob as a blob route answers it: as the media type the query's
-/// `type` asks for (or as a cached WebP thumbnail when `thumb` names a preset),
+/// `type` asks for (or as a cached preview when `thumb` names a preset),
 /// and only the byte range the request asks for, without buffering the whole
 /// original blob in memory.
 pub(super) async fn stream_blob_answer(
@@ -78,31 +81,49 @@ pub(super) async fn stream_blob_answer(
     }
     let thumb = match thumb_raw.as_deref() {
         None => None,
-        Some(raw) => Some(ThumbnailSize::parse(raw).ok_or_else(|| {
+        Some(raw) => Some(BlobPreview::ALL.into_iter().find(|preset| preset.as_str() == raw).ok_or_else(|| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 ErrorCode::InvalidQuery,
-                "Unknown thumbnail size",
+                "Unknown preview",
             )
         })?),
     };
     let range = request.get(RANGE).and_then(|value| value.to_str().ok());
 
-    if let Some(preset) = thumb
-        && can_thumbnail_requested_type(requested.as_deref())
-    {
-        match blobs.thumbnail(blob, preset).await? {
-            ThumbnailOutcome::Missing => return Ok(None),
-            ThumbnailOutcome::Ready(bytes) => {
+    if let Some(preset) = thumb {
+        let bare = requested.as_deref().unwrap_or("image/*").split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+        let is_image = bare.starts_with("image/") && bare != "image/svg+xml";
+        let allowed = match preset {
+            BlobPreview::Waveform => bare.starts_with("audio/"),
+            _ => is_image || bare.starts_with("video/"),
+        };
+        if !allowed {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, ErrorCode::InvalidQuery, "Wrong preview for this media type"));
+        }
+        match blobs.preview(blob, preset).await? {
+            PreviewOutcome::Missing => return Ok(None),
+            PreviewOutcome::Ready(preview) if preset == BlobPreview::Waveform => {
+                let headers = [(CONTENT_TYPE, "application/json"), (X_CONTENT_TYPE_OPTIONS, "nosniff")];
+                return Ok(Some((headers, preview.bytes).into_response()));
+            }
+            PreviewOutcome::Ready(preview) => {
+                let bytes = preview.bytes;
                 let part = RangeAnswer::of(range, bytes.len() as u64);
                 let mut headers = content_headers(Some("image/webp"), false, None);
+                if let Some(size) = preview.source_size.and_then(|size| HeaderValue::from_str(&size).ok()) {
+                    headers.insert("x-jush-source-size", size);
+                }
                 headers.extend(part.headers());
                 return Ok(Some(match part.part_of(&bytes) {
                     Some(body) => (part.status(), headers, Body::from(body)).into_response(),
                     None => (part.status(), headers).into_response(),
                 }));
             }
-            ThumbnailOutcome::Fallback => {}
+            // A poster or a waveform must never stream the recording. Only
+            // images have the same consumer for the original and the preview.
+            PreviewOutcome::Fallback if is_image => {}
+            PreviewOutcome::Fallback => return Ok(Some(StatusCode::NO_CONTENT.into_response())),
         }
     }
 
@@ -132,17 +153,6 @@ pub(super) async fn stream_blob_answer(
             .map_err(|error| std::io::Error::other(error.to_string())),
     );
     Ok(Some((part.status(), headers, body).into_response()))
-}
-
-fn can_thumbnail_requested_type(requested: Option<&str>) -> bool {
-    match requested {
-        None => true,
-        Some(media_type) => {
-            let bare = media_type.split(';').next().unwrap_or(media_type).trim();
-            let lowered = bare.to_ascii_lowercase();
-            lowered.starts_with("image/") && lowered != "image/svg+xml"
-        }
-    }
 }
 
 fn no_such_blob() -> ApiError {

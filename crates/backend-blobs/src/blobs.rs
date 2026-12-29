@@ -36,7 +36,7 @@ use bytes::Bytes;
 use jush_agent_store::StoreError;
 use jush_agent_store::media::{BlobRead, BlobStore};
 use jush_shared_types::{B64Bytes, BlobHasher, BlobRef, Clock, Timestamp};
-use jush_web_api_protocol::attachments::{ThumbnailSize, UPLOAD_CHUNK_BYTES};
+use jush_web_api_protocol::attachments::{BlobPreview, UPLOAD_CHUNK_BYTES};
 use jush_web_api_protocol::ids::UserId;
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use futures_util::future::LocalBoxFuture;
@@ -48,7 +48,10 @@ use object_store::{
 };
 
 use crate::ObjectError;
-use crate::thumbnails::{self, MAX_SOURCE_BYTES, ThumbnailOutcome};
+use crate::recordings;
+use crate::thumbnails::{self, MAX_SOURCE_BYTES, Preview, PreviewOutcome};
+
+const SOURCE_SIZE: object_store::Attribute = object_store::Attribute::Metadata(std::borrow::Cow::Borrowed("source-size"));
 
 /// The most bytes of a blob read for what its opening tells.
 ///
@@ -290,8 +293,8 @@ type Fetching = Mutex<HashMap<BlobRef, tokio::sync::watch::Receiver<Option<Resul
 /// A user's thumbnails currently being generated, deduplicated by blob and preset.
 type Thumbnailing = Mutex<
     HashMap<
-        (BlobRef, ThumbnailSize),
-        tokio::sync::watch::Receiver<Option<Result<ThumbnailOutcome, String>>>,
+        (BlobRef, BlobPreview),
+        tokio::sync::watch::Receiver<Option<Result<PreviewOutcome, String>>>,
     >,
 >;
 
@@ -338,7 +341,7 @@ impl BlobStores {
         let permits = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(2)
-            .clamp(1, 4);
+            .clamp(1, thumbnails::MAX_DECODERS);
         Self {
             objects,
             again: Arc::new(PutAgain {
@@ -847,21 +850,20 @@ impl UserBlobs {
         puts.insert(blob.clone(), now);
     }
 
-    /// The cached WebP thumbnail of `blob` at `size`, generating and caching it
-    /// on demand when absent.
+    /// The cached still or waveform of `blob`, generated on demand.
     ///
     /// Generation runs in a detached task that owns both the singleflight entry
     /// and its concurrency permit, so cancelling an HTTP request never drops a
     /// permit while a blocking decode is still running.
-    pub async fn thumbnail(
+    pub async fn preview(
         &self,
         blob: &BlobRef,
-        size: ThumbnailSize,
-    ) -> Result<ThumbnailOutcome, ObjectError> {
+        size: BlobPreview,
+    ) -> Result<PreviewOutcome, ObjectError> {
         let thumb_path = self.thumbnail_location(blob, size);
         loop {
             if let Some(bytes) = self.read_cached_thumbnail(&thumb_path, blob, size).await {
-                return Ok(ThumbnailOutcome::Ready(bytes));
+                return Ok(PreviewOutcome::Ready(bytes));
             }
 
             let key = (blob.clone(), size);
@@ -915,8 +917,8 @@ impl UserBlobs {
         &self,
         thumb_path: &Path,
         blob: &BlobRef,
-        size: ThumbnailSize,
-    ) -> Option<Bytes> {
+        size: BlobPreview,
+    ) -> Option<Preview> {
         let found = match self.objects.get(thumb_path).await {
             Ok(found) => found,
             Err(object_store::Error::NotFound { .. }) => return None,
@@ -931,8 +933,9 @@ impl UserBlobs {
                 return None;
             }
         };
+        let source_size = found.attributes.get(&SOURCE_SIZE).map(|value| value.as_ref().to_owned());
         match found.bytes().await {
-            Ok(bytes) => Some(bytes),
+            Ok(bytes) => Some(Preview { bytes, source_size }),
             Err(error) => {
                 tracing::warn!(
                     event = "blobs.thumbnail_cache_read_failed",
@@ -951,55 +954,46 @@ impl UserBlobs {
     async fn generate_and_cache(
         &self,
         blob: &BlobRef,
-        size: ThumbnailSize,
+        size: BlobPreview,
         thumb_path: &Path,
-    ) -> Result<ThumbnailOutcome, ObjectError> {
-        // Recheck after winning singleflight ownership in case another request
-        // published the thumbnail and left the map before we acquired the lock.
+    ) -> Result<PreviewOutcome, ObjectError> {
+        // Another task may have published between our miss and taking ownership.
         if let Some(bytes) = self.read_cached_thumbnail(thumb_path, blob, size).await {
-            return Ok(ThumbnailOutcome::Ready(bytes));
+            return Ok(PreviewOutcome::Ready(bytes));
         }
-
-        let Some(source_size) = self.head_size(blob).await? else {
-            return Ok(ThumbnailOutcome::Missing);
-        };
-        if source_size > MAX_SOURCE_BYTES {
-            return Ok(ThumbnailOutcome::Fallback);
-        }
-
-        let permit = self
-            .thumbnail_permits
-            .clone()
-            .acquire_owned()
-            .await
+        let permit = self.thumbnail_permits.clone().acquire_owned().await
             .expect("thumbnail semaphore is never closed");
-        let Some(source) = self.get(blob).await? else {
-            return Ok(ThumbnailOutcome::Missing);
+        let Some(opening) = self.opening(blob).await? else {
+            return Ok(PreviewOutcome::Missing);
         };
-        if (source.len() as u64) > MAX_SOURCE_BYTES {
-            return Ok(ThumbnailOutcome::Fallback);
-        }
-        // Move the permit into the blocking closure so it stays held for the
-        // entire lifetime of the decode/resize/encode work.
-        let generated = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            thumbnails::generate(&source, size)
-        })
-        .await;
-        let Some(webp) = (match generated {
-            Ok(webp) => webp,
-            Err(error) => {
-                tracing::warn!(
-                    event = "blobs.thumbnail_generate_panicked",
-                    blob = %blob,
-                    preset = size.as_str(),
-                    %error,
-                    "thumbnail generation panicked; falling back to original blob"
-                );
-                None
+        // Only the bytes decide what a cache key contains, never the type
+        // a caller happened to ask for on the first read.
+        let kind = jush_agent_store::attachments::upload_media_type("", &opening.bytes);
+        let preview = if size == BlobPreview::Waveform || kind.starts_with("video/") || kind == "image/avif" {
+            let result = recordings::generate(self.objects.as_ref(), &self.location(blob), size).await;
+            drop(permit);
+            result?
+        } else {
+            if opening.size > MAX_SOURCE_BYTES {
+                return Ok(PreviewOutcome::Fallback);
             }
-        }) else {
-            return Ok(ThumbnailOutcome::Fallback);
+            let source = if opening.size == opening.bytes.len() as u64 {
+                opening.bytes
+            } else if let Some(source) = self.get(blob).await? {
+                source
+            } else {
+                return Ok(PreviewOutcome::Missing);
+            };
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                thumbnails::generate(&source, size).map(Preview::from)
+            }).await.unwrap_or_else(|error| {
+                tracing::warn!(event = "blobs.thumbnail_generate_panicked", %blob, %error, "could not make a still");
+                None
+            })
+        };
+        let Some(preview) = preview else {
+            return Ok(PreviewOutcome::Fallback);
         };
 
         // Serialize publication with `delete_unless_put_again` via `self.puts`
@@ -1008,17 +1002,13 @@ impl UserBlobs {
         {
             let _puts = self.puts.lock().await;
             if self.head_size(blob).await?.is_none() {
-                return Ok(ThumbnailOutcome::Missing);
+                return Ok(PreviewOutcome::Missing);
             }
-            match self
-                .objects
-                .put_opts(
-                    thumb_path,
-                    PutPayload::from(webp.clone()),
-                    PutOptions::from(PutMode::Create),
-                )
-                .await
-            {
+            let mut options = PutOptions::from(PutMode::Create);
+            if let Some(size) = &preview.source_size {
+                options.attributes.insert(SOURCE_SIZE, size.clone().into());
+            }
+            match self.objects.put_opts(thumb_path, PutPayload::from(preview.bytes.clone()), options).await {
                 Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => {}
                 Err(error) => {
                     tracing::warn!(
@@ -1032,7 +1022,7 @@ impl UserBlobs {
             }
         }
 
-        Ok(ThumbnailOutcome::Ready(webp))
+        Ok(PreviewOutcome::Ready(preview))
     }
 
     /// A collection's last step for `blob`, which the listing found older than
@@ -1051,7 +1041,7 @@ impl UserBlobs {
         if puts.contains_key(blob) {
             return Ok(false);
         }
-        for size in ThumbnailSize::ALL {
+        for size in BlobPreview::ALL {
             match self.objects.delete(&self.thumbnail_location(blob, size)).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(error) => return Err(error.into()),
@@ -1067,10 +1057,11 @@ impl UserBlobs {
         self.namespace.clone().join(blob.as_str())
     }
 
-    fn thumbnail_location(&self, blob: &BlobRef, size: ThumbnailSize) -> Path {
+    fn thumbnail_location(&self, blob: &BlobRef, size: BlobPreview) -> Path {
+        let extension = if size == BlobPreview::Waveform { "json" } else { "webp" };
         self.thumbnails_namespace
             .clone()
-            .join(format!("{}-{}.webp", blob.as_str(), size.as_str()))
+            .join(format!("{}-{}.{extension}", blob.as_str(), size.as_str()))
     }
 }
 
@@ -1094,7 +1085,7 @@ impl Drop for Reading<'_> {
 /// finishes or unwinds.
 struct ThumbnailingGuard {
     thumbnailing: Arc<Thumbnailing>,
-    key: (BlobRef, ThumbnailSize),
+    key: (BlobRef, BlobPreview),
 }
 
 impl Drop for ThumbnailingGuard {

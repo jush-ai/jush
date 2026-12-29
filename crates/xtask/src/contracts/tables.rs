@@ -40,6 +40,14 @@ pub fn module(header: &str) -> String {
     .expect("writing to a string");
     source.push_str(LOOKUPS);
 
+    use jush_web_api_protocol::attachments::{BlobPreview, WAVEFORM_BARS};
+    let sizes = BlobPreview::ALL.into_iter().filter_map(|preset| {
+        preset.max_side().map(|side| (preset, side))
+    }).collect::<Vec<_>>();
+    let sizes = serde_json::to_string(&sizes).expect("the presets serialize");
+    writeln!(source, "\nexport const PREVIEW_SIZES = {sizes} as const").expect("writing to a string");
+    writeln!(source, "export const WAVEFORM_BARS = {WAVEFORM_BARS}").expect("writing to a string");
+
     source.push('\n');
     push_doc(
         &mut source,

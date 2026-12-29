@@ -1,4 +1,4 @@
-import { isThumbnailableImage, provideBlobUrl, type BlobUrl } from '@jush-ai/web-ui/agent/media-source'
+import { isThumbnailableImage, provideBlobUrl, type BlobUrl, type PreviewUrl } from '@jush-ai/web-ui/agent/media-source'
 import { configureBrowserDownloads } from '@jush-ai/web-ui/files/download'
 import { apiUrl } from './client'
 
@@ -10,6 +10,24 @@ function blobRoute(path: string) {
     if (thumb && isThumbnailableImage(mediaType))
       params.set('thumb', thumb)
     return `${prefix}${encodeURIComponent(ref)}?${params}`
+  }
+
+  const derived: PreviewUrl = (src, preset) => {
+    if (!src.startsWith(prefix) && !src.startsWith(location.origin + prefix))
+      return undefined
+    const address = new URL(src, location.href)
+    if (!address.pathname.startsWith(prefix))
+      return undefined
+    const type = address.searchParams.get('type')?.split(';', 1)[0]?.toLowerCase()
+    if (!type || (preset === 'waveform' ? !type.startsWith('audio/') : !type.startsWith('video/') && !isThumbnailableImage(type)))
+      return undefined
+    // A hover card plays animations. Only the card presets distinguish an
+    // animated PNG or WebP from a still; small tile keys can hold old stills.
+    if (type === 'image/gif' || type === 'image/avif')
+      return undefined
+    const card = (type === 'image/png' || type === 'image/webp') && (preset === 'sm' || preset === 'md')
+    address.searchParams.set('thumb', card ? 'lg' : preset)
+    return address.href
   }
 
   // Safari can open an inline PDF even on a download link. Without `type`
@@ -25,7 +43,7 @@ function blobRoute(path: string) {
     address.searchParams.delete('thumb')
     return address.href
   }
-  return { preview, download }
+  return { preview, derived, download }
 }
 
 export const blobUrl = blobRoute('').preview
@@ -33,7 +51,7 @@ export const blobUrl = blobRoute('').preview
 /** Sets up both forms of the page's blob addresses at its root. */
 export function providePageBlobs(path = ''): BlobUrl {
   const route = blobRoute(path)
-  provideBlobUrl(route.preview)
+  provideBlobUrl(route.preview, route.derived)
   configureBrowserDownloads(route.download)
   return route.preview
 }

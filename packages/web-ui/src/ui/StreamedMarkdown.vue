@@ -185,6 +185,21 @@ const pictures = shallowRef<MessagePicture[]>([])
 /** Each medium's picture, kept while its render shows, so its loaded size stays with it. */
 const pictureOf = new WeakMap<Element, MessagePicture>()
 
+// A share resolves its attachments in any order. A newly resolved one must
+// not replace the players and restart the downloads of those after it. A
+// message can name the same recording more than once.
+function keyedMedia<T>(items: readonly T[], address: (item: T) => string) {
+  const uses = new Map<string, number>()
+  return items.map((item) => {
+    const url = address(item)
+    const index = uses.get(url) ?? 0
+    uses.set(url, index + 1)
+    return { item, key: `${index}:${url}` }
+  })
+}
+const pictureTiles = computed(() => keyedMedia(pictures.value, (picture) => picture.src))
+const audioPlayers = computed(() => keyedMedia(audios.value, (place) => place.getAttribute(ATTACHMENT_AUDIO_ATTRIBUTE) ?? ''))
+
 /** The places among a block's nodes; the media of `fresh`, new to the page, take their tiles first. */
 function placesIn(nodes: readonly ChildNode[], fresh: readonly ChildNode[]): Places {
   const elements = nodes.filter((node) => node instanceof HTMLElement)
@@ -350,8 +365,8 @@ function onMediumLoad(event: Event): void {
     <Link v-else :size="ICON_PX.in28" aria-hidden="true" />
   </Teleport>
   <PicturePreview
-    v-for="(picture, index) in pictures"
-    :key="index"
+    v-for="{ item: picture, key } in pictureTiles"
+    :key="key"
     :trigger="picture.element"
     :kind="picture.kind"
     :src="picture.src"
@@ -363,7 +378,7 @@ function onMediumLoad(event: Event): void {
       <PageScope :page="placeBlock(place)!.page" :component="placeBlock(place)!.block.component" :props="blockProps(place, index)" />
     </Teleport>
   </template>
-  <Teleport v-for="(place, index) in audios" :key="index" :to="place">
+  <Teleport v-for="{ item: place, key } in audioPlayers" :key="key" :to="place">
     <AudioPlayer :src="place.getAttribute(ATTACHMENT_AUDIO_ATTRIBUTE) ?? ''" :name="place.dataset.audioName ?? ''" />
   </Teleport>
   <Teleport v-for="(place, index) in cards" :key="index" :to="place">

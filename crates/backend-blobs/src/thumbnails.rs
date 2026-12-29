@@ -1,6 +1,6 @@
 //! Derived WebP thumbnails for raster image blobs.
 //!
-//! Each thumbnail fits inside a fixed preset's longest side (`ThumbnailSize`),
+//! Each thumbnail fits inside a fixed preset's longest side (`BlobPreview`),
 //! preserving aspect ratio and never enlarging smaller images. Unsupported,
 //! non-raster, oversized, or undecodable inputs yield `None` so the caller
 //! falls back cleanly to streaming the original blob.
@@ -13,7 +13,10 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use jush_web_api_protocol::attachments::ThumbnailSize;
+use jush_web_api_protocol::attachments::BlobPreview;
+
+/// The maximum concurrent memory and temporary disk users on a server.
+pub(super) const MAX_DECODERS: usize = 4;
 
 /// The largest source blob read into memory for thumbnail generation (64 MiB):
 /// larger blobs fall back to streaming so a multi-gigabyte file cannot exhaust
@@ -28,35 +31,87 @@ const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 /// captures by ~99%.
 const WEBP_QUALITY: f32 = 82.0;
 
-/// What a thumbnail lookup or generation ended with.
+/// A first frame keeps the video's original size, since its tile and hover
+/// card may know only the scaled poster's size otherwise.
 #[derive(Debug, Clone)]
-pub enum ThumbnailOutcome {
-    /// Encoded WebP thumbnail bytes ready to serve.
-    Ready(Bytes),
+pub struct Preview {
+    pub bytes: Bytes,
+    /// The source-size header, in display pixels as `widthxheight`.
+    pub source_size: Option<String>,
+}
+
+impl From<Bytes> for Preview {
+    fn from(bytes: Bytes) -> Self {
+        Self { bytes, source_size: None }
+    }
+}
+
+/// What a preview lookup or generation ended with.
+#[derive(Debug, Clone)]
+pub enum PreviewOutcome {
+    /// A WebP still or the waveform's JSON.
+    Ready(Preview),
     /// No original blob exists in the user's namespace.
     Missing,
-    /// The blob exists, but cannot or should not be thumbnailed: serve original.
+    /// The blob exists, but the browser must make its own preview.
     Fallback,
+}
+
+/// FFmpeg's PAM header gives the first frame's dimensions **after** rotation.
+/// The rest is exactly the RGBA buffer the still-image resizer takes.
+pub(super) fn poster(frame: &[u8], size: BlobPreview) -> Option<Preview> {
+    let decoder = image::codecs::pnm::PnmDecoder::new(frame).ok()?;
+    let (width, height) = decoder.dimensions();
+    if decoder.color_type() != image::ColorType::Rgba8 || width == 0 || height == 0 {
+        return None;
+    }
+    let (rgba, _) = decoder.into_inner();
+    if u64::from(width) * u64::from(height) != rgba.len() as u64 / 4 || !rgba.len().is_multiple_of(4) {
+        return None;
+    }
+    let (w, h) = target_dimensions(width, height, size.max_side()?);
+    let bytes = resize_and_encode_rgba(rgba, width, height, w, h)?;
+    Some(Preview { bytes, source_size: Some(format!("{width}x{height}")) })
 }
 
 /// Decodes a raster image blob, applies EXIF orientation, resizes to `size`
 /// without upscaling, and encodes lossy WebP (preserving transparency when
 /// present). Returns `None` for non-raster, unsupported, or undecodable bytes.
-pub fn generate(source: &[u8], size: ThumbnailSize) -> Option<Bytes> {
+pub(crate) fn generate(source: &[u8], size: BlobPreview) -> Option<Bytes> {
     let format = image::guess_format(source).ok()?;
     if !matches!(
         format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif | ImageFormat::Bmp
     ) {
         return None;
     }
 
-    let mut reader = ImageReader::with_format(Cursor::new(source), format);
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    reader.limits(limits.clone());
-
-    let mut decoder = reader.into_decoder().ok()?;
+    // Small tiles are stills. Larger presets serve hover cards, where an
+    // animation must keep playing, so let the browser read it unchanged.
+    let card = !matches!(size, BlobPreview::Sm | BlobPreview::Md);
+    let mut decoder: Box<dyn ImageDecoder> = match format {
+        ImageFormat::Png if card => {
+            let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(source), limits.clone()).ok()?;
+            if decoder.is_apng().ok()? {
+                return None;
+            }
+            Box::new(decoder)
+        }
+        ImageFormat::WebP if card => {
+            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(source)).ok()?;
+            if decoder.has_animation() {
+                return None;
+            }
+            Box::new(decoder)
+        }
+        _ => {
+            let mut reader = ImageReader::with_format(Cursor::new(source), format);
+            reader.limits(limits.clone());
+            Box::new(reader.into_decoder().ok()?)
+        }
+    };
     let (raw_width, raw_height) = decoder.dimensions();
     if raw_width == 0 || raw_height == 0 {
         return None;
@@ -82,7 +137,7 @@ pub fn generate(source: &[u8], size: ThumbnailSize) -> Option<Bytes> {
     if width == 0 || height == 0 {
         return None;
     }
-    let (target_width, target_height) = target_dimensions(width, height, size.max_side());
+    let (target_width, target_height) = target_dimensions(width, height, size.max_side()?);
 
     if image.color().has_alpha() {
         let rgba = image.into_rgba8();

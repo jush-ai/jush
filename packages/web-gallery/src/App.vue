@@ -16,7 +16,7 @@ import { RouterLink, RouterView, useRoute } from 'vue-router'
 import GalleryAppearanceMenu from './components/GalleryAppearanceMenu.vue'
 import GalleryLanguageMenu from './components/GalleryLanguageMenu.vue'
 import { useGalleryView } from './gallery-views'
-import { galleryBlobUrl, keepGalleryPicture } from './fixtures/blobs'
+import { galleryBlobUrl, galleryPreviewUrl, keepGalleryPicture } from './fixtures/blobs'
 import { galleryConversationFiles } from './fixtures/message-files'
 import { createGalleryProject } from './fixtures/project'
 import { productWould } from './product-would'
@@ -28,7 +28,7 @@ import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { fixtureSearch, searchConversations } from './fixtures/search'
 import { galleryNav } from './router'
 
-provideBlobUrl(galleryBlobUrl)
+provideBlobUrl(galleryBlobUrl, galleryPreviewUrl)
 provideKeepPicture(keepGalleryPicture)
 provideEnterOnPhone(() => galleryMessages.enterOnPhone)
 // A transcript shown outside a session still names the gallery project's

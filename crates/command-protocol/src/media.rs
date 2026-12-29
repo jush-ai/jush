@@ -14,8 +14,9 @@ pub const MAX_MEDIUM_BYTES: u64 = 16 * 1024 * 1024;
 /// (`crates/shared-types/src/model.rs`).
 ///
 /// - Fewer than 12 bytes are never recognized.
-/// - An ISO media file (`ftyp`) is QuickTime for the brand `qt  `, M4V for a
-///   brand starting `M4V`, M4A audio for the brand `M4A `, and MP4 otherwise.
+/// - An ISO media file (`ftyp`) is an AVIF image for `avif` or `avis`,
+///   QuickTime for `qt  `, M4V for a brand starting `M4V`, M4A audio for
+///   `M4A `, and MP4 otherwise.
 /// - An EBML header is WebM, the Matroska format a model reads.
 /// - `%PDF-` begins a PDF.
 /// - MP3 begins with an ID3v2 tag, its version 2 to 4 and its size four
@@ -41,7 +42,9 @@ pub fn sniff_media_type(bytes: &[u8]) -> Option<&'static str> {
         "application/pdf"
     } else if &bytes[4..8] == b"ftyp" {
         let brand = &bytes[8..12];
-        if brand == b"qt  " {
+        if brand == b"avif" || brand == b"avis" {
+            "image/avif"
+        } else if brand == b"qt  " {
             "video/quicktime"
         } else if brand.starts_with(b"M4V") {
             "video/x-m4v"

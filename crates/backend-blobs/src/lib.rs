@@ -1,11 +1,11 @@
 //! The object store, on local disk or S3 through `object_store`, and the
-//! attachment, transcript media, and derived WebP thumbnails over it.
+//! attachment, transcript media, and derived stills and waveforms over it.
 //!
-//! The crate holds no records other than the blobs' and their derived
-//! thumbnails.
+//! The crate holds no records other than the blobs and their previews.
 
 pub mod blobs;
 pub mod local;
+mod recordings;
 pub mod store;
 pub mod thumbnails;
 

@@ -1,5 +1,5 @@
 import { computed, inject, provide, type InjectionKey, type Ref } from 'vue'
-import type { DocumentSource, MediaSource as ContentMediaSource, ThumbnailSize, ToolMediaSource } from '@jush-ai/protocol'
+import type { BlobPreview, DocumentSource, MediaSource as ContentMediaSource, ToolMediaSource } from '@jush-ai/protocol'
 
 /**
  * Where the bytes of an image, a video or a document are: an address, or a
@@ -9,9 +9,8 @@ import type { DocumentSource, MediaSource as ContentMediaSource, ThumbnailSize, 
 export type MediaSource = ContentMediaSource | DocumentSource | ToolMediaSource
 
 /**
- * The attribute a thumbnail `<img>` carries with the address of its full-size
- * original, so hover previews, Copy Image, Save Image, and comments always use
- * the original bytes rather than the downscaled thumbnail.
+ * The original behind an image thumbnail or a video poster. Opening,
+ * copying, saving and comments always use this address.
  */
 export const FULL_SRC_ATTRIBUTE = 'data-full-src'
 
@@ -32,6 +31,8 @@ export function isThumbnailableImage(mediaType: string): boolean {
   return bare.startsWith('image/') && bare !== 'image/svg+xml'
 }
 
+export type ThumbnailSize = Exclude<BlobPreview, 'waveform'>
+
 /**
  * Where the page loads a blob of the user's own, seen as `mediaType`, or a
  * cached WebP thumbnail at `thumb`: the product's blob route, or a gallery's
@@ -41,12 +42,41 @@ export type BlobUrl = (ref: string, mediaType: string, thumb?: ThumbnailSize) =>
 
 const blobUrlKey: InjectionKey<BlobUrl> = Symbol('blob-url')
 
+/** A preview of an original on this page's blob route; none for a local file or an outside URL. */
+export type PreviewUrl = (src: string, preview: BlobPreview) => string | undefined
+const previewKey: InjectionKey<PreviewUrl> = Symbol('blob-preview')
+
+export function usePreviewUrl(): PreviewUrl {
+  return inject(previewKey, () => undefined)
+}
+
+/**
+ * Only an explicit lack of a decoder (204) or an older server (unknown
+ * preset, or the recording itself) asks the browser to preview the original.
+ * In particular, losing the network must never start a larger download.
+ */
+export async function readPreview(url: string | undefined, signal: AbortSignal): Promise<Response | null> {
+  if (!url)
+    return null
+  const response = await fetch(url, { signal })
+  if (response.status === 204 || response.status === 400
+    || (response.ok && response.headers.get('content-type')?.startsWith('video/'))) {
+    await response.body?.cancel()
+    return null
+  }
+  if (!response.ok)
+    throw new Error(`Preview failed: ${response.status}`)
+  return response
+}
+
 /**
  * Tells every component below where blobs load from; the app's root says it
  * once.
  */
-export function provideBlobUrl(url: BlobUrl): void {
+export function provideBlobUrl(url: BlobUrl, preview?: PreviewUrl): void {
   provide(blobUrlKey, url)
+  if (preview)
+    provide(previewKey, preview)
 }
 
 /**

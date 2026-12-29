@@ -19,7 +19,7 @@ import TextInput from '@jush-ai/web-ui/ui/TextInput.vue'
 import type { WindowRect } from '@jush-ai/web-ui/ui/floating-window'
 import { KEEPS_WINDOWS } from '@jush-ai/web-ui/ui/window-stack'
 import { useMediaViewer, type ShownMedium } from '@jush-ai/web-ui/files/media-viewer'
-import { galleryBlobSize, galleryBlobUrl, galleryBlobs } from '../fixtures/blobs'
+import { galleryBlobSize, galleryBlobUrl, galleryBlobs, galleryPreviewUrl } from '../fixtures/blobs'
 import { simulatedRequestId } from '../fixtures/request-failures'
 import Dropdown from '@jush-ai/web-ui/ui/Dropdown.vue'
 import DropdownTrigger from '@jush-ai/web-ui/ui/DropdownTrigger.vue'
@@ -377,10 +377,10 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
               >
                 <video
                   v-if="picture.kind === 'video'"
-                  :src="galleryBlobUrl(picture.blob, 'video/webm')"
+                  :poster="galleryPreviewUrl(galleryBlobUrl(picture.blob, 'video/webm'), 'sm')"
                   muted
                   playsinline
-                  preload="metadata"
+                  preload="none"
                   class="block h-5 w-9 object-cover"
                 />
                 <img

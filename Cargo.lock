@@ -5069,12 +5069,15 @@ dependencies = [
  "jush-web-api-protocol",
  "libwebp-sys2",
  "object_store",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "url",
+ "which",
 ]
 
 [[package]]

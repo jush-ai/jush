@@ -228,6 +228,16 @@ than 0.
    this step with what it must do. The run stops with the server running, and
    the same command checks again after the proxy is there.
 
+## Media previews
+
+The server uses FFmpeg with the `fd` input protocol and the WebP encoder to
+make video posters and waveform data. Setup tries to install the distribution's
+package unless you pass `--no-packages`. The container includes it. An upgrade
+installs no host packages. On an existing server, install `ffmpeg` (or
+`ffmpeg-free` on Fedora) and check that `ffmpeg -protocols` lists `fd` under
+Input. No restart is needed. When the server cannot decode a recording the
+browser makes the preview instead, which may download the recording.
+
 ## Distributions
 
 `setup` reads `/etc/os-release` and installs the packages with the

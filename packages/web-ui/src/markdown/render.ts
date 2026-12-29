@@ -258,9 +258,12 @@ function sizeAttributes(size: PixelSize | null): string {
  * a click opens in the viewer to play. It is a tile, as an image is.
  */
 function attachmentVideo(id: string, attachment: MessageAttachment): string {
-  const video = `<video src="${escapeHtml(attachment.url)}" muted playsinline preload="metadata" aria-label="${escapeHtml(attachment.name)}"${sizeAttributes(declaredSize(attachment))}></video>`
+  // Name the link, not the decorative video: without a playback source the
+  // browser announces a video as unplayable even when its poster is ready.
+  const link = attachmentLink(id, attachment, ` class="message-video" aria-label="${escapeHtml(attachment.name)}"`)
+  const video = `<video ${FULL_SRC_ATTRIBUTE}="${escapeHtml(attachment.url)}" muted playsinline preload="none" aria-hidden="true"${sizeAttributes(declaredSize(attachment))}></video>`
   const mark = '<span class="media-play-mark" aria-hidden="true"></span>'
-  return `${attachmentLink(id, attachment, ' class="message-video"')}${video}${mark}</a>`
+  return `${link}${video}${mark}</a>`
 }
 
 /**
