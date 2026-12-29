@@ -15,6 +15,9 @@ pub enum Understood {
     /// `metadata_changed`, which sends the fields of the metadata that
     /// changed rather than the whole of it.
     MetadataChanged,
+    /// `shell_progress` after a command's first view, and `shell_reset`
+    /// when a follow stops with commands in flight.
+    ShellProgress,
 }
 
 /// A frame the web app sends. The connection belongs to one conversation, so
@@ -142,13 +145,23 @@ pub enum ClientFrame {
         message_id: TurnId,
     },
     ClearMessageQueue {},
-    /// Stop one thing.
-    Abort {},
+    /// Stop one thing. When `opened` advertised `confirmsStops`, a client
+    /// can ask for a separate `abort_save` if the stop finds a target.
+    Abort {
+        /// Matches the save to its stop on this connection. Never replay a
+        /// stop: another one stops the next thing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(length(min = 1))]
+        save_id: Option<String>,
+    },
     AbortSubagents {},
     /// Stop one live subagent with its subtree.
     AbortSubagent {
         #[garde(skip)]
         subagent_id: NodeId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        round: Option<u64>,
     },
     Retry {},
     Resume {},
@@ -220,7 +233,7 @@ impl ClientFrame {
             Self::DequeueMessage { .. } => ClientFrameKind::DequeueMessage,
             Self::SendQueuedMessage { .. } => ClientFrameKind::SendQueuedMessage,
             Self::ClearMessageQueue {} => ClientFrameKind::ClearMessageQueue,
-            Self::Abort {} => ClientFrameKind::Abort,
+            Self::Abort { .. } => ClientFrameKind::Abort,
             Self::AbortSubagents {} => ClientFrameKind::AbortSubagents,
             Self::AbortSubagent { .. } => ClientFrameKind::AbortSubagent,
             Self::Retry {} => ClientFrameKind::Retry,

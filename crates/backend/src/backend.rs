@@ -332,7 +332,7 @@ pub async fn publish_commands(
     Ok(publish_native(
         &commands,
         files,
-        jush_shared_artifacts::BUILD_VERSION,
+        jush_shared_artifacts::build_version(),
         runners.as_ref(),
         &objects,
         cancel,
@@ -361,7 +361,7 @@ impl Backend {
         if let Some(recorded) = std::fs::read(&record)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<UpdateRecord>(&bytes).ok())
-            .filter(|recorded| recorded.to == jush_shared_artifacts::BUILD_VERSION)
+            .filter(|recorded| recorded.to == jush_shared_artifacts::build_version())
         {
             update.recorded(recorded);
         }
@@ -528,7 +528,14 @@ impl Backend {
         // backend serves.
         let cores = services.stores.all(&services.control).await;
         let taken = match cores {
-            Ok(cores) => take_up(&cores, &shards.shards(), &services).await,
+            Ok(cores) => async {
+                // Legacy child nodes can bring their own interrupted turns,
+                // jobs and reports. Import them before reading restart marks.
+                for (user, _) in &cores {
+                    services.product_stores.of(user).await?;
+                }
+                take_up(&cores, &shards.shards(), &services).await
+            }.await,
             Err(error) => Err(error),
         };
         if let Err(error) = taken {

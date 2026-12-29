@@ -61,6 +61,7 @@ const devices = computed<MenuDevice[] | undefined>(() => {
       name: deviceLabel(targetKindOf(device), device),
       kind: targetKindOf(device),
       state: device.state,
+      restricted: device.restricted ?? false,
       mark: deviceMarkOf(device, known),
     }))
     .sort((a, b) => Number(b.kind === 'cloud') - Number(a.kind === 'cloud'))

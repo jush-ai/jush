@@ -1037,6 +1037,7 @@ async fn run_plugin(
         _ => panic!("args must be a JSON object"),
     };
     let invocation = RpcInvocation {
+        job_id: "job-1".to_owned(),
         path: path.iter().map(|s| (*s).to_owned()).collect(),
         argv: path.iter().map(|s| (*s).to_owned()).collect(),
         args,
@@ -1047,9 +1048,10 @@ async fn run_plugin(
         context: CommandContext {
             conversation: "conv-1".to_owned(),
             caller: CommandCaller::User {},
-            locale: CommandLocale { languages: vec!["en".to_owned()], time_zone: "UTC".to_owned() },
+            locale: CommandLocale { languages: vec!["en".to_owned()], time_zone: "UTC".to_owned(), share_local_time: true },
             color_scheme: ColorScheme::Light,
             browser_profile: None,
+            settings: Default::default(),
         },
         caller: None,
         stdin: false,

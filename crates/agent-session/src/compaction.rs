@@ -14,6 +14,12 @@
 //! or combined audio fails the turn with `request_too_large` or
 //! `audio_too_large`, which the user's `compact` continues by summarizing the
 //! media away.
+//!
+//! Where the vendor's harness keeps the context
+//! (`jush_provider_common::ContextKeeper`), it compacts by itself and nothing
+//! here does, the user's `compact` included. Only a switch to a model whose
+//! context Jush keeps still compacts first, when the history is too long for
+//! it.
 
 use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration};
 
@@ -28,7 +34,7 @@ use jush_agent_transcript::{
 };
 use jush_conversation_lane_protocol::{AgentCode, Refusal};
 use jush_provider_common::{
-    ErrorCode, InferenceItem, ReasoningReplay, RequestLimits, ToolDefinition, UserPart,
+    ContextKeeper, ErrorCode, InferenceItem, ReasoningReplay, RequestLimits, ToolDefinition, UserPart,
 };
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{Timestamp, 
@@ -217,6 +223,15 @@ impl CompactionConfig {
     }
 }
 
+/// When the session compacts with its current model: never without being
+/// asked where the model's vendor keeps the context.
+pub(super) fn config_in_use(s: &SessionShared) -> CompactionConfig {
+    let config = s.config.compaction;
+    CompactionConfig {
+        automatic: config.automatic && s.read(SessionCore::context_keeper) == ContextKeeper::Jush,
+    }
+}
+
 /// What one response's usage said about the active compaction threshold.
 pub(crate) enum ThresholdCheck {
     /// No active threshold was checked, or a final answer ended over it.
@@ -375,7 +390,7 @@ fn over_token_threshold(
 
 /// The trigger of a pass before a switch to `model`, whose vendor takes
 /// requests within `limits`, when the history's estimate for it is at or
-/// over its token threshold.
+/// over its token threshold; none for a model whose vendor keeps the context.
 async fn over_threshold_of(
     s: &SessionShared,
     model: &ModelSelection,
@@ -383,6 +398,9 @@ async fn over_threshold_of(
     reasoning_replay: &ReasoningReplay,
     cancel: &TurnCancel,
 ) -> Result<Option<Trigger>, TurnError> {
+    if s.read(SessionCore::landing_context_keeper) == ContextKeeper::Vendor {
+        return Ok(None);
+    }
     let window = cancel.guard(window_in_use(s, model)).await?;
     let view = model_view(s, cancel).await?;
     let tools = s.runtime.tools();
@@ -462,6 +480,22 @@ pub(super) async fn held_context_usage(s: &SessionShared) -> Option<ContextUsage
     s.read(|core| usage_at(core, &prompt, window).ok())
 }
 
+/// The estimated tokens of the session's next request, without reading a blob
+/// or computing the context card's breakdown rows: none while a model switch
+/// is pending or a weighed block references an unheld medium.
+pub(super) async fn held_context_tokens(s: &SessionShared) -> Option<u64> {
+    let model = s.read(|core| {
+        (core.model == *core.latest_selection()).then(|| core.model.clone())
+    })?;
+    let prompt = s.runtime.system_prompt(&model).await.ok()?;
+    let text = prompt.text();
+    s.read(|core| {
+        (core.model == model && core.model == *core.latest_selection())
+            .then(|| core.context_estimate(&text).ok())
+            .flatten()
+    })
+}
+
 /// The usage of `core`'s next request with `prompt` in `window`, the window in
 /// use, with what fills it; or the blobs to read first.
 ///
@@ -478,6 +512,7 @@ fn usage_at(
         tokens,
         window,
         compact_from: window.map(|window| share(window, MANUAL_COMPACTION_PERCENT)),
+        kept_by_vendor: core.context_keeper() == ContextKeeper::Vendor,
         rows: breakdown::rows(core, prompt, &text, tokens, window),
         account: core
             .account
@@ -500,10 +535,19 @@ pub(super) async fn report_context_usage(s: &SessionShared, cancel: &TurnCancel)
 
 /// Why a `compact` frame is refused at `usage`, or none when it is taken.
 ///
+/// Where the vendor keeps the context, none is taken: the model reads the
+/// vendor's history, which a summary in Jush's would not change.
+///
 /// A history whose unfinished turn failed for its size (`size_refused`) takes
 /// it at any share: its media, not its tokens, are what the vendor refused, and
 /// summarizing them away is how the user continues it.
 pub fn compaction_refusal(usage: &ContextUsage, size_refused: bool) -> Option<Refusal> {
+    if usage.kept_by_vendor {
+        return Some(Refusal::new(
+            AgentCode::CompactedByVendor,
+            "The provider compacts this conversation itself",
+        ));
+    }
     if size_refused || usage.admits_compaction() {
         return None;
     }
@@ -536,8 +580,12 @@ pub(super) fn size_refused(transcript: &TranscriptLog) -> bool {
 /// Before a turn: compacts while the history stays over the current model's
 /// token threshold and each pass reduces the estimate (for example when a
 /// halved pass cleared only the first part of an oversized history). A
-/// request's size never starts a pass.
+/// request's size never starts a pass, and nothing does where the vendor keeps
+/// the context.
 pub(super) async fn preflight(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
+    if !config_in_use(s).automatic() {
+        return Ok(());
+    }
     let model = s.read(|core| core.model.clone());
     let window = cancel.guard(window_in_use(s, &model)).await?;
     let system_prompt = turn::system_prompt(s, &model, cancel).await?.text();
@@ -910,12 +958,8 @@ async fn pass(
 }
 
 /// The text of the `context` block a pass appends after its marker.
-///
-/// It names each command of the agent that still runs, by its number and title,
-/// and each of its live subagents, by its number and description; none when
-/// nothing runs.
 fn running_text(running: &RunningWork) -> Option<String> {
-    if running.commands.is_empty() && running.subagents.is_empty() {
+    if running.commands.is_empty() && running.notes.is_empty() {
         return None;
     }
     let mut lines = vec!["[Still running after compaction]".to_owned()];
@@ -926,13 +970,7 @@ fn running_text(running: &RunningWork) -> Option<String> {
             format!("Command {command} ({title}) is still running.")
         });
     }
-    for (number, description) in &running.subagents {
-        lines.push(if description.is_empty() {
-            format!("Subagent {number} is still working.")
-        } else {
-            format!("Subagent {number} ({description}) is still working.")
-        });
-    }
+    lines.extend_from_slice(&running.notes);
     Some(lines.join("\n"))
 }
 
@@ -1221,6 +1259,7 @@ fn session_copy(
         // cached.
         account: core.account.clone(),
         turn_speed: None,
+        progress: None,
         one_request: true,
         // The summary request belongs to the turn the pass runs in, which
         // its usage ledger row names.
@@ -1368,6 +1407,10 @@ impl SessionStore for NoStore {
     // it reads nothing before it.
     fn blocks(&self, _range: std::ops::Range<usize>) -> LocalBoxFuture<'_, Result<Rows, StoreError>> {
         Box::pin(async { Err(StoreError::Failed("a summary's session stores no blocks".to_owned())) })
+    }
+
+    fn received_input<'a>(&'a self, _id: &'a jush_shared_types::BlockId) -> LocalBoxFuture<'a, Result<Option<Block>, StoreError>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn position<'a>(&'a self, _id: &'a jush_shared_types::BlockId) -> LocalBoxFuture<'a, Result<Option<usize>, StoreError>> {

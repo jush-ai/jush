@@ -90,8 +90,8 @@
 //!                                          core-sync
 //! ```
 //!
-//! The plugins the server registers are the built-in ones and its own after
-//! them (`server_plugins`), which `xtask contracts` reads the pages of.
+//! The server and `xtask contracts` share the list of plugins in
+//! `plugin-registry`.
 //!
 //! A test imports each part it replaces from the library that owns it
 //! (`provider-registry`, `backend-user-shard`, `backend-cloud`,
@@ -111,4 +111,4 @@ mod sampling;
 
 pub use backend::{Backend, ShutdownError, ShutdownErrors, StartError, publish_commands};
 pub use config::secret::{InstanceSecret, SecretError};
-pub use config::{BackendConfig, Config, ConfigError, StorageKind, server_plugins};
+pub use config::{BackendConfig, Config, ConfigError, StorageKind};

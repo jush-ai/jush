@@ -35,6 +35,7 @@ const attached = computed<MenuDevice[]>(() =>
       name: attached.name,
       kind: targetKindOf(device),
       state: device?.state ?? 'offline',
+      restricted: device?.restricted ?? false,
       mark: device?.mark ?? null,
     }
   }),

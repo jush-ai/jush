@@ -2,8 +2,9 @@
 //! the entry's share keys, and the sessions borrowed with them.
 //!
 //! - Whoever manages an entry makes and revokes its keys. A key works while
-//!   its maker still manages the entry, and a borrowed entry, which this
-//!   server never lends on, has none.
+//!   its maker still manages the entry. A borrowed entry, which this server
+//!   never lends on, has none, nor has one whose CLI keeps the conversations'
+//!   sessions (`ProviderFamily::keeps_sessions`).
 //! - A key is given once, in the answer that makes it: the store keeps its
 //!   SHA-256, as it keeps a browser's session token.
 //! - A key never used stops working [`UNUSED_FOR_MS`] after it is made; a
@@ -102,6 +103,9 @@ impl Services {
         let entry = self.managed_entry(user, id).await?;
         if entry.family == BORROWED {
             return Err(ProviderRefusal::Borrowed(entry.label));
+        }
+        if self.provider_registry.families().keeps_sessions(&entry.family) {
+            return Err(ProviderRefusal::KeepsSessions(entry.label));
         }
         Ok(entry)
     }

@@ -43,6 +43,9 @@ mod runner_socket;
 #[cfg(feature = "edge")]
 mod stream_pipe;
 
+/// The refusal shown when a restricted device attempts to invoke an account RPC command.
+pub const RESTRICTED_RPC_REFUSAL: &str = "restricted devices cannot run account commands";
+
 pub use device_jobs::{DEVICE_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER_RESTARTED, UPGRADED};
 pub use file_watch::{DeviceEvent, DeviceSubscriber};
 pub use job_views::{StreamViews, View, push_reason, received_output};
@@ -71,6 +74,6 @@ pub use runner_socket::{close_frame, socket_frame};
 pub use stream_pipe::{FromSource, ToSource, accept_call_sink, relay_stream_pipe};
 pub use withdrawal::Withdrawal;
 pub use shell_environment::{
-    CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, DeviceJob, JobWaiting, KeptStart, RemoteShellEnvironment,
+    CommandKeeper, ContextSource, EnvironmentOptions, DeviceAccess, KeptStart, RemoteShellEnvironment,
     RemoteShellEnvironmentFactory, edited_file,
 };

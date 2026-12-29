@@ -157,6 +157,7 @@ async fn run_on_device(
                 .map_err(|error| error.message)?;
             core.check_installed(&target.id);
             let start = JobStart {
+                invoking_job: Some(invocation.job_id.clone()),
                 id: jush_runner_client::RemoteDevice::job_id(),
                 script,
                 cwd,

@@ -120,7 +120,7 @@ impl Core {
     }
 
     fn conversation_running(&self, conversation: &ConversationId) -> bool {
-        self.agent().tree(&root_of(conversation)).is_some_and(|tree| tree.is_running())
+        self.control().retain(&root_of(conversation)) || self.agent().tree(&root_of(conversation)).is_some_and(|tree| tree.is_running())
     }
 }
 

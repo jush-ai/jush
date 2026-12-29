@@ -38,7 +38,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::StorageError;
 use super::columns::{decode, labels};
 use super::store::CoreStore;
-use super::usage::{row_cost, row_prices, row_usage};
+use super::usage::{UsageScope, row_cost, row_prices, row_usage};
 
 /// What a report asks of the ledger.
 pub struct ReportAsk {
@@ -65,10 +65,10 @@ pub enum Kept {
     Every,
     /// The calls of `conversations`, of the agents there of the numbers
     /// `agents` names, or all of them for none. An empty list keeps no call.
-    Of { conversations: Vec<String>, agents: Option<Vec<u64>> },
+    Of { conversations: UsageScope, agents: Option<Vec<u64>> },
 }
 
-const COLUMNS: &str = "ended_at, conversation_id, agent, labels, model_id, provider_id, account_id,
+const COLUMNS: &str = "ended_at, labels, model_id, provider_id, account_id,
        turn_id, assignment_id, purpose, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
        cost, cost_currency, api_price_input, api_price_cache_write, api_price_cache_read,
        api_price_output";
@@ -76,16 +76,15 @@ const COLUMNS: &str = "ended_at, conversation_id, agent, labels, model_id, provi
 /// The first row's time from `?1` until `?2`, of every conversation.
 const EVERY_FIRST: &str = "SELECT min(ended_at) FROM usage_ledger WHERE ended_at >= ?1 AND ended_at < ?2";
 
-/// The first row's time from `?1` until `?2` of the conversations of the
-/// JSON array `?3`, and of the agents of `?4` there when that is no null:
-/// each conversation's first, which its index finds without reading the
-/// others' rows, the earliest of them.
-const OF_FIRST: &str = "SELECT min(first) FROM (
-       SELECT (SELECT ended_at FROM usage_ledger
-               WHERE conversation_id = conversation.value AND ended_at >= ?1 AND ended_at < ?2
-                 AND (?4 IS NULL OR agent IN (SELECT value FROM json_each(?4)))
-               ORDER BY ended_at LIMIT 1) AS first
-       FROM json_each(?3) AS conversation)";
+/// `?3` maps each ledger to its displayed conversation id and agent
+/// number. Use the same projection for finding and summing the next bucket.
+const NUMBER: &str = "CASE WHEN agent = 0 THEN source.value ->> 1 ELSE agent END";
+
+fn selected() -> String {
+    format!("conversation_id = source.key AND ended_at >= ?1 AND ended_at < ?2
+             AND (source.value ->> 1 = 0 OR agent = 0)
+             AND (?4 IS NULL OR {NUMBER} IN (SELECT value FROM json_each(?4)))")
+}
 
 const MINUTE_MS: i64 = 60 * 1000;
 
@@ -94,7 +93,7 @@ const HOUR_MS: i64 = 60 * MINUTE_MS;
 impl CoreStore {
     /// The report `ask` asks for.
     pub async fn usage_report(&self, ask: ReportAsk) -> Result<UsageBuckets, StorageError> {
-        if matches!(&ask.kept, Kept::Of { conversations, agents } if conversations.is_empty() || agents.as_ref().is_some_and(Vec::is_empty)) {
+        if matches!(&ask.kept, Kept::Of { conversations, agents } if conversations.0.is_empty() || agents.as_ref().is_some_and(Vec::is_empty)) {
             return Ok(UsageBuckets { buckets: Vec::new() });
         }
         let ask = Arc::new(ask);
@@ -118,14 +117,18 @@ fn next_bucket(connection: &Connection, ask: &ReportAsk, from: i64) -> Result<Op
     let (conversations, agents) = match &ask.kept {
         Kept::Every => (None, None),
         Kept::Of { conversations, agents } => (
-            Some(serde_json::to_string(conversations).expect("ids serialize")),
+            Some(serde_json::to_string(&conversations.0).expect("ids serialize")),
             agents.as_ref().map(|agents| serde_json::to_string(agents).expect("numbers serialize")),
         ),
     };
     let first: Option<i64> = match &conversations {
         None => connection.prepare_cached(EVERY_FIRST)?.query_row(params![from, to], |row| row.get(0)),
         Some(_) => connection
-            .prepare_cached(OF_FIRST)?
+            .prepare_cached(&format!(
+                "SELECT min(first) FROM (
+                   SELECT (SELECT ended_at FROM usage_ledger WHERE {} ORDER BY ended_at LIMIT 1) AS first
+                   FROM json_each(?3) AS source)", selected(),
+            ))?
             .query_row(params![from, to, conversations, agents], |row| row.get(0)),
     }
     .optional()?
@@ -141,14 +144,13 @@ fn next_bucket(connection: &Connection, ask: &ReportAsk, from: i64) -> Result<Op
     let mut rows = match &conversations {
         None => {
             statement = connection
-                .prepare_cached(&format!("SELECT {COLUMNS} FROM usage_ledger WHERE ended_at >= ?1 AND ended_at < ?2"))?;
+                .prepare_cached(&format!("SELECT conversation_id, agent, {COLUMNS} FROM usage_ledger WHERE ended_at >= ?1 AND ended_at < ?2"))?;
             statement.query(params![first, end])?
         }
         Some(_) => {
             statement = connection.prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM usage_ledger
-                 WHERE conversation_id IN (SELECT value FROM json_each(?3)) AND ended_at >= ?1 AND ended_at < ?2
-                   AND (?4 IS NULL OR agent IN (SELECT value FROM json_each(?4)))"
+                "SELECT source.value ->> 0 AS conversation_id, {NUMBER} AS agent, {COLUMNS}
+                   FROM json_each(?3) AS source CROSS JOIN usage_ledger WHERE {}", selected(),
             ))?;
             statement.query(params![first, end, conversations, agents])?
         }

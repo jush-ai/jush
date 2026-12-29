@@ -230,6 +230,8 @@ pub struct ListedDevice {
     /// Whether it is revoked after staying offline past its grace window.
     #[serde(default)]
     pub ephemeral: bool,
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 /// The commands that install and start the runner on a computer of each
@@ -258,7 +260,10 @@ pub struct ListedDevices {
 /// in any case, with any spaces and dashes. When `replace` names a paired
 /// device of the caller, the waiting runner takes that device's place instead
 /// of creating a new one. When `ephemeral` is set, the device is revoked
-/// automatically after staying offline past its grace window.
+/// automatically after staying offline past its grace window. When
+/// `restricted` is set, the device cannot run account RPC commands, listen on
+/// port forwards, receive synced skills, route provider requests, or serve as
+/// a conversation's primary device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Claim {
@@ -270,10 +275,13 @@ pub struct Claim {
     #[serde(default)]
     #[garde(skip)]
     pub ephemeral: bool,
+    #[serde(default)]
+    #[garde(skip)]
+    pub restricted: bool,
 }
 
-/// `PATCH /devices/:id`: a paired device's new name, its route, or both;
-/// each applies when present.
+/// `PATCH /devices/:id`: a paired device's new name, its route, its restricted
+/// access level, or any combination; each applies when present.
 #[derive(Debug, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangeDevice {
@@ -283,6 +291,9 @@ pub struct ChangeDevice {
     #[serde(default)]
     #[garde(skip)]
     pub route: Option<DeviceRoute>,
+    #[serde(default)]
+    #[garde(skip)]
+    pub restricted: Option<bool>,
 }
 
 /// `{ device }`: the server's answer of a claim and of a change.

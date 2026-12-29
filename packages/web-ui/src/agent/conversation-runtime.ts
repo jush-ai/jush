@@ -31,6 +31,7 @@ import type {
 import { ConversationLaneError } from '../transport/conversation-lane'
 import { pendingReturnCheck, waitToReconnect } from '../transport/liveness'
 import { failureHeadline } from './error-detail'
+import { reportStopFailure, reportUnconfirmedStop } from './stop-failure'
 import { SHOWN_HALF, boundedHistory } from './history'
 import { hasAcceptedSubmission, isWritten } from './submission'
 import type { ConversationState } from './types'
@@ -79,6 +80,7 @@ function refusedRemoval(steer: boolean): RemovalRefusedError {
 export type RuntimeState = Pick<
   ConversationState,
   | 'id'
+  | 'title'
   | 'history'
   | 'shownAt'
   | 'shownWithin'
@@ -132,6 +134,12 @@ export interface ConversationRuntimeOptions {
    * by default.
    */
   shown?: () => boolean
+  /**
+   * Waits until the next attempt to open may go, where the page opens many
+   * conversations, and answers what ends its turn; rejects once `signal`
+   * aborts. Each attempt goes at once without.
+   */
+  turn?: (signal: AbortSignal) => Promise<() => void>
 }
 
 /**
@@ -142,7 +150,8 @@ export function waitingSince(entry: Pick<AgentEntry, 'waitedMs'>, receivedAt: nu
   return entry.waitedMs === null ? null : receivedAt - entry.waitedMs
 }
 
-const OPEN_TIMEOUT_MS = 30_000
+/** How long one attempt to open a conversation's lane, or a subagent's, may take before it counts as failed. */
+export const OPEN_TIMEOUT_MS = 30_000
 
 /** Resolves when `signal` aborts. */
 function aborted(signal: AbortSignal): Promise<void> {
@@ -518,6 +527,12 @@ export class ConversationRuntime {
   /** Stops one thing; answers the message the stop gave back, if any. */
   async abort(): Promise<QueuedMessage | null> {
     const result = await (await this.ensureOpen()).abort()
+    const { id, title } = this.options.state
+    void result.saveConfirmed?.then((confirmed) => {
+      if (!confirmed) {
+        reportUnconfirmedStop(id, title)
+      }
+    })
     return result.givenBack ?? null
   }
 
@@ -549,9 +564,9 @@ export class ConversationRuntime {
     client.abortSubagents()
   }
 
-  async abortSubagent(id: string): Promise<void> {
+  async abortSubagent(id: string, round: number): Promise<void> {
     const client = await this.ensureOpen()
-    client.abortSubagent(id)
+    client.abortSubagent(id, round)
   }
 
   async abortTerminal(commandId: string): Promise<void> {
@@ -709,7 +724,7 @@ export class ConversationRuntime {
         await this.pause(controller.signal)
       }
       try {
-        const client = await this.openOnce(controller)
+        const client = await this.openInTurn(controller)
         this.connectionFailures = 0
         return client
       } catch (error) {
@@ -732,6 +747,23 @@ export class ConversationRuntime {
           throw error
         }
       }
+    }
+  }
+
+  /**
+   * One attempt, whose deadline starts once its turn comes. The turn ends once
+   * the attempt failed, or what the backend said is stale is read again too.
+   */
+  private async openInTurn(controller: AbortController): Promise<ConversationClient> {
+    const endTurn = await this.options.turn?.(controller.signal) ?? (() => {})
+    try {
+      controller.signal.throwIfAborted()
+      const client = await this.openOnce(controller)
+      void client.reopened().then(endTurn)
+      return client
+    } catch (error) {
+      endTurn()
+      throw error
     }
   }
 
@@ -930,6 +962,10 @@ export class ConversationRuntime {
         break
       }
       case 'rejected':
+        if (event.command === 'abort_subagent' || event.command === 'abort_subagents') {
+          reportStopFailure(new RefusedError(event), state.id)
+          break
+        }
         // A saved message another page sent first is the caller's to tell.
         if (event.command !== 'send_saved') {
           state.lastError = shownError(new RefusedError(event))

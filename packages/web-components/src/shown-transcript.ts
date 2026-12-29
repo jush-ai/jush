@@ -12,12 +12,12 @@ import {
   resetTranscript,
   withWholeBlock,
   type HeldTranscript,
+  type SubagentLink,
 } from '@jush-agent/conversation-client'
 import type { AgentEntry, ConversationAttachment, PendingSteer, ProviderFailureFacts, QueuedMessage, ReplyBlockFacts, TranscriptPage } from '@jush-agent/protocol'
 import type { ConversationEvent, ConversationHistory } from '@jush-agent/sdk'
 import type { AgentActivity } from '@jush-agent/web-ui/agent/agent-activity'
 import { pageBeside, shownWindow } from '@jush-agent/web-ui/agent/history'
-import { subagentEntryFields, type SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import { followFrame, isTerminalRunning, type TerminalRecord } from '@jush-agent/web-ui/agent/terminals'
 import { AT_REST } from '@jush-agent/web-ui/agent/agent-activity'
 
@@ -55,6 +55,7 @@ export class ShownTranscript {
   readonly state = shallowReactive({
     ...nothing(),
     agents: [] as readonly ShownAgent[],
+    subagents: [] as readonly SubagentLink[],
     queue: [] as readonly QueuedMessage[],
     pendingSteers: [] as readonly PendingSteer[],
     starting: null as QueuedMessage | null,
@@ -85,14 +86,14 @@ export class ShownTranscript {
       : AT_REST
   })
 
-  readonly subagents = computed<SubagentRecord[]>(() => this.state.agents.flatMap(({ entry, at }) => entry.role.kind === 'subagent'
-    ? [{ ...subagentEntryFields(entry, entry.role, at), history: EMPTY_TRANSCRIPT, shownAt: null, failures: {} }]
-    : []))
-
   take(event: ConversationEvent): void {
     const { state } = this
     switch (event.type) {
+      case 'subagents':
+        state.subagents = event.agents
+        break
       case 'agents':
+        state.subagents = []
         state.agents = event.agents.map((entry) => ({ entry, at: Date.now() }))
         break
       case 'agent': {

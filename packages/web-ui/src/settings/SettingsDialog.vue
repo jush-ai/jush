@@ -45,6 +45,7 @@ import type {
 const props = defineProps<{
   isOpen: boolean
   overlayStore: OverlayStore
+  routed?: boolean
   account?: SettingsAccountInfo
   /** The rail. Defaults to the product's sections. */
   sections?: SettingsNavGroup[]
@@ -219,6 +220,7 @@ const displayName = computed(() =>
   <Dialog
     :is-open="isOpen"
     :overlay-store="overlayStore"
+    :routed="routed"
     size="xl"
     :label="t('dialog.title')"
     :scroll-content="false"

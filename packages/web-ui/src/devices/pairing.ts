@@ -9,11 +9,15 @@ export type PairingDevice = {
 export type PairingClaimOptions = {
   /** Replace this paired device in place instead of creating a new one. */
   replace?: string
+  /** Pair as a restricted device (attach-only, no account RPCs). */
+  restricted?: boolean
   signal?: AbortSignal
 }
 export type PairingReplaceTarget = {
   id: string
   name: string
+  /** Whether the replaced device is already restricted (replacement stays restricted). */
+  restricted?: boolean
 }
 export type PairingResult =
   | {
@@ -97,7 +101,7 @@ export function useDevicePairing(
     phase.value = { kind: 'setup' }
     isOpen.value = true
   }
-  async function submit(code: string) {
+  async function submit(code: string, restricted = false) {
     if (phase.value.kind !== 'code' || !code.trim()) {
       return
     }
@@ -108,6 +112,7 @@ export function useDevicePairing(
       controller = new AbortController()
       result = await claim(code.trim(), {
         replace: replacing.value?.id,
+        restricted: Boolean(replacing.value?.restricted || restricted),
         signal: controller.signal,
       })
     } catch (error) {

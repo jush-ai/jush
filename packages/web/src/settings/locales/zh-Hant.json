@@ -7,6 +7,7 @@
     "revokeFailed": "無法撤銷裝置",
     "renameFailed": "無法重新命名裝置",
     "routeFailed": "無法變更連線路徑",
+    "accessFailed": "無法變更存取權限",
     "elevateFailed": "無法申請系統管理員權限",
     "elevationUnavailable": "未能顯示確認",
     "elevationUnavailableMessage": "Windows 目前無法在 {device} 上顯示確認。",

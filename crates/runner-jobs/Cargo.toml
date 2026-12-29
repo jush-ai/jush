@@ -16,6 +16,7 @@ jush-command-protocol = { path = "../command-protocol" }
 jush-command-sdk = { path = "../command-sdk" }
 jush-command-declarations = { path = "../command-declarations" }
 jush-runner-process = { path = "../runner-process" }
+jush-shared-local-socket = { path = "../shared-local-socket" }
 jush-runner-protocol = { path = "../runner-protocol" }
 jush-runner-command-packages = { path = "../runner-command-packages" }
 jush-shared-artifacts = { path = "../shared-artifacts" }

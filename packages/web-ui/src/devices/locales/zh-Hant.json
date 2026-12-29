@@ -85,6 +85,7 @@
     "notReported": "尚未回報",
     "runner": "執行器",
     "runnerUpdates": "它會在下次連線時自行更新。",
+    "access": "存取權限",
     "lifecycle": "生命週期",
     "ephemeral": "暫時裝置",
     "ephemeralValue": "暫時裝置 · 離線 10 分鐘後自動撤銷",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "在新裝置上啟動執行器以取代「{device}」。裝置名稱、專案與對話都會保留，若原執行器仍線上，它會自行移除。",
     "replaceCodeHint": "輸入新執行器顯示的配對碼。",
     "replaceDoneHint": "新裝置已接替「{device}」，現在可以使用了。",
-    "replaceAction": "取代裝置"
+    "replaceAction": "取代裝置",
+    "access": "存取權限"
+  },
+  "access": {
+    "full": "完整",
+    "restricted": "受限",
+    "fullDescription": "此裝置上的指令可使用你的帳戶、憑證與其他裝置。",
+    "restrictedDescription": "無法執行帳戶指令、讀取憑證、存取其他裝置或接收同步的技能。"
+  },
+  "allowFull": {
+    "title": "允許「{device}」取得完整存取權限？",
+    "action": "允許完整存取",
+    "body": "此裝置上執行的指令將可讀取你的憑證、存取其他裝置並檢視對話。請僅在信任的電腦上授予完整存取權限。"
   },
   "revoke": {
     "title": "撤銷此裝置？",

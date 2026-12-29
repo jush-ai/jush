@@ -22,10 +22,9 @@ use jush_core_device_access::plugin_files::{ReadFilesError, look_files};
 use jush_core_device_access::root_of;
 use jush_core_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_plugin_host::{CommandToRun, Lost, MediaCall, Place, PluginMessage, ProductPort, ReadOn, ScriptOn, VideoJob};
-use jush_agent_store::Placement;
 use jush_core_store::conversation_index::RecordChange;
 use jush_core_store::devices::DeviceRecord;
-use jush_device_interface::{Device as _, FileKind, RpcInvocation, RpcPort};
+use jush_device_interface::{RpcInvocation, RpcPort};
 use jush_runner_client::Link;
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_core_store::conversation_attachments::AttachmentRow;
@@ -81,6 +80,29 @@ impl CorePort {
 }
 
 impl ProductPort for CorePort {
+    fn tell_agent<'a>(
+        &'a self, conversation: &'a ConversationId, notice: jush_plugin_host::AgentNotice,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>> {
+        Box::pin(async move {
+            let message = jush_shared_types::AgentMessage {
+                id: notice.id, recipient_id: root_of(conversation), sender: None, timestamp: notice.at,
+                content: notice.content, event: notice.event, origin: None,
+                labels: Default::default(), assignment_id: None,
+            };
+            self.core()?.deliver_notice(conversation, jush_agent_session::Notice::Message, message).await?;
+            Ok(())
+        })
+    }
+
+    fn start_realtime<'a>(
+        &'a self,
+        device: Option<&'a DeviceId>,
+        ask: jush_plugin_interface::RealtimeAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<jush_plugin_interface::RealtimeSession, PortFailure>> {
+        Box::pin(async move { super::realtime::start(&*self.core()?, device, ask, cancel).await })
+    }
+
     fn package_call<'a>(
         &'a self,
         conversation: &'a ConversationId,
@@ -93,21 +115,7 @@ impl ProductPort for CorePort {
     ) -> LocalBoxFuture<'a, Result<Value, PortFailure>> {
         Box::pin(async move {
             let core = self.core()?;
-            let package = core
-                .services()
-                .packages
-                .package(&operation.package)
-                .ok_or_else(|| failed("the catalog serves no such package"))?
-                .clone();
-            let call = ResidentCall {
-                binding: ResidentBinding {
-                    package,
-                    operation: operation.operation.clone(),
-                },
-                args,
-                input: input.into(),
-                max_bytes: CALL_ANSWER_MAX_BYTES,
-            };
+            let call = resident_call(&core, operation, args, input)?;
             let kind = match kind {
                 CallKind::Starts => UserCallKind::Starts,
                 CallKind::Operates => UserCallKind::Operates,
@@ -118,9 +126,23 @@ impl ProductPort for CorePort {
                 .user_call(conversation, device, kind, &call, cancel)
                 .await
                 .map_err(call_failure)?;
-            serde_json::from_slice(&answer).map_err(|error| {
-                failed(format!("the operation answered what is not JSON: {error}"))
-            })
+            json(&answer)
+        })
+    }
+
+    fn device_call<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        operation: &'a NativeOperation,
+        args: Map<String, Value>,
+        input: String,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Value, PortFailure>> {
+        Box::pin(async move {
+            let core = self.core()?;
+            let call = resident_call(&core, operation, args, input)?;
+            let answer = core.device_core().device_call(device, &call, cancel).await.map_err(call_failure)?;
+            json(&answer)
         })
     }
 
@@ -162,6 +184,10 @@ impl ProductPort for CorePort {
     ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>> {
         Box::pin(async move {
             let core = self.core()?;
+            // As a conversation's own reads for its agents.
+            if core.devices().jobs(device).is_restricted() {
+                return Ok(reads.iter().map(|_| DeviceFile::Missing).collect());
+            }
             let not_running = || PortFailure::Refused(PortRefusal::NotRunning);
             let remote = core.devices().device_access(device).await.ok_or_else(not_running)?;
             tokio::select! {
@@ -245,16 +271,8 @@ impl ProductPort for CorePort {
 
     fn subagents_changed<'a>(&'a self, conversation: &'a ConversationId) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move {
-            if let Some(core) = self.core.upgrade()
-                && let Err(error) = core.agent().adopt_tree_commands(&root_of(conversation)).await
-            {
-                tracing::error!(
-                    event = "subagent_commands.refresh_failed",
-                    %conversation,
-                    %error,
-                    "the open conversation could not update its subagent commands after a plugin's change"
-                );
-            }
+            let Some(core) = self.core.upgrade() else { return };
+            core.refresh_offers(std::slice::from_ref(conversation)).await;
         })
     }
 
@@ -311,6 +329,7 @@ impl ProductPort for CorePort {
                         about: record.about,
                         home: record.home,
                         last_seen_at: record.last_seen_at,
+                        restricted: record.restricted,
                     }
                 })
                 .collect())
@@ -327,7 +346,8 @@ impl ProductPort for CorePort {
                 .map_err(|error| failed(format!("the device cannot be read: {error}")))?;
             Ok(DeviceFacts {
                 name: core.device_name(device).await,
-                paths: record.map(|record| record.platform.paths()),
+                paths: record.as_ref().map(|record| record.platform.paths()),
+                restricted: record.is_some_and(|record| record.restricted),
             })
         })
     }
@@ -635,19 +655,13 @@ impl ProductPort for CorePort {
         Box::pin(async move {
             let core = self.core()?;
             let refused = |message: String| PortFailure::Refused(PortRefusal::Conversation { message });
-            // One the core has none of is refused by the move itself.
-            core.device_named(&target.device).await.map_err(|error| refused(error.to_string()))?;
-            match agent.filter(|node| *node != root_of(conversation)) {
-                None => {
-                    let moved = core
-                        .device_core()
-                        .move_conversation(conversation, target, cancel)
-                        .await
-                        .map_err(|refusal| refused(refusal.to_string()))?;
-                    Ok(moved.map(|switched| switched.switch.to.path))
-                }
-                Some(node) => core.move_agent_to(conversation, &node, target, cancel).await.map(Some).map_err(refused),
+            if agent.is_some_and(|node| node != root_of(conversation)) {
+                return Err(refused("a side question works where the conversation does and cannot move".to_owned()));
             }
+            core.device_named(&target.device).await.map_err(|error| refused(error.to_string()))?;
+            let moved = core.device_core().move_conversation(conversation, target, cancel)
+                .await.map_err(|refusal| refused(refusal.to_string()))?;
+            Ok(moved.map(|switched| switched.switch.to.path))
         })
     }
 
@@ -659,51 +673,6 @@ impl ProductPort for CorePort {
                 .await
                 .map_err(|refusal| PortFailure::Refused(PortRefusal::Conversation { message: refusal.to_string() }))
         })
-    }
-}
-
-impl Core {
-    /// Moves the subagent `node` of `conversation` alone to `target`: the
-    /// directory, its device's home when none, must be one on that device.
-    /// Answers the directory it works in now.
-    async fn move_agent_to(
-        &self,
-        conversation: &ConversationId,
-        node: &NodeId,
-        target: ConversationTarget,
-        cancel: &CancellationToken,
-    ) -> Result<String, String> {
-        // Refused before the device is looked at, which may start it.
-        self.device_core().agent_may_move(conversation, node)?;
-        let name = self.device_name(&target.device).await;
-        let checked = self
-            .device_core()
-            .with_agent_device(conversation, &target.device, cancel, async |device| {
-                // Its home is known once its runner connected.
-                let Some(directory) = target.path.or_else(|| device.home.clone()) else {
-                    return Err("its home directory is not known yet".to_owned());
-                };
-                let paths = device.device.identity().paths;
-                if !paths.is_absolute(&directory) {
-                    return Err(format!("{directory}: not an absolute path"));
-                }
-                let path = paths.resolve(&directory, ".");
-                match device.device.fs().stat(&path).await {
-                    Ok(stat) if stat.kind == FileKind::Directory => Ok(path),
-                    Ok(_) => Err(format!("{path}: not a directory")),
-                    Err(error) if error.code() == Some("ENOENT") => Err(format!("{path}: no such directory")),
-                    Err(error) => Err(format!("{path}: {error}")),
-                }
-            })
-            .await
-            .map_err(|error| format!("{name}: {error}"))?
-            .map_err(|error| format!("{name}: {error}"))?;
-        let placement = Placement {
-            device: Some(target.device.to_string()),
-            directory: checked.clone(),
-        };
-        self.device_core().move_agent(conversation, node, placement).await?;
-        Ok(checked)
     }
 }
 
@@ -738,6 +707,32 @@ fn machine_of(device: &DeviceRecord, link: Option<&Link>, now: Timestamp) -> Mac
             .unwrap_or_default(),
         usage,
     }
+}
+
+/// The call of `operation` with `args` and `input`.
+fn resident_call(
+    core: &Core,
+    operation: &NativeOperation,
+    args: Map<String, Value>,
+    input: String,
+) -> Result<ResidentCall, PortFailure> {
+    let package = core
+        .services()
+        .packages
+        .package(&operation.package)
+        .ok_or_else(|| failed("the catalog serves no such package"))?
+        .clone();
+    Ok(ResidentCall {
+        binding: ResidentBinding { package, operation: operation.operation.clone() },
+        args,
+        input: input.into(),
+        max_bytes: CALL_ANSWER_MAX_BYTES,
+    })
+}
+
+/// A package call's answer.
+fn json(answer: &Bytes) -> Result<Value, PortFailure> {
+    serde_json::from_slice(answer).map_err(|error| failed(format!("the operation answered what is not JSON: {error}")))
 }
 
 /// The client of a shard thread's plugins' outbound requests
@@ -806,6 +801,17 @@ fn call_failure(error: UserCallError) -> PortFailure {
 }
 
 impl Core {
+    /// Live work can inherit settings from an offer its own commands
+    /// never asked for. Update the work as well as the callers' commands.
+    pub async fn refresh_offers(&self, roots: &[ConversationId]) {
+        self.control().offers_changed(Some(roots)).await;
+        for conversation in roots {
+            if let Err(error) = self.agent().adopt_tree_commands(&root_of(conversation)).await {
+                tracing::warn!(event = "plugin_commands.refresh_failed", %conversation, %error);
+            }
+        }
+    }
+
     /// Turns `plugin` on or off for the user (`crates/plugin-host/src/lib.rs`).
     ///
     /// Every live tree takes the commands of the plugins now on in place, and
@@ -818,9 +824,19 @@ impl Core {
         plugin: &str,
         enabled: bool,
     ) -> Result<(), jush_plugin_host::SwitchError> {
-        let Some(switched) = self.plugins().switch(plugin, enabled).await? else {
-            return Ok(());
-        };
+        if let Some(switched) = self.plugins().switch(plugin, enabled).await? {
+            self.apply_plugin_switch(plugin, switched).await;
+        }
+        Ok(())
+    }
+
+    /// A native owner can finish changing its admission policy between
+    /// saving the switch and installing the new command set.
+    pub async fn apply_plugin_switch(&self, plugin: &str, switched: jush_plugin_host::Switched) {
+        self.project_files().plugins.forget(|(kept, _)| kept.as_str() == plugin);
+        if self.plugins().contributes_offers(plugin) {
+            self.control().offers_changed(None).await;
+        }
         if let Err(error) = self.agent().adopt_toolset().await {
             // The trees keep the commands they had, which the next open
             // corrects; a call of one the plugin no longer serves fails.
@@ -829,9 +845,6 @@ impl Core {
         if !switched.released.is_empty() {
             self.device_core().release_packages(&switched.released).await;
         }
-        // Off, it keeps nothing; on, its next context request asks again.
-        self.project_files().plugins.forget(|(kept, _)| kept.as_str() == plugin);
-        Ok(())
     }
 
     /// Takes the program's plugins as they are now, after it added one of
@@ -849,6 +862,12 @@ impl Core {
                 return;
             }
         };
+        // An offer can depend on a search. Never ask a new declaration
+        // to interpret what the previous one found.
+        self.project_files().plugins.forget(|(kept, _)| adopted.changed.contains(kept));
+        if adopted.offers_changed {
+            self.control().offers_changed(None).await;
+        }
         // Before the commands change, so the next one is asked about; a
         // device that connects later hears it as its connection opens.
         for (_, link) in self.devices().links() {
@@ -860,10 +879,6 @@ impl Core {
         if !adopted.released.is_empty() {
             self.device_core().release_packages(&adopted.released).await;
         }
-        // A plugin declared anew searches anew.
-        self.project_files()
-            .plugins
-            .forget(|(kept, _)| adopted.changed.contains(kept));
     }
 
     /// Turns `plugin`'s `feature` on or off for the user: every live tree

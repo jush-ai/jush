@@ -154,6 +154,9 @@ struct Calls {
     /// The HTTP status the vendor refused the run with, once its failure
     /// came.
     status: Option<u16>,
+    /// The bytes of the open call's bodies that left for the vendor; none
+    /// from a provider that does not know.
+    sent: Option<u64>,
     /// How many calls the run has made, the open one included.
     call_no: u32,
     /// The row of the call that ended last, which a window the vendor
@@ -188,6 +191,7 @@ impl Calls {
             observed: Vec::new(),
             first_output: None,
             status: None,
+            sent: None,
             call_no: 1,
             last_row: None,
             span,
@@ -278,6 +282,7 @@ impl Calls {
             call_no = self.call_no,
             ms = ms(started_at, ended_at),
             first_token_ms = self.first_output.take().map(|first| ms(started_at, first)),
+            body_bytes = self.sent.take(),
             vendor_id = vendor_id.as_deref(),
             input_tokens = usage.map(|usage| usage.input_tokens),
             output_tokens = usage.map(|usage| usage.output_tokens),
@@ -423,6 +428,7 @@ impl ProviderRuntime for MeteredRuntime {
                     ProviderEvent::Call(CallEvent::Started) => calls.start(),
                     ProviderEvent::Call(CallEvent::Ended(call)) => calls.ended(call).await,
                     ProviderEvent::Call(CallEvent::Observed(windows)) => calls.observe(windows).await,
+                    ProviderEvent::Call(CallEvent::Sent(bytes)) => *calls.sent.get_or_insert(0) += bytes,
                     event => {
                         match &event {
                             ProviderEvent::Response(usage) => {
@@ -478,6 +484,10 @@ impl ProviderRuntime for MeteredRuntime {
 
     fn request_limits(&self, model: &Model) -> RequestLimits {
         self.inner.request_limits(model)
+    }
+
+    fn context_keeper(&self) -> jush_provider_common::ContextKeeper {
+        self.inner.context_keeper()
     }
 
     fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {

@@ -33,7 +33,10 @@
 //! No transaction spans the list and the core's store. The server writes a
 //! conversation's row before the core makes the conversation, and removes it
 //! after the core deleted it. What a crash left between the two,
-//! [`ProductStore::settle`] puts right as the user's core opens.
+//! [`ProductStore::settle`] puts right as the user's core opens. A member
+//! already exists in the index when it first needs a product row. Its draft,
+//! read position and saved messages belong to that row, not to the sidebar.
+//! `places` projects its current ownership without persisting another copy.
 
 pub mod conversations;
 pub mod devices;
@@ -49,5 +52,5 @@ mod store;
 pub mod suggested_replies;
 pub mod workspaces;
 
-pub use places::{session_directory, session_of};
-pub use store::{PRODUCT_DATABASE, ProductStore, Settled};
+pub use places::{MemberPlace, session_directory, session_of};
+pub use store::{Locations, MembershipChanges, PRODUCT_DATABASE, ProductStore, Settled};

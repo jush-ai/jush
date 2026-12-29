@@ -57,8 +57,8 @@ fn block(attached: &Attached, devices: &[CoreDevice], names: &HashMap<DeviceId, 
     Some(lines.join("\n"))
 }
 
-/// The attached devices as one line: each one's name, id and directory, and
-/// how to reach the others.
+/// The attached devices as one line: each one's name, id and directory,
+/// whether it is restricted, and how to reach the others.
 fn attached_line(attached: &Attached, devices: &[CoreDevice], names: &HashMap<DeviceId, String>) -> String {
     let entries: Vec<String> = attached
         .devices
@@ -71,7 +71,8 @@ fn attached_line(attached: &Attached, devices: &[CoreDevice], names: &HashMap<De
                 .clone()
                 .or_else(|| device.home.clone())
                 .unwrap_or_else(|| "its home directory".to_owned());
-            Some(format!("\"{name}\" (attached {}, shells start in {directory})", device.id))
+            let restricted = if device.restricted { ", restricted" } else { "" };
+            Some(format!("\"{name}\" (attached {}{restricted}, shells start in {directory})", device.id))
         })
         .collect();
     if entries.is_empty() {

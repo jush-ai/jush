@@ -48,6 +48,20 @@
 //! the starter of the core that holds the device (`Starter::account_left`). A
 //! directory that stays, as on a device that was away, goes when the device's
 //! runner connects anew.
+//!
+//! # Kept sessions
+//!
+//! The CLI's sessions live beside its sign-in so that replacing the sign-in
+//! on the same device leaves the sessions intact. Removing the account
+//! removes both. The first process after a reconnect cleans up sessions
+//! made by deleted conversations.
+//!
+//! ```text
+//! <directory>/accounts/<account>/    sign-in and process directories
+//! <directory>/sessions/<account>/
+//!     <what the CLI keeps>/          shared by the account's processes
+//!     of/<conversation>/<id>         the sessions a conversation made
+//! ```
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -82,7 +96,7 @@ use jush_device_interface::{
 };
 use jush_provider_subscription_cli::{
     AccountDevices, AccountWork, Cli, CliReleases, CliSite, CliStart, CliStarter, CliSystem, CliWork,
-    ConfigDir, DeviceTarget, IdleProcesses, Placed, Placement, ReleaseError, StartError, StartStage,
+    ConfigDir, DeviceTarget, IdleProcesses, Placed, Placement, ReleaseError, SESSIONS_OF, StartError, StartStage,
     StartSteps, Tail, WorkLease, close_process,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId, UserId};
@@ -611,6 +625,13 @@ impl Placement for CrossPlacement {
             }
             Ok(relayed??.placed())
         })
+    }
+
+    fn conversation(&self) -> Option<&str> {
+        match &self.work {
+            ProcessWork::Conversation(id) => Some(id.as_str()),
+            ProcessWork::Account(_) => None,
+        }
     }
 
     fn work(&self) -> WorkLease {
@@ -1142,11 +1163,7 @@ impl AccountGates {
             tracing::info!(event = "subscription_cli_account.directory_kept", account, reason = "named_elsewhere", "a removed account's directory stays for another entry's account of the same id");
             return Ok(());
         }
-        let options = RmOptions {
-            recursive: true,
-            force: true,
-        };
-        match access.remote.fs().rm(&directory, options).await {
+        match access.remove_account(account, &directory).await {
             Ok(()) => {}
             Err(error) if is_away(&error) => {
                 tracing::info!(event = "subscription_cli_account.directory_kept", account, reason = "device_away", %error, "a removed account's directory stays until its device connects anew");
@@ -1197,6 +1214,20 @@ impl CliDevice {
     }
 
     /// The working directory of every CLI process.
+    fn sessions(&self) -> String {
+        self.remote.identity().paths.join(&self.directory, "sessions")
+    }
+
+    /// Delete the sign-in last. If the device goes away, the account
+    /// directory still names the cleanup to finish on reconnect.
+    async fn remove_account(&self, account: &str, directory: &str) -> Result<(), DeviceError> {
+        let options = RmOptions { recursive: true, force: true };
+        let sessions = self.remote.identity().paths.join(&self.sessions(), account);
+        let fs = self.remote.fs();
+        fs.rm(&sessions, options).await?;
+        fs.rm(directory, options).await
+    }
+
     fn run_dir(&self) -> String {
         self.remote.identity().paths.join(&self.directory, "run")
     }
@@ -1232,7 +1263,7 @@ impl Core {
     }
 
     /// The directory on `device`, which `remote` reaches and whose home is
-    /// `home`, that holds what the CLIs keep there: `accounts` and `run`.
+    /// `home`, that holds what the CLIs keep there: `accounts`, `sessions`, and `run`.
     ///
     /// A device that runs accounts alone has them in its home. The home of any
     /// other device is a person's, whose directories of the same names are
@@ -1427,9 +1458,11 @@ impl DevicePlacement {
                 .map_err(|error| made("directory of accounts", error))?;
             // Dropping the directory's handle before the process started,
             // as when the start is given up, removes what it made.
+            let mut sessions_dir = None;
             let (config_dir, process_dir, mut dir, hold) = match work {
                 CliWork::Account { account, handover } => {
                     let account_dir = account_dir(paths, &accounts, &account)?;
+                    sessions_dir = Some(paths.join(&access.sessions(), &account));
                     // A change of the account under way or waiting goes
                     // first; this start then finds its directory as the
                     // change left it.
@@ -1538,8 +1571,19 @@ impl DevicePlacement {
                 spawn,
                 companion,
                 files,
-                links,
+                mut links,
+                kept,
             } = start(&site);
+            for (link, name) in kept {
+                let sessions = sessions_dir
+                    .as_ref()
+                    .ok_or_else(|| StartError(format!("{cli}'s sign-in keeps no sessions")))?;
+                let kept_dir = paths.join(sessions, &name);
+                fs.mkdir(&kept_dir, MkdirOptions { recursive: true })
+                    .await
+                    .map_err(|error| made("directory of sessions", error))?;
+                links.push((link, kept_dir));
+            }
             steps.file_bytes = files.iter().map(|(_, bytes)| bytes.len() as u64).sum();
             dir.write(files).await.map_err(|error| {
                 StartError(format!(
@@ -2169,6 +2213,9 @@ impl Core {
                     .run_dir
                     .borrow_mut()
                     .insert(access.device.clone(), (link.downgrade(), path.clone()));
+                self.tasks().spawn_local(self.this().clean_sessions(
+                    access.device.clone(), access.remote.clone(), access.sessions(),
+                ));
                 path
             }
         };
@@ -2545,10 +2592,6 @@ impl Core {
             }
         };
         let gates = self.subscription_cli().gates.clone();
-        let options = RmOptions {
-            recursive: true,
-            force: true,
-        };
         for listed in listed {
             let account = listed.name;
             let removed = gates.removed(&device, &account);
@@ -2569,13 +2612,84 @@ impl Core {
             if removed == Some(true) && !gate.removed.get() {
                 continue;
             }
-            match fs.rm(&directory, options).await {
+            match access.remove_account(&account, &directory).await {
                 Ok(()) => tracing::info!(event = "subscription_cli_account.directory_cleaned", device_id = %device, account, "an account directory no account names was deleted from the device"),
                 Err(error) => tracing::warn!(event = "subscription_cli_accounts.clean_failed", device_id = %device, account, %error, "an account directory no account names was not deleted"),
             }
             drop((gate, whole));
             gates.forget_cleanup_gate(&device, &account);
         }
+    }
+
+    /// Each file in `of/<conversation>` names a session. Each kind of
+    /// kept data uses the session id as its file or directory name, with
+    /// or without an extension. A deletion wakes no device just to clean it.
+    async fn clean_sessions(self: Rc<Self>, device: DeviceId, remote: RemoteDevice, root: String) {
+        let cleaned = async {
+            let fs = remote.fs();
+            let paths = remote.identity().paths;
+            if !fs.exists(&root).await? {
+                return Ok(());
+            }
+            let options = RmOptions {
+                recursive: true,
+                force: true,
+            };
+            for account in fs.read_dir(&root).await? {
+                let account = paths.join(&root, &account.name);
+                let of = paths.join(&account, SESSIONS_OF);
+                if !fs.exists(&of).await? {
+                    continue;
+                }
+                let named = fs.read_dir(&of).await?.into_iter().filter_map(|of| ConversationId::try_from(of.name).ok());
+                let gone = match self.absent_conversations(named.collect()).await {
+                    Ok(gone) => gone,
+                    Err(error) => {
+                        tracing::warn!(event = "subscription_cli_sessions.clean_failed", device_id = %device, %error, "the conversations of the kept sessions could not be read");
+                        return Ok(());
+                    }
+                };
+                for conversation in gone {
+                    let made = paths.join(&of, conversation.as_str());
+                    let sessions: HashSet<String> = fs.read_dir(&made).await?.into_iter().map(|session| session.name).collect();
+                    for kind in fs.read_dir(&account).await? {
+                        if kind.name == SESSIONS_OF {
+                            continue;
+                        }
+                        let kind = paths.join(&account, &kind.name);
+                        for kept in fs.read_dir(&kind).await? {
+                            let session = kept.name.split_once('.').map_or(kept.name.as_str(), |(session, _)| session);
+                            if sessions.contains(session) {
+                                fs.rm(&paths.join(&kind, &kept.name), options).await?;
+                            }
+                        }
+                    }
+                    // Last, so a deletion cut short is taken up again.
+                    fs.rm(&made, options).await?;
+                    tracing::info!(event = "subscription_cli_sessions.cleaned", device_id = %device, conversation = %conversation, sessions = sessions.len(), "a deleted conversation's kept sessions were deleted");
+                }
+            }
+            Ok::<_, DeviceError>(())
+        };
+        if let Err(error) = cleaned.await {
+            tracing::warn!(event = "subscription_cli_sessions.clean_failed", device_id = %device, %error, "the kept sessions of deleted conversations were not deleted");
+        }
+    }
+
+    /// The device can run a subscription for several users. The absence
+    /// of a conversation from the device holder's index proves nothing
+    /// about another user's work, even after sharing is turned off.
+    async fn absent_conversations(&self, mut ids: Vec<ConversationId>) -> Result<Vec<ConversationId>, StorageError> {
+        let stores = self.services().vault.stores();
+        if stores.master().await?.is_none() {
+            // A program's cores never share subscriptions or devices.
+            return self.store().absent_conversations(ids).await;
+        }
+        for user in stores.users().await? {
+            if ids.is_empty() { break }
+            ids = stores.store_of(&user).await?.absent_conversations(ids).await?;
+        }
+        Ok(ids)
     }
 }
 

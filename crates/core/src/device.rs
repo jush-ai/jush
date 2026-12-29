@@ -179,19 +179,6 @@ impl DeviceCore for Core {
     ) -> LocalBoxFuture<'a, Result<Option<Switched>, ChangeRefusal>> {
         Box::pin(Core::move_to(self, conversation, to, cancel))
     }
-
-    fn agent_may_move(&self, conversation: &ConversationId, node: &NodeId) -> Result<(), String> {
-        self.agent.may_move_agent(&root_of(conversation), node)
-    }
-
-    fn move_agent<'a>(
-        &'a self,
-        conversation: &'a ConversationId,
-        node: &'a NodeId,
-        placement: Placement,
-    ) -> LocalBoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.agent.move_agent(&root_of(conversation), node, placement).await })
-    }
 }
 
 impl Core {

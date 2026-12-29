@@ -1,12 +1,12 @@
 //! One run: the request, then Gemini's event stream mapped onto provider
 //! events (`crates/provider-common/src/contract.rs`).
 
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 use jush_provider_common::{
-    CallEvent, EarlyEnd, ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ToolCall, VendorCall, encode_body,
-    is_snapshot,
-    http_failure, read_http_failure,
+    CallEvent, EarlyEnd, ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, Sending, ToolCall, VendorCall,
+    files::Named,
+    is_snapshot, read_http_failure,
     wire::{NonEmpty, ReportedString, decode_untagged, sse_data, undecodable},
 };
 use jush_shared_types::{FailureSource, ProviderErrorDiagnostics, TokenUsage};
@@ -36,53 +36,41 @@ pub(crate) fn run(
         let model = request.model_id.clone();
         let conversation = request.conversation.clone();
         let form = shared.models.of(&request.model_id).thinking_form;
-        let body = encode_body(LABEL, move || request::encode(&request, form));
-        let body = tokio::select! {
+        let sent = Cell::new(0);
+        let sending = Sending {
+            label: LABEL,
+            http: &http,
+            clock: &*shared.clock,
+            files: shared.files.as_ref(),
+            form: &shared.form,
+            sent: &sent,
+        };
+        let encode = move |request: &InferenceRequest, files: &Named| (request::encode(request, form, files).into(), ());
+        let sending = sending.send(Arc::new(request), encode, |body, ()| {
+            let mut post = http.post(url.clone()).for_conversation(conversation.as_deref());
+            if let Some(key) = &shared.api_key {
+                post = post.header("x-goog-api-key", key.clone());
+            }
+            post.header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream")
+                .body(body)
+        });
+        let response = tokio::select! {
             biased;
             () = cancel.cancelled() => None,
-            body = body => Some(body),
+            response = sending => Some(response),
         };
-        let body = match body {
-            None => return,
-            Some(Ok(body)) => body,
-            Some(Err(failure)) => {
-                yield ProviderEvent::Error(failure);
-                return;
-            }
-        };
-        let mut send = http.post(url).for_conversation(conversation.as_deref());
-        if let Some(key) = &shared.api_key {
-            send = send.header("x-goog-api-key", key.clone());
-        }
-        let send = send
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .body(body)
-            .send();
-        let sent = tokio::select! {
-            biased;
-            () = cancel.cancelled() => None,
-            sent = send => Some(sent),
-        };
-        let response = match sent {
-            None => return,
-            Some(Ok(response)) => response,
-            Some(Err(error)) => {
-                yield ProviderEvent::Error(ProviderFailure::transport(LABEL, error));
-                return;
-            }
-        };
-        if !response.status().is_success() {
-            let failure = tokio::select! {
-                biased;
-                () = cancel.cancelled() => None,
-                failure = http_failure(response, LABEL, read_http_failure, &*shared.clock) => Some(failure),
-            };
-            if let Some(failure) = failure {
-                yield ProviderEvent::Error(failure);
-            }
+        yield ProviderEvent::Call(CallEvent::Sent(sent.get()));
+        let Some(response) = response else {
             return;
-        }
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(failure) => {
+                yield ProviderEvent::Error(failure);
+                return;
+            }
+        };
         let mut frames = std::pin::pin!(sse_data(response.bytes_stream()).take_until(cancel.clone().cancelled_owned()));
         let mut mapper = Mapper::new(shared, model);
         let mut out = Vec::new();

@@ -26,8 +26,8 @@ const loaded = ref(0)
       <GallerySchedules />
     </GallerySection>
     <GallerySection
-      title="A Conversation Schedules Wake"
-      note="A conversation a schedule wakes shows the Schedules button on its taskbar, and its sidebar row shows the alarm clock before the device's mark, a mark only: Price watch is woken by one schedule, Orders dashboard by four, one of them off. A message a schedule sent is marked above it with Schedule and the schedule's name, as an agent's message is marked with its sender; the name opens the Schedules menu. Delete in the menu removes a schedule from the specimen; with none left the button and the row's mark go."
+      title="A Conversation with Schedules"
+      note="Turn off the only schedule in Price watch. The sidebar’s alarm clock still says Has schedules, while the taskbar counts only those that are on. Orders dashboard has four schedules, one off. The name above a message a schedule sent opens the Schedules menu. Delete the last schedule to remove both the button and the sidebar mark."
     >
       <div class="flex w-full flex-col gap-6">
         <GallerySchedulesApp start="c-price-watch" />

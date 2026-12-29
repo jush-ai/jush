@@ -53,6 +53,9 @@ pub struct PairOptions {
     /// Whether the device is revoked once it has been offline for a while
     /// (`expiry.rs`).
     pub ephemeral: bool,
+    /// Whether the device is restricted; one whose place the runner takes
+    /// stays so without it.
+    pub restricted: bool,
 }
 
 /// Why a claim paired no device.

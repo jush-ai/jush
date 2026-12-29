@@ -180,16 +180,19 @@ pub(super) async fn artifact(
     if !is_digest(&release) || !is_target(&target) {
         return Err(not_found());
     }
-    let next = state
-        .services
-        .prefetches
-        .next()
-        .filter(|next| next.release.release == release);
-    let manifest = match &next {
-        Some(next) => next.release.clone(),
-        None => read_release(releases.join(&release).join("manifest.json"))
-            .await?
-            .ok_or_else(not_found)?,
+    // This backend's own release first: the next server release can hold the
+    // same runner, and its files go when a newer one takes its place.
+    let (manifest, next) = match read_release(releases.join(&release).join("manifest.json")).await? {
+        Some(manifest) => (manifest, None),
+        None => {
+            let next = state
+                .services
+                .prefetches
+                .next()
+                .filter(|next| next.release.release == release)
+                .ok_or_else(not_found)?;
+            (next.release.clone(), Some(next))
+        }
     };
     if manifest.release != release {
         return Err(not_found());

@@ -8,8 +8,8 @@ import type { SidebarConversation, UnreadEnd } from './types'
  *
  * - Yellow while a command waits unread for the user's answer, over every other mark.
  * - The accent while it runs.
- * - Green or red by how the latest turn the user asked for ended, until it is read,
- *   whatever turns another conversation or a schedule started ran after it.
+ * - Green or red by what makes it unread, until it is read: how the latest turn the
+ *   user is to hear of ended, or a notification its agent sent, which is green.
  * - None for a settled row.
  */
 export function conversationDotTone(
@@ -30,7 +30,7 @@ export const NEWS_TONES = ['danger', 'attention', 'success'] as const
 export type NewsTone = (typeof NEWS_TONES)[number]
 
 /** What a dot that stands for several conversations reads of each. */
-export type DotSource = Pick<SidebarConversation, 'status' | 'needsYou' | 'unread'>
+export type DotSource = Pick<SidebarConversation, 'status' | 'needsYou' | 'unread' | 'pool'>
 
 /**
  * The conversation whose dot stands for `conversations` where their rows do not
@@ -40,6 +40,8 @@ export type DotSource = Pick<SidebarConversation, 'status' | 'needsYou' | 'unrea
  * - The one with the most urgent news, red, then yellow, then green.
  * - The first listed among equals; null while none has news, however many
  *   run: a dot there says that going there is worth it.
+ * - Pool worker conversations are excluded so background pool work never
+ *   produces unread badges on projects, groups or workspaces.
  *
  * The open conversation shows its own row, so it lends none.
  */
@@ -50,7 +52,7 @@ export function groupDot<C extends { id: string } & DotSource>(
   let found: C | null = null
   let rank = Number.POSITIVE_INFINITY
   for (const conversation of conversations) {
-    if (conversation.id === openId)
+    if (conversation.id === openId || conversation.pool)
       continue
     const at = groupDotRank(conversation)
     if (at < rank) {

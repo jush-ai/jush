@@ -1,4 +1,5 @@
-//! A session's waiting input: the human steers it accepted, the agent messages
+//! A session's waiting input: the steers it accepted, which people write in
+//! the composer and schedules send ("human steers" below), the agent messages
 //! it admitted and the command reports that arrived, each waiting for a
 //! continuation boundary.
 //!
@@ -23,17 +24,75 @@
 //! scheduler, never the action that ran, decides it (`SessionCore::start_next`).
 //! So what the user sends is answered, or given back by the user's Recall.
 //!
-//! The human steers are not part of the checkpoint: a shutdown moves them into
-//! the queue, which is, and a process that dies loses them. A client that
-//! reconnects reads the list from the live session.
+//! The checkpoint keeps the human steers at the front of its queue, where a
+//! shutdown moves them: a session restored from it runs them as messages. A
+//! client that reconnects reads the list from the live session.
 
 use std::collections::HashMap;
 
-use jush_shared_types::{AgentMessage, BlockId, CommandReport, PendingSteer, Timestamp};
+use jush_shared_gates::GateLease;
+use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, CommandId, CommandReport, PendingSteer, Timestamp, TurnId};
 
-use jush_agent_store::PendingAgentInput;
+use jush_agent_store::{InputGuard, InputPurpose, PendingAgentInput};
 
-/// One input waiting for a boundary.
+use super::{AgentMessageError, InputDecision, InputPermit, InputPolicy, TurnSource};
+
+/// A caller must hold the receiving assignment's turn for a requested
+/// reply, an append or a report. A report also relies on the call site on
+/// the selected path. Neither hold travels into the queue.
+pub enum Notice<'a> {
+    Message,
+    Requested(&'a InputPermit, Option<InputGuard>),
+    Append(&'a InputPermit),
+    Report(&'a InputPermit, &'a GateLease),
+}
+
+impl Notice<'_> {
+    /// An ordinary send needs its own commit before the recipient can
+    /// take it. An append, a reply or a product event has its own owner.
+    pub fn ordinary(&self, message: &AgentMessage) -> bool {
+        matches!(self, Self::Message) && !message.event.is_from_product()
+    }
+
+    pub(super) fn admit(
+        self, message: &AgentMessage,
+        held: impl FnOnce(&InputPermit, Option<&GateLease>) -> bool,
+    ) -> Result<InputPurpose, AgentMessageError> {
+        let check = |turn: &InputPermit, path: Option<&GateLease>| {
+            if turn.key() == &message.recipient_id && held(turn, path) { Ok(()) }
+            else { Err(AgentMessageError::Recipient) }
+        };
+        let purpose = match self {
+            Self::Message => InputPurpose::Message,
+            Self::Requested(turn, guard) => {
+                check(turn, None)?;
+                InputPurpose::Requested { guard }
+            }
+            Self::Append(turn) => { check(turn, None)?; InputPurpose::Append }
+            Self::Report(turn, path) => { check(turn, Some(path))?; InputPurpose::Report }
+        };
+        if !valid_purpose(message, &purpose) {
+            return Err(AgentMessageError::Invalid("the notice and its delivery disagree".to_owned()));
+        }
+        Ok(purpose)
+    }
+}
+
+pub(super) fn valid_purpose(message: &AgentMessage, purpose: &InputPurpose) -> bool {
+    match message.event {
+        AgentMessageEvent::Message {} if message.is_append() => matches!(purpose, InputPurpose::Append),
+        AgentMessageEvent::Completion { .. } => matches!(purpose, InputPurpose::Report | InputPurpose::Requested { .. }),
+        AgentMessageEvent::Plugin { .. } => match purpose {
+            InputPurpose::Message | InputPurpose::Requested { .. } => true,
+            InputPurpose::Append => message.is_append(),
+            InputPurpose::Report => false,
+        },
+        AgentMessageEvent::Message {} | AgentMessageEvent::Permission { .. } |
+        AgentMessageEvent::Moved { .. } | AgentMessageEvent::MoveFailed { .. } |
+        AgentMessageEvent::PluginNotice { .. } => matches!(purpose, InputPurpose::Message),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Input {
     /// A human steer, which the pending steers list shows.
@@ -46,6 +105,10 @@ pub(super) enum Input {
 }
 
 impl Input {
+    fn is_scoped_reply(&self) -> bool {
+        matches!(self, Self::Agent(input) if matches!(input.purpose, InputPurpose::Requested { guard: Some(_) }))
+    }
+
     /// The id it waits under; a report has none.
     fn id(&self) -> Option<&str> {
         match self {
@@ -57,8 +120,9 @@ impl Input {
 }
 
 /// Whether a waiting command report opens a turn of its own. Each joins a
-/// running turn at its next boundary; the loss of a service opens
-/// none, and waits for the node's next turn (`crates/agent-session/src/reports.rs`).
+/// running turn at its next boundary; the loss of a service and the end of a
+/// command that ends with the node's work open none, and wait for the node's
+/// next turn (`crates/agent-session/src/reports.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Opens {
     Turn,
@@ -79,9 +143,15 @@ pub(super) enum Take {
     AgentMessages,
     /// The boundary after a step of tool calls writes all but the human
     /// steers, which stay pending until the request that carries them. The
-    /// user's Stop, a failure and a queued message sent now write the same,
-    /// and the steers join the next turn.
+    /// user's Stop and a queued message sent now write the same, and the steers
+    /// join the next turn.
     AllButSteers,
+    /// Stop without a confirmed assignment. Keep each addressed reply in
+    /// the queue for the next check, not in the stopped turn's history.
+    Unscoped,
+    /// A failed turn takes what would open a turn, and goes on with it once its
+    /// failure has passed. The rest waits for the node's next turn.
+    Opening,
 }
 
 impl Take {
@@ -90,14 +160,28 @@ impl Take {
             Self::Everything => true,
             Self::AgentMessages => matches!(input, Input::Agent(_)),
             Self::AllButSteers => !matches!(input, Input::Steer(_)),
+            Self::Unscoped => Self::AllButSteers.takes(input) && !input.is_scoped_reply(),
+            Self::Opening => matches!(input, Input::Agent(_) | Input::Report(_, Opens::Turn)),
         }
     }
+}
+
+/// Only the assignment knows that a reply already opened a turn. After
+/// a restart it identifies the opening again, after checking the queue.
+#[derive(Debug, Default)]
+enum Replies {
+    #[default]
+    Waiting,
+    Opening(TurnId),
+    /// A hold couldn't check these. A failed turn can't take them yet.
+    Unchecked,
 }
 
 /// The inputs waiting, in the order they arrived.
 #[derive(Debug, Default)]
 pub(super) struct InputQueue {
     entries: Vec<Input>,
+    replies: Replies,
     /// How many inputs arrived, less those withdrawn: a turn that sees it
     /// grow during a round asks the provider once more, and a withdrawn steer
     /// causes no request.
@@ -149,73 +233,139 @@ impl InputQueue {
 
     /// Whether the human steer `id` is pending.
     pub(super) fn has_steer(&self, id: &BlockId) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Steer(steer) if &steer.id == id))
+        self.pending_steers().any(|steer| &steer.id == id)
     }
 
-    /// Withdraws the pending human steer `id`; false when none is pending.
-    pub(super) fn cancel_steer(&mut self, id: &BlockId) -> bool {
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|input| matches!(input, Input::Steer(steer) if &steer.id == id))
-        else {
-            return false;
-        };
-        self.entries.remove(index);
+    /// Whether any human steer waits to open the next turn.
+    pub(super) fn has_any_steer(&self) -> bool {
+        self.pending_steers().next().is_some()
+    }
+
+    /// Withdraws the pending human steer `id`.
+    pub(super) fn cancel_steer(&mut self, id: &BlockId) -> Option<PendingSteer> {
+        let index = self.entries.iter().position(|input| matches!(input, Input::Steer(steer) if &steer.id == id))?;
+        let Input::Steer(steer) = self.entries.remove(index) else { unreachable!() };
         self.admitted.remove(id.as_str());
         self.arrivals = self.arrivals.saturating_sub(1);
-        true
+        Some(steer)
     }
 
     /// The human steers, as the pending steers list shows them.
-    pub(super) fn pending_steers(&self) -> Vec<PendingSteer> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Steer(steer) => Some(steer.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn pending_steers(&self) -> impl Iterator<Item = &PendingSteer> + Clone {
+        self.entries.iter().filter_map(|input| match input {
+            Input::Steer(steer) => Some(steer),
+            _ => None,
+        })
     }
 
     /// The agent messages waiting, as the checkpoint keeps them.
-    pub(super) fn agent_inputs(&self) -> Vec<PendingAgentInput> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Agent(input) => Some(input.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn agent_inputs(&self) -> impl Iterator<Item = &PendingAgentInput> + Clone {
+        self.entries.iter().filter_map(|input| match input {
+            Input::Agent(input) => Some(input),
+            _ => None,
+        })
     }
 
     /// The command reports waiting that open a turn, or with
     /// [`Opens::Nothing`] those that wait for the next, as the checkpoint
     /// keeps them.
-    pub(super) fn reports(&self, which: Opens) -> Vec<CommandReport> {
-        self.entries
-            .iter()
-            .filter_map(|input| match input {
-                Input::Report(report, opens) if *opens == which => Some(report.clone()),
-                _ => None,
-            })
-            .collect()
+    pub(super) fn reports(&self, which: Opens) -> impl Iterator<Item = &CommandReport> + Clone {
+        self.entries.iter().filter_map(move |input| match input {
+            Input::Report(report, opens) if *opens == which => Some(report),
+            _ => None,
+        })
+    }
+
+    /// The first wakeable message determines which work a continuation
+    /// belongs to. An append or automatic report can only join that work.
+    pub(super) fn wake_source(&self) -> Option<(TurnSource, &BlockId)> {
+        self.entries.iter().find_map(|entry| {
+            let Input::Agent(input) = entry else { return None };
+            let source = match &input.purpose {
+                InputPurpose::Requested { guard } => guard.clone().map_or(TurnSource::Wake, TurnSource::Reply),
+                InputPurpose::Message => TurnSource::Wake,
+                InputPurpose::Append | InputPurpose::Report => return None,
+            };
+            Some((source, &input.message.id))
+        })
+    }
+
+    pub(super) fn reply_for(&self, turn: &TurnId) -> Option<InputGuard> {
+        match self.wake_source() {
+            Some((TurnSource::Reply(asked), id)) if id.as_str() == turn.as_str() => Some(asked),
+            _ => None,
+        }
+    }
+
+    pub(super) fn admit_opening(&mut self, turn: &TurnId) -> bool {
+        if self.reply_for(turn).is_none() { return false }
+        self.replies = Replies::Opening(turn.clone());
+        true
+    }
+
+    pub(super) fn opening(&self) -> Option<&TurnId> {
+        match &self.replies {
+            Replies::Opening(turn) => Some(turn),
+            _ => None,
+        }
+    }
+
+    pub(super) fn unchecked_replies(&self) -> bool {
+        matches!(self.replies, Replies::Unchecked)
+    }
+
+    pub(super) fn has_requested_reply(&self) -> bool {
+        self.entries.iter().any(|entry| matches!(entry,
+            Input::Agent(input) if matches!(input.purpose, InputPurpose::Requested { .. })))
+    }
+
+    pub(super) fn has_input_for(&self, take: Take) -> bool {
+        self.entries.iter().any(|entry| take.takes(entry))
+    }
+
+    pub(super) fn has_scoped_reply(&self) -> bool {
+        self.entries.iter().any(Input::is_scoped_reply)
+    }
+
+    /// Like a recalled steer, a withdrawn reply must not cause another
+    /// request just because it arrived while the model was answering.
+    pub(super) fn retain_replies(&mut self, policy: &InputPolicy) -> Result<(), String> {
+        let mut revoked = std::collections::HashSet::new();
+        for input in self.agent_inputs() {
+            let InputPurpose::Requested { guard } = &input.purpose else { continue };
+            match policy.decide(guard.as_ref()) {
+                InputDecision::Write => {}
+                InputDecision::Discard => { revoked.insert(input.message.id.clone()); }
+                InputDecision::Defer => return Err("the input's owner is not ready".to_owned()),
+            }
+        }
+        self.entries.retain(|entry| {
+            let Input::Agent(input) = entry else { return true };
+            if !revoked.contains(&input.message.id) { return true }
+            tracing::info!(event = "wake.discarded", node = %input.message.recipient_id,
+                notice = %input.message.id, reason = "address_revoked");
+            self.admitted.remove(input.message.id.as_str());
+            self.arrivals = self.arrivals.saturating_sub(1);
+            false
+        });
+        if self.opening().is_none_or(|turn| self.reply_for(turn).is_none()) {
+            self.replies = Replies::Waiting;
+        }
+        Ok(())
     }
 
     pub(super) fn has_agent_input(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Agent(_)))
+        self.agent_inputs().next().is_some()
     }
 
     /// Whether a command report waits that opens a turn of its own: one
     /// that waits for the next turn is no work of the node's.
     pub(super) fn has_report(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|input| matches!(input, Input::Report(_, Opens::Turn)))
+        self.report_commands().next().is_some()
+    }
+
+    pub(super) fn report_commands(&self) -> impl Iterator<Item = &CommandId> {
+        self.reports(Opens::Turn).map(|report| &report.command_id)
     }
 
     /// Whether any input waits under `id`.
@@ -236,7 +386,22 @@ impl InputQueue {
             .into_iter()
             .partition(|input| take.takes(input));
         self.entries = kept;
+        if !matches!(take, Take::Unscoped) {
+            self.replies = Replies::Waiting;
+        } else if self.opening().is_none() && self.has_scoped_reply() {
+            self.replies = Replies::Unchecked;
+        }
         taken
+    }
+
+    /// The work can end between admission of a report and the boundary
+    /// that writes it. Such a report must not wake the next assignment.
+    pub(super) fn end_with_work(&mut self, ending: impl Fn(&CommandId) -> bool) {
+        for input in &mut self.entries {
+            if let Input::Report(report, opens) = input && ending(&report.command_id) {
+                *opens = Opens::Nothing;
+            }
+        }
     }
 
     /// Withdraws the waiting command reports `keep` does not keep, as a

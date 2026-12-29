@@ -167,7 +167,7 @@ fn conversation(blocks: &[Block]) -> Vec<Said<'_>> {
     for block in blocks {
         let user = match block {
             Block::User(user) if user.sent_by.is_none() => Some(text_of(&user.content)),
-            Block::Steer(steer) => Some(text_of(&steer.content)),
+            Block::Steer(steer) if steer.sent_by.is_none() => Some(text_of(&steer.content)),
             Block::Text(text) if !is_blank(&text.text) => {
                 answer = Some(&text.text);
                 None

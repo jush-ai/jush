@@ -1,5 +1,7 @@
-//! An emulator's screen as one stream of pictures, which the live view and a
-//! recording both take.
+//! A screen as one stream of pictures, which the live view and a recording
+//! both take: an emulator's, asked of it as below, or a phone's, which
+//! scrcpy sends from its open to its close at one size and
+//! `crates/plugin-mobile/command/src/android/phone.rs` pushes here.
 //!
 //! The emulator draws each picture once, and every reader of the screen shares
 //! that picture; the stream is opened when the first reader comes and closed
@@ -42,12 +44,7 @@ use super::{
     proto::{ImageFormat, ImageTransport, image_format::ImgFormat, image_transport::TransportChannel},
 };
 
-/// One picture of the screen: RGBA, rows from the top, no padding.
-pub struct Picture {
-    pub rgba: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-}
+pub use jush_live_view_coding::Picture;
 
 /// What the stream tells its readers.
 pub enum Event {
@@ -68,12 +65,17 @@ struct State {
     /// The long side the open stream is asked for.
     asked: u32,
     latest: Option<(Arc<Picture>, u64)>,
+    /// When the latest picture was drawn, by this device's clock, for one that
+    /// was pushed.
+    drawn: Option<std::time::Instant>,
     stream: Option<AbortOnDropHandle<()>>,
 }
 
-/// The screen of one emulator.
+/// The screen of one emulator, or of a phone.
 pub struct Screen {
-    client: Client,
+    /// The emulator, which a stream is asked of; none for a screen whose
+    /// pictures are pushed ([`Self::push`]).
+    client: Option<Client>,
     /// The long side of the screen's own pixels, which no stream is asked
     /// beyond.
     native: u32,
@@ -90,12 +92,54 @@ impl Screen {
     pub fn new(client: Client, native: (u32, u32), logical: (u32, u32), hardware: bool) -> Arc<Self> {
         let long = |size: (u32, u32)| size.0.max(size.1).max(2);
         Arc::new(Self {
-            client,
+            client: Some(client),
             native: long(native),
             recording: if hardware { long(native) } else { long(logical) },
             state: Mutex::default(),
             next: AtomicU64::new(1),
         })
+    }
+
+    /// A screen whose pictures its owner pushes, at whatever size they come.
+    pub fn pushed() -> Arc<Self> {
+        Arc::new(Self {
+            client: None,
+            native: u32::MAX,
+            recording: 0,
+            state: Mutex::default(),
+            next: AtomicU64::new(1),
+        })
+    }
+
+    /// Hands every reader `picture`, drawn at `at` microseconds, `late` ago,
+    /// which is the latest from now on.
+    pub fn push(&self, picture: Arc<Picture>, at: u64, late: std::time::Duration) {
+        let at = {
+            let mut state = self.state.lock().expect("the screen's state is intact");
+            // One that came late follows what a new reader was handed.
+            let at = state.latest.as_ref().map_or(at, |(_, last)| at.max(last + 1));
+            state.latest = Some((picture.clone(), at));
+            state.drawn = std::time::Instant::now().checked_sub(late);
+            at
+        };
+        self.tell(|| Event::Picture(picture.clone(), at));
+    }
+
+    /// Tells every reader that `count` pictures were drawn and not pushed.
+    pub fn missed(&self, count: u32) {
+        self.tell(|| Event::Missed(count));
+    }
+
+    /// Tells every reader that no picture comes any more, and why.
+    pub fn end(&self, why: &str) {
+        self.tell(|| Event::Ended(why.to_owned()));
+    }
+
+    /// The latest picture; none before the first, and of an emulator nobody
+    /// reads.
+    pub fn latest(&self) -> Option<Arc<Picture>> {
+        let state = self.state.lock().expect("the screen's state is intact");
+        state.latest.as_ref().map(|(picture, _)| picture.clone())
     }
 
     /// The long side a recording needs, to pass to [`Self::subscribe`].
@@ -114,6 +158,14 @@ impl Screen {
             let mut state = self.state.lock().expect("the screen's state is intact");
             state.readers.push((id, long.clamp(2, self.native), reader.clone()));
             self.fit(&mut state);
+            // Nothing is pushed while the screen stays as it is, so the
+            // latest is what it shows now: a recording of it starts now, not
+            // when it was drawn.
+            if let Some(drawn) = state.drawn.replace(std::time::Instant::now())
+                && let Some((_, at)) = &mut state.latest
+            {
+                *at += drawn.elapsed().as_micros() as u64;
+            }
             state.latest.clone()
         };
         if let Some((picture, at)) = latest {
@@ -127,21 +179,22 @@ impl Screen {
 
     /// Opens, or opens again at another size, the stream the readers need.
     fn fit(self: &Arc<Self>, state: &mut State) {
+        let Some(client) = &self.client else { return };
         let needed = state.readers.iter().map(|(_, long, _)| *long).max();
         match needed {
             None => state.stream = None,
             Some(long) if state.stream.is_none() || state.asked != long => {
                 state.asked = long;
-                state.stream = Some(self.open(long));
+                state.stream = Some(self.open(client.clone(), long));
             }
             Some(_) => {}
         }
     }
 
-    fn open(self: &Arc<Self>, long: u32) -> AbortOnDropHandle<()> {
+    fn open(self: &Arc<Self>, client: Client, long: u32) -> AbortOnDropHandle<()> {
         let screen = self.clone();
         AbortOnDropHandle::new(tokio::spawn(async move {
-            let ended = screen.stream(long).await;
+            let ended = screen.stream(client, long).await;
             let note = match ended {
                 Ok(()) => "the emulator stopped sending its screen".to_owned(),
                 Err(reason) => format!("the emulator's screen: {reason}"),
@@ -171,8 +224,7 @@ impl Screen {
         }
     }
 
-    async fn stream(&self, long: u32) -> Result<(), String> {
-        let mut client = self.client.clone();
+    async fn stream(&self, mut client: Client, long: u32) -> Result<(), String> {
         let mapped = Mapped::create(long);
         let request = ImageFormat {
             format: ImgFormat::Rgba8888.into(),
@@ -242,7 +294,8 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         let mut state = self.screen.state.lock().expect("the screen's state is intact");
         state.readers.retain(|(id, _, _)| *id != self.id);
-        if state.readers.is_empty() {
+        // A pushed screen's latest stays: a still screen pushes no other.
+        if state.readers.is_empty() && self.screen.client.is_some() {
             state.latest = None;
         }
         self.screen.fit(&mut state);

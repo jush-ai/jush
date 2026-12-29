@@ -111,8 +111,7 @@ fn is_page_id(text: &str) -> bool {
 const ALPHABET_SYMBOLS: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// The page load the request came from: its `X-Jush-Page`, or the `page`
-/// parameter of a page connection's URL, which is the only part of the query
-/// read.
+/// parameter of a page connection's URL. No other parameter is logged.
 pub fn page_of<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> Option<&'a str> {
     let header = headers.get(PAGE_HEADER).and_then(|value| value.to_str().ok());
     let parameter = || {

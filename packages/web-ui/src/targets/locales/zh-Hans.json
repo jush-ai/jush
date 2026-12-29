@@ -4,7 +4,8 @@
     "runOn": "运行于",
     "addDevice": "添加设备…",
     "attached": "已关联",
-    "detach": "取消关联"
+    "detach": "取消关联",
+    "restricted": "受限"
   },
   "lock": {
     "archived": "此对话已归档。",

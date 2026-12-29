@@ -121,6 +121,7 @@ impl Workflows {
                         .flat_map(|workflow| workflow.profiles.iter().map(|profile| profile.id.clone()))
                         .collect(),
                     user_profiles: read.as_ref().is_some_and(|workflow| workflow.user_profiles),
+                    pool: read.as_ref().is_some_and(|workflow| workflow.pool),
                     board: read.as_ref().and_then(Workflow::board_schema),
                     name: read.map(|workflow| workflow.name),
                 }
@@ -152,6 +153,9 @@ impl WorkflowFile {
 /// the directory does not have.
 pub(crate) fn starting(choice: WorkflowChoice, list: &DirectoryWorkflows) -> WorkflowChoice {
     match &choice {
+        WorkflowChoice::Workflow { id, .. } if list.workflows.iter().any(|file| file.id == *id && file.pool) => {
+            WorkflowChoice::Default
+        }
         WorkflowChoice::Workflow { id, .. }
             if list.unavailable.is_none() && !list.workflows.iter().any(|listed| listed.id == *id) =>
         {

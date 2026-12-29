@@ -8,28 +8,11 @@ CREATE TABLE user_preferences (
   preferences TEXT NOT NULL
 ) STRICT;
 
-CREATE TABLE user_subagents (
-  id             INTEGER PRIMARY KEY CHECK (id = 1),
-  enabled             INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-  max_live            INTEGER NOT NULL CHECK (max_live >= 1),
-  max_live_unlimited  INTEGER NOT NULL CHECK (max_live_unlimited IN (0, 1)),
-  max_depth           INTEGER NOT NULL CHECK (max_depth >= 1),
-  max_depth_unlimited INTEGER NOT NULL CHECK (max_depth_unlimited IN (0, 1))
-) STRICT;
-
-CREATE TABLE subagent_profiles (
-  id           TEXT PRIMARY KEY,
-  name         TEXT NOT NULL,
-  description  TEXT NOT NULL,
-  model        TEXT,
-  instructions TEXT,
-  can_spawn    INTEGER NOT NULL CHECK (can_spawn IN (0, 1)),
-  enabled      INTEGER NOT NULL CHECK (enabled IN (0, 1)),
-  -- The profile's own Context in tokens, its model's full window or a
-  -- limit; null for the user's limit, and always without a model.
-  context_limit INTEGER CHECK (context_limit >= 1),
-  web_search   INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
-  UNIQUE (name)
+-- In-process plugins can share an index transaction without sharing the
+-- version of the core's schema. An absent plugin keeps its own records.
+CREATE TABLE plugin_schemas (
+  plugin  TEXT PRIMARY KEY,
+  version INTEGER NOT NULL CHECK (version >= 1)
 ) STRICT;
 
 CREATE TABLE devices (
@@ -61,7 +44,10 @@ CREATE TABLE devices (
   token_hash   TEXT,
   -- Whether it runs the CLIs of subscription accounts alone, as whoever added
   -- it said: no list, conversation or agent reaches it.
-  accounts_only INTEGER NOT NULL DEFAULT 0 CHECK (accounts_only IN (0, 1))
+  accounts_only INTEGER NOT NULL DEFAULT 0 CHECK (accounts_only IN (0, 1)),
+  -- Whether it is restricted: work is sent to it, and it reaches nothing of
+  -- the core's, as `DeviceRecord::restricted` says.
+  restricted INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1))
 ) STRICT;
 
 CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
@@ -161,7 +147,9 @@ CREATE TABLE running_jobs (
   job_id          TEXT PRIMARY KEY,
   device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1))
+  command_id      TEXT,
+  -- running_jobs.dispatch: job dispatch format 1
+  dispatch        TEXT NOT NULL DEFAULT '{"kind":"sent"}'
 ) STRICT;
 
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
@@ -527,4 +515,12 @@ CREATE TABLE attachments (
   sha256     TEXT NOT NULL,
   snippet    TEXT,
   created_at INTEGER NOT NULL
+) STRICT;
+
+-- A failed turn waiting until the time the vendor named.
+CREATE TABLE failure_waits (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  error_id        TEXT NOT NULL,
+  retry_at        INTEGER NOT NULL,
+  account_id      TEXT
 ) STRICT;

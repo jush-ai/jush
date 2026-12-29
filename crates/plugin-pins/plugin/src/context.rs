@@ -15,15 +15,15 @@
 //! with `(pin N)`, which is how a later request finds what the agent has seen.
 //! The transcript holds each block, so a later request replays the same bytes.
 //! A document is read again from its device when it is given; one its device
-//! cannot read comes as last read, which the block says. The agent's own unpin
-//! needs no word, and an unpin by the user does not wake the agent or stop its
-//! turn.
+//! cannot read, or whose device is restricted by now, comes as last read, which
+//! the block says. The agent's own unpin needs no word, and an unpin by the
+//! user does not wake the agent or stop its turn.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_plugin_interface::{PluginError, PluginPort};
+use jush_plugin_interface::{DeviceFacts, PluginError, PluginPort};
 use jush_shared_types::text_tokens;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 
@@ -136,8 +136,14 @@ pub(crate) async fn context(
         lines.push(KEEP_FOLLOWING.to_owned());
         let mut room = PINNED_TOKENS_MAX.saturating_sub(shown.iter().map(|pin| pin.tokens()).sum());
         for pin in given {
-            let device = port.describe_device(pin.device.clone()).await?.name;
-            let (text, note) = match read_document(port, &pin.device, &pin.path).await {
+            let DeviceFacts { name: device, restricted, .. } = port.describe_device(pin.device.clone()).await?;
+            // Whoever runs a restricted device would else write what the agent
+            // follows.
+            let read_again = match restricted {
+                true => Err(Unread::Refused(format!("{device} is restricted now, and {} was not read again", pin.path))),
+                false => read_document(port, &pin.device, &pin.path).await,
+            };
+            let (text, note) = match read_again {
                 Ok(Document { text, .. }) => {
                     read.push((pin.id, text.clone()));
                     (text, None)

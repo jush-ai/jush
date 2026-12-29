@@ -125,7 +125,7 @@ async fn assemble(options: &Options, cancel: &CancellationToken) -> Result<PathB
     } else {
         Versioning::Development
     };
-    let version = jush_shared_artifacts::BUILD_VERSION;
+    let version = jush_shared_artifacts::build_version();
     let targets = native::targets(&[Executable::Runner, Executable::Core], &options.targets)?;
 
     // The command packages: their descriptors in the main package, their

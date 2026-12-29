@@ -73,6 +73,10 @@ pub enum RuntimeError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Resident(#[from] jush_command_sdk::ResidentError),
+    /// The program of this package links glibc, which the device lacks
+    /// (`crates/xtask/src/native/mod.rs`).
+    #[error("{0} needs glibc 2.28 or newer, which this device does not have")]
+    NoGlibc(String),
     #[error("resident does not match its package descriptor")]
     CatalogMismatch,
     #[error("resident did not answer within its {0} deadline")]

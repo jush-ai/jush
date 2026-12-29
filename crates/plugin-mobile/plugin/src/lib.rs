@@ -2,8 +2,10 @@
 //!
 //! The plugin holds:
 //!
-//! - the `jush mobile` group, every leaf bound to an operation of the
-//!   `jush.mobile` command package, which runs it on the device;
+//! - the `jush mobile` group, whose leaves are bound to the operations of the
+//!   `jush.mobile` command package, which runs them on the device;
+//! - Settings › Simulators: the user's switch of human input, which every
+//!   command carries to the device, and the phones of their devices;
 //! - the `mobile` user stream of the live view, one per device a page shows;
 //! - the methods behind the window's controls, each the operation of the command
 //!   that does the same;
@@ -15,8 +17,9 @@
 
 mod commands;
 pub mod page;
-mod tabs;
 pub mod reason;
+mod settings;
+mod tabs;
 
 use std::rc::Rc;
 
@@ -109,8 +112,8 @@ fn commands() -> CommandPlugin {
         .expect("the mobile group is a valid declaration")
 }
 
-/// One user's mobile plugin: its commands are all native, so only its page
-/// calls, its kind's tabs and the package's messages reach it.
+/// One user's mobile plugin: its commands are all native, so only its page's
+/// state and calls, its kind's tabs and the package's messages reach it.
 struct Instance {
     commands: CommandPlugin,
     work: tabs::Work,
@@ -137,8 +140,17 @@ impl Plugin for Instance {
                     Ok(Reply::Result { result })
                 }
                 Request::PageCall {
-                    conversation: None, ..
-                } => Err(PluginError::undeclared("user method")),
+                    method,
+                    params,
+                    conversation: None,
+                    ..
+                } => {
+                    let result = page::user_call(&method, params, &port).await?;
+                    Ok(Reply::Result { result })
+                }
+                Request::PageState { .. } => Ok(Reply::State {
+                    state: page::state(&port).await?,
+                }),
                 // The user closed a device's tab. The plugin adds the
                 // kind's tabs itself, for each device the conversation
                 // opens, by the agent's command or the user's Open.
@@ -171,7 +183,6 @@ impl Plugin for Instance {
                     port.changed(Scope::Conversation).await?;
                     Ok(Reply::Done)
                 }
-                Request::PageState { .. } => Err(PluginError::undeclared("page state")),
                 Request::Context { .. } => Err(PluginError::undeclared("context source")),
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),

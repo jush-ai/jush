@@ -49,6 +49,7 @@ pub const CONTROL: Schema<dyn ControlSteps> = Schema {
     initial: "",
     sql: include_str!("control.sql"),
     history: control::HISTORY,
+    alternatives: control::ALTERNATIVES,
 };
 
 /// The name of the control database in the data directory.
@@ -77,7 +78,13 @@ pub fn databases(data: &Path) -> io::Result<Vec<(PathBuf, DatabaseKind)>> {
         conversations(data, &user.join(CONVERSATION_DATABASES), &mut databases)?;
     }
     conversations(data, Path::new(CONVERSATION_DATABASES), &mut databases)?;
-    databases.retain(|(database, _)| data.join(database).exists());
+    let mut found = Vec::new();
+    for entry in databases {
+        if data.join(&entry.0).try_exists()? {
+            found.push(entry);
+        }
+    }
+    let mut databases = found;
     databases.sort_by(|(left, _), (right, _)| left.cmp(right));
     Ok(databases)
 }

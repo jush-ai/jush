@@ -4,7 +4,8 @@
     "runOn": "Ausführen auf",
     "addDevice": "Gerät hinzufügen …",
     "attached": "Angehängt",
-    "detach": "Trennen"
+    "detach": "Trennen",
+    "restricted": "Eingeschränkt"
   },
   "lock": {
     "archived": "Dieser Chat ist archiviert.",

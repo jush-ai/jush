@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ x86_64-macos, arm64-macos ]
+install-name:    '/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo'
+current-version: 780.2.0
+compatibility-version: 1.2.0
+exports:
+  - targets: [ x86_64-macos, arm64-macos ]
+    symbols: [ '_CVBufferSetAttachment', '_CVPixelBufferGetBaseAddress', '_CVPixelBufferGetBytesPerRow', '_CVPixelBufferLockBaseAddress', '_CVPixelBufferPoolCreatePixelBuffer', '_CVPixelBufferUnlockBaseAddress', '_kCVImageBufferColorPrimariesKey', '_kCVImageBufferColorPrimaries_SMPTE_C', '_kCVImageBufferTransferFunctionKey', '_kCVImageBufferTransferFunction_ITU_R_709_2', '_kCVImageBufferYCbCrMatrixKey', '_kCVImageBufferYCbCrMatrix_ITU_R_601_4', '_kCVPixelBufferHeightKey', '_kCVPixelBufferIOSurfacePropertiesKey', '_kCVPixelBufferPixelFormatTypeKey', '_kCVPixelBufferWidthKey' ]
+...

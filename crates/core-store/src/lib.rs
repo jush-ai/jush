@@ -91,6 +91,7 @@ pub mod conversation_index;
 pub mod conversations;
 pub mod deletions;
 pub mod devices;
+pub mod failure_waits;
 pub mod forks;
 pub mod history_creations;
 pub mod idle_compactions;
@@ -116,7 +117,6 @@ pub mod shares;
 pub mod side_questions;
 pub mod sqlite;
 pub mod store;
-pub mod subagents;
 pub mod tokens;
 pub mod tree;
 pub mod usage;
@@ -124,7 +124,7 @@ pub mod usage_report;
 pub mod waits;
 pub mod work;
 
-pub use selection::{DeviceUnknown, WorkPlace};
+pub use selection::{DeviceUnknown, WorkPlace, directories_in, execution_target};
 
 /// Why a storage operation failed.
 #[derive(Debug, thiserror::Error)]

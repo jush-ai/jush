@@ -99,9 +99,15 @@ impl ProjectFiles {
                     })
                 }),
                 subscribe(core.clone()),
-                Box::new(move |(plugin, _), conversations| {
-                    if let Some(core) = announcer.upgrade() {
-                        core.plugins().search_changed(plugin, conversations);
+                Box::new(move |(plugin, _), conversations, found| {
+                    let Some(core) = announcer.upgrade() else { return };
+                    core.plugins().search_changed(plugin, conversations);
+                    if found.is_some() && core.plugins().contributes_offers(plugin.as_str()) {
+                        // An offer may read the search that just announced it.
+                        // Finish the search and release its borrowers first.
+                        let roots: Vec<_> = conversations.iter().cloned().collect();
+                        let host = core.this();
+                        core.tasks().spawn_local(async move { host.refresh_offers(&roots).await });
                     }
                 }),
             ),
@@ -111,6 +117,11 @@ impl ProjectFiles {
     /// The device of `device` came online again.
     pub(crate) fn online(&self, device: &DeviceId) {
         self.plugins.online(device);
+    }
+
+    /// Lets go of everything found on `device`, as when it is restricted.
+    pub(crate) fn clear_device(&self, device: &DeviceId) {
+        self.plugins.clear_device(device);
     }
 
     /// The conversation's tree closed: it no longer keeps anything.
@@ -164,7 +175,7 @@ impl Core {
     /// What `plugin`'s search of the directory the main agent of `id` works in
     /// last found, waited for as an agent's request waits; none while its
     /// device does not run and nothing is held.
-    pub(crate) async fn kept_working_directory(
+    pub async fn kept_working_directory(
         &self,
         plugin: &PluginId,
         id: &ConversationId,

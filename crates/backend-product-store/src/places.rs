@@ -36,10 +36,11 @@
 use std::collections::BTreeMap;
 
 use jush_core_store::StorageError;
-use jush_core_store::columns::decode;
+use jush_core_store::columns::{decode, to_json};
 use jush_core_store::WorkPlace;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
+use jush_web_api_protocol::projects::PoolMemberSummary;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::projects::{insert_project, new_project_id, revive};
@@ -64,8 +65,39 @@ pub fn session_of(path: &str) -> Option<ConversationId> {
 /// Where the conversations' own directories are in a Cloud's home.
 const SESSIONS: &str = "/sessions/";
 
-/// The connection's own table and view, made once as it opens.
+/// A member keeps its own product data. A private one follows its root's
+/// archive; a shared one follows its project independently. Only a live
+/// worker has a place of its own in the sidebar.
+pub struct MemberPlace {
+    pub id: ConversationId,
+    pub root: Option<ConversationId>,
+    pub project: Option<ProjectId>,
+    pub description: String,
+    /// Also supplied for an ended worker when reading it by id.
+    pub pool: Option<PoolMemberSummary>,
+}
+
+/// Only roots enter `places`: a member's directory never creates, revives
+/// or moves a project. `entries` also serves individual reads of members
+/// the sidebar omits, including those whose original root no longer exists.
 const TEMPORARY: &str = "
+CREATE TEMP TABLE guests (
+  id          TEXT PRIMARY KEY COLLATE NOCASE,
+  root_id     TEXT,
+  project_id  TEXT,
+  description TEXT NOT NULL,
+  pool        TEXT
+) STRICT;
+CREATE TEMP VIEW roots AS SELECT * FROM conversations WHERE id NOT IN (SELECT id FROM guests);
+CREATE TEMP VIEW entries AS
+  SELECT c.id, coalesce(project.workspace_id, root.workspace_id, c.workspace_id) AS workspace_id,
+         c.title, coalesce(c.archived_at, root.archived_at) AS archived_at,
+         c.pinned, c.sort_order, c.read_revision, c.unread_revision, c.unread_failed, c.notified, c.waits_read_at,
+         guest.id IS NOT NULL AS is_member, guest.root_id, project.id AS home, guest.pool,
+         guest.id IS NULL OR (guest.pool IS NOT NULL AND (guest.pool ->> '$.endedAt') IS NULL) AS listed
+    FROM conversations c LEFT JOIN guests guest ON guest.id = c.id
+    LEFT JOIN conversations root ON root.id = guest.root_id
+    LEFT JOIN projects project ON project.id = guest.project_id;
 CREATE TEMP TABLE places (
   conversation_id TEXT PRIMARY KEY COLLATE NOCASE,
   device_id       TEXT NOT NULL,
@@ -90,6 +122,11 @@ SELECT * FROM (
     ) AS project_id
   FROM places place JOIN conversations conversation ON conversation.id = place.conversation_id
 ) WHERE project_id IS NOT NULL;
+-- Saved messages and whole-project moves follow a member's home, never
+-- its working directory. Only a root can create or revive a project.
+CREATE TEMP VIEW affiliates AS
+  SELECT conversation_id, project_id, updated_at FROM members
+  UNION ALL SELECT id, project_id, NULL FROM guests WHERE project_id IS NOT NULL;
 ";
 
 pub(crate) fn prepare(connection: &Connection) -> Result<(), StorageError> {
@@ -101,8 +138,17 @@ pub(crate) fn prepare(connection: &Connection) -> Result<(), StorageError> {
 }
 
 /// Makes `places` what the view `members` finds the projects by.
-pub(crate) fn enter(connection: &mut Connection, places: &Places) -> Result<(), StorageError> {
+pub(crate) fn enter(connection: &mut Connection, places: &Places, guests: &[MemberPlace]) -> Result<(), StorageError> {
     let transaction = connection.transaction()?;
+    transaction.execute("DELETE FROM guests", [])?;
+    if !guests.is_empty() {
+        let mut insert = transaction.prepare_cached(
+            "INSERT INTO guests (id, root_id, project_id, description, pool) VALUES (?1, ?2, ?3, ?4, ?5)")?;
+        for guest in guests {
+            insert.execute(params![guest.id.as_str(), guest.root.as_ref().map(ConversationId::as_str),
+                guest.project.as_ref().map(ProjectId::as_str), guest.description, guest.pool.as_ref().map(to_json)])?;
+        }
+    }
     transaction.execute("DELETE FROM places", [])?;
     {
         let mut insert = transaction
@@ -120,6 +166,23 @@ pub(crate) fn enter(connection: &mut Connection, places: &Places) -> Result<(), 
     Ok(())
 }
 
+/// Only a committed member may acquire a product row. The reads of
+/// `Locations` inside a plugin transaction use `enter` alone: a rollback
+/// must never leave behind a member that looks like a new root.
+pub(crate) fn supply(db: &Connection) -> Result<(), StorageError> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM guests g WHERE NOT EXISTS
+        (SELECT 1 FROM conversations WHERE id = g.id))", [], |row| row.get::<_, bool>(0))? {
+        db.execute(
+            "INSERT INTO conversations (id, workspace_id, title, title_origin, pinned, sort_order)
+             SELECT g.id, coalesce(p.workspace_id, r.workspace_id, ?1), g.description,
+                    CASE WHEN g.description = '' THEN 'placeholder' ELSE 'message' END, 0, 0
+             FROM guests g LEFT JOIN conversations r ON r.id = g.root_id LEFT JOIN projects p ON p.id = g.project_id
+             WHERE NOT EXISTS (SELECT 1 FROM conversations WHERE id = g.id)",
+             [crate::workspaces::first(db)?.as_str()])?;
+    }
+    Ok(())
+}
+
 /// The project `conversation` is in, deleted or not.
 pub(crate) fn project_of(connection: &Connection, conversation: &ConversationId) -> Result<Option<ProjectId>, StorageError> {
     connection
@@ -130,10 +193,19 @@ pub(crate) fn project_of(connection: &Connection, conversation: &ConversationId)
         .transpose()
 }
 
-/// The conversations in the project `project`, archived ones included.
+/// Top-level conversations only, including archived ones.
 pub(crate) fn members(connection: &Connection, project: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
+    in_project(connection, project, "SELECT conversation_id FROM members WHERE project_id = ?1 ORDER BY conversation_id")
+}
+
+/// Also includes members whose home is the project.
+pub(crate) fn affiliates(connection: &Connection, project: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
+    in_project(connection, project, "SELECT conversation_id FROM affiliates WHERE project_id = ?1 ORDER BY conversation_id")
+}
+
+fn in_project(connection: &Connection, project: &ProjectId, query: &str) -> Result<Vec<ConversationId>, StorageError> {
     connection
-        .prepare_cached("SELECT conversation_id FROM members WHERE project_id = ?1 ORDER BY conversation_id")?
+        .prepare_cached(query)?
         .query_map([project.as_str()], |row| row.get::<_, String>(0))?
         .map(|id| decode("conversations", "id", ConversationId::try_from(id?)))
         .collect()

@@ -29,12 +29,14 @@ export interface SettingsSkillDevice {
   state: DeviceState
   mark: DeviceMark | null
   downloadPercent: number | null
+  /** Restricted devices cannot fetch skills and are omitted from the fetcher menu. */
+  restricted?: boolean
 }
 
 /** What fetches a source: the server, or a paired device; a device no longer paired is `removed`. */
 export type SettingsSkillFetcher =
   | { kind: 'server' }
-  | { kind: 'device'; id: string; name: string; online: boolean }
+  | { kind: 'device'; id: string; name: string; online: boolean; restricted?: boolean }
   | { kind: 'removed'; id: string }
 
 /** A git repository the user added, pinned to one commit. */

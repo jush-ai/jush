@@ -2,15 +2,16 @@
 import { AT_REST, rootActivity } from '@jush-agent/web-ui/agent/agent-activity'
 import { SHAPES, useCardCost } from '../fixtures/cost'
 import { GALLERY_MARKS, shownAmong } from '../fixtures/device-marks'
-import { correction, requestFailure } from '../fixtures/request-failures'
+import { correction, refusal, requestFailure } from '../fixtures/request-failures'
 import type { ShownError } from '@jush-agent/web-ui/infra/errors'
+import { reportStopFailure, reportUnconfirmedStop } from '@jush-agent/web-ui/agent/stop-failure'
 import type { RequestOutputReading } from '@jush-agent/conversation-client'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Layers, Play } from '@lucide/vue'
 import { countOf } from '@jush-agent/utils'
 import ThinkingBlock from '@jush-agent/web-ui/agent/blocks/ThinkingBlock.vue'
 import AgentReceiptBlock from '@jush-agent/web-ui/agent/blocks/AgentReceiptBlock.vue'
-import { callBeingWrittenBlocks, commandLookBlocks, vendorSearchBlocks, vendorStepBlocks, editedFile, viewedMediaBlocks, movedReceiptMessage, organizeReceiptMessages, permissionReceiptMessages } from '../fixtures/blocks'
+import { callBeingWrittenBlocks, commandLookBlocks, vendorSearchBlocks, vendorStepBlocks, editedFile, viewedMediaBlocks, movedReceiptMessage, organizeReceiptMessages, permissionReceiptMessages, pluginReceiptMessage } from '../fixtures/blocks'
 import {
   SUBAGENT,
   subagentBlocks,
@@ -171,6 +172,7 @@ import {
   demoModel,
   changesDemoBlocks,
   editingShellTool,
+  sendFailures,
   fileChangeCases,
   binaryStdoutTool,
   fullPageTool,
@@ -335,6 +337,8 @@ function receiptVariant(message: AgentMessage): string {
       return 'moved, the agent told'
     case 'move_failed':
       return 'move failed'
+    case 'plugin_notice':
+      return 'a plugin’s notice'
     case 'permission':
       return event.action.includes(' and ') ? `${event.outcome}, two categories` : event.outcome
     case 'plugin':
@@ -451,11 +455,16 @@ const runLineVariants: Record<string, string> = {
 }
 const briefAgents = reactive([briefSubagent()])
 const briefOpen = ref(true)
+const refuseBriefStop = ref(false)
 const briefAgentId = ref<string | null>(briefAgents[0]!.id)
 /** Stop Agent or Stop All on the brief's child: it stops, and its tab stays while the window shows it. */
 function stopBriefAgent(): void {
   const agent = briefAgents[0]!
   if (agent.phase === 'running') {
+    if (refuseBriefStop.value) {
+      reportStopFailure(refusal('subagent_failed'), agent.id)
+      return
+    }
     agent.phase = 'aborted'
     agent.endedAt = new Date().toISOString()
   }
@@ -828,6 +837,9 @@ function exhibitAgentOpens() {
 }
 /** The simulators specimen: a strip with no browser tab, where the agent opens devices. */
 const mobileWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const skydiveWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const narrowSkydiveWork = useWorkTabs('file', { browser: galleryBrowser([]) })
+const undecodedSkydiveWork = useWorkTabs('file', { browser: galleryBrowser([]), pictures: async () => false })
 const editWork = useWorkTabs('change')
 // The gallery's own conversation browser stands behind every specimen's `browser`
 // kind, which lists its tabs as it is made.
@@ -1028,7 +1040,10 @@ const offlineWork = useWorkTabs('change')
 offlineWork.setOffline(GALLERY_DEVICE, true)
 /** The device-offline specimen's device is offline now. */
 const primaryOffline = computed(() => offlineWork.devices.value[0]?.offline ?? false)
-/** An attached device's browser beside the conversation's own: a window for each, tagged with its device. */
+/**
+ * An attached device's browser beside the conversation's own: a window for each, tagged with its device. Open lists the
+ * simulators of each device, its entry naming the device.
+ */
 const ATTACHED_DEVICE = 'studio'
 const attachedWork = useWorkTabs(addedWorkTab(ATTACHED_DEVICE, 't1'), {
   path: '',
@@ -1095,7 +1110,15 @@ session.queue = [
   { id: 'q2', content: [{ type: 'text', text: 'Keep the light-mode screenshot in the same PR.' }] },
 ]
 const streamFlow = useTurnFlow({ id: 'gallery-stream' })
-const turnFlow = useTurnFlow({ id: 'gallery-turn' })
+const loseStopConfirmation = ref(false)
+const turnFlow = useTurnFlow({
+  id: 'gallery-turn',
+  onStopped({ id, title }) {
+    if (loseStopConfirmation.value) {
+      reportUnconfirmedStop(id, title)
+    }
+  },
+})
 // Return in the Turn specimen's empty composer, as a conversation page offers it.
 function turnNextWaiting(): (() => void) | undefined {
   const next = nextWaitingSend(turnList.value?.waiting ?? [])
@@ -2558,12 +2581,12 @@ onBeforeUnmount(() => {
         </div>
       </GallerySection>
 
-      <GallerySection title="AgentReceiptBlock" note="Agent updates and the notices of an agent’s end read as a command’s notice: what happened, then the agent by its description, underlined with dots, with Failed or Stopped after it when it went wrong. The name has no tip. A click on the agent’s name opens the Agents window over the specimens on that agent’s tab, a finished one as Completed picks it, and marks the block the receipt came from: the call that sent the update, the failed agent’s failure record; a finished or stopped agent’s notice names none, so its tab opens at its latest. Close (×) closes the window. A message from the main agent that a child’s transcript holds among its steps, as one stored before such messages ended a run, reads Message from main agent, main agent the name, and it brings the call that sent it into view in the main transcript; one that ended a run shows as a bubble (Messages from Other Agents). A notice row does not open, as no notice row does: no chevron, no body; what it would show is where the agent’s name leads, so the name is its one control, reached with Tab. On a narrow row the name gives way first, down to a few characters, then the words. The user’s decisions on permission requests, a move the user told the agent of, and Jush’s notice that a move the agent asked for failed name no agent and say all there is in their words, the failed move why: Move failed: the project no longer exists. These rows have no human message controls.">
+      <GallerySection title="AgentReceiptBlock" note="Agent updates and the notices of an agent’s end read as a command’s notice: what happened, then the agent by its description, underlined with dots, with Failed or Stopped after it when it went wrong. The name has no tip. A click on the agent’s name opens the Agents window over the specimens on that agent’s tab, a finished one as Completed picks it, and marks the block the receipt came from: the call that sent the update, the failed agent’s failure record; a finished or stopped agent’s notice names none, so its tab opens at its latest. Close (×) closes the window. A message from the main agent that a child’s transcript holds among its steps, as one stored before such messages ended a run, reads Message from main agent, main agent the name, and it brings the call that sent it into view in the main transcript; one that ended a run shows as a bubble (Messages from Other Agents). A notice row does not open, as no notice row does: no chevron, no body; what it would show is where the agent’s name leads, so the name is its one control, reached with Tab. On a narrow row the name gives way first, down to a few characters, then the words. The user’s decisions on permission requests, a move the user told the agent of, and Jush’s notice that a move the agent asked for failed name no agent and say all there is in their words, the failed move why: Move failed: the project no longer exists. A plugin’s notice names the plugin and what it is about, such as the screen of a Skydive task the user went on with in its window: Message from Skydive: Browser t1. These rows have no human message controls.">
         <div class="gallery-frame gallery-block-frame bg-surface">
           <GalleryReceipts :agents="agents" @abort="sessionFlow.abortSubagents" @abort-agent="sessionFlow.abortSubagent">
             <div class="specimen-stack [--agent-pad-x:0px]">
               <GallerySpecimen
-                v-for="message in [...agentReceiptMessages, mainAgentMessage, ...permissionReceiptMessages, movedReceiptMessage, ...organizeReceiptMessages]"
+                v-for="message in [...agentReceiptMessages, mainAgentMessage, ...permissionReceiptMessages, movedReceiptMessage, ...organizeReceiptMessages, pluginReceiptMessage]"
                 :key="message.id"
                 :variant="receiptVariant(message)"
                 wide
@@ -2700,7 +2723,7 @@ onBeforeUnmount(() => {
               </Button>
             </GallerySpecimen>
             <GallerySpecimen
-              variant="shell · returned, its command still runs · exits 1"
+              variant="shell · interrupted call · command exits 1"
               wide
             >
               <ToolShellBlock
@@ -2794,6 +2817,11 @@ onBeforeUnmount(() => {
             <GallerySpecimen variant="ends · narrow" wide>
               <div class="flex w-[300px] flex-col">
                 <ToolCallBlock v-for="block in endBlocks" :key="block.id" :block="block" />
+              </div>
+            </GallerySpecimen>
+            <GallerySpecimen variant="send · rejected, then delivered without a reply request" wide>
+              <div class="flex flex-col">
+                <ToolCallBlock v-for="block in sendFailures" :key="block.id" :block="block" />
               </div>
             </GallerySpecimen>
             <GallerySpecimen variant="calls of removed tools" wide>
@@ -3359,7 +3387,7 @@ onBeforeUnmount(() => {
       <GalleryCommandWakeup />
       <GallerySection
         title="Turn"
-        note="Requesting from the send, then each step rolls into the tail row, and the answer takes its place without a roll. The message shows at once as it will stay, and its delivery is part of the same wait: when the server confirms it, the row keeps its word and its clock. Not Delivered fails the delivery instead: a red alert stands left of the message and Not Delivered with the reason under it; the message’s hover actions offer Edit and Delete, a message sent next comes below it with its turn, and the alert sends it again with the same ID, as a new message at the end, and shows Requesting from then. Offline sends while the lane is lost: the message shows as it will stay and the tail row says Requesting; once the lane has been lost for half a second, the spinner over the transcript’s end turns, and the message goes with its ID once the lane is back within ten seconds, or shows Not Delivered with its alert after that, at once when the browser says it is offline. First Message sends a new conversation’s first message, which goes with the conversation’s creation: the tail row says Requesting from the send, through the opening of its lane. Steer and Queue send a message while the command runs: it shows as the steer or the queued message it will be from the send, its line and Steer, Recall and Delete in view, in the row and at the height it keeps once the server holds it, below the turn with nothing under it. Recall takes it back at once: into the composer when that is empty, the caret at its end; when the composer holds a draft, the draft stays and a Message Recalled toast offers Undo, which sends it again the same way. Delete takes it away at once and gives nothing back. Steer, Recall or Delete pressed before the server holds it is carried out once it does. While messages wait, the empty composer says “Press ⏎ to send the next message now”, and Return there sends the first of them now, as its Send does, one for each press. Resume, Retry and Connect wait for the server first."
+        note="Requesting from the send, then each step rolls into the tail row, and the answer takes its place without a roll. The message shows at once as it will stay, and its delivery is part of the same wait: when the server confirms it, the row keeps its word and its clock. Not Delivered fails the delivery instead: a red alert stands left of the message and Not Delivered with the reason under it; the message’s hover actions offer Edit and Delete, a message sent next comes below it with its turn, and the alert sends it again with the same ID, as a new message at the end, and shows Requesting from then. Offline sends while the lane is lost: the message shows as it will stay and the tail row says Requesting; once the lane has been lost for half a second, the spinner over the transcript’s end turns, and the message goes with its ID once the lane is back within ten seconds, or shows Not Delivered with its alert after that, at once when the browser says it is offline. First Message sends a new conversation’s first message, which goes with the conversation’s creation: the tail row says Requesting from the send, through the opening of its lane. Steer and Queue send a message while the command runs: it shows as the steer or the queued message it will be from the send, its line and Steer, Recall and Delete in view, in the row and at the height it keeps once the server holds it, below the turn with nothing under it. Recall takes it back at once: into the composer when that is empty, the caret at its end; when the composer holds a draft, the draft stays and a Message Recalled toast offers Undo, which sends it again the same way. Delete takes it away at once and gives nothing back. Steer, Recall or Delete pressed before the server holds it is carried out once it does. While messages wait, the empty composer says “Press ⏎ to send the next message now”, and Return there sends the first of them now, as its Send does, one for each press. Resume, Retry and Connect wait for the server first. Stop pressed during delivery applies once the message arrives, never if delivery fails. An unanswered message returns to the composer without waiting for the save. With Lose Save Confirmation on, stop a replay: only this page warns that the task may run after a restart. The warning stays until dismissed. There is no second Stop: that would stop different work."
       >
         <div class="mb-3 flex flex-wrap gap-2">
           <Button
@@ -3407,6 +3435,7 @@ onBeforeUnmount(() => {
             size="sm"
             @click="playTurn('queue')"
           >Queue</Button>
+          <Switch v-model="loseStopConfirmation" label="Lose Save Confirmation" />
         </div>
         <div class="gallery-frame h-[28rem] bg-surface">
           <SessionSurface ref="turnSurface">
@@ -3703,10 +3732,11 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="A Child's Brief"
-        note="A child's task brief, the message its spawn wrote, is Markdown an agent wrote: it renders as an answer does, headings, lists and tables included, inside the bubble that marks it as the child's input, folded behind Show More when long. Copy puts its Markdown on the clipboard; it has no Edit. What the user types keeps the user dialect (UserBlock). Close (×) closes the window and Open Again opens it; Stop Agent and Stop All stop the child."
+        note="A child's task brief, the message its spawn wrote, is Markdown an agent wrote: it renders as an answer does, headings, lists and tables included, inside the bubble that marks it as the child's input, folded behind Show More when long. Copy puts its Markdown on the clipboard; it has no Edit. What the user types keeps the user dialect (UserBlock). Close (×) closes the window and Open Again opens it. Stop Agent and Stop All stop the child. With Refuse Stop on, either action shows the failure and the child keeps running. Turn it off to try again."
       >
         <div class="mb-3 flex flex-wrap gap-2">
           <Button variant="ghost" size="sm" :disabled="briefOpen" @click="briefOpen = true">Open Again</Button>
+          <Switch v-model="refuseBriefStop" label="Refuse Stop" />
         </div>
         <div class="gallery-frame h-[32rem] overflow-hidden">
           <GalleryOwnWindows
@@ -4284,7 +4314,7 @@ onBeforeUnmount(() => {
               <span>Offline, a page names the device in place of the tabs’ contents, with no spinner; back, each tab shows as it was.</span>
             </div>
           </GallerySpecimen>
-          <GallerySpecimen variant="tabs · a browser on an attached device · live" wide>
+          <GallerySpecimen variant="tabs · a browser on an attached device, + lists each device’s simulators · live" wide>
             <div class="gallery-frame flex h-[24rem] overflow-hidden">
               <GalleryWorkWindows class="w-full" :work="attachedWork" />
             </div>
@@ -4323,7 +4353,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Simulators"
-        note="The conversation’s simulators in their window, the mobile plugin’s `mobile` kind (`crates/plugin-mobile/page/src/index.ts`). The taskbar’s Open lists the device’s simulators under Simulators, by system, newest first, Demo iPhone disabled as another conversation has it open; choosing one opens its window, which says Starting… while a shut-down one boots, three seconds here, and shows its tab once it is open. Open a Simulator as the Agent opens one as jush mobile open does, an iPhone first, then an iPad, an Android emulator, iPhone Duo and an Android foldable, and its tab joins the strip. A device’s tab, before the name, shows its system’s logo, drawn as a device’s mark draws one: Apple for the iPhone and the iPad, the Android robot’s head for the Android emulator. A device’s tab shows its toolbar: the controls from its start, and at its end, in grey, the device’s model, such as iPhone 17 Pro for Work iPhone, where it fits whole, never when the model is the device’s name, which the tab shows already, and never on a phone; Rotate Left, Rotate Right and Toggle Appearance turn and recolour the screen, the device turning there in 0.3 s as a phone turned in the hand does, at once with Reduce Motion; Home and Lock press the buttons, and on the Android emulator Back, which leaves Settings; Volume Up and Down press theirs, which the gallery’s screen does not draw, so a toast says what the simulator would show; Screenshot and Record save on this computer, as a download does. Record shows Stop Recording while the device records, whoever started it: Record as the Agent starts or stops the agent’s recording of the first device, and the toolbar follows. Each control runs the operation of the command that does the same. The picture sits in the device’s frame; this device has neither Xcode’s frames nor the Android device’s art, so the view draws the device itself in the look of Xcode’s frames: a black body with an even bezel concentric with the screen’s corners, the Android emulator’s the smooth curve its system UI draws, a metal edge, and its buttons as short bars, which turns with the device. A click on the screen is a tap, a drag a swipe; tapping the home screen’s upper half opens Settings, Home returns, and the scroll wheel scrolls Settings, as a swipe of its turn would on a device. In a window too narrow for every control, the controls at the end go into the More menu (») after the last one shown, as a macOS window’s toolbar puts them; narrow the window to see it. While the agent uses the device, from its first command until three seconds after its last, the view says The agent is using this device, and rings where it tapped; the window’s own controls are the user’s and show neither. The controls that only send input, Home, Lock, the volume keys, Back, the rotations and Toggle Appearance, act on the press with no spinner. Lock turns the screen off: the picture keeps its last frame dimmed under Screen Off with Wake, and Wake, a tap or a key turns it on again; Sleep as the device turns each screen off as a device’s own sleep does. Until its first picture, a device’s view says what it waits for: the connection, the frame, the screen, in the device’s empty screen once its frame shows. Send a Frame That Can’t Show sends each shown device a frame whose image does not decode, drawn for it turned: the view says Couldn’t Show the Simulator, that the device’s frame couldn’t be shown, with Retry, which asks for the frame again and shows the device. Restart the Runner ends every device’s stream for a few seconds: the tabs stay, and each view keeps its last picture under Reconnecting to the simulator…, then returns to the live picture. Update the Runner does the same while the device downloads the plugin’s new program: the note says Downloading… with how much has come, until the download is done and the live picture returns. iPhone Duo, which opens closed, shows in 3D, here on a stand-in of two slabs, since Apple’s model is never committed, with each display's own pictures on its face, each on a stream of its own, the one the device does not light black: the outer one lit closed, the inner one, across both halves, once the hinge is past 90°. Its toolbar holds Closed, Half Open and Open, which turn the hinge towards their angle at once, from where it is, the one it is at pressed; pressed again, it moves the hinge there again, which a fold outside Jush may have left elsewhere. A fold the device refuses leaves the view at the device’s angle. A capsule under the device, on the view’s own background, holds the hinge’s slider with its angle, whose drag turns the hinge as it goes, the model following on a spring; beside it, in a circle of the same look, Face the device turns the view back to face the device in 0.4 s, and is dimmed while it faces the user. Half Open shows the device from between its pages, so both halves read and take taps. While the device is partly open, a drag on the body, a dark display or the space around turns the view about the device’s upright axis, at most 60° either way; closed or open flat, it faces the user and does not turn, the turn easing out as the hinge nears either end; on the lit display a click is a tap and a drag a swipe, however the device is turned or folded, and on the half in front of it a drag turns the view. Rotate Left and Right turn the device about the view’s axis, as a 2D frame turns, the picture upright. Where the browser has no WebGL 2, iPhone Duo shows in its lit display’s 2D frame, with the postures in its toolbar. Its view says what it waits for, Couldn’t Show the Simulator with Retry, and Reconnecting or Downloading as every device’s does. The Android foldable has Closed and Open in its toolbar, with the same icons, the one it is in pressed; each shows the other display in its 2D frame. Fold as the Agent opens the first foldable that is closed, or closes it, as jush mobile fold does, and the view follows. Closing a device’s tab closes the device."
+        note="The conversation’s simulators in their window, the mobile plugin’s `mobile` kind (`crates/plugin-mobile/page/src/index.ts`). The taskbar’s Open lists the device’s simulators under Simulators, by system, newest first, Demo iPhone disabled as another conversation has it open; Test Phone, an Android phone adb reaches, opens a submenu, with Phone Screen for its own screen and New Virtual Display for one more display beside it, as many as are chosen, each listed after the phone while this conversation has it open, never another conversation’s; choosing one opens its window, which says Starting… while a shut-down one boots, three seconds here, and shows its tab once it is open. Open a Simulator as the Agent opens one as jush mobile open does, an iPhone first, then an iPad, an Android emulator, iPhone Duo and an Android foldable, and its tab joins the strip. Open a Virtual Display as the Agent opens one named Checkout, which its tab shows; one opened without a name is called after its phone, Test Phone · Virtual Display 1, in the user’s language. A virtual display’s toolbar has no Lock, which would turn the whole phone’s screen off. A device’s tab, before the name, shows its system’s logo, drawn as a device’s mark draws one: Apple for the iPhone and the iPad, the Android robot’s head for the Android emulator. A device’s tab shows its toolbar: the controls from its start, and at its end, in grey, the device’s model, such as iPhone 17 Pro for Work iPhone, where it fits whole, never when the model is the device’s name, which the tab shows already, and never on a phone; Rotate Left, Rotate Right and Toggle Appearance turn and recolour the screen, the device turning there in 0.3 s as a phone turned in the hand does, at once with Reduce Motion; Home and Lock press the buttons, and on the Android emulator Back, which leaves Settings; Volume Up and Down press theirs, which the gallery’s screen does not draw, so a toast says what the simulator would show; Screenshot and Record save on this computer, as a download does. Record shows Stop Recording while the device records, whoever started it: Record as the Agent starts or stops the agent’s recording of the first device, and the toolbar follows. Each control runs the operation of the command that does the same. The picture sits in the device’s frame; this device has neither Xcode’s frames nor the Android device’s art, so the view draws the device itself in the look of Xcode’s frames: a black body with an even bezel concentric with the screen’s corners, the Android emulator’s the smooth curve its system UI draws, a metal edge, and its buttons as short bars, which turns with the device. A click on the screen is a tap, a drag a swipe; tapping the home screen’s upper half opens Settings, Home returns, and the scroll wheel scrolls Settings, as a swipe of its turn would on a device. In a window too narrow for every control, the controls at the end go into the More menu (») after the last one shown, as a macOS window’s toolbar puts them; narrow the window to see it. While the agent uses the device, from its first command until three seconds after its last, the view says The agent is using this device, and rings where it tapped; the window’s own controls are the user’s and show neither. The controls that only send input, Home, Lock, the volume keys, Back, the rotations and Toggle Appearance, act on the press with no spinner. Lock turns the screen off: the picture keeps its last frame dimmed under Screen Off with Wake, and Wake, a tap or a key turns it on again; Sleep as the device turns each screen off as a device’s own sleep does. Until its first picture, a device’s view says what it waits for: the connection, the frame, the screen, in the device’s empty screen once its frame shows. Send a Frame That Can’t Show sends each shown device a frame whose image does not decode, drawn for it turned: the view says Couldn’t Show the Simulator, that the device’s frame couldn’t be shown, with Retry, which asks for the frame again and shows the device. Restart the Runner ends every device’s stream for a few seconds: the tabs stay, and each view keeps its last picture under Reconnecting to the simulator…, then returns to the live picture. Update the Runner does the same while the device downloads the plugin’s new program: the note says Downloading… with how much has come, until the download is done and the live picture returns. iPhone Duo, which opens closed, shows in 3D, here on a stand-in of two slabs, since Apple’s model is never committed, with each display's own pictures on its face, each on a stream of its own, the one the device does not light black: the outer one lit closed, the inner one, across both halves, once the hinge is past 90°. Its toolbar holds Closed, Half Open and Open, which turn the hinge towards their angle at once, from where it is, the one it is at pressed; pressed again, it moves the hinge there again, which a fold outside Jush may have left elsewhere. A fold the device refuses leaves the view at the device’s angle. A capsule under the device, on the view’s own background, holds the hinge’s slider with its angle, whose drag turns the hinge as it goes, the model following on a spring; beside it, in a circle of the same look, Face the device turns the view back to face the device in 0.4 s, and is dimmed while it faces the user. Half Open shows the device from between its pages, so both halves read and take taps. While the device is partly open, a drag on the body, a dark display or the space around turns the view about the device’s upright axis, at most 60° either way; closed or open flat, it faces the user and does not turn, the turn easing out as the hinge nears either end; on the lit display a click is a tap and a drag a swipe, however the device is turned or folded, and on the half in front of it a drag turns the view. Rotate Left and Right turn the device about the view’s axis, as a 2D frame turns, the picture upright. Where the browser has no WebGL 2, iPhone Duo shows in its lit display’s 2D frame, with the postures in its toolbar. Its view says what it waits for, Couldn’t Show the Simulator with Retry, and Reconnecting or Downloading as every device’s does. The Android foldable has Closed and Open in its toolbar, with the same icons, the one it is in pressed; each shows the other display in its 2D frame. Fold as the Agent opens the first foldable that is closed, or closes it, as jush mobile fold does, and the view follows. Closing a device’s tab closes the device."
       >
         <GallerySpecimen variant="tabs · the conversation’s simulators · live" wide>
           <div class="gallery-frame flex h-[34rem] overflow-hidden">
@@ -4331,6 +4361,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
             <Button size="sm" @click="mobileWork.mobile.agentOpens()">Open a Simulator as the Agent</Button>
+            <Button size="sm" @click="mobileWork.mobile.agentOpensVirtual()">Open a Virtual Display as the Agent</Button>
             <Button size="sm" @click="mobileWork.mobile.agentTaps()">Tap as the Agent</Button>
             <Button size="sm" @click="mobileWork.mobile.agentRecords()">Record as the Agent</Button>
             <Button size="sm" @click="mobileWork.mobile.agentFolds()">Fold as the Agent</Button>
@@ -4339,6 +4370,41 @@ onBeforeUnmount(() => {
             <Button size="sm" @click="mobileWork.mobile.runnerRestarts()">Restart the Runner</Button>
             <Button size="sm" @click="mobileWork.mobile.runnerUpdates()">Update the Runner</Button>
             <span>The agent’s tap shows its note and ring on the device it uses, the note for three seconds after.</span>
+          </div>
+        </GallerySpecimen>
+      </GallerySection>
+      <GallerySection
+        title="Skydive"
+        note="The screen tasks the agent handed to Skydive, a tab each in their window, the skydive plugin’s `skydive` kind (`crates/plugin-skydive/page/src/index.ts`). Hand Over a Task as the Agent starts one as jush skydive run does: the window shows the picture Skydive gets, a mark where it last acted, how the task goes and for how long, and what was written. What you send goes to Skydive. It fills the form in, then asks and stops, and its tab closes by itself: the question is the agent’s to answer. Tell It Something as the Agent goes on with the task, whose tab opens again. Stop, or closing the tab, stops the task. The texts stand beside the picture in a wide window and below it in a narrow one, whatever the picture’s shape. Every part keeps its room in every state."
+      >
+        <GallerySpecimen variant="live · Open lists Skydive only while a task has a tab" wide>
+          <div class="gallery-frame flex h-[34rem] overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="skydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="skydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.agentRuns('phone')">Hand Over a Phone Task as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.agentTells()">Tell It Something as the Agent</Button>
+            <Button size="sm" @click="skydiveWork.skydive.fails()">Break the Connection</Button>
+            <Button size="sm" @click="skydiveWork.skydive.pictureFails()">Fail the Picture</Button>
+            <Button size="sm" @click="skydiveWork.skydive.runnerRestarts()">Restart the Runner</Button>
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="a narrow window · the texts below the picture" wide>
+          <div class="gallery-frame flex h-[44rem] w-[36rem] max-w-full overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="narrowSkydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="narrowSkydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
+            <Button size="sm" @click="narrowSkydiveWork.skydive.agentRuns('phone')">Hand Over a Phone Task as the Agent</Button>
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="a web browser that can’t show live video · the texts alone" wide>
+          <div class="gallery-frame flex h-[34rem] overflow-hidden">
+            <GalleryWorkWindows class="w-full" :work="undecodedSkydiveWork" />
+          </div>
+          <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-fg-muted">
+            <Button size="sm" @click="undecodedSkydiveWork.skydive.agentRuns('page')">Hand Over a Task as the Agent</Button>
           </div>
         </GallerySpecimen>
       </GallerySection>

@@ -150,7 +150,7 @@ pub fn run(options: Options) -> Result<(), Error> {
             output: &output,
             caches: &options.caches,
             versioning: Versioning::Development,
-            version: jush_shared_artifacts::BUILD_VERSION,
+            version: jush_shared_artifacts::build_version(),
         };
         package(&spec, &cancel).await
     })??;
@@ -204,6 +204,12 @@ impl Release {
             Executable::Mobile => Self::Package {
                 id: jush_command_package_mobile_protocol::PACKAGE,
                 operations: jush_command_package_mobile_protocol::Operation::names()
+                    .map(String::from)
+                    .collect(),
+            },
+            Executable::Skydive => Self::Package {
+                id: jush_command_package_skydive_protocol::PACKAGE,
+                operations: jush_command_package_skydive_protocol::Operation::names()
                     .map(String::from)
                     .collect(),
             },
@@ -468,7 +474,7 @@ pub async fn development_package(
             cancel,
         )
         .await?;
-    let version = built.version(Versioning::Development, jush_shared_artifacts::BUILD_VERSION)?;
+    let version = built.version(Versioning::Development, jush_shared_artifacts::build_version())?;
     command_package(output, id, &version, operations, built, cancel).await?;
     Ok(())
 }

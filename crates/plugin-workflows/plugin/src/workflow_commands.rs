@@ -28,7 +28,7 @@ const SUMMARY: &str = "The project's workflows, groups of subagent profiles in .
 /// The group's entry in the model's capability index.
 const ENTRY: &str = "The project's workflows, groups of subagent profiles in .jush/workflows/*.yaml: list, check a file, pick one; --help gives the format.";
 
-const LIST_SUMMARY: &str = "List the workflows of this conversation's project as the composer's Workflow menu does, and in a git worktree whose own workflows differ the worktree's too, WORKTREE true for those; CURRENT names the one this conversation uses, and a warning on stderr says why a file cannot be used. A read.";
+const LIST_SUMMARY: &str = "List the workflows of this conversation's project as the composer's Workflow menu does, and in a git worktree whose own workflows differ the worktree's too, WORKTREE true for those; POOL marks a project-wide worker pool, CURRENT names the one this conversation uses, and a warning on stderr says why a file cannot be used. A read.";
 
 const CHECK_SUMMARY: &str = "Check a workflow file with the parser that reads it: prints its name and profiles, with a warning on stderr when the name does not read as a menu item, or fails naming the line and the field that are wrong. Run it on every workflow file you write or change before you report it.";
 
@@ -104,6 +104,8 @@ struct ListedEntry {
     path: String,
     /// Whether this conversation uses it.
     current: bool,
+    /// Whether this workflow enables a project-wide worker pool.
+    pool: bool,
     /// Why it cannot be used; null while it can.
     unavailable: Option<String>,
 }
@@ -117,6 +119,8 @@ struct Checked {
     profiles: Vec<CheckedProfile>,
     /// Whether its conversations spawn the user's profiles too.
     user_profiles: bool,
+    /// Whether this workflow enables a project-wide worker pool.
+    pool: bool,
     /// The enabled task board's column ids, or empty when disabled.
     board_columns: Vec<String>,
     /// Why the name does not read as a menu item; null when it does.
@@ -164,7 +168,7 @@ async fn list(
     port: &PluginPort,
 ) -> Result<u8, PluginError> {
     let choice = store.conversation(port, conversation).await?.choice;
-    let found = offer::found(port)
+    let found = offer::found(port, conversation)
         .await?
         .map_err(|error| PluginError::failed(format!("the project's workflows cannot be read: {error}")))?;
     // While the worktree's are the project's, a worktree's choice is the
@@ -182,6 +186,7 @@ async fn list(
                 worktree,
                 path: file.path.clone(),
                 current: Some((file.id.as_str(), worktree)) == chosen,
+                pool: read.as_ref().is_ok_and(|workflow| workflow.pool),
                 unavailable: read.as_ref().err().cloned(),
                 name: read.ok().map(|workflow| workflow.name),
             }
@@ -197,11 +202,12 @@ async fn list(
     if invocation.json {
         return json(port, &entries).await;
     }
-    let mut table = Table::new(["id", "worktree", "current", "status", "path", "name"]);
+    let mut table = Table::new(["id", "worktree", "pool", "current", "status", "path", "name"]);
     for entry in &entries {
         table.row::<Cell>([
             entry.id.as_str().into(),
             entry.worktree.into(),
+            entry.pool.into(),
             entry.current.into(),
             if entry.unavailable.is_some() { "unavailable" } else { "available" }.into(),
             entry.path.as_str().into(),
@@ -272,7 +278,7 @@ async fn use_workflow(
     };
     let worktree = matches!(choice, WorkflowChoice::Workflow { worktree: true, .. });
     // The user may have turned them off while the workflow was looked up.
-    if !page::choose(store, port, conversation, choice, page::Picker::Agent).await? {
+    if !page::choose(store, port, conversation, choice, page::Picker::Agent(invocation.job_id.clone())).await? {
         return Err(turned_off());
     }
     let used = Used { workflow, worktree, name };
@@ -301,7 +307,7 @@ async fn usable(
     if worktree && page::place(port, conversation).await?.worktree_of().is_none() {
         return Err(PluginError::failed("this conversation works in no git worktree of its project"));
     }
-    let found = offer::found(port)
+    let found = offer::found(port, conversation)
         .await?
         .map_err(|error| PluginError::failed(format!("the project's workflows cannot be read: {error}")))?;
     let (workflows, worktree) = match &found.worktree {
@@ -321,6 +327,9 @@ async fn usable(
     let read = file
         .usable()
         .map_err(|reason| PluginError::failed(format!("workflow \"{id}\" cannot be used: {reason}")))?;
+    if read.pool {
+        return Err(refused("only the user can enable a worker pool in the Workflow menu"));
+    }
     Ok((WorkflowChoice::Workflow { id: id.to_owned(), worktree }, read.name))
 }
 
@@ -351,6 +360,7 @@ async fn check(invocation: &RpcInvocation, CheckArgs { file }: CheckArgs, port: 
         warning: workflow.name_warning(),
         name: workflow.name,
         user_profiles: workflow.user_profiles,
+        pool: workflow.pool,
         profiles: workflow
             .profiles
             .into_iter()
@@ -373,7 +383,8 @@ async fn check(invocation: &RpcInvocation, CheckArgs { file }: CheckArgs, port: 
         .field("File", checked.file.as_str())
         .field("Name", checked.name.as_str())
         .table("Profiles", &profiles)
-        .field("User profiles", if checked.user_profiles { "yes" } else { "no" });
+        .field("User profiles", if checked.user_profiles { "yes" } else { "no" })
+        .field("Pool", if checked.pool { "yes" } else { "no" });
     if checked.board_columns.is_empty() {
         fields.field("Board", "off");
     } else {

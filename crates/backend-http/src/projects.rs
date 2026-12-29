@@ -5,14 +5,21 @@
 //! new Cloud project's directory, which its creation makes. Deleting one
 //! archives its conversations and keeps it, marked deleted, to come back.
 
-use std::sync::Arc;
-
+use serde::Deserialize;
+use jush_plugin_workflows::protocol::SetProjectPool;
+use jush_backend_user_shard::list::pools::{self, PoolSwitchError};
+use jush_web_api_protocol::projects::{PoolHistory, PoolStopAllAnswer};
+use jush_web_api_protocol::ids::UserId;
+use jush_backend_product_store::projects::ProjectRecord;
+use jush_web_api_protocol::projects::ProjectDto;
+use axum::extract::Query;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use jush_backend_product_store::devices::DeviceOrigin;
 use jush_backend_product_store::saved::ScopeSwitch;
 use jush_backend_product_store::projects::ProjectCreation;
+use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_sync::Part;
 use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::error::ErrorCode;
@@ -29,19 +36,123 @@ use jush_core_api::devices::device_not_found;
 use jush_backend_user_shard::list::cloud_project::{CloudProject, create as create_on_cloud};
 use jush_backend_user_shard::list::projects::delete as delete_project;
 use jush_backend_user_shard::list::projects_marked;
-use jush_backend_user_shard::services::Services;
 
 pub(crate) async fn list(
-    State(services): State<Arc<Services>>,
+    State(state): State<AppState>,
     Principal(user): Principal,
 ) -> Result<Json<Projects>, ApiError> {
-    let projects = services.product_stores.of(&user).await?.projects().await?;
-    Ok(Json(Projects {
-        projects: projects
-            .into_iter()
-            .map(|project| project.dto())
-            .collect(),
-    }))
+    let rows = state.services.product_stores.of(&user).await?.projects().await?;
+    let projects = state.api.shards.of(&user).call(move |core, _| async move { pools::projects(&core, rows).await }).await??;
+    Ok(Json(Projects { projects }))
+}
+
+async fn dto(state: &AppState, user: &UserId, project: ProjectRecord) -> Result<ProjectDto, ApiError> {
+    Ok(state.api.shards.of(user).call(move |core, _| async move { pools::project(&core, project).await }).await??)
+}
+
+#[derive(Deserialize)]
+pub(super) struct PoolHistoryQuery {
+    #[serde(default)]
+    workflow: Option<String>,
+}
+
+/// `PUT /projects/{id}/pool`: enable, switch, or leave a project-wide worker
+/// pool after explicit user confirmation.
+pub(super) async fn set_pool(
+    State(state): State<AppState>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+    JsonBody(request): JsonBody<SetProjectPool>,
+) -> Result<Json<ProjectAnswer>, ApiError> {
+    let id = project_id(id)?;
+    let result = state
+        .api.shards
+        .of(&user)
+        .call(move |core, _| async move {
+            pools::set_project_pool(&core, id, request).await
+        })
+        .await?;
+    let project = result.map_err(pool_error)?;
+    Ok(Json(ProjectAnswer { project }))
+}
+
+/// `GET /projects/{id}/pool/history`: finished pool worker conversations for
+/// the project's active (or requested) pool workflow.
+pub(super) async fn pool_history(
+    State(state): State<AppState>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+    Query(query): Query<PoolHistoryQuery>,
+) -> Result<Json<PoolHistory>, ApiError> {
+    let id = project_id(id)?;
+    let result = state
+        .api.shards
+        .of(&user)
+        .call(move |core, _| async move { pools::pool_history(&core, id, query.workflow).await })
+        .await?;
+    let history = result.map_err(pool_error)?;
+    Ok(Json(history))
+}
+
+/// `POST /projects/{id}/pool/stop-all`: abort all running worker pool
+/// conversations in this project.
+pub(super) async fn stop_all_pool(
+    State(state): State<AppState>,
+    Principal(user): Principal,
+    Path(id): Path<String>,
+) -> Result<Json<PoolStopAllAnswer>, ApiError> {
+    let id = project_id(id)?;
+    let result = state
+        .api.shards
+        .of(&user)
+        .call(move |core, _| async move { pools::stop(&core, id, None).await })
+        .await?;
+    let stopped = result.map_err(pool_error)?;
+    Ok(Json(PoolStopAllAnswer { stopped }))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PoolStopQuery {
+    round: Option<u64>,
+}
+
+/// `POST /projects/{id}/pool/{conversationId}/stop`: abort one running pool
+/// worker conversation in this project.
+pub(super) async fn stop_pool_worker(
+    State(state): State<AppState>,
+    Principal(user): Principal,
+    Path((id, conversation_id)): Path<(String, String)>,
+    Query(query): Query<PoolStopQuery>,
+) -> Result<StatusCode, ApiError> {
+    let id = project_id(id)?;
+    let conversation_id = jush_web_api_protocol::ids::ConversationId::try_from(conversation_id)
+        .map_err(|_| not_found())?;
+    let result = state
+        .api.shards
+        .of(&user)
+        .call(move |core, _| async move {
+            pools::stop(&core, id, Some((conversation_id, query.round))).await
+        })
+        .await?;
+    result.map_err(pool_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn pool_error(error: PoolSwitchError) -> ApiError {
+    match error {
+        PoolSwitchError::ProjectNotFound => not_found(),
+        PoolSwitchError::InvalidWorkflow(message) => ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::PoolWorkflowInvalid,
+            message,
+        ),
+        PoolSwitchError::DeviceUnavailable(message) => ApiError::new(
+            StatusCode::CONFLICT,
+            ErrorCode::DeviceOffline,
+            message,
+        ),
+        PoolSwitchError::Storage(error) => error.into(),
+    }
 }
 
 /// A directory on one of the user's devices, or a new project on the
@@ -69,7 +180,15 @@ pub(crate) async fn create(
                 .shards
                 .of(&user)
                 .call(move |core, _| async move { core.device_core().destination(named).await })
-                .await??;
+                .await?
+                .map_err(|refusal| match refusal {
+                    ChangeRefusal::RestrictedDevice => ApiError::new(
+                        StatusCode::CONFLICT,
+                        ErrorCode::RestrictedDevice,
+                        "A restricted device cannot hold a project",
+                    ),
+                    refusal => refusal.into(),
+                })?;
             // A device removed meanwhile is none of the user's.
             let kept = state.services.stores.of(&user).await?.selected(named).await?.map_err(|_| device_not_found())?;
             let Some(path) = kept.path else {
@@ -87,7 +206,7 @@ pub(crate) async fn create(
                         ErrorCode::ProjectExists,
                         format!("The project {} has this directory", project.name),
                     )
-                    .with_project(project.dto()));
+                    .with_project(dto(&state, &user, project).await?));
                 }
                 ProjectCreation::WorkspaceNotFound => return Err(workspace_not_found()),
             }
@@ -133,28 +252,28 @@ pub(crate) async fn create(
     Ok((
         StatusCode::CREATED,
         Json(ProjectAnswer {
-            project: project.dto(),
+            project: dto(&state, &user, project).await?,
         }),
     ))
 }
 
 /// What the project's next conversation starts with.
 pub(crate) async fn change(
-    State(services): State<Arc<Services>>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(change): JsonBody<ChangeProject>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let list = services.product_stores.of(&user).await?;
+    let list = state.services.product_stores.of(&user).await?;
     let project = match change.last_model {
         Some(model) => list.remember_project_model(id, model).await?,
         None => list.project(id).await?.filter(|project| !project.deleted),
     };
     let project = project.ok_or_else(not_found)?;
-    services.sync.mark(&user, Part::Projects);
+    state.services.sync.mark(&user, Part::Projects);
     Ok(Json(ProjectAnswer {
-        project: project.dto(),
+        project: dto(&state, &user, project).await?,
     }))
 }
 
@@ -162,13 +281,13 @@ pub(crate) async fn change(
 /// moving them in the same step; every page that shows one of the
 /// conversations whose list changed receives its new list.
 pub(crate) async fn switch_saved_scope(
-    State(services): State<Arc<Services>>,
+    State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
     JsonBody(switch): JsonBody<SavedScopeSwitch>,
 ) -> Result<Json<ProjectAnswer>, ApiError> {
     let id = project_id(id)?;
-    let switched = services.product_stores.of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
+    let switched = state.services.product_stores.of(&user).await?.switch_saved_scope(id.clone(), switch.scope, switch.to)
         .await?;
     let changed = match switched {
         ScopeSwitch::Switched(changed) => changed,
@@ -189,12 +308,12 @@ pub(crate) async fn switch_saved_scope(
         }
     };
     for conversation in changed {
-        services.sync.mark(&user, Part::Metadata(conversation));
+        state.services.sync.mark(&user, Part::Metadata(conversation));
     }
-    services.sync.mark(&user, Part::Projects);
-    let project = services.product_stores.of(&user).await?.project(id).await?.ok_or_else(not_found)?;
+    state.services.sync.mark(&user, Part::Projects);
+    let project = state.services.product_stores.of(&user).await?.project(id).await?.ok_or_else(not_found)?;
     Ok(Json(ProjectAnswer {
-        project: project.dto(),
+        project: dto(&state, &user, project).await?,
     }))
 }
 

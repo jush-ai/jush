@@ -11,7 +11,21 @@ test = false
 doctest = false
 bench = false
 
+[features]
+server = [
+    "dep:jush-backend-product-store",
+    "dep:jush-core-store",
+    "dep:jush-plugin-host",
+    "dep:jush-plugin-subagents",
+    "dep:rusqlite",
+]
+
 [dependencies]
+jush-backend-product-store = { path = "../../backend-product-store", optional = true }
+jush-core-store = { path = "../../core-store", optional = true }
+jush-plugin-host = { path = "../../plugin-host", optional = true }
+jush-plugin-subagents = { path = "../../plugin-subagents/plugin", optional = true }
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"], optional = true }
 jush-conversation-list-protocol = { path = "../../conversation-list-protocol" }
 jush-device-interface = { path = "../../device-interface" }
 jush-device-paths = { path = "../../device-paths" }

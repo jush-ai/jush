@@ -40,6 +40,9 @@ function deviceChecked(id: string): boolean {
 }
 
 function listed(device: DeviceOption): boolean {
+  if (device.restricted) {
+    return false
+  }
   return !props.onlineOnly || (device.state === 'online' && !deviceChecked(device.id))
 }
 

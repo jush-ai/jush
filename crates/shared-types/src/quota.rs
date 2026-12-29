@@ -10,6 +10,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MAX_SAFE_INTEGER, Nullable, Timestamp};
 
+/// How old an account's snapshot may be before a choice under Smart, or an
+/// agent that asks for it, has it read again.
+const SNAPSHOT_FRESH_MS: i64 = 5 * 60 * 1000;
+
+/// Whether a report the vendor made at `read` is older than five minutes at
+/// `now`.
+pub fn quota_is_old(read: Timestamp, now: Timestamp) -> bool {
+    now.as_millisecond() - read.as_millisecond() > SNAPSHOT_FRESH_MS
+}
+
 /// The latest report of one account.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -158,6 +168,13 @@ impl QuotaWindow {
             period_seconds: self.period_seconds,
             scope: self.scope.clone(),
         }
+    }
+
+    /// Whether the window's reset has passed at `now`: nothing of it is used
+    /// then, and when it next resets is unknown, though the vendor's last
+    /// report, made before, says how much was used.
+    pub fn has_reset(&self, now: Timestamp) -> bool {
+        self.resets_at.is_some_and(|reset| reset <= now)
     }
 
     /// The window as an image's answer reports it: one of the account's

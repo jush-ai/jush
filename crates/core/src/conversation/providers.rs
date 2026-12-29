@@ -19,20 +19,17 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use jush_agent_server::{ProviderResolver, ResolveError};
-use jush_agent_tools::{ProfileModel, Unavailable};
-use jush_core_device_access::transition::ChangeRefusal;
 use jush_core_providers::usage::meter::{Ledger, MeteredRuntime, ModelPrices, RetireModel};
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
 use jush_provider_common::{
-    AccountSwitch, Ahead, ErrorCode, InferenceRequest, Provider, ProviderEvent, ProviderFailure, ProviderRun,
+    AccountSwitch, Ahead, ContextKeeper, ErrorCode, InferenceRequest, Provider, ProviderEvent, ProviderFailure, ProviderRun,
     ProviderRuntime, RequestLimits, RuntimeEnv,
 };
-use jush_provider_registry::rotation::{Candidate, Choice, Running, USED_UP_FOR_MS, window_used_up};
+use jush_provider_registry::rotation::{Candidate, Choice, ReadAgain, Running, USED_UP_FOR_MS, window_used_up};
 use jush_shared_types::{
     AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, ModelWire, NodeId,
-    QuotaWindowName, Rotation, Timestamp, UnavailableSetting, session_context_window,
+    QuotaWindowName, Rotation, Timestamp, session_context_window,
 };
-use jush_web_api_protocol::conversations::ModelSettings;
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt as _;
@@ -156,6 +153,7 @@ impl ProviderResolver for ConversationProviders {
                 wire: ModelWire::default(),
                 current: None,
                 prepares_ahead: false,
+                keeper: ContextKeeper::Jush,
                 account: None,
                 running: None,
             };
@@ -257,52 +255,6 @@ impl ProviderResolver for ConversationProviders {
         })
     }
 
-    /// The selection a profile's model settings make from the entry's
-    /// catalog now, as a model switch makes one; what is missing when a part
-    /// is gone.
-    fn profile_selection<'a>(
-        &'a self,
-        model: &'a ProfileModel,
-    ) -> LocalBoxFuture<'a, Result<ModelSelection, Unavailable>> {
-        Box::pin(async move {
-            let core = self
-                .core
-                .upgrade()
-                .ok_or_else(|| Unavailable::Failed("the backend is shutting down".into()))?;
-            let provider_id =
-                ProviderId::try_from(model.provider_id.as_str()).map_err(|_| Unavailable::Entry)?;
-            let chosen = ModelSettings {
-                provider_id,
-                model_id: model.model_id.clone(),
-                thinking_effort: model.thinking_effort.clone(),
-                service_tier_id: model.service_tier_id.clone(),
-            };
-            core
-                .chosen_selection(&chosen)
-                .await
-                .map_err(|refusal| missing(&model.model_id, refusal))
-        })
-    }
-}
-
-/// What a profile's model settings miss, from why their selection was
-/// refused.
-fn missing(model: &str, refusal: ChangeRefusal) -> Unavailable {
-    match refusal {
-        ChangeRefusal::ProviderNotFound => Unavailable::Entry,
-        ChangeRefusal::ModelNotFound => Unavailable::Model(model.to_owned()),
-        ChangeRefusal::SettingUnavailable(UnavailableSetting::Effort(effort)) => {
-            Unavailable::Effort {
-                model: model.to_owned(),
-                effort,
-            }
-        }
-        ChangeRefusal::SettingUnavailable(UnavailableSetting::Tier(tier)) => Unavailable::Tier {
-            model: model.to_owned(),
-            tier,
-        },
-        other => Unavailable::Failed(other.to_string()),
-    }
 }
 
 /// `selection` with the facts `entry`'s catalog states for its model now
@@ -404,6 +356,7 @@ pub fn lent_runtime(
         wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
+        keeper: ContextKeeper::Jush,
         account: None,
         running: None,
     })
@@ -437,6 +390,7 @@ pub async fn lent_limits(
         wire: ModelWire::default(),
         current: None,
         prepares_ahead: false,
+        keeper: ContextKeeper::Jush,
         account: None,
         running: None,
     };
@@ -465,6 +419,9 @@ struct ConversationRuntime {
     /// Whether the entry's provider runs a process it prepares ahead; its
     /// family, and so this, never changes.
     prepares_ahead: bool,
+    /// Who keeps the context of the entry's models, as the runtime last
+    /// built says; its family, and so this, never changes.
+    keeper: ContextKeeper,
     /// The account the agent took under the entry's rotation, which it
     /// keeps while idle; none under Manual (`crates/provider-registry/src/rotation.rs`).
     account: Option<CredentialId>,
@@ -613,7 +570,7 @@ impl ConversationRuntime {
         let now = self.scope.services.clock.now();
         if let Some(named) = named.filter(|named| named.rotation == rotation) {
             let candidates = provider_registry
-                .candidates(entry, false)
+                .candidates(entry, ReadAgain::None)
                 .await
                 .map_err(|error| refused(error.to_string(), None))?;
             let kept = candidates
@@ -915,6 +872,7 @@ impl ConversationRuntime {
                 }
                 Work::Lent { .. } => runtime,
             };
+            self.keeper = runtime.context_keeper();
             self.close_current().await;
             self.current = Some(Current {
                 provider,
@@ -1169,6 +1127,7 @@ impl ProviderRuntime for ConversationRuntime {
                 runtime: current.runtime.fresh(),
             }),
             prepares_ahead: self.prepares_ahead,
+            keeper: self.keeper,
             account: None,
             running: None,
         })
@@ -1188,6 +1147,7 @@ impl ProviderRuntime for ConversationRuntime {
                 runtime: current.runtime.for_compaction(),
             }),
             prepares_ahead: self.prepares_ahead,
+            keeper: self.keeper,
             account: None,
             running: None,
         })
@@ -1283,6 +1243,10 @@ impl ProviderRuntime for ConversationRuntime {
             Some(current) => current.runtime.request_limits(model),
             None => RequestLimits::default(),
         }
+    }
+
+    fn context_keeper(&self) -> ContextKeeper {
+        self.keeper
     }
 
     fn reasoning_replay(&self) -> jush_provider_common::ReasoningReplay {

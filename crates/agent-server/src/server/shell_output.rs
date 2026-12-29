@@ -472,7 +472,7 @@ async fn stop_one<H: DeviceResolver>(tree: &Tree<H>, caller: &NodeId, id: &str) 
             Some(Stopper::Itself)
         } else {
             tree.node(caller)
-                .map(|stopping| Stopper::Agent(stopping.record().number))
+                .map(|stopping| Stopper::Agent(stopping.command_number()))
         };
         if let Some(stopper) = stopper {
             node.stopped_by(&command, stopper);

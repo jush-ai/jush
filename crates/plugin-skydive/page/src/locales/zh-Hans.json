@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "正在处理", "stopped": "已停止", "failed": "失败" },
+  "stop": "停止",
+  "send": "发送",
+  "message": "给 Skydive 发消息",
+  "speakers": { "agent": "智能体", "user": "你", "skydive": "Skydive" },
+  "region": {
+    "connecting": "正在连接设备…",
+    "downloading": "正在下载…",
+    "screen": "正在等待屏幕…",
+    "waiting": "正在等待设备…",
+    "couldntShow": "无法显示屏幕",
+    "unsupported": "此浏览器无法显示实时视频。"
+  },
+  "failures": {
+    "send": "无法发送消息",
+    "stop": "无法停止任务"
+  },
+  "reasons": {
+    "invalid_input": "Skydive 无法接受此内容。",
+    "task_not_found": "此任务的文件已不在设备上。",
+    "surface_gone": "此任务操作的屏幕已关闭。",
+    "task_failed": "Skydive 无法继续。",
+    "io_error": "设备无法开始此任务。",
+    "cancelled": "请求已取消。",
+    "skydive_unavailable": "无法在这台设备上启动 Skydive。",
+    "picture_failed": "设备无法发送画面。",
+    "conversation_not_found": "此对话已不存在。",
+    "conversation_archived": "此对话已归档。",
+    "conversation_busy": "对话正忙。请稍后再试。",
+    "device_stopped": "设备已停止。",
+    "device_offline": "设备已离线。",
+    "device_not_found": "该设备已不存在。",
+    "cloud_unavailable": "云端目前不可用。",
+    "cloud_resetting": "云端正在重置。",
+    "cloud_capacity": "云端目前没有空闲容量。",
+    "cloud_crash_loop": "云端不断停止。",
+    "device_operation_failed": "设备无法执行此操作。",
+    "unknown_plugin_method": "此页面已过期。请重新载入。",
+    "plugin_disabled": "Skydive 已关闭。"
+  },
+  "status": "设备以状态 {status} 响应。"
+}

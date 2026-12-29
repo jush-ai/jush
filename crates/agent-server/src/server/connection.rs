@@ -23,7 +23,10 @@
 //!
 //! - Two sends run in the order they arrive.
 //! - An edit is refused while another connection's send runs or waits.
-//! - Each `abort` stops one thing.
+//! - Each `abort` stops one thing. A requested save confirmation follows
+//!   separately so a slow disk can't hold the draft or the next frame.
+
+mod progress;
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,12 +36,12 @@ use std::{
 };
 
 use jush_agent_session::{
-    AgentSession, EditCheck, EditSubmission, accepted, edit_digest, regenerate_digest,
+    AgentSession, EditCheck, EditSubmission, StopSave, Stopped, accepted, edit_digest, regenerate_digest,
 };
 use jush_agent_tools::DeviceResolver;
 use jush_conversation_lane_protocol::{
     AgentCode, ClientFrame, ClientFrameKind, EditOutcome, EditRequest, Follow, Followed, Held, RegenerateRequest,
-    Refusal, RemoveOutcome, STORED_EPOCH, SendMessage, ServerFrame, SteerOutcome, Version,
+    Refusal, RemoveOutcome, STORED_EPOCH, SendMessage, ServerFrame, SteerOutcome, Understood, Version,
 };
 use jush_provider_common::Ahead;
 use jush_shared_types::{Attribution, BlockId, NodeId, QueuedMessage, SessionPhase, TurnId, opened_assignment};
@@ -48,7 +51,7 @@ use jush_agent_store::SavedVersions;
 use super::{
     AgentServer,
     content::{ContentResolver, resolve_edit, resolve_message},
-    tree::{Following, Stop, Tree, compare_stored},
+    tree::{Following, Tree, compare_stored},
 };
 
 /// What a connection follows of the tree: the agents, and the nodes whose
@@ -114,6 +117,7 @@ fn agent_ended() -> Refusal {
 /// frame.
 pub(crate) struct Outbox {
     sender: RefCell<Option<mpsc::Sender<Vec<ServerFrame>>>>,
+    progress: RefCell<Option<progress::CommandTails>>,
     /// Shared with the receiving end, which holds no sender: the channel
     /// closes once the connection and its tree let go of the outbox.
     lagged: Rc<Cell<bool>>,
@@ -126,6 +130,7 @@ impl Outbox {
         let lagged = Rc::new(Cell::new(false));
         let outbox = Rc::new(Self {
             sender: RefCell::new(Some(sender)),
+            progress: RefCell::default(),
             lagged: lagged.clone(),
         });
         (
@@ -144,11 +149,17 @@ impl Outbox {
     }
 
     /// Queues the frames of one step, which go in one message.
-    pub(crate) fn push_step(&self, frames: Vec<ServerFrame>) -> bool {
+    pub(crate) fn push_step(&self, mut frames: Vec<ServerFrame>) -> bool {
         let mut sender = self.sender.borrow_mut();
         let Some(queue) = sender.as_ref() else {
             return false;
         };
+        // No step can be skipped: a failed enqueue ends the connection.
+        if let Some(tails) = self.progress.borrow_mut().as_mut() {
+            for frame in &mut frames {
+                tails.encode(frame);
+            }
+        }
         match queue.try_send(frames) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
@@ -280,8 +291,8 @@ impl<H: DeviceResolver> Connection<H> {
     /// becomes, and the page waits for the answer of the `send_saved` it sent.
     pub async fn handle_as(&self, frame: ClientFrame, command: ClientFrameKind) -> Taken {
         match frame {
-            ClientFrame::Open { follows, .. } => {
-                self.open(follows).await;
+            ClientFrame::Open { follows, understands, .. } => {
+                self.open(follows, understands.contains(&Understood::ShellProgress)).await;
                 Taken::No
             }
             ClientFrame::Close {} => {
@@ -294,6 +305,11 @@ impl<H: DeviceResolver> Connection<H> {
             }
             ClientFrame::Unfollow { value } => {
                 self.follows.unregister(&value);
+                if let Followed::Transcript { node } = value
+                    && self.outbox.progress.borrow_mut().as_mut().is_some_and(|tails| tails.forget(&node))
+                {
+                    self.send(ServerFrame::ShellReset { node });
+                }
                 Taken::No
             }
             frame => match self.attached() {
@@ -324,6 +340,24 @@ impl<H: DeviceResolver> Connection<H> {
         // A frame for a connection that lagged or lost its socket goes
         // nowhere; the socket is closing.
         let _ = self.outbox.push(frame);
+    }
+
+    /// Keep neither the lane nor its frame handler's gates for the check.
+    fn confirm_stop(&self, save: StopSave, save_id: String) {
+        let node = self.root.clone();
+        let outbox = Rc::downgrade(&self.outbox);
+        tokio::task::spawn_local(async move {
+            let confirmed = match save.confirm().await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(event = "stop.save_failed", %node, %error, "the stop's save could not be confirmed");
+                    false
+                }
+            };
+            if let Some(outbox) = outbox.upgrade() {
+                outbox.push(ServerFrame::AbortSave { save_id, confirmed });
+            }
+        });
     }
 
     fn reject(&self, command: ClientFrameKind, refusal: Refusal) {
@@ -497,7 +531,7 @@ impl<H: DeviceResolver> Connection<H> {
     ///
     /// A live tree already follows the conversation's model selection. A second
     /// `open` on one connection is refused.
-    async fn open(&self, follows: Vec<Follow>) {
+    async fn open(&self, follows: Vec<Follow>, progress: bool) {
         if self.attached().is_some() {
             self.reject(
                 ClientFrameKind::Open,
@@ -509,7 +543,13 @@ impl<H: DeviceResolver> Connection<H> {
             return;
         }
         let asked = Instant::now();
-        let _turn = self.server.opening.acquire(self.root.clone()).await;
+        let _turn = match self.server.open_turn(&self.root).await {
+            Ok(turn) => turn,
+            Err(error) => {
+                self.error(AgentCode::OpenFailed, error);
+                return;
+            }
+        };
         let lock_wait_ms = crate::millis(asked.elapsed());
         let opening = Instant::now();
         let was_live = self.server.tree(&self.root).is_some();
@@ -529,6 +569,7 @@ impl<H: DeviceResolver> Connection<H> {
         let held: Vec<Held> = follows.iter().map(|follow| follow.holds.clone()).collect();
         let saved = self.saved_for(&held).await;
         let building = Instant::now();
+        *self.outbox.progress.borrow_mut() = progress.then(progress::CommandTails::default);
         tree.attach(self.id, self.outbox.clone(), self.follows.clone());
         // In the step that attached it, with nothing awaited between: no
         // change falls between the attachment and the follows, and a stale
@@ -594,9 +635,7 @@ impl<H: DeviceResolver> Connection<H> {
             ClientFrame::DequeueMessage { message_id } => {
                 self.remove_result(message_id.into_string(), false, None);
             }
-            ClientFrame::SteerNow { .. }
-            | ClientFrame::AbortSubagents {}
-            | ClientFrame::AbortSubagent { .. } => {}
+            ClientFrame::SteerNow { .. } => {}
             ClientFrame::Send(message) => self.reject_message(command, message.message_id, no_session()),
             _ => self.reject(command, no_session()),
         }
@@ -673,7 +712,7 @@ impl<H: DeviceResolver> Connection<H> {
                     Ok((content, comments, media)) => {
                         session.hold_media(media);
                         session
-                            .steer_message(content, comments, Attribution { labels, assignment_id }, steer_id.clone())
+                            .steer_with_attribution(content, comments, Attribution { labels, assignment_id }, steer_id.clone())
                             .map_err(|error| error.refusal())
                     }
                     Err(error) => Err(error.refusal()),
@@ -714,25 +753,32 @@ impl<H: DeviceResolver> Connection<H> {
             ClientFrame::ClearMessageQueue {} => {
                 session.clear_message_queue();
             }
-            ClientFrame::Abort {} => {
-                let result = session.abort().await;
+            ClientFrame::Abort { save_id } => {
+                let Stopped { result, save } = match self.server.deps.control.stop(&self.root, session).await {
+                    Ok(stopped) => stopped,
+                    Err(error) => {
+                        tracing::warn!(event = "turn.stop_failed", conversation = %self.root, %error);
+                        self.reject(kind, Refusal::new(AgentCode::SubagentFailed, "Could not stop the turn"));
+                        return Taken::No;
+                    }
+                };
                 // Every command of the conversation whose start waits for
                 // its device ends and never runs, whichever turn left it,
                 // though started commands run on (`crates/core-device-access/src/access.rs`).
                 tree.stop_waiting().await;
                 self.send(ServerFrame::AbortResult { result });
-                return Taken::Now;
-            }
-            // The agents' entries show what these stopped.
-            ClientFrame::AbortSubagents {} => {
-                tree.abort_children_of(tree.root().id(), Stop::User).await;
-                return Taken::Now;
-            }
-            ClientFrame::AbortSubagent { subagent_id } => {
-                if tree.is_child_of(&subagent_id, tree.root().id()) {
-                    tree.abort_child(&subagent_id, Stop::User).await;
-                    return Taken::Now;
+                if let Some((save, id)) = save.zip(save_id) {
+                    self.confirm_stop(save, id);
                 }
+                return Taken::Now;
+            }
+            ClientFrame::AbortSubagents {} | ClientFrame::AbortSubagent { .. } => {
+                if let Err(error) = self.server.deps.control.command(&self.root, &frame).await {
+                    tracing::warn!(event = "conversation.command_failed", conversation = %self.root, %error);
+                    self.reject(kind, Refusal::new(AgentCode::SubagentFailed, "Could not stop the requested subagents"));
+                    return Taken::No;
+                }
+                return Taken::Now;
             }
             ClientFrame::Retry {} | ClientFrame::Resume {} => {
                 return self.recover(session, kind).await.into();
@@ -752,7 +798,6 @@ impl<H: DeviceResolver> Connection<H> {
                     Err(error) => self.reject(kind, error.refusal()),
                 }
             }
-            // A subagent's context card compacts that child, the root's the root.
             ClientFrame::Compact { node } => match node {
                 None => {
                     self.recover(session, kind).await;

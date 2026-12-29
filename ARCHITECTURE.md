@@ -25,7 +25,7 @@ runner (crates/runner, runner-*)    machine manager (crates/machine-manager)
    | command invocations                v
    v                                 Cloud sandbox
 command programs (command-package-*): jush-file, jush-browser,
-jush-fetch, jush-mobile, jush-subscription-cli
+jush-fetch, jush-mobile, jush-skydive, jush-subscription-cli
 ```
 
 Each program's inside is drawn in its entry comment. The following table lists
@@ -34,6 +34,8 @@ the entry comments:
 | Part | Entry comment |
 | --- | --- |
 | The backend's layers | `crates/backend/src/lib.rs` |
+| The core | `crates/core/src/lib.rs` |
+| Optional delegation | `crates/plugin-subagents/plugin/src/lib.rs` |
 | A user's shard | `crates/backend-user-shard/src/lib.rs` |
 | The runner | `crates/runner/src/main.rs` |
 | The machine manager | `crates/machine-manager/src/lib.rs` |
@@ -42,22 +44,17 @@ the entry comments:
 
 ## Capabilities as plugins
 
-Every capability is a plugin. The agent runtime, the backend and the web app
-know a capability only through the plugin contract (`plugin-interface`).
+A plugin contributes commands, context, device directories or a part of the
+page through `plugin-interface`. An in-process plugin can also supply native
+commands and check the work a conversation takes and when it can rest.
 
-A plugin contributes the following, all as messages:
-
--   Commands
--   Text for the model's context
--   Device directories
--   A part of the page
-
-Three parties supply what the agent can do:
-
--   The agent runtime supplies its own tools, `jush agent` and `jush shell`.
--   The product supplies the conversation's device, `jush device`, and its
-    history, `jush history`.
--   Plugins supply everything else the agent can do.
+-   The agent runtime supplies the shell tool and `jush shell`.
+-   The core supplies `jush history` and runs one conversation at a time per
+    session. It links no plugin implementation.
+-   The optional `subagents` plugin supplies `jush agent` and coordinates
+    work between conversations.
+-   The server adds its own plugins, including `jush device` and workflows.
+    Only the server knows projects, worker pools and task boards.
 
 ### State on a device
 
@@ -78,8 +75,8 @@ runner's narrow port. The browser shows how this works:
 To add a capability:
 
 1.  Add a `plugin-<name>` crate, in `crates/plugin-<name>/plugin/`, and list
-    it in `built-in-plugins`, or in `backend`'s `server_plugins` when only
-    Jush's server has it.
+    it in `built-in-plugins` for programs and the server, or only in
+    `plugin-registry` for the server.
 2.  When the capability keeps device state, add a command package in
     `command/`, with its operation types in a contract crate in `protocol/`.
 3.  When it shows something on the page, add its page package in `page/`.
@@ -195,7 +192,8 @@ Code lives in these directories:
 -   What no single plugin owns stays a directory of its own: the plugin
     framework (`plugin-interface`, `plugin-host`, `runner-command-packages`,
     `plugin-sdk`), the list of the plugins a release builds in
-    (`built-in-plugins`), the subscription providers'
+    (`built-in-plugins`), the server's list (`plugin-registry`), the
+    subscription providers'
     `command-package-subscription-cli`, and the media library the image, video
     and audio plugins share (`plugin-media`).
 -   The other TypeScript packages live in `packages/`.
@@ -404,6 +402,7 @@ command-package-file-protocol -> shared-types
 command-package-fetch-protocol -> shared-types
 command-package-browser-protocol -> shared-types, live-view-protocol, shared-recording-protocol
 command-package-mobile-protocol -> shared-types, live-view-protocol, shared-recording-protocol
+command-package-skydive-protocol -> shared-types, live-view-protocol
 live-view-protocol -> shared-types
 command-package-subscription-cli-protocol -> command-protocol
 runner-protocol -> command-protocol, command-declarations, device-paths, shared-types
@@ -411,15 +410,17 @@ machine-manager-protocol -> command-protocol, runner-protocol, shared-types
 supervisor-protocol -> none
 web-api-protocol -> conversation-lane-protocol, command-protocol, shared-types, runner-protocol
 shared-gates -> none
+shared-tcp -> none
 shared-lanes -> none
+shared-local-socket -> command-sdk
 shared-artifacts -> none
 shared-recording-protocol -> shared-types
 shared-openh264 -> shared-artifacts
 shared-h264 -> shared-openh264
-shared-recording -> shared-h264, shared-openh264, shared-recording-protocol, shared-types
+shared-recording -> shared-h264, shared-openh264, shared-recording-protocol
 shared-cli -> none
 shared-processes -> none
-provider-common -> shared-types, shared-gates, shared-artifacts
+provider-common -> shared-types, shared-gates, shared-artifacts, shared-tcp
 provider-anthropic-api -> shared-types, provider-common
 provider-openai-api -> shared-types, provider-common
 provider-google -> shared-types, provider-common
@@ -431,7 +432,7 @@ provider-grok-build -> shared-types, provider-common
 provider-relay -> shared-types, provider-common
 provider-subscription-cli -> command-package-subscription-cli-protocol, shared-types, provider-common, device-interface, shared-artifacts
 provider-claude-code -> command-package-subscription-cli-protocol, shared-types, provider-common, device-interface, shared-artifacts, provider-subscription-cli
-provider-antigravity -> command-package-subscription-cli-protocol, shared-types, provider-common, device-interface, provider-subscription-cli
+provider-antigravity -> command-package-subscription-cli-protocol, shared-types, provider-common, device-interface, provider-subscription-cli, shared-artifacts
 provider-registry -> shared-types, provider-common, provider-anthropic-api, provider-openai-api, web-api-protocol, provider-subscription-cli
 device-paths -> none
 device-interface -> command-protocol, command-declarations, device-paths, shared-types
@@ -445,10 +446,11 @@ plugin-host -> plugin-interface, command-declarations, shared-types, device-inte
 conversation-list-protocol -> plugin-interface, web-api-protocol
 plugin-file -> plugin-interface, command-declarations, command-package-file-protocol, device-interface
 plugin-attachments -> plugin-interface, device-interface, shared-types
-plugin-browser -> plugin-interface, command-declarations, command-package-browser-protocol, device-interface, web-api-protocol
+plugin-browser -> plugin-interface, command-declarations, command-package-browser-protocol, device-interface, web-api-protocol, shared-types
 plugin-mobile -> plugin-interface, command-declarations, command-package-mobile-protocol, device-interface, live-view-protocol, web-api-protocol
+plugin-skydive -> plugin-interface, command-declarations, command-package-skydive-protocol, device-interface, shared-types, web-api-protocol
 plugin-skills -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol
-plugin-web -> plugin-interface, command-declarations, command-package-fetch-protocol, device-interface
+plugin-web -> plugin-interface, command-declarations, command-package-fetch-protocol, device-interface, shared-artifacts
 plugin-media -> plugin-interface, device-interface, shared-types
 plugin-image -> plugin-media, plugin-interface, device-interface, shared-types
 plugin-video -> plugin-media, plugin-interface, device-interface, shared-types
@@ -456,7 +458,7 @@ plugin-audio -> plugin-media, plugin-interface, device-interface, shared-types
 plugin-changes -> plugin-interface
 plugin-file-browser -> plugin-interface
 plugin-widget -> plugin-interface, command-declarations, command-package-browser-protocol, command-protocol, device-interface, shared-types
-plugin-conversations -> plugin-interface, conversation-lane-protocol, device-interface, shared-types, web-api-protocol, conversation-list-protocol
+plugin-conversations -> plugin-interface, conversation-lane-protocol, device-interface, shared-types, web-api-protocol, conversation-list-protocol, shared-gates
 plugin-providers -> plugin-interface, device-interface, shared-types, web-api-protocol
 plugin-credentials -> plugin-interface, device-interface, shared-types, web-api-protocol
 plugin-instructions -> plugin-interface, device-interface, device-paths, shared-types
@@ -464,18 +466,21 @@ plugin-notifications -> plugin-interface, device-interface, shared-types, web-ap
 plugin-persistent-mode -> plugin-interface, shared-types
 plugin-devices -> plugin-interface, command-declarations, device-interface, runner-protocol, shared-types, web-api-protocol
 plugin-pins -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol
-plugin-schedules -> plugin-interface, device-interface, shared-types, web-api-protocol, conversation-list-protocol
-plugin-workflows -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol
-built-in-plugins -> plugin-interface, plugin-attachments, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget
+plugin-schedules -> plugin-interface, device-interface, shared-types, web-api-protocol, conversation-list-protocol, shared-gates
+plugin-subagents -> agent-server, agent-session, agent-store, agent-tools, conversation-lane-protocol, core, core-device-access, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-registry, shared-gates, shared-types, web-api-protocol
+plugin-workflows -> plugin-interface, device-interface, device-paths, shared-types, web-api-protocol, conversation-list-protocol, backend-product-store, core-store, plugin-host, plugin-subagents
+plugin-registry -> built-in-plugins, plugin-conversations, plugin-credentials, plugin-devices, plugin-file-browser, plugin-instructions, plugin-interface, plugin-notifications, plugin-persistent-mode, plugin-pins, plugin-providers, plugin-schedules, plugin-workflows
+built-in-plugins -> plugin-interface, plugin-attachments, plugin-audio, plugin-browser, plugin-changes, plugin-file, plugin-image, plugin-mobile, plugin-skills, plugin-video, plugin-web, plugin-widget, plugin-skydive, plugin-subagents
 runner-client -> command-protocol, command-declarations, shared-types, shared-gates, runner-protocol, device-interface, device-paths
 core-store -> agent-store, conversation-lane-protocol, device-interface, device-paths, plugin-host, plugin-interface, runner-client, runner-protocol, shared-artifacts, shared-gates, shared-types, web-api-protocol
-runner-process -> shared-artifacts, command-protocol, command-sdk, runner-protocol, shared-lanes
+runner-process -> shared-artifacts, command-protocol, command-sdk, runner-protocol, shared-lanes, shared-local-socket
 runner-device -> shared-artifacts, command-protocol, command-sdk, runner-process, runner-protocol
 runner-direct -> live-view-protocol, runner-protocol
 runner-command-packages -> shared-artifacts, command-protocol, command-sdk, runner-process, runner-protocol
-runner-shell -> command-protocol, command-sdk, runner-process, runner-protocol
-runner-jobs -> shared-artifacts, command-protocol, command-sdk, command-declarations, runner-process, runner-protocol, runner-command-packages
-live-view -> command-sdk, live-view-protocol, shared-types
+runner-shell -> command-protocol, command-sdk, runner-process, runner-protocol, shared-local-socket
+runner-jobs -> shared-artifacts, command-protocol, command-sdk, command-declarations, runner-process, runner-protocol, runner-command-packages, shared-local-socket
+live-view -> command-sdk, live-view-protocol, shared-local-socket, shared-types
+live-view-coding -> live-view, shared-h264, shared-openh264
 command-package-browser-chrome -> command-package-browser-protocol, command-protocol, command-sdk, live-view, live-view-protocol, shared-artifacts, shared-recording, shared-recording-protocol, shared-types
 core-sync -> web-api-protocol, plugin-host, core-store
 core-devices -> command-protocol, core-store, core-sync, device-interface, runner-client, runner-protocol, shared-gates, web-api-protocol
@@ -489,19 +494,20 @@ core-idle-watch -> shared-gates
 backend-cloud -> core-idle-watch, backend-database, backend-product-store, core-sync, shared-gates, shared-types, runner-client, machine-manager-protocol, runner-protocol, device-interface, web-api-protocol, core, core-device-access, core-devices, core-store, plugin-host
 core-device-access -> agent-store, agent-tools, core-blobs, command-protocol, command-declarations, shared-types, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol, plugin-interface, device-paths, core-devices, core-store
 core -> agent-server, agent-session, agent-store, agent-tools, agent-transcript, command-declarations, command-package-subscription-cli-protocol, command-protocol, conversation-lane-protocol, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, device-paths, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-gates, shared-types, web-api-protocol, provider-anthropic-api, provider-bytedance, provider-codex, provider-elevenlabs, provider-google, provider-grok-build, provider-minimax, provider-openai-api, provider-subscription-cli, provider-antigravity
-core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, built-in-plugins, core, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity
-backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-devices, plugin-notifications, plugin-providers, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, backend-product-store, conversation-list-protocol, device-interface, shared-gates
-backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-registry, provider-relay, core, core-device-access, core-devices, core-store, core-api, core-providers, machine-manager-protocol, backend-product-store
-backend -> backend-accounts, core-blobs, backend-cloud, backend-database, backend-product-store, core-device-access, backend-http, core-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, built-in-plugins, plugin-interface, plugin-conversations, plugin-credentials, plugin-devices, plugin-file-browser, plugin-instructions, plugin-notifications, plugin-persistent-mode, plugin-pins, plugin-providers, plugin-schedules, plugin-workflows, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-minimax, provider-google, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api
-machine-manager -> shared-artifacts, shared-cli, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol
+core-api -> agent-session, agent-store, command-protocol, conversation-lane-protocol, built-in-plugins, core, core-blobs, core-device-access, core-devices, core-idle-watch, core-providers, core-store, core-sync, device-interface, plugin-host, plugin-interface, provider-claude-code, provider-common, provider-registry, provider-relay, runner-client, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-lanes, shared-types, web-api-protocol, provider-subscription-cli, provider-antigravity, plugin-subagents
+backend-user-shard -> agent-server, agent-session, agent-tools, agent-transcript, conversation-lane-protocol, backend-accounts, backend-cloud, core-device-access, core-blobs, plugin-host, core-providers, backend-runners, backend-database, core-sync, shared-artifacts, shared-types, plugin-interface, plugin-conversations, plugin-credentials, plugin-devices, plugin-notifications, plugin-providers, plugin-schedules, runner-client, machine-manager-protocol, provider-common, runner-protocol, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, backend-product-store, conversation-list-protocol, device-interface, shared-gates, plugin-subagents, plugin-workflows
+backend-http -> conversation-lane-protocol, shared-artifacts, backend-accounts, backend-cloud, backend-runners, backend-user-shard, backend-database, core-sync, command-protocol, shared-types, runner-client, provider-common, runner-protocol, shared-lanes, web-api-protocol, plugin-host, plugin-notifications, plugin-schedules, provider-registry, provider-relay, core, core-device-access, core-devices, core-store, core-api, core-providers, machine-manager-protocol, backend-product-store, plugin-workflows
+backend -> backend-accounts, core-blobs, backend-cloud, backend-database, backend-product-store, core-device-access, backend-http, core-providers, backend-runners, backend-user-shard, command-declarations, command-package-browser-protocol, plugin-interface, provider-antigravity, provider-claude-code, provider-codex, provider-bytedance, provider-common, provider-minimax, provider-google, provider-openai-api, runner-protocol, shared-artifacts, shared-cli, shared-gates, shared-types, web-api-protocol, provider-registry, provider-relay, core, core-devices, core-store, core-api, plugin-registry
+machine-manager -> shared-artifacts, shared-cli, shared-processes, shared-types, machine-manager-protocol, runner-protocol, supervisor-protocol, shared-gates
 server -> backend-database, machine-manager-protocol, runner-protocol, shared-artifacts, shared-cli, shared-processes, shared-types, supervisor-protocol, web-api-protocol, core-store
-runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol
+runner -> command-protocol, command-sdk, runner-direct, runner-device, runner-jobs, runner-process, runner-protocol, runner-command-packages, runner-shell, shared-artifacts, shared-cli, shared-recording-protocol, shared-local-socket, shared-types, shared-tcp
 command-package-file -> shared-artifacts, command-protocol, command-sdk, shared-types, command-package-file-protocol, shared-gates, shared-cli
 command-package-fetch -> command-protocol, command-sdk, command-package-fetch-protocol, shared-cli, shared-types, shared-artifacts
 command-package-browser -> command-package-browser-chrome, command-package-browser-protocol, command-protocol, command-sdk, shared-cli, shared-openh264, shared-recording, shared-recording-protocol
 command-package-subscription-cli -> command-package-subscription-cli-protocol, command-protocol, command-sdk, shared-cli
-command-package-mobile -> command-package-mobile-protocol, command-protocol, command-sdk, live-view, live-view-protocol, shared-artifacts, shared-cli, shared-h264, shared-openh264, shared-recording, shared-recording-protocol, shared-types
-xtask -> conversation-lane-protocol, shared-artifacts, command-package-browser-protocol, command-package-mobile-protocol, live-view-protocol, command-package-subscription-cli-protocol, command-protocol, shared-types, command-package-file-protocol, command-package-fetch-protocol, machine-manager-protocol, runner-protocol, shared-lanes, web-api-protocol, provider-registry, provider-common, plugin-interface, plugin-widget, backend
+command-package-mobile -> command-package-mobile-protocol, command-protocol, command-sdk, live-view, live-view-coding, live-view-protocol, shared-artifacts, shared-cli, shared-h264, shared-openh264, shared-recording, shared-recording-protocol, shared-types
+command-package-skydive -> command-package-skydive-protocol, command-protocol, command-sdk, live-view, live-view-coding, live-view-protocol, shared-cli, shared-h264, shared-local-socket, shared-openh264, shared-types
+xtask -> conversation-lane-protocol, shared-artifacts, command-package-browser-protocol, command-package-mobile-protocol, command-package-skydive-protocol, live-view-protocol, command-package-subscription-cli-protocol, command-protocol, shared-types, command-package-file-protocol, command-package-fetch-protocol, machine-manager-protocol, runner-protocol, shared-lanes, web-api-protocol, provider-registry, provider-common, plugin-interface, plugin-registry, plugin-widget, plugin-workflows
 ```
 
 ### TypeScript packages
@@ -518,6 +524,7 @@ web-ui -> conversation-client, protocol, utils
 plugin-sdk -> web-ui
 plugin-browser -> plugin-sdk, utils
 plugin-mobile -> plugin-sdk, utils
+plugin-skydive -> plugin-sdk
 plugin-changes -> plugin-sdk
 plugin-file-browser -> plugin-sdk
 plugin-widget -> plugin-sdk
@@ -530,9 +537,9 @@ plugin-devices -> plugin-sdk
 plugin-pins -> plugin-sdk
 plugin-schedules -> plugin-sdk
 plugin-workflows -> plugin-sdk
-web -> conversation-client, plugin-browser, plugin-changes, plugin-credentials, plugin-devices, plugin-file-browser, plugin-instructions, plugin-mobile, plugin-notifications, plugin-pins, plugin-schedules, plugin-sdk, plugin-skills, plugin-web, plugin-widget, plugin-workflows, protocol, utils, web-ui
+web -> conversation-client, plugin-browser, plugin-changes, plugin-credentials, plugin-devices, plugin-file-browser, plugin-instructions, plugin-mobile, plugin-notifications, plugin-pins, plugin-schedules, plugin-sdk, plugin-skills, plugin-web, plugin-widget, plugin-workflows, protocol, utils, web-ui, plugin-skydive
 web-components -> conversation-client, plugin-widget, protocol, sdk, web-ui
-browse -> web
-web-gallery -> conversation-client, plugin-browser, plugin-changes, plugin-credentials, plugin-file-browser, plugin-instructions, plugin-mobile, plugin-notifications, plugin-pins, plugin-schedules, plugin-sdk, plugin-skills, plugin-web, plugin-widget, protocol, utils, web-ui
+browse -> web, protocol, web-ui
+web-gallery -> conversation-client, plugin-browser, plugin-changes, plugin-credentials, plugin-file-browser, plugin-instructions, plugin-mobile, plugin-notifications, plugin-pins, plugin-schedules, plugin-sdk, plugin-skills, plugin-web, plugin-widget, protocol, utils, web-ui, plugin-skydive, plugin-workflows
 site -> protocol, web-gallery, web-ui
 ```

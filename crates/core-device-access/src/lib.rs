@@ -6,6 +6,7 @@
 //! - Target resolution, and the transitions that end what a conversation holds
 //!   on a device (a switch, a release, a leave).
 //! - File transfers, uploads, remote files, user streams and the file watch.
+//! - Reconciliation of device jobs with saved commands (`job_evidence`).
 //! - The shell environments of the agent's nodes over the access.
 //! - The owner's scripts on a device, which no transcript holds.
 //! - The conversation's attachments: a file copied from a device, and one
@@ -86,6 +87,7 @@ pub mod attachments;
 pub mod device_git;
 pub mod directories;
 pub mod file_watch;
+pub mod job_evidence;
 pub mod keeper;
 pub mod kept;
 pub mod lease;
@@ -198,19 +200,6 @@ pub trait DeviceCore {
         to: ConversationTarget,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Option<Switched>, ChangeRefusal>>;
-    /// Whether the conversation's agent `node` may move with `jush device
-    /// move`, which refuses a side question before it reaches any device
-    /// (`AgentServer::may_move_agent`).
-    fn agent_may_move(&self, conversation: &ConversationId, node: &NodeId) -> Result<(), String>;
-    /// Moves the conversation's subagent `node` alone to `placement`, a
-    /// directory checked on that device, from its next `shell` call on
-    /// (`AgentServer::move_agent`).
-    fn move_agent<'a>(
-        &'a self,
-        conversation: &'a ConversationId,
-        node: &'a NodeId,
-        placement: Placement,
-    ) -> LocalBoxFuture<'a, Result<(), String>>;
     /// Tells whoever runs the core that `device` names the directory `from`,
     /// as it was typed, `to`, before the conversations there take the name
     /// (`CoreStore::name_directory`).

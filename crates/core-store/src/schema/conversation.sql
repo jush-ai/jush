@@ -19,7 +19,7 @@ CREATE TABLE nodes (
   delivered        INTEGER NOT NULL CHECK (delivered IN (0, 1)),
   -- The session's checkpoint state as JSON, with whether a Stop holds its
   -- waiting input until the user's next action.
-  -- nodes.state: checkpoint state format 17
+  -- nodes.state: checkpoint state format 18
   state            TEXT NOT NULL,
   output_revision  INTEGER NOT NULL CHECK (output_revision >= 0),
   -- The number of the agent the node was forked from; null for one that
@@ -63,6 +63,14 @@ CREATE TABLE nodes (
 CREATE UNIQUE INDEX nodes_root ON nodes ((parent_id IS NULL)) WHERE parent_id IS NULL;
 CREATE INDEX nodes_children ON nodes (parent_id, number);
 
+-- A scheduled input removed before it became a block. Like a block on
+-- another branch, this is evidence of receipt, not an answer.
+CREATE TABLE schedule_withdrawals (
+  node_id  TEXT NOT NULL REFERENCES nodes (id) ON DELETE CASCADE,
+  input_id TEXT NOT NULL,
+  PRIMARY KEY (node_id, input_id)
+) STRICT, WITHOUT ROWID;
+
 -- Each side question (comments-and-ask.md § Side questions), by its node, a
 -- child of the root without a number: the root's text block its history
 -- ends at, the character offsets of the asked words in the block's
@@ -90,7 +98,7 @@ CREATE INDEX side_questions_in_order ON side_questions (asked_at, node_id);
 -- number is advanced past in its own transaction before it is given out,
 -- so a crash leaves a gap and never gives a number twice.
 CREATE TABLE sequences (
-  name TEXT PRIMARY KEY CHECK (name IN ('command', 'agent', 'tab', 'attachment', 'device')),
+  name TEXT PRIMARY KEY CHECK (name IN ('command', 'agent', 'tab', 'attachment', 'device', 'skydive')),
   next INTEGER NOT NULL CHECK (next >= 1)
 ) STRICT;
 
@@ -327,10 +335,6 @@ CREATE TABLE running_commands (
   -- The turn whose shell call started it; null for a command recorded
   -- before records kept it.
   turn_id     TEXT,
-  -- What it starts once its device is back, while its start waits for it and
-  -- was never sent; null once sent. running_commands.unsent: unsent start
-  -- format 1.
-  unsent      TEXT,
   script      TEXT NOT NULL DEFAULT '',
   service     INTEGER NOT NULL DEFAULT 0 CHECK (service IN (0, 1)),
   -- The labels its shell call's command is counted with, those of the

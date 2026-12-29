@@ -4,9 +4,11 @@
 //!   `<data>/snapshots/<version>/`, and a hard link to each one it will move
 //!   elsewhere.
 //! - A rollback returns what the snapshot keeps. It moves the databases it
-//!   replaces to `snapshots/abandoned-<version>/` by a rename, and puts a
-//!   copy of the snapshot's in their place, so the snapshot stays whole for a
-//!   return taken again.
+//!   replaces to `snapshots/abandoned-<version>/`, and puts a copy of the
+//!   snapshot's in their place, so the snapshot stays whole for a return taken
+//!   again.
+//!
+//! `snapshots/` may lie on another file system than the databases.
 //!
 //! Both services are stopped, so the files are consistent. Copies use the file
 //! system's copy, which clones where it can.
@@ -85,6 +87,7 @@ pub fn take(
 ) -> io::Result<()> {
     let snapshot = snapshot(data, version);
     remove(&snapshot)?;
+    std::fs::create_dir_all(&snapshot)?;
     let total = size(data, databases)?;
     let mut done = 0;
     progress(done, total);
@@ -99,33 +102,44 @@ pub fn take(
     }
     // A conversation's database where the releases before each user's own
     // directory kept it moves into its user's directory as the control
-    // database migrates: the snapshot keeps it by a hard link, which costs
-    // no room, so a rollback to such a release puts it back where that
-    // release looks, as the backend last left it.
+    // database migrates. Keep a link at the old path in the snapshot or,
+    // across file systems, a copy.
     for (database, _) in crate::data::databases(data)? {
         if database.starts_with("conversations") && !databases.contains(&database) {
             let target = snapshot.join(&database);
             std::fs::create_dir_all(target.parent().expect("a database lies in a directory"))?;
-            std::fs::hard_link(data.join(&database), &target)?;
+            let from = data.join(&database);
+            if let Err(error) = std::fs::hard_link(&from, &target) {
+                if error.kind() != io::ErrorKind::CrossesDevices {
+                    return Err(error);
+                }
+                copy(&from, &target, &mut |_| {})?;
+                std::fs::File::open(&target)?.sync_all()?;
+            }
         }
     }
-    if snapshot.exists() {
-        sync_tree(&snapshot)?;
-    }
-    Ok(())
+    sync_tree(&snapshot)
 }
 
 /// Puts back the databases of `version`'s snapshot, after moving the ones
-/// they replace aside as abandoned by `leaving`, each by a rename.
+/// they replace aside as abandoned by `leaving`.
 ///
 /// The snapshot stays whole, so a return taken again after the next attempt
 /// at the move puts the same databases back, by a copy, since the next
 /// attempt migrates them again. Taken again, it moves aside only what no
 /// earlier run moved there, and puts each database back anew.
+///
+/// Each database is copied beside its place first, which may take minutes
+/// from another file system, and takes the place by a rename: a run that ends
+/// meanwhile leaves no place empty, where a backend would start a new
+/// database.
 pub fn restore(data: &Path, version: &Version, leaving: &Version) -> io::Result<()> {
     let snapshot = snapshot(data, version);
-    if !snapshot.exists() {
-        return Ok(());
+    if !snapshot.try_exists()? {
+        return Err(io::Error::other(format!(
+            "the databases of {version} cannot be put back: {} is not there; mount its file system, if it has one of its own",
+            snapshot.display()
+        )));
     }
     let aside = abandoned(data, leaving);
     let owner = std::fs::metadata(data)?;
@@ -135,25 +149,81 @@ pub fn restore(data: &Path, version: &Version, leaving: &Version) -> io::Result<
         let target = data.join(&database);
         let moved = aside.join(&database);
         std::fs::create_dir_all(moved.parent().expect("a database lies in a directory"))?;
-        // A write-ahead log beside the database belongs to it, and goes
-        // with it, so none is left to stand beside the one put back.
-        let first = !moved.exists();
-        for suffix in ["-wal", "-shm", ""] {
-            if first {
-                rename_if_there(&with_suffix(&target, suffix), &with_suffix(&moved, suffix))?;
-            } else {
+        let partial = with_suffix(&target, PARTIAL);
+        copy(&kept, &partial, &mut |_| {})?;
+        own_like(&partial, &owner)?;
+        std::fs::File::open(&partial)?.sync_all()?;
+        // One an earlier run set aside may still have its original here.
+        let mut original_stands = true;
+        if !moved.try_exists()? {
+            original_stands = false;
+            // The database last: where it stands, all of it does.
+            for suffix in LOG_FILES.into_iter().chain([""]) {
+                original_stands |= set_aside(&with_suffix(&target, suffix), &with_suffix(&moved, suffix))?;
+            }
+        }
+        if original_stands {
+            // What stands aside is on disk before its original goes.
+            for directory in moved.ancestors().skip(1).take_while(|directory| *directory != data) {
+                crate::layout::sync_directory(directory)?;
+            }
+            for suffix in LOG_FILES {
                 remove_file_if_there(&with_suffix(&target, suffix))?;
             }
         }
-        std::fs::copy(&kept, &target)?;
-        std::fs::File::open(&target)?.sync_all()?;
-        own_like(&target, &owner)?;
+        std::fs::rename(&partial, &target)?;
         touched.extend([target.parent(), moved.parent()].into_iter().flatten().map(Path::to_path_buf));
     }
     for directory in touched {
         crate::layout::sync_directory(&directory)?;
     }
     Ok(())
+}
+
+/// The suffixes of a database's write-ahead log, which belongs to its database
+/// and goes with it, so none is left to stand beside the one put back.
+const LOG_FILES: [&str; 2] = ["-wal", "-shm"];
+
+/// The suffix of a copy until it is whole and on disk, and takes its name.
+const PARTIAL: &str = ".partial";
+
+/// Moves `from`, if it is there, to `to` by a rename. Onto another file system
+/// it copies instead and leaves `from` for the caller to remove: a run that
+/// ended before the whole database stood aside finds all of it in its place.
+/// Answers whether it left `from`.
+fn set_aside(from: &Path, to: &Path) -> io::Result<bool> {
+    match std::fs::rename(from, to) {
+        // Also the answer for a file that is not there.
+        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {}
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => return Ok(false),
+    }
+    let source = match std::fs::metadata(from) {
+        Ok(source) => source,
+        // One copied by a run that did not finish belongs to a database that
+        // changed since.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            remove_file_if_there(to)?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    };
+    let partial = with_suffix(to, PARTIAL);
+    copy(from, &partial, &mut |_| {})?;
+    match own_like(&partial, &source) {
+        // A file system that keeps no owners, as `mv` takes it.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) => {}
+        owned => owned?,
+    }
+    std::fs::File::open(&partial)?.sync_all()?;
+    std::fs::rename(&partial, to)?;
+    // The log's name is on disk before the database's.
+    crate::layout::sync_directory(to.parent().expect("a database lies in a directory"))?;
+    Ok(true)
 }
 
 /// Syncs `directory` and the directories below it, so the renames and links
@@ -171,13 +241,6 @@ fn sync_tree(directory: &Path) -> io::Result<()> {
 
 fn remove_file_if_there(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
-fn rename_if_there(from: &Path, to: &Path) -> io::Result<()> {
-    match std::fs::rename(from, to) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -207,8 +270,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Gives `path` the owner of the data directory, whose service user
-/// writes it; a copy that the root `jush-server` made is root's otherwise.
+/// Gives `path` the owner `owner` tells, such as the data directory's, whose
+/// service user writes it; a copy that the root `jush-server` made is root's
+/// otherwise.
 fn own_like(path: &Path, owner: &std::fs::Metadata) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
     if std::fs::metadata(path)?.uid() == owner.uid() {

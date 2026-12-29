@@ -36,11 +36,8 @@ pub async fn take_up(cores: &[(UserId, CoreStore)], shards: &Shards, services: &
     for (_, store) in cores {
         start_step("waits_for_user", store.end_waits_for_user()).await;
     }
-    // Each root's turn the last stop interrupted goes on, in the background,
-    // as the user's Resume would, and so do the subagents it interrupted
-    // while their root rested, unless the user turned that off. A failure
-    // does not stop the start: the marks stay for the next run, and
-    // meanwhile the turns wait for the user's Resume.
+    // A failure has its own deadline, unlike a turn a shutdown interrupted.
+    start_step("failure_waits", arm_failure_waits(cores, shards)).await;
     start_step("interrupted_turns", resume_after_restart(cores, shards)).await;
     // Idle conversations compact at the times their last requests set, which
     // a stop keeps. A failure does not stop the start: the next answered
@@ -103,6 +100,15 @@ async fn finish_deletions(cores: &[(UserId, CoreStore)], shards: &Shards) -> Res
     Ok(())
 }
 
+async fn arm_failure_waits(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
+    for (owner, store) in cores {
+        if !store.failure_waits().await?.is_empty() && shards.of(owner).adopt(Core::arm_failure_waits).await.is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Opens at start the core of each user with a stored idle compaction time,
 /// which arms its timers in the background, so the start waits for none.
 async fn arm_idle_compactions(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
@@ -119,14 +125,23 @@ async fn arm_idle_compactions(cores: &[(UserId, CoreStore)], shards: &Shards) ->
     Ok(())
 }
 
+/// Preparing an opening uses a processor. All cores of a start share the
+/// budget so the page can still run during a large restore.
+pub(crate) fn restore_budget() -> std::sync::Arc<tokio::sync::Semaphore> {
+    let parallel = std::thread::available_parallelism().map_or(1, usize::from);
+    std::sync::Arc::new(tokio::sync::Semaphore::new(parallel))
+}
+
 /// Takes up at start the turns the last shutdown interrupted: each owner's
 /// core resumes its own in the background, so the start waits for none.
 async fn resume_after_restart(cores: &[(UserId, CoreStore)], shards: &Shards) -> Result<(), StorageError> {
+    let slots = restore_budget();
     for (owner, store) in cores {
         if store.interrupted_turns().await?.is_empty() {
             continue;
         }
-        let handed = shards.of(owner).adopt(Core::resume_interrupted_turns).await;
+        let slots = slots.clone();
+        let handed = shards.of(owner).adopt(move |core| core.resume_interrupted_turns(slots)).await;
         if handed.is_err() {
             // The backend is shutting down; the next start takes up what is
             // left.

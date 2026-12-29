@@ -39,17 +39,23 @@ members = [
   "crates/plugin-mobile/protocol",
   "crates/plugin-mobile/command",
   "crates/plugin-mobile/plugin",
+  "crates/plugin-skydive/protocol",
+  "crates/plugin-skydive/command",
+  "crates/plugin-skydive/plugin",
   "crates/live-view",
+  "crates/live-view-coding",
   "crates/live-view-protocol",
   "crates/command-package-subscription-cli-protocol",
   "crates/plugin-interface",
   "crates/plugin-host",
   "crates/built-in-plugins",
+  "crates/plugin-registry",
   "crates/plugin-changes/plugin",
   "crates/plugin-file-browser/plugin",
   "crates/plugin-file/plugin",
   "crates/plugin-attachments/plugin",
   "crates/plugin-skills/plugin",
+  "crates/plugin-subagents/plugin",
   "crates/plugin-conversations",
   "crates/plugin-devices/plugin",
   "crates/plugin-providers",
@@ -74,6 +80,8 @@ members = [
   "crates/plugin-file/protocol",
   "crates/shared-gates",
   "crates/shared-lanes",
+  "crates/shared-local-socket",
+  "crates/shared-tcp",
   "crates/runner-client",
   "crates/machine-manager",
   "crates/machine-manager-protocol",
@@ -190,6 +198,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fast_image_resize]
+opt-level = 3
+
+[profile.dev.package.libwebp-sys2]
 opt-level = 3
 
 # A screen whose frames keep coming is settled when two of its pictures look

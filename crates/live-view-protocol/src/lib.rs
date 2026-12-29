@@ -18,6 +18,8 @@
 //!   first byte, so a frame an ended stream left unfinished never reaches the
 //!   next.
 
+pub mod surface;
+
 use bytes::{Buf, Bytes, BytesMut};
 use jush_shared_types::{DecodeError, MAX_SAFE_INTEGER};
 use schemars::JsonSchema;
@@ -290,6 +292,9 @@ impl ChunkAck {
     }
 }
 
+/// The most characters of one text input.
+pub const TEXT_CHARS: usize = 20_000;
+
 /// The viewer's platform, which decides how its keys map on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -434,12 +439,12 @@ pub enum ViewerInput {
     },
     /// Committed text: an input method's result.
     Text {
-        #[garde(length(chars, max = 20_000))]
+        #[garde(length(chars, max = TEXT_CHARS))]
         text: String,
     },
     /// An input method's text being composed.
     Composition {
-        #[garde(length(chars, max = 20_000))]
+        #[garde(length(chars, max = TEXT_CHARS))]
         text: String,
     },
 }

@@ -253,6 +253,7 @@ impl ProviderEntry {
     ///   device.
     /// - `forbids_third_party` is whether its vendor's terms forbid its
     ///   subscription through third-party software.
+    /// - `keeps_sessions` is whether its CLI keeps the conversations' sessions.
     /// - `keeps_cli_system_prompt` is whether its family lets it keep its
     ///   CLI's own system prompt.
     #[allow(clippy::too_many_arguments)]
@@ -266,6 +267,7 @@ impl ProviderEntry {
         vendor_headers: &[&str],
         connects_through: bool,
         forbids_third_party: bool,
+        keeps_sessions: bool,
         keeps_cli_system_prompt: bool,
     ) -> ProviderDto {
         let config = match &self.credential {
@@ -313,6 +315,7 @@ impl ProviderEntry {
             through_device: self.through_device.clone(),
             connects_through,
             forbids_third_party,
+            keeps_sessions,
             cli_system_prompt: keeps_cli_system_prompt.then_some(self.cli_system_prompt),
             headers: match config {
                 Some(config) if !config.is_compatible() => vendor_headers

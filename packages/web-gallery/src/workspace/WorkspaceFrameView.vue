@@ -133,6 +133,7 @@ const activeConversation = ref<string | null>('c-login')
         @abort-terminal="productWould('End the Command')"
         @pause-schedule="(id, paused) => (schedules = schedules.map((schedule) => schedule.id === id ? switched(schedule, paused) : schedule))"
         @delete-schedule="(id) => (schedules = schedules.filter((schedule) => schedule.id !== id))"
+        @sort-board="(sort) => (board = { ...board, sort: sort ?? undefined })"
         v-bind="agentContext.session"
       >
         <template #composer>

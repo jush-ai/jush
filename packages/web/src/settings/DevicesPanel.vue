@@ -17,7 +17,7 @@ const settings = useDeviceSettings()
 const installCommands = useInstallCommands()
 const address = useSettingsAddress()
 const { cloud, resetError } = storeToRefs(settings)
-const { revoke, elevate, rename, setRoute, resetCloud } = settings
+const { revoke, elevate, rename, setRoute, setRestricted, resetCloud } = settings
 
 /** Each paired device, with when it was paired and how this page reaches it. */
 const devices = computed<SettingsDevice[]>(() =>
@@ -64,6 +64,7 @@ watch(
     @reset-cloud="resetCloud"
     @show="address.show('devices', $event)"
     @set-route="setRoute"
+    @set-restricted="setRestricted"
     @try-now="tryDirect"
     @measure="measureDirect"
     @rename="rename"

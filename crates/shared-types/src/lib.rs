@@ -108,7 +108,7 @@ pub use agent_message::{
 };
 pub use block::{
     AbortBlock, AccountSwitchBlock, AccountSwitchCause, AgentMessageBlock, SentBy, Block, CodeFile, CommandEnd, CommandReport, ClearBlock, CompactionBoundaryBlock, CompactionMarkerBlock, Entry,
-    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, ContextBlockKind, ContextFacts, ContextPlace, ContextRole, NODE_CAPABILITIES_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, SourceFacts, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
+    CAPABILITIES_SOURCE, CapabilityRecord, ContextBlock, ErrorBlock, ErrorDevice, EXECUTION_SOURCE, ContextBlockKind, ContextFacts, ContextPlace, ContextRole, NODE_CAPABILITIES_SOURCE, ReasoningUpdateBlock, SIDE_QUESTIONS_SOURCE, USER_TIME_SOURCE, OpaqueBlock, OpaqueStatus, OpaqueView, SearchAction, SearchSource, ReportEvent, ResponseBlock, InputGuard, SourceFacts, ResumeBlock, ShellCommand, SteerBlock, StoppedBy,
     WORKING_DIRECTORY_SOURCE, PictureCopy, PictureFailure, ReplyPicture,
     TextBlock, ThinkingBlock, ToolCallBlock, ToolCallStatus, UserBlock, WakeupBlock, client_block,
     client_blocks, WakeupPlacement,
@@ -157,12 +157,12 @@ pub use model::{
     file_extension_support, model_accepts_images, model_accepts_video,
 };
 pub use provider_state::{
-    AccountInfo, AudioKind, AudioShape, AuthState, CacheTtl, DownloadProgress, ImageShape, LoginPending, LoginStage, MediaKind, MediaShapes, NotCacheTtl, ProviderHeader, RefusedCode,
+    AccountInfo, AudioKind, AudioShape, AuthState, CacheTtl, DownloadProgress, ImageShape, LoginPending, LoginStage, MediaKind, MediaShapes, NotCacheTtl, ProviderHeader, RealtimeKind, RefusedCode,
     RuntimeState, VideoResolution, VideoShape, WireApi,
 };
 pub use quota::{
     IMAGES_SCOPE, Metered, QuotaKind, QuotaPlan, QuotaScope, QuotaSeverity, QuotaSnapshot, QuotaUnit, QuotaWindow,
-    QuotaWindowName, SnapshotSource, images_window_id,
+    QuotaWindowName, SnapshotSource, images_window_id, quota_is_old,
 };
 pub use kept::{KeptMessage, choose_kept, kept_words_budget, text_tokens};
 pub use read_at::ReadAt;

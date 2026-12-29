@@ -105,6 +105,7 @@ pub(crate) fn start(
         companion: None,
         files: vec![(session.path(), session.bytes(&site.system))],
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -146,6 +147,7 @@ pub(crate) fn probe(site: &CliSite, entrypoint: Option<&str>) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -180,6 +182,7 @@ pub(crate) fn login_request(site: &CliSite) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -332,6 +335,9 @@ fn account_environment(site: &CliSite) -> impl Iterator<Item = (String, Option<S
 /// - `CLAUDECODE` is removed, so the CLI never takes itself for a session
 ///   inside another Claude Code.
 /// - The input the session ends with is answered at once.
+/// - The CLI retries no request: it would send up to 11 in 3 minutes for each
+///   attempt of the session's own retries
+///   (`crates/agent-session/src/retry.rs`).
 /// - The CLI's nonessential traffic is off: its telemetry, error reporting,
 ///   update and announcement checks, and the fetch of its feature flags, each
 ///   a request across the network that its start or its first turn waited for,
@@ -355,6 +361,7 @@ fn environment(site: &CliSite, entrypoint: Option<&str>) -> BTreeMap<String, Opt
         ("CLAUDE_CODE_ATTRIBUTION_ANNOUNCEMENT".to_owned(), set("0")),
         ("CLAUDE_CODE_TOTAL_TOKENS_REMINDER".to_owned(), set("off")),
         ("CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK".to_owned(), set("1")),
+        ("CLAUDE_CODE_MAX_RETRIES".to_owned(), set("0")),
         ("CLAUDE_CODE_DISABLE_ADVISOR_TOOL".to_owned(), set("1")),
         ("CLAUDE_CODE_POLISHED_DEWDROP".to_owned(), set("drop")),
         ("ENABLE_TOOL_SEARCH".to_owned(), set("false")),

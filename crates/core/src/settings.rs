@@ -1,7 +1,7 @@
 //! The core's preferences: the check a locale passes before it is saved, and
 //! how a patch merges into what is saved.
 
-use jush_command_protocol::CommandLocale;
+use jush_web_api_protocol::settings::SavedLocale;
 use jush_web_api_protocol::settings::{ContextLimitChange, ContextLimits, Preferences, PreferencesPatch};
 use icu_locale::{Locale, LocaleCanonicalizer};
 use icu_time::zone::iana::IanaParserExtended;
@@ -39,7 +39,7 @@ pub fn check(mut patch: PreferencesPatch) -> Result<CheckedPatch, LocaleError> {
 ///
 /// For example, `zh-cn` becomes `zh-CN`, `iw` becomes `he`, and a tag that
 /// repeats an earlier one goes.
-pub fn canonical(field: &'static str, locale: CommandLocale) -> Result<CommandLocale, LocaleError> {
+pub fn canonical(field: &'static str, locale: SavedLocale) -> Result<SavedLocale, LocaleError> {
     let zone = IanaParserExtended::new().parse(&locale.time_zone);
     if zone.time_zone.is_unknown() {
         return Err(LocaleError::UnknownTimeZone {
@@ -61,7 +61,7 @@ pub fn canonical(field: &'static str, locale: CommandLocale) -> Result<CommandLo
             languages.push(canonical);
         }
     }
-    Ok(CommandLocale {
+    Ok(SavedLocale {
         time_zone: zone.normalized.to_owned(),
         languages,
     })
@@ -79,6 +79,7 @@ pub fn merge(mut preferences: Preferences, CheckedPatch(patch): CheckedPatch) ->
     if let Some(command_locale) = patch.command_locale {
         preferences.command_locale = command_locale;
     }
+    preferences.share_local_time = patch.share_local_time.or(preferences.share_local_time);
     preferences.color_scheme = patch.color_scheme.or(preferences.color_scheme);
     preferences.resume_at_retry = patch.resume_at_retry.or(preferences.resume_at_retry);
     preferences.resume_after_restart = patch.resume_after_restart.or(preferences.resume_after_restart);

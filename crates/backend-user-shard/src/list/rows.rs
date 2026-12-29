@@ -21,7 +21,7 @@ use super::targets::listed_target;
 /// One that only one side has is left out: it is being made, or it was
 /// deleted meanwhile.
 pub async fn listed_conversations(core: &Core, archived: Option<bool>) -> Result<Vec<ListedConversation>, StorageError> {
-    let rows = ConversationList::of(core).store().conversations(archived).await?;
+    let rows = ConversationList::of(core).store().sidebar(archived).await?;
     let mut records: HashMap<ConversationId, ConversationRecord> = core
         .store()
         .conversations()
@@ -54,7 +54,13 @@ pub async fn listed_conversations(core: &Core, archived: Option<bool>) -> Result
 /// The user's conversation `id` as the pages list it; none for one the user
 /// does not have.
 pub async fn listed_conversation(core: &Core, id: &ConversationId) -> Result<Option<ListedConversation>, StorageError> {
-    let Some(row) = ConversationList::of(core).store().conversation(id.clone()).await? else {
+    one(core, id, false).await
+}
+
+/// A page may keep an unlisted member open. Its summary must still leave
+/// the sidebar as soon as it stops or its project switches pools.
+pub(crate) async fn one(core: &Core, id: &ConversationId, sidebar: bool) -> Result<Option<ListedConversation>, StorageError> {
+    let Some(row) = ConversationList::of(core).store().conversation(id.clone()).await?.filter(|row| !sidebar || row.listed) else {
         return Ok(None);
     };
     let Some(record) = core.store().conversation(id.clone()).await? else {
@@ -75,6 +81,7 @@ fn joined(
     home: Option<&String>,
     summary: ConversationSummary,
 ) -> ListedConversation {
+    let revision = row.revision(summary.revision);
     let unread = row.unread();
     let unread_waits_for_user = row.unread_waits(waits);
     let archived = row.archived();
@@ -98,10 +105,11 @@ fn joined(
         created_at: summary.created_at,
         updated_at: summary.updated_at,
         status: summary.status,
-        revision: summary.revision,
+        revision,
         unread,
         waits_for_user: summary.waits_for_user,
         unread_waits_for_user,
         work: summary.work,
+        pool: row.pool,
     }
 }

@@ -14,6 +14,7 @@ import type { IdleLifetime } from '@jush-agent/web-ui/settings/types'
  *   back.
  * - Whether a turn a usage limit stopped resumes by itself once the limit
  *   resets.
+ * - Whether the agent and its browser learn the user's local time.
  * - Whether an idle conversation compacts before its prompt cache expires,
  *   and for which least lifetime.
  *
@@ -27,6 +28,7 @@ export const galleryMessages = reactive<{
   enterOnPhone: EnterOnPhone
   resumeAfterRestart: boolean
   resumeAtRetry: boolean
+  shareLocalTime: boolean
   compactIdle: boolean
   idleLifetime: IdleLifetime
   /** The least context, in tokens, of a conversation that compacts while idle. */
@@ -36,6 +38,7 @@ export const galleryMessages = reactive<{
   enterOnPhone: DEFAULT_ENTER_ON_PHONE,
   resumeAfterRestart: true,
   resumeAtRetry: false,
+  shareLocalTime: true,
   compactIdle: false,
   idleLifetime: '1h',
   idleContext: IDLE_COMPACTION_CONTEXT,

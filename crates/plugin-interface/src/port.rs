@@ -20,7 +20,7 @@ use jush_web_api_protocol::work::{CreateWorkTab, Work};
 
 use crate::{
     AgentFacts, AskedVideo, AudioAsk, AudioVoices, CommandRun, ConversationFacts, Delivery, EndedTurn, ImageAsk, MadeAudio, MadeImage, MediaListing,
-    MediaRefusal, PluginId, Reach, Scope, ScratchFile, SecretName, StoredSecret, TranscriptAt, TurnStanding, VideoAsk, VideoStep,
+    MediaRefusal, PluginId, Reach, RealtimeAsk, RealtimeRefusal, RealtimeSession, Scope, ScratchFile, SecretName, StoredSecret, TranscriptAt, TurnStanding, VideoAsk, VideoStep,
     WebFailure, WebRequest, WebResponse,
 };
 use futures_util::future::LocalBoxFuture;
@@ -29,6 +29,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
+
+/// The key of the plugin value that holds what the user set of the plugin's
+/// commands. Every command the user's jobs and pages run carries it, by the
+/// plugin's id (`CommandContext::settings` in
+/// `crates/command-protocol/src/invocation.rs`), so it holds no secret.
+pub const COMMAND_SETTINGS: &str = "command_settings";
 
 /// One operation a plugin asks of Jush.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -129,7 +135,9 @@ pub enum PortMessage {
     /// follow before the agents' next request.
     SubagentsChanged,
     /// Runs one operation of a package the plugin's commands bind, on
-    /// `device` or the request's device ([`PluginPort::on`]), with `input` as
+    /// `device` or the request's device ([`PluginPort::on`]), which for a
+    /// request of no conversation is a paired device of the user's that
+    /// `device` names, while it is connected; with `input` as
     /// what it reads: bulk content, such as a document, goes there rather
     /// than in `args`, which the command protocol bounds as metadata.
     PackageCall {
@@ -270,11 +278,11 @@ pub enum PortMessage {
     /// Sends a message to an agent of `conversation`, which reaches the
     /// agent as `delivery` says. The main agent takes it when `agent` names
     /// none or a side question's node; a subagent that ended goes on with
-    /// it. The conversation takes a message under `id` once, whatever a later
-    /// one of that id says. A message that waits or is sent now opens a turn
+    /// it. The conversation takes a message under `id` once. A retry must
+    /// repeat the same message. A message that waits or is sent now opens a turn
     /// of that id. Its block names the plugin, with `facts`
     /// ([`jush_shared_types::SentBy`]), and the turn it opens is not one the
-    /// user asked for, unless it continues one ([`Delivery::Join`]). Answers
+    /// user asked for, unless it continues one or asks to notify. Answers
     /// [`PortAnswer::Sent`] once the conversation holds it.
     Send {
         conversation: ConversationId,
@@ -433,6 +441,30 @@ pub enum PortMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         search: Option<String>,
     },
+    /// Opens a realtime session through a subscription of the user's, for a
+    /// program on `device`, the request's own without one.
+    ///
+    /// The offer goes out as every request of the subscription does. Where
+    /// the vendor refuses that place, it goes out from the device, when both
+    /// the subscription and the device are the user's own.
+    StartRealtime {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
+        ask: RealtimeAsk,
+    },
+    /// Tells the main agent of the request's conversation `content`, which
+    /// happened in the plugin at `at` without it, and wakes it. One told
+    /// again under its `id`, the same in every part, is told once.
+    ///
+    /// Done as well when nobody is there to hear it: the conversation is
+    /// archived or gone.
+    TellAgent {
+        id: String,
+        at: Timestamp,
+        /// What it is about, by the name the user knows it by.
+        subject: String,
+        content: String,
+    },
 }
 
 /// The answer to one [`PortMessage`].
@@ -569,6 +601,9 @@ pub enum PortAnswer {
     AudioVoices {
         voices: AudioVoices,
     },
+    RealtimeStarted {
+        session: RealtimeSession,
+    },
     Starter {
         answer: Value,
     },
@@ -662,6 +697,7 @@ impl PortAnswer {
             Self::VideoProgress { .. } => "video_progress",
             Self::Audio { .. } => "audio",
             Self::AudioVoices { .. } => "audio_voices",
+            Self::RealtimeStarted { .. } => "realtime_started",
             Self::Starter { .. } => "starter",
             Self::Sent { .. } => "sent",
             Self::Turn { .. } => "turn",
@@ -743,6 +779,10 @@ pub struct CoreDevice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<Timestamp>,
     pub machine: Machine,
+    /// It runs what the conversations send it and nothing else: its commands
+    /// reach no command of Jush's, and nothing is read from it for an agent.
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 /// What a device's machine is, as its runner last reported it, and how busy
@@ -807,6 +847,9 @@ pub struct DeviceFacts {
     /// How it writes its paths; none for a device that is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<DevicePaths>,
+    /// It is restricted ([`CoreDevice::restricted`]).
+    #[serde(default)]
+    pub restricted: bool,
 }
 
 /// A commit's tree as a device's `git` read it.
@@ -1035,6 +1078,9 @@ pub enum PortRefusal {
     /// core's words.
     #[error("{message}")]
     Script { message: String },
+    /// No realtime session was opened.
+    #[error("{refusal}")]
+    Realtime { refusal: RealtimeRefusal },
 }
 
 /// Why a typed port operation did not answer.
@@ -1756,6 +1802,30 @@ impl PluginPort {
             PortAnswer::AudioVoices { voices } => Ok(voices),
             answer => Err(unexpected("audio_voices", &answer)),
         }
+    }
+
+    /// Opens the realtime session `ask` offers for a program on the port's
+    /// device; [`PortRefusal::Realtime`] when none was opened.
+    pub async fn start_realtime(&self, ask: RealtimeAsk) -> Result<RealtimeSession, PortFailure> {
+        let message = PortMessage::StartRealtime { device: self.device.clone(), ask };
+        match self.ask(message).await? {
+            PortAnswer::RealtimeStarted { session } => Ok(session),
+            answer => Err(unexpected("start_realtime", &answer)),
+        }
+    }
+
+    /// Wakes the main agent of the request's conversation with `content`
+    /// ([`PortMessage::TellAgent`]).
+    pub async fn tell_agent(
+        &self,
+        id: impl Into<String>,
+        at: Timestamp,
+        subject: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Result<(), PortFailure> {
+        let message =
+            PortMessage::TellAgent { id: id.into(), at, subject: subject.into(), content: content.into() };
+        self.done("tell_agent", message).await
     }
 
     async fn work_change(

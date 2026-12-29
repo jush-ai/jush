@@ -67,6 +67,11 @@ impl CommandCaller {
 /// programs it starts (`crates/runner-jobs/src/scratch.rs`).
 pub const SCRATCH_ROOT_ENV: &str = "JUSH_SCRATCH_ROOT";
 
+/// The informational variable that names the running agent's number (`0` for
+/// the main agent, `<n>` for a subagent). Jush never reads it for caller
+/// identity; commands identify callers via the opaque job handle.
+pub const AGENT_ENV: &str = "JUSH_AGENT";
+
 /// The scratch root the runner named for this program; none for a program
 /// the runner did not start.
 pub fn scratch_root() -> Option<std::path::PathBuf> {
@@ -199,6 +204,17 @@ pub struct CommandLocale {
         inner(length(chars, min = 1, max = 64))
     )]
     pub languages: Vec<String>,
+    /// Whether the user shares their local time (Settings › Agent): while
+    /// not, the conversation's browser keeps `time_zone` from its pages. What
+    /// a command shows or reads in the user's own time uses it either way.
+    /// A browser's record from before the setting reads as shared.
+    #[serde(default = "shared")]
+    #[garde(skip)]
+    pub share_local_time: bool,
+}
+
+fn shared() -> bool {
+    true
 }
 
 /// The light or dark color scheme the user's page shows. The web app reports
@@ -217,21 +233,22 @@ pub enum ColorScheme {
 /// conversation, followed by the entry's id.
 pub const PROVIDER_SCOPE_PREFIX: &str = "provider-";
 
-/// The scope name of the owner's script on a device that belongs to no
-/// conversation, such as a program's (`POST /devices/:id/exec`).
-pub const DEVICE_SCOPE: &str = "device";
+/// The start of the scope name of work the user asks of one of their devices
+/// outside any conversation, such as connecting a phone to it in Settings,
+/// followed by the device's id.
+pub const DEVICE_SCOPE_PREFIX: &str = "device-";
 
 /// Whether the scope `name` of a context is a conversation's, not the one of
 /// work that belongs to none: a resident names a conversation in its log only
 /// when the work serves one.
 pub fn is_conversation_scope(name: &str) -> bool {
-    !name.starts_with(PROVIDER_SCOPE_PREFIX) && name != DEVICE_SCOPE
+    !name.starts_with(PROVIDER_SCOPE_PREFIX) && !name.starts_with(DEVICE_SCOPE_PREFIX)
 }
 
 /// What a declared command knows beyond its arguments: which conversation it
-/// serves, who started it, and the locale and color scheme its results are
-/// presented in. Work that belongs to no conversation names the provider
-/// entry it serves instead, or the device's own scope ([`DEVICE_SCOPE`]).
+/// serves, who started it, the locale and color scheme its results are
+/// presented in, and the user's settings of the plugins. Work that belongs to
+/// no conversation names the provider entry or the device it serves instead.
 ///
 /// The backend is its only source, and nothing reads it from the environment:
 /// a script can change variables, and every program a job runs inherits them.
@@ -259,6 +276,11 @@ pub struct CommandContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(dive)]
     pub browser_profile: Option<BrowserProfile>,
+    /// What the user set of each plugin's commands, by the plugin's id, as the
+    /// plugin keeps it: so a command knows it on a device that cannot ask the
+    /// backend, such as a restricted one.
+    #[garde(skip)]
+    pub settings: BTreeMap<String, serde_json::Value>,
 }
 
 /// The metadata that opens a native command invocation.
@@ -366,7 +388,7 @@ pub const CONVERSATION_NAME_CHARS: usize = 64;
 
 /// A garde rule: the value names a conversation, or for work outside any
 /// conversation the provider entry it serves or the device's own scope
-/// ([`DEVICE_SCOPE`]), as 1 to 64 ASCII letters, digits, `-` and `_`. The
+/// ([`DEVICE_SCOPE_PREFIX`]), as 1 to 64 ASCII letters, digits, `-` and `_`. The
 /// runner names a job's directory after it
 /// (`crates/runner-jobs/src/tasks.rs`), so it can never name another path.
 pub fn conversation_name(value: &str, _: &()) -> garde::Result {

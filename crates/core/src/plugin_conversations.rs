@@ -4,21 +4,17 @@
 //! runs a command where an agent works, writes files into its scratch
 //! directory, and reads whether its device runs commands now.
 //!
-//! Where an agent works is its own device and directory for a subagent that
-//! moved, where it last worked once it ended, and the conversation's
-//! otherwise.
-//!
-//! A command a plugin runs runs as the agent's shell would run it, with the
-//! agent's commands, `jush` included. While it runs, its `jush` calls are
-//! admitted on its device even when only an ended subagent worked there
-//! ([`Core::plugin_command_on`]), as the conversation no longer reaches that
-//! device.
+//! Resolve the address before looking at a queue, a device or a path.
+//! A plugin command runs in the addressed conversation, including its
+//! command catalog, working directory and scratch files.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use jush_agent_server::{Tree, Wake};
+use jush_agent_server::{Tree, Wake, WakeReceipt};
+use jush_agent_session::Notice;
+use jush_shared_gates::Purpose;
 use jush_command_protocol::CommandCaller;
 use jush_core_device_access::access::ConversationDevice;
 use jush_core_device_access::root_of;
@@ -28,12 +24,12 @@ use jush_core_store::tree::{self, TurnState};
 use jush_device_interface::{Device as _, FileContents, JobCaller, OutputRecord, WhenExists, WriteOptions};
 use jush_plugin_host::{CommandAsk, CommandToRun, PluginMessage, RunAsk};
 use jush_plugin_interface::{
-    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, PortFailure, PortRefusal, Reach,
+    AgentFacts, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, PortFailure, PortRefusal, Reach,
     RunAction, RunMessage, ScratchFile, TurnError, TurnStanding,
 };
 use jush_runner_client::JobOrigin;
 use jush_shared_types::{
-    AgentMessage, AgentMessageEvent, Attribution, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, TurnId,
+    AgentMessage, AgentMessageEvent, Attribution, B64Bytes, Block, BlockId, NodeId, QueuedMessage, SentBy, StreamKind, Timestamp, TurnId,
     UserContentBlock,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -42,8 +38,32 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::{Core, CoreDevices};
-use crate::conversation::{last_ended_turn, outcome};
+use crate::conversation::{FailureLook, last_ended_turn, outcome};
 use crate::plugins::access_refusal;
+
+/// The addressed session accepted the input. Only a known future limit
+/// warrants telling the sender that the recipient is waiting.
+#[derive(Debug)]
+pub struct DeliveryReceipt {
+    pub node: NodeId,
+    pub waits_until: Option<Timestamp>,
+}
+
+/// A missing answer after giving the recipient the write is not evidence
+/// that the recipient refused it. Only `Rejected` permits a new send.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryFailure {
+    #[error(transparent)]
+    Rejected(#[from] PortFailure),
+    #[error(transparent)]
+    Unconfirmed(PortFailure),
+}
+
+impl From<DeliveryFailure> for PortFailure {
+    fn from(error: DeliveryFailure) -> Self {
+        match error { DeliveryFailure::Rejected(error) | DeliveryFailure::Unconfirmed(error) => error }
+    }
+}
 
 /// The commands plugins run now, each by its conversation, the device it
 /// runs on, its agent and its call.
@@ -64,16 +84,6 @@ impl Drop for RunningCommand {
     }
 }
 
-/// Where an agent works: its device, none for the conversation's, and its
-/// directory, none for the conversation's.
-struct Workplace {
-    node: NodeId,
-    number: u64,
-    can_spawn: bool,
-    device: Option<DeviceId>,
-    directory: Option<String>,
-}
-
 impl Core {
     /// Whether the command a plugin runs as the call `call` of the agent
     /// `node` of `conversation` runs on `device` now.
@@ -86,98 +96,176 @@ impl Core {
         ))
     }
 
-    /// The plugin's message the agent `node` of `conversation` works for: the
-    /// latest a plugin sent it until the user writes to it again, else the
-    /// main agent's, whose work covers the subagents it starts meanwhile;
-    /// none for a conversation no tree holds.
+    /// A side question can continue the work of its conversation.
     pub(crate) fn woken_by(&self, conversation: &ConversationId, node: &NodeId) -> Option<SentBy> {
         let root = root_of(conversation);
         let input = |node: &NodeId| self.agent().node(&root, node)?.session().plugin_input();
         input(node).or_else(|| input(&root))
     }
 
-    /// Gives `message` to `agent` of `conversation`, the main agent for none,
-    /// as `delivery` says, once the conversation's tree is open; answers the
-    /// agent that took it (`AgentServer::wake`).
-    pub(crate) async fn plugin_send(
-        &self,
-        conversation: &ConversationId,
-        agent: Option<NodeId>,
-        delivery: Delivery,
-        message: PluginMessage,
-    ) -> Result<NodeId, PortFailure> {
-        let record = self.store().conversation(conversation.clone()).await.map_err(failed)?.ok_or(no_such_conversation())?;
-        let root = root_of(conversation);
-        let agent = agent.unwrap_or_else(|| root.clone());
-        // Sent again after a lost answer, it is not taken again, neither by
-        // an agent that ended since nor by the one above it.
-        let (asked, id) = (agent.clone(), message.id.clone());
-        let took = self.store().databases().read(conversation, move |connection| tree::took(connection, &asked, &id)).await;
-        if took.map_err(failed)?.unwrap_or(false) {
-            return Ok(agent);
+    /// A node ID is not permission to address a different conversation.
+    async fn plugin_target(
+        &self, id: &ConversationId, agent: Option<NodeId>,
+    ) -> Result<ConversationId, PortFailure> {
+        let Some(agent) = agent.filter(|a| a != &root_of(id)) else { return Ok(id.clone()) };
+        if !self.plugin_agents(id).await?.iter().any(|a| a.id == agent) {
+            return Err(no_such_conversation());
         }
+        ConversationId::try_from(agent.as_str()).map_err(|_| no_such_conversation())
+    }
+
+    pub(crate) async fn plugin_send(
+        &self, conversation: &ConversationId, agent: Option<NodeId>, delivery: Delivery, message: PluginMessage,
+    ) -> Result<NodeId, PortFailure> {
+        let to = self.plugin_target(conversation, agent).await?;
+        Ok(self.send_plugin_input(&to, delivery, message).await?.node)
+    }
+
+    /// A product that also registers a request needs to know whether the
+    /// recipient held the delivery behind an earlier failure.
+    pub async fn send_plugin_input(
+        &self, to: &ConversationId, delivery: Delivery, message: PluginMessage,
+    ) -> Result<DeliveryReceipt, DeliveryFailure> {
+        let record = self.store().conversation(to.clone()).await.map_err(failed)?.ok_or(no_such_conversation())?;
+        let to = &record.id;
+        let root = root_of(to);
         let asked = RunAsk {
-            conversation: record.id.clone(),
-            action: RunAction::Message,
-            agent: (agent != root).then(|| agent.clone()),
+            conversation: record.id.clone(), action: RunAction::Message, agent: None,
             message: Some(RunMessage { text: message.text.clone(), sent_by: Some(message.sent_by.plugin.clone()) }),
             attribution: Attribution { labels: message.labels.clone(), assignment_id: message.assignment.clone() },
         };
-        self.plugins()
-            .before_run(asked)
-            .await
+        self.plugins().before_run(asked).await
             .map_err(|message| PortFailure::Refused(PortRefusal::RunRefused { message }))?;
         self.hold_again(&record).await.map_err(failed)?;
-        let _tree = self.open_for_plugin(conversation).await?;
-        let steer = match delivery {
-            Delivery::Queue => false,
-            Delivery::Now => true,
-            Delivery::Join { lead, continues } => {
-                self.settle_failure_hold(conversation).await;
-                let timestamp = self.services().clock.now();
-                let joining = |recipient: &NodeId| AgentMessage {
-                    id: BlockId::try_from(message.id.as_str()).expect("a turn id is not empty"),
-                    sender: None,
-                    recipient_id: recipient.clone(),
-                    timestamp,
-                    content: message.text.clone(),
-                    event: AgentMessageEvent::Plugin {
-                        sent_by: message.sent_by.clone(),
-                        lead: lead.clone(),
-                        continues,
-                    },
-                    origin: None,
-                    labels: message.labels.clone(),
-                    assignment_id: message.assignment.clone(),
-                };
-                return self.agent().wake(&root, &agent, Wake::Notice(&joining)).await.map_err(refused);
+        if let Delivery::Join { lead, continues } = delivery {
+            let joining = AgentMessage {
+                id: BlockId::try_from(message.id.as_str()).expect("a turn id is not empty"),
+                sender: None, recipient_id: root, timestamp: self.services().clock.now(),
+                content: message.text,
+                event: AgentMessageEvent::Plugin { sent_by: message.sent_by, lead, continues },
+                origin: None, labels: message.labels, assignment_id: message.assignment,
+            };
+            return self.deliver_notice(to, Notice::Message, joining).await;
+        }
+        let input = QueuedMessage {
+            id: message.id, content: vec![UserContentBlock::Text { text: message.text }], comments: Vec::new(),
+            sent_by: Some(message.sent_by), labels: message.labels, assignment_id: message.assignment,
+        };
+        let receipt = self.post_input(to, delivery, input).await.map_err(DeliveryFailure::Unconfirmed)?;
+        Ok(DeliveryReceipt { node: receipt.node, waits_until: None })
+    }
+
+    /// Hand the addressed session a user's message, preserving its ID and
+    /// attribution when the host repeats a request it lost the answer to.
+    pub async fn post_message(&self, to: &ConversationId, input: QueuedMessage) -> Result<WakeReceipt, PortFailure> {
+        let record = self.store().conversation(to.clone()).await.map_err(failed)?.ok_or(no_such_conversation())?;
+        self.hold_again(&record).await.map_err(failed)?;
+        self.post_input(&record.id, Delivery::Steer { unread: true, order_by: None }, input).await
+    }
+
+    async fn post_input(
+        &self, to: &ConversationId, delivery: Delivery, input: QueuedMessage,
+    ) -> Result<WakeReceipt, PortFailure> {
+        let sending = self.use_trees().ok_or_else(|| refused("the backend is shutting down"))?;
+        let root = root_of(to);
+        let to = to.clone();
+        let core = self.this();
+        self.tasks().spawn_local(async move {
+            let _sending = sending;
+            let tree = core.open_for_plugin(&to).await?;
+            let _hold = core.hold_for_delivery(&to).await?;
+            if core.input_saved(&to, &input).await? {
+                return Ok(WakeReceipt { node: root, held: false });
             }
+            let wake = match delivery {
+                Delivery::Queue => Wake::Queue(input.clone()),
+                Delivery::Now => Wake::Now(input.clone()),
+                Delivery::Steer { order_by, .. } => Wake::Steer { message: input.clone(), order_by },
+                Delivery::Join { .. } => unreachable!("a joining message is a notice"),
+            };
+            let receipt = core.agent().wake(&root, wake).await.map_err(refused)?;
+            // The run keeps its prepared input until this read succeeds.
+            // Never retry the action itself to repair a failed checkpoint.
+            drop(_hold);
+            core.save_session("save input", &input.id, &tree.root().session()).await
+                .ok_or_else(|| failed("the conversation is closing"))?;
+            if !core.input_saved(&to, &input).await? {
+                return Err(failed("the input has no saved receipt yet"));
+            }
+            Ok(receipt)
+        }).await.map_err(failed)?
+    }
+
+    async fn input_saved(&self, to: &ConversationId, message: &QueuedMessage) -> Result<bool, PortFailure> {
+        let root = root_of(to);
+        let message = message.clone();
+        self.store().databases().read(to, move |db| Ok(match tree::saved_input(db, &root, &message)? {
+            tree::SavedInput::Missing => Ok(false),
+            tree::SavedInput::Conflict => Err(refused("this input id belongs to a different message")),
+            tree::SavedInput::Queued | tree::SavedInput::Written | tree::SavedInput::Withdrawn => Ok(true),
+        })).await.map_err(failed)?.unwrap_or(Ok(false))
+    }
+
+    pub async fn hold_for_delivery(
+        &self, to: &ConversationId,
+    ) -> Result<(jush_shared_gates::GateLease, Option<jush_shared_gates::GateLease>), PortFailure> {
+        let hold = self.conversations().slot(to).file_gate().try_enter(Purpose::Demand)
+            .ok_or_else(|| refused(format!("conversation {to} is being closed")))?;
+        if self.deleting.borrow().contains(to) || self.store().conversation(to.clone()).await.map_err(failed)?.is_none() {
+            return Err(no_such_conversation());
+        }
+        let scope = self.starter().hold_for_delivery(to).await.map_err(refused)?;
+        Ok((hold, scope))
+    }
+
+    /// Admission is at the actual recipient. If the sending connection
+    /// closes, the recipient still holds its reservation until publication
+    /// or rejection. A started write is not a running model request.
+    pub async fn deliver_notice(
+        &self, to: &ConversationId, notice: Notice<'_>, message: AgentMessage,
+    ) -> Result<DeliveryReceipt, DeliveryFailure> {
+        let sending = self.use_trees().ok_or_else(|| refused("the backend is shutting down"))?;
+        let root = root_of(to);
+        if message.recipient_id != root { return Err(no_such_conversation().into()) }
+        let _tree = self.open_for_plugin(to).await?;
+        let resuming = self.settle_failure_hold(to).await;
+        let receipt = if notice.ordinary(&message) {
+            let receiving = self.hold_for_delivery(to).await?;
+            let core = self.this();
+            self.tasks().spawn_local(async move {
+                let _holds = (sending, receiving);
+                core.agent().wake(&root, Wake::Notice(Notice::Message, message)).await
+            }).await.map_err(|error| DeliveryFailure::Unconfirmed(failed(error)))?.map_err(refused)?
+        } else {
+            let _receiving = self.hold_for_delivery(to).await?;
+            self.agent().wake(&root, Wake::Notice(notice, message)).await
+                .map_err(|error| DeliveryFailure::Unconfirmed(refused(error)))?
         };
-        let message = QueuedMessage {
-            id: message.id,
-            content: vec![UserContentBlock::Text { text: message.text }],
-            comments: Vec::new(),
-            sent_by: Some(message.sent_by),
-            labels: message.labels,
-            assignment_id: message.assignment,
-        };
-        self.agent().wake(&root, &agent, Wake::Queued { message, steer }).await.map_err(refused)
+        // The last turn can fail while admission is in flight.
+        let waits_until = if receipt.held && !resuming {
+            match self.look_at_failure(to).await {
+                FailureLook::Waits(until) => Some(until),
+                FailureLook::GoesOn | FailureLook::Rests => None,
+            }
+        } else { None };
+        Ok(DeliveryReceipt { node: receipt.node, waits_until })
     }
 
     /// The tree of `conversation`, opened unless it is open, once it has back
     /// what a restore gives it.
-    async fn open_for_plugin(&self, conversation: &ConversationId) -> Result<Rc<Tree<CoreDevices>>, PortFailure> {
+    pub async fn open_for_plugin(&self, conversation: &ConversationId) -> Result<Rc<Tree<CoreDevices>>, PortFailure> {
         let root = root_of(conversation);
         if let Some(tree) = self.agent().ready_tree(&root).await {
             return Ok(tree);
         }
-        if self.is_closing() {
-            return Err(refused("the backend is shutting down"));
-        }
+        let opening = self.use_trees().ok_or_else(|| refused("the backend is shutting down"))?;
         // An open goes on to its end when the plugin's request is stopped, and
         // the close waits for it before the agent shuts down.
         let (core, opened) = (self.this(), conversation.clone());
-        let opening = self.tree_openers().spawn_local(async move { core.restore_tree(&opened).await });
+        let opening = self.tasks().spawn_local(async move {
+            let _opening = opening;
+            core.restore_tree(&opened).await
+        });
         opening.await.map_err(failed)?.map_err(|refusal| refused(refusal.to_string()))?;
         self.agent().tree(&root).ok_or_else(|| refused("the conversation is closing"))
     }
@@ -192,7 +280,7 @@ impl Core {
         self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
         let interrupted = self.store().interrupted_turns().await.map_err(failed)?;
         let tree = self.open_for_plugin(conversation).await?;
-        let running = tree.is_running()
+        let running = tree.is_running() || self.control().working(conversation)
             || self.restart_resumes().contains(conversation)
             || interrupted.iter().any(|mark| mark.conversation == *conversation);
         Ok((running, last_ended_turn(&tree.root().session())))
@@ -208,11 +296,13 @@ impl Core {
         agent: Option<NodeId>,
         turn: &TurnId,
     ) -> Result<Option<TurnStanding>, PortFailure> {
+        let to = self.plugin_target(conversation, agent).await?;
+        let conversation = &to;
         // Its work is being stopped, and its deletion is told once it is done.
         if self.deleting.borrow().contains(conversation) {
             return Err(no_such_conversation());
         }
-        let state = self.agent_turn(conversation, agent.as_ref(), turn).await.map_err(failed)?;
+        let state = self.agent_turn(conversation, None, turn).await.map_err(failed)?;
         if matches!(state, Some(TurnState::Queued | TurnState::Running))
             && self.agent().tree(&root_of(conversation)).is_none()
             && let Err(refusal) = self.open_for_plugin(conversation).await
@@ -237,26 +327,9 @@ impl Core {
         }))
     }
 
-    /// The agents of `conversation`: the main agent, then its subagents in
-    /// the order they started. A side question is no agent: its work is the
-    /// main agent's.
     pub(crate) async fn plugin_agents(&self, conversation: &ConversationId) -> Result<Vec<AgentFacts>, PortFailure> {
         self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
-        let subagents = self
-            .store()
-            .databases()
-            .read(conversation, tree::subagents)
-            .await
-            .map_err(failed)?
-            .unwrap_or_default();
-        let main = AgentFacts { id: root_of(conversation), number: 0, description: String::new() };
-        Ok(std::iter::once(main)
-            .chain(subagents.into_iter().filter(|subagent| subagent.record.side.is_none()).map(|subagent| AgentFacts {
-                id: subagent.record.id,
-                number: subagent.record.number,
-                description: subagent.record.description,
-            }))
-            .collect())
+        self.control().agents(conversation).await.map_err(failed)
     }
 
     /// Whether the plugins that decide on commands let the agent `job` runs
@@ -276,48 +349,17 @@ impl Core {
         self.plugins().before_command(asked).await
     }
 
-    /// The agent whose work the node `node` of `conversation` does, with the
-    /// agents above it: a side question's work is its parent's, the main
-    /// agent's.
+    /// A side question runs in the name of its conversation.
     pub(crate) async fn calling_agent(&self, conversation: &ConversationId, node: &NodeId) -> Result<CallingAgent, String> {
         let root = root_of(conversation);
-        let main = AncestorAgent { id: root.clone(), number: 0, profile: None, description: String::new() };
-        let mut line = Vec::new();
-        if *node != root {
+        if *node != root && self.agent().node(&root, node).is_none() {
             let node = node.clone();
-            let above = self
-                .store()
-                .databases()
-                .read(conversation, move |connection| {
-                    let mut above = Vec::new();
-                    let mut next = node;
-                    while next != root {
-                        let Some(record) = tree::node_record(connection, &next)? else {
-                            return Ok(None);
-                        };
-                        let Some(parent) = record.parent else {
-                            return Ok(None);
-                        };
-                        if record.side.is_none() {
-                            above.push(AncestorAgent {
-                                id: record.id,
-                                number: record.number,
-                                profile: record.profile,
-                                description: record.description,
-                            });
-                        }
-                        next = parent;
-                    }
-                    Ok(Some(above))
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .flatten();
-            line = above.ok_or("the conversation no longer has the command's agent")?;
+            let side = self.store().databases().read(conversation, move |db| {
+                Ok(tree::node_record(db, &node)?.is_some_and(|n| n.side.is_some() && n.parent.as_ref() == Some(&root)))
+            }).await.map_err(|error| error.to_string())?;
+            if side != Some(true) { return Err("the conversation no longer has the command's agent".to_owned()) }
         }
-        line.push(main);
-        let AncestorAgent { id, number, profile, description } = line.remove(0);
-        Ok(CallingAgent { id, number, profile, description, ancestors: line })
+        self.control().caller(conversation).await
     }
 
     /// What a plugin reads of `conversation`, without reaching its device;
@@ -346,18 +388,9 @@ impl Core {
         agent: Option<NodeId>,
         cancel: &CancellationToken,
     ) -> Result<Reach, PortFailure> {
-        let place = self.workplace(conversation, agent).await?;
-        let device = match place.device {
-            Some(device) => Some(device),
-            None => {
-                let record = self.store().conversation(conversation.clone()).await.map_err(failed)?;
-                let record = record.ok_or(no_such_conversation())?;
-                Some(record.target.device)
-            }
-        };
-        let Some(device) = device else {
-            return Ok(Reach::Online);
-        };
+        let to = self.plugin_target(conversation, agent).await?;
+        let record = self.store().conversation(to).await.map_err(failed)?.ok_or(no_such_conversation())?;
+        let device = record.target.device;
         if self.offline_device(&device).await.is_some()
             && let Some(rest) = self.devices().returning(&device)
         {
@@ -377,33 +410,6 @@ impl Core {
     async fn offline_device(&self, device: &DeviceId) -> Option<String> {
         let record = self.store().device(device.clone()).await.ok().flatten()?;
         (!self.starts(device) && !self.devices().connected(device)).then_some(record.name)
-    }
-
-    /// Where `agent` of `conversation` works, the main agent for none.
-    async fn workplace(&self, conversation: &ConversationId, agent: Option<NodeId>) -> Result<Workplace, PortFailure> {
-        let root = root_of(conversation);
-        let Some(node) = agent.filter(|agent| *agent != root) else {
-            return Ok(Workplace { node: root, number: 0, can_spawn: true, device: None, directory: None });
-        };
-        let read = node.clone();
-        let record = self
-            .store()
-            .databases()
-            .read(conversation, move |connection| tree::node_record(connection, &read))
-            .await
-            .map_err(failed)?
-            .flatten();
-        let Some(record) = record else {
-            return Ok(Workplace { node, number: 0, can_spawn: false, device: None, directory: None });
-        };
-        let device = record.placement.as_ref().and_then(|placement| placement.device.clone());
-        Ok(Workplace {
-            node,
-            number: record.number,
-            can_spawn: record.can_spawn_subagents,
-            device: device.and_then(|device| DeviceId::try_from(device).ok()),
-            directory: record.placement.map(|placement| placement.directory),
-        })
     }
 
     /// Runs `command` where `agent` of `conversation` works, as its shell
@@ -437,27 +443,28 @@ impl Core {
         command: CommandToRun,
         cancel: &CancellationToken,
     ) -> Result<CommandRun, PortFailure> {
-        if let Reach::Offline { device } = self.plugin_reach(conversation, agent.clone(), cancel).await? {
+        let to = self.plugin_target(conversation, agent).await?;
+        let conversation = &to;
+        if let Reach::Offline { device } = self.plugin_reach(conversation, None, cancel).await? {
             return Ok(CommandRun::Offline { device });
         }
         let failed_run = |error: &dyn std::fmt::Display| CommandRun::Failed { message: error.to_string() };
-        let place = self.workplace(conversation, agent).await?;
         let root = root_of(conversation);
         let context = match jush_core_devices::command_context::command_context(
             self.store(),
             conversation,
-            CommandCaller::agent(place.number),
+            CommandCaller::agent(0),
         )
         .await
         {
             Ok(context) => context,
             Err(error) => return Ok(failed_run(&error)),
         };
-        let commands = match self.agent().commands_for(&root, &place.node, place.can_spawn).await {
+        let commands = match self.agent().commands_for(&root, &root).await {
             Ok(commands) => commands,
             Err(error) => return Ok(failed_run(&error)),
         };
-        let (_registration, selection) = match self.commands().registered(place.node.as_str(), conversation) {
+        let (_registration, selection) = match self.commands().registered(root.as_str(), conversation) {
             Some((registration, selection)) if registration.same_commands(&commands) => (registration, selection),
             Some((registration, _)) => {
                 let selection = match self.catalog().select(&commands) {
@@ -467,7 +474,7 @@ impl Core {
                 // Only the registration of an agent no session holds can lag
                 // behind a plugin switch; a live one's is refreshed by
                 // `AgentServer::adopt_toolset`.
-                if self.agent().node(&root, &place.node).is_none() {
+                if self.agent().node(&root, &root).is_none() {
                     registration.replace(commands, selection);
                 }
                 let selection = registration.selection();
@@ -478,13 +485,13 @@ impl Core {
                     Ok(selection) => selection,
                     Err(error) => return Ok(failed_run(&error)),
                 };
-                let registration = self.commands().register(place.node.as_str(), conversation, commands, selection);
+                let registration = self.commands().register(root.as_str(), conversation, commands, selection);
                 let selection = registration.selection();
                 (registration, selection)
             }
         };
         let CommandToRun { command, timeout, tail, labels, assignment } = command;
-        let node = place.node.clone();
+        let node = root.clone();
         let run = async |admitted: &ConversationDevice| {
             let call = format!("plugin-{}", uuid::Uuid::new_v4().simple());
             let device = device_of(&admitted.device.key()).and_then(|id| DeviceId::try_from(id.to_owned()).ok());
@@ -495,7 +502,7 @@ impl Core {
             });
             let script = Script {
                 script: command,
-                cwd: place.directory.clone(),
+                cwd: None,
                 env: BTreeMap::new(),
                 stdin: None,
                 context,
@@ -510,18 +517,12 @@ impl Core {
             };
             ran(scripts::run(&admitted.device, script, Some(timeout), cancel).await, tail)
         };
-        let ran = match &place.device {
-            Some(device) => self.device_core().with_agent_device(conversation, device, cancel, run).await,
-            None => self.device_core().with_device(conversation, None, cancel, run).await,
-        };
+        let ran = self.device_core().with_device(conversation, None, cancel, run).await;
         Ok(ran.unwrap_or_else(|error| failed_run(&error)))
     }
 
-    /// Writes `files` into the scratch directory of `conversation` on the
-    /// device where `agent` works, or the agent a message to it would reach
-    /// now (`AgentServer::wake_recipient`), never into its project
-    /// (`crates/runner-jobs/src/scratch.rs`); answers each file's path, a
-    /// name taken already changed.
+    /// Write into the actual recipient's scratch directory. The recipient
+    /// of a delivery never changes because an earlier turn ended.
     pub(crate) async fn plugin_scratch(
         &self,
         conversation: &ConversationId,
@@ -529,17 +530,9 @@ impl Core {
         files: Vec<ScratchFile>,
         cancel: &CancellationToken,
     ) -> Result<Vec<String>, PortFailure> {
+        let to = self.plugin_target(conversation, agent).await?;
+        let conversation = &to;
         self.plugin_conversation(conversation).await?.ok_or(no_such_conversation())?;
-        let root = root_of(conversation);
-        let agent = match agent.filter(|agent| *agent != root) {
-            Some(agent) => {
-                self.restore_tree(conversation).await.map_err(|refusal| refused(refusal.to_string()))?;
-                Some(self.agent().wake_recipient(&root, &agent).await.map_err(refused)?)
-            }
-            None => None,
-        };
-        let place = self.workplace(conversation, agent).await?;
-        let folder = (place.node != root).then(|| CommandCaller::agent(place.number).scratch_folder()).flatten();
         let mut contents = Vec::with_capacity(files.len());
         for file in &files {
             let bytes = self.device_core().blobs().get(&file.blob).await.map_err(failed)?;
@@ -550,12 +543,9 @@ impl Core {
             if identity.scratch_root.is_empty() {
                 return Err("the device has not named its scratch directory".to_owned());
             }
-            let mut scratch = identity
+            let scratch = identity
                 .paths
                 .join(&identity.scratch_root, &jush_command_protocol::scratch_name(conversation.as_str()));
-            if let Some(folder) = &folder {
-                scratch = identity.paths.join(&scratch, folder);
-            }
             let mut written = Vec::with_capacity(files.len());
             for (file, bytes) in files.iter().zip(contents) {
                 let path = identity.paths.join(&scratch, &file.name);
@@ -569,10 +559,7 @@ impl Core {
             }
             Ok(written)
         };
-        let written = match &place.device {
-            Some(device) => self.device_core().with_agent_device(conversation, device, cancel, write).await,
-            None => self.device_core().with_device(conversation, None, cancel, write).await,
-        };
+        let written = self.device_core().with_device(conversation, None, cancel, write).await;
         written.map_err(access_refusal)?.map_err(failed)
     }
 }

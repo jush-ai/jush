@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "回车,换行,键盘,手机,移动端,Enter",
       "restartKeywords": "重启,更新,继续",
       "retryKeywords": "用量限制,额度,重置",
+      "shareLocalTimeKeywords": "时区,日期,时钟,隐私",
       "compactIdleKeywords": "压缩,提示缓存,闲置,摘要",
       "idleLifetimeKeywords": "提示缓存,有效期,TTL",
       "idleContextKeywords": "上下文,长度,token,阈值,门槛"
@@ -960,6 +961,8 @@
       "active": "当前",
       "limitReached": "已达限额",
       "signInAgain": "重新登录",
+      "signInAgainTitle": "重新登录 {account}？",
+      "signInLosesSessions": "该账户会换到一台新机器，而 {name} 的对话保存在旧机器上。这些对话仍可查看，但只能换用其他供应商的模型继续。",
       "activate": "设为当前",
       "refreshUsage": "刷新用量",
       "test": "测试连接",
@@ -1007,6 +1010,7 @@
       "throughDevice": "请求从 {device} 发出，端点填它能访问的地址。",
       "throughDeviceSubscription": "请求从 {device} 发出。",
       "throughOffline": "{device} 离线：连上之前请求会失败。",
+      "throughRestricted": "{device} 处于受限模式，无法转发请求。请选择其他设备或服务器。",
       "throughRemoved": "已移除的设备",
       "throughRemovedDescription": "该设备已被移除：选择其他设备之前请求会失败。",
       "throughProxyIncomplete": "未完成的代理"

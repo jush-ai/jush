@@ -78,7 +78,7 @@ impl Services for Systemd {
         if Command::new("systemctl").args(["is-active", "--quiet", SCREEN]).status()?.success() {
             return Ok(());
         }
-        let _ = Command::new("systemctl").args(["reset-failed", SCREEN]).status();
+        // `--collect` unloads a screen that failed, so its name is free.
         let status = Command::new("systemd-run")
             .args([
                 "--quiet",

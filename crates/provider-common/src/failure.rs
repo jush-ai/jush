@@ -290,6 +290,16 @@ pub enum ErrorCode {
     /// retried as an unreachable endpoint is, and the failure names the
     /// device.
     DeviceOffline,
+    /// The vendor's CLI keeps the sessions, and another provider's model
+    /// answered in the conversation, which no session of it holds. Neither
+    /// this nor the two below is retried.
+    HistoryForeign,
+    /// The session the vendor's CLI kept of the conversation is not with the
+    /// account.
+    HistoryGone,
+    /// The conversation was taken back to the middle of a turn, where the
+    /// vendor's CLI cannot go on.
+    HistoryInsideTurn,
     /// Any other failure the vendor named, with the vendor's own code.
     Vendor(String),
 }
@@ -314,6 +324,9 @@ impl ErrorCode {
             Self::AuthRefreshFailed => "auth_refresh_failed",
             Self::DeviceRemoved => "device_removed",
             Self::DeviceOffline => "device_offline",
+            Self::HistoryForeign => "history_foreign",
+            Self::HistoryGone => "history_gone",
+            Self::HistoryInsideTurn => "history_inside_turn",
             Self::Vendor(code) => code,
         }
     }
@@ -415,6 +428,9 @@ impl FromStr for ErrorCode {
             "auth_refresh_failed" => Self::AuthRefreshFailed,
             "device_removed" => Self::DeviceRemoved,
             "device_offline" => Self::DeviceOffline,
+            "history_foreign" => Self::HistoryForeign,
+            "history_gone" => Self::HistoryGone,
+            "history_inside_turn" => Self::HistoryInsideTurn,
             other => Self::Vendor(other.to_owned()),
         })
     }

@@ -31,7 +31,7 @@
 //!    the conversation, unless the conversation reaches it again
 //! ```
 //!
-//! Step 4 is a task of the shard, which ends with it. Each time a
+//! Step 4 is a task of the core, which ends with it. Each time a
 //! conversation's tree opens or starts or stops running, the release is made
 //! for any device it keeps tabs or reports of but no longer reaches, so one
 //! that task missed is released then (`release_unreached`).
@@ -156,6 +156,9 @@ pub enum ChangeRefusal {
     /// (`crates/core/src/conversation/earlier_history.rs`).
     #[error("{0}")]
     History(String),
+    /// A restricted device cannot be a conversation's primary device.
+    #[error("Restricted devices cannot be a conversation's primary device; attach the device and run commands with `shell(device: ...)`")]
+    RestrictedDevice,
     #[error(transparent)]
     Storage(#[from] StorageError),
 }
@@ -176,6 +179,7 @@ impl ChangeRefusal {
             Self::DeviceFailed(_) => (ErrorCode::DeviceOperationFailed, 502),
             Self::Conflict => (ErrorCode::TargetConflict, 409),
             Self::DeviceIsPrimary => (ErrorCode::DeviceIsPrimary, 409),
+            Self::RestrictedDevice => (ErrorCode::RestrictedDevice, 409),
             Self::PluginVersions(_) | Self::PluginOptions(_) | Self::History(_) => (ErrorCode::InvalidBody, 400),
             Self::Runtime(_) | Self::Storage(_) | Self::PluginFailed(_) | Self::Cancelled => (ErrorCode::OperationFailed, 500),
         }
@@ -473,6 +477,19 @@ impl dyn DeviceCore + '_ {
     pub async fn release_everywhere(&self, record: &ConversationRecord) -> Result<(), StorageError> {
         let devices = self.release_devices(record).await?;
         self.tell_release(&record.id, &devices, false);
+        Ok(())
+    }
+
+    /// Has every connected device the archived `record` reaches let go of it,
+    /// and ends once they answered: an archive takes a conversation's
+    /// subagents with it, which may be thousands, so they are let go one after
+    /// another. A device that is away hears of them all at its next hello.
+    pub async fn release_archived(&self, record: &ConversationRecord) -> Result<(), StorageError> {
+        for device in self.release_devices(record).await? {
+            if let Some(link) = self.devices().link(&device) {
+                link.told_conversation_release(record.id.as_str(), true).await;
+            }
+        }
         Ok(())
     }
 

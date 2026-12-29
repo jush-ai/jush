@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use jush_backend_product_store::conversations::{AskedEnd, NewRow};
+use jush_backend_product_store::conversations::NewRow;
 use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_product_store::workspaces::WorkspaceRecord;
 use jush_conversation_list_protocol::{ListAsk, ListedFacts, ListedProject, UserWorkspaces, WorkspaceName, encode};
@@ -18,7 +18,7 @@ use jush_core_device_access::root_of;
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{ConversationStart, Creation};
 use jush_core_sync::Part;
-use jush_plugin_conversations::protocol::{ConversationRow, Created, ListedPage, ProjectRow, ToServer};
+use jush_plugin_conversations::protocol::{ConversationRow, Created, INLINE_PEERS, ListedPage, ProjectPeers, ProjectRow, ToServer};
 use jush_plugin_interface::EndedTurn;
 use jush_web_api_protocol::conversations::TurnOutcome;
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, WorkspaceId};
@@ -84,7 +84,42 @@ pub(crate) async fn asked(core: &Core, ask: ListAsk) -> Result<Value, String> {
 /// the words the agent reads.
 pub(crate) async fn answer(core: &Core, message: ToServer) -> Result<Value, String> {
     match message {
-        ToServer::List { query, archived, page } => Ok(encode(&list(core, query, archived, page).await?)),
+        ToServer::Author { conversation } => {
+            let member = super::pools::runtime(core).index.member(conversation).await.map_err(words)?;
+            Ok(encode(&member.map(|m| (m.number, m.description))))
+        }
+        ToServer::Numbered { conversation, number } => {
+            Ok(encode(&super::pools::runtime(core).index.numbered(conversation, number).await.map_err(words)?))
+        }
+        ToServer::Post { post } => Ok(encode(&super::mail::post(core, *post).await?)),
+        ToServer::Register { job, wake } => Ok(encode(&super::mail::register(core, job, *wake).await.map_err(words)?)),
+        ToServer::Waiting { sender, guard } => {
+            let scope = super::pools::runtime(core).index.reply_scope(sender).await.map_err(words)?;
+            let asked = guard.as_ref().map(jush_plugin_subagents::index::ReplyAddress::read).transpose()?;
+            Ok(encode(&scope.accepts(asked)))
+        }
+        ToServer::Prepare { from, to, text } => Ok(encode(&super::mail::prepare(core, from, to, text).await)),
+        ToServer::PreparedAt { to, id } => Ok(encode(&super::mail::prepared_at(core, to, id).await.map_err(words)?)),
+        ToServer::Reply { sender, guard, message } => {
+            Ok(encode(&super::pools::runtime(core).reply(&sender, guard, &message).await?))
+        }
+        ToServer::List { query, project, archived, page } => {
+            let scope = ListScope { archived, project: project.as_ref() };
+            Ok(encode(&list(core, query, scope, page).await?))
+        }
+        ToServer::Peers { conversation } => {
+            let pools = super::pools::pools(core);
+            let list = ConversationList::of(core).store().locations();
+            let peers = core.store().call(move |db, _| {
+                let Some(mut roots) = pools.peer_roots(db, &conversation)? else { return Ok(None) };
+                let more = roots.len().saturating_sub(INLINE_PEERS);
+                roots.truncate(INLINE_PEERS);
+                let mut names = list.titles(&roots.iter().collect::<Vec<_>>())?;
+                let titles = roots.into_iter().map(|id| { let title = names.remove(&id); (id, title) }).collect();
+                Ok(Some(ProjectPeers { titles, more }))
+            }).await.map_err(words)?;
+            Ok(encode(&peers))
+        }
         ToServer::Projects {} => Ok(encode(&projects(core).await?)),
         ToServer::Rename { conversation, title } => {
             rename(core, &conversation, title).await.map_err(words)?;
@@ -104,10 +139,14 @@ pub(crate) async fn answer(core: &Core, message: ToServer) -> Result<Value, Stri
         ToServer::Starting { conversation, message } => {
             Ok(encode(&starting(core, &conversation, message).await.map_err(words)?))
         }
+        ToServer::MessageResult { conversation, child, message, end } => {
+            Ok(encode(&core.saved_message_result(&conversation, child, message, end).await.map_err(words)?))
+        }
         ToServer::Running { conversation, running, last_turn, asked_turn } => {
+            super::pools::status(core, &conversation).await.map_err(words)?;
             super::suggested_replies::follow(core, &conversation, running, last_turn.as_ref(), asked_turn.is_some());
-            if let Some(end) = asked_turn {
-                keep_asked_end(core, &conversation, &end).await.map_err(words)?;
+            if let Some((end, revision)) = asked_turn {
+                mark_ended(core, &conversation, &end, revision).await.map_err(words)?;
             }
             if ConversationList::of(core).first_messages.borrow_mut().remove(&conversation) {
                 remember_first_model(core, &conversation).await;
@@ -134,8 +173,9 @@ fn words(error: impl ToString) -> String {
 /// first message says what its user chose to start with, as a change of its
 /// model does, once the conversation took it and runs.
 async fn starting(core: &Core, conversation: &ConversationId, message: Option<String>) -> Result<Option<String>, StorageError> {
-    if ConversationList::of(core).store().archived(conversation.clone()).await? == Some(true) {
-        return Ok(Some(ARCHIVED.to_owned()));
+    if let Some(row) = ConversationList::of(core).store().conversation(conversation.clone()).await? {
+        if row.archived() { return Ok(Some(ARCHIVED.to_owned())) }
+        if row.member { return Ok(None) }
     }
     let Some(message) = message else {
         return Ok(None);
@@ -169,39 +209,34 @@ async fn remember_first_model(core: &Core, conversation: &ConversationId) {
     }
 }
 
-/// Keeps `end`, the end of a turn the user asked for and has yet to see, at
-/// the revision of the conversation's output now, which its row shows as
-/// unread until the user reads that far.
-async fn keep_asked_end(core: &Core, conversation: &ConversationId, end: &EndedTurn) -> Result<(), StorageError> {
-    let end = AskedEnd {
-        revision: core.summary_facts(conversation).await.revision,
-        failed: end.outcome == TurnOutcome::Failed,
-    };
-    if ConversationList::of(core).store().keep_asked_end(conversation.clone(), end).await? {
+/// A later output can already be on screen by the time this arrives.
+/// Only mark the revision that proved the end.
+async fn mark_ended(core: &Core, conversation: &ConversationId, end: &EndedTurn, revision: u64) -> Result<(), StorageError> {
+    let failed = end.outcome == TurnOutcome::Failed;
+    if ConversationList::of(core).store().mark_ended(conversation.clone(), revision, failed).await? {
         core.mark(Part::Conversation(conversation.clone()));
     }
     Ok(())
 }
 
-async fn list(core: &Core, query: Option<String>, archived: bool, page: u64) -> Result<ListedPage, String> {
-    let scope = if archived { ListScope::Archived } else { ListScope::All };
-    // Whether the app's Search stopped at its most: more may match.
+async fn list(core: &Core, query: Option<String>, scope: ListScope<'_>, page: u64) -> Result<ListedPage, String> {
     let mut capped = None;
-    let mut found = entries(core, scope).await.map_err(words)?;
-    if let Some(query) = query {
+    let found = if let Some(query) = query {
         let query = SearchText::try_from(query).map_err(words)?;
         let matching = found_entries(core, &query, scope).await.map_err(words)?;
         capped = (matching.len() >= RESULTS_MAX).then_some(RESULTS_MAX as u64);
-        // They stay in the list's order, without the title matches first.
-        found.retain(|entry| matching.iter().any(|kept| kept.row.id == entry.row.id));
-    }
-    let pages = found.len().div_ceil(LISTED_PER_PAGE).max(1);
-    let skipped = usize::try_from(page).unwrap_or(usize::MAX).saturating_sub(1).saturating_mul(LISTED_PER_PAGE);
+        matching
+    } else {
+        entries(core, scope).await.map_err(words)?
+    };
+    let size = if scope.project.is_some() { found.len().max(1) } else { LISTED_PER_PAGE };
+    let pages = found.len().div_ceil(size).max(1);
+    let skipped = usize::try_from(page).unwrap_or(usize::MAX).saturating_sub(1).saturating_mul(size);
     let store = ConversationList::of(core).store();
     let mut names: HashMap<ProjectId, Option<String>> = HashMap::new();
     let workspaces = store.workspaces().await.map_err(words)?;
-    let mut conversations = Vec::with_capacity(LISTED_PER_PAGE);
-    for entry in found.into_iter().skip(skipped).take(LISTED_PER_PAGE) {
+    let mut conversations = Vec::with_capacity(size);
+    for entry in found.into_iter().skip(skipped).take(size) {
         let row = entry.row;
         let project = match row.project {
             Some(project) => match names.get(&project.id) {

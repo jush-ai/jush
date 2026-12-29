@@ -24,6 +24,22 @@
 //! anything of them ([`LaneSide::refuses`]). A message that is not JSON
 //! closes the lane.
 //!
+//! # Its two halves
+//!
+//! The lane reads the page and writes to it at once, and neither half waits
+//! for the other:
+//!
+//! ```text
+//! page ──► reading: one frame at a time ──► the agent
+//!             │ replies, what it follows       │ outbox
+//!             ▼                                ▼
+//! page ◄── writing ◄── the conversation's own frames, once read
+//! ```
+//!
+//! So a stop reaches the agent, and the page sees the agent idle, while the
+//! lane still reads the conversation's metadata or the page is slow to take
+//! what it was sent.
+//!
 //! # The conversation's own frames
 //!
 //! Beside the agents' frames, the lane sends what the core keeps of the
@@ -73,24 +89,26 @@
 use std::rc::{Rc, Weak};
 
 use axum::extract::ws::close_code;
-use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, Taken};
+use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, RestoreError, Taken};
 use jush_agent_store::media::HeldMedia;
+use jush_agent_store::StoreError;
+use tokio::sync::{mpsc, oneshot};
 use jush_core_store::StorageError;
 use jush_core_store::conversation_index::{ConversationRecord, RecordChange};
 use jush_core_sync::Part;
-use jush_core_store::conversation_attachments::uploaded_after;
+use jush_core_store::conversation_attachments::{AttachmentRow, uploaded_after};
 use jush_core_store::tree::{self, BlockRead, Transcript};
 use jush_conversation_lane_protocol::{
     SteerOutcome, Follow, Followed,
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
-    RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, TranscriptPatch, Understood, Version, decode_client_frame,
+    RemoveOutcome, SavedDelivery, SendMessage, ServerFrame, ShellStatus, TranscriptPatch, Understood, Version, decode_client_frame,
 };
 use jush_device_interface::RpcPort;
 use jush_plugin_host::RunAsk;
 use jush_plugin_interface::{RunAction, RunMessage};
 use jush_shared_gates::{GateLease, Purpose};
 use jush_shared_types::{Attribution, Block, BlockId, Labels, TurnId, UserContentBlock};
-use jush_web_api_protocol::conversations::{ConversationFrame, FirstMessageAnswer};
+use jush_web_api_protocol::conversations::{ConversationFrame, ConversationMetadata, FirstMessageAnswer};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use futures_util::future::LocalBoxFuture;
@@ -98,6 +116,7 @@ use futures_util::future::LocalBoxFuture;
 use super::attachment_facts::StreamedText;
 use super::metadata_changes;
 use super::failure_facts;
+use crate::lane::Series;
 use jush_core_sync::etag_of;
 use crate::{Lane, LaneClose, LaneEnd, LaneMessage, LaneReader, Core};
 use jush_core_device_access::remote_files::{RemoteFile, RemoteFileRefusal};
@@ -146,22 +165,43 @@ pub struct LaneAnswer {
     pub sent: Vec<ServerFrame>,
 }
 
-/// What handling one message came to.
+/// What handling one frame came to.
 enum Handled {
     /// The frame reached its session, or the backend refused it with these
     /// frames.
     Replies(Vec<ServerFrame>),
-    /// A frame that follows or ends following values: the lane applies
-    /// `own`, what it follows itself, then `frame`, the rest, is handled.
-    Following { own: OwnFollows, frame: Option<ClientFrame> },
     /// An `open` reached the tree, which answers it with `opened`.
     Opened { replies: Vec<ServerFrame> },
     /// The backend refused an `open` with these frames, as a conversation
     /// with no model yet is: the lane answers `opened` after them, since
     /// the page still reads the conversation and follows its changes.
     OpenRefused { replies: Vec<ServerFrame> },
-    /// The message is not JSON: the lane closes.
-    NotJson,
+}
+
+/// What the lane's reading half hands its writing half.
+enum ToPage {
+    /// The backend's own answers to a frame.
+    Replies(Vec<ServerFrame>),
+    /// What a frame changes of what the lane follows itself; `shown`, an
+    /// `open`'s, hears once the page was sent what it lacked of it.
+    Follows { own: OwnFollows, shown: Option<oneshot::Sender<()>> },
+}
+
+/// The conversation as the lane reads it for its page: each value the page
+/// follows, and what is newer than the page holds.
+struct Current {
+    metadata: Option<ConversationMetadata>,
+    /// The number of the conversation's latest attachment.
+    last_attachment: u64,
+    side: Vec<ConversationFrame>,
+    uploaded: Vec<AttachmentRow>,
+}
+
+/// A read of the conversation for the page, under way.
+struct Showing<'a> {
+    read: LocalBoxFuture<'a, Option<Current>>,
+    /// Who hears once the page was sent what the read found.
+    shown: Option<oneshot::Sender<()>>,
 }
 
 /// What a frame changes of what the lane follows itself: the conversation's
@@ -178,10 +218,29 @@ struct OwnFollows {
 }
 
 impl OwnFollows {
-    /// Splits `follows` into what the lane follows itself, and the rest,
-    /// which the agents' connection follows.
-    fn split(follows: Vec<Follow>) -> (Vec<Follow>, Vec<Follow>) {
-        follows.into_iter().partition(|follow| is_own(&follow.value))
+    /// Splits `frame` into what it changes of what the lane follows itself,
+    /// and the frame the agents' connection takes: an `open` is both, and a
+    /// frame that follows or ends following a value is one of them.
+    fn split(frame: ClientFrame) -> (Option<Self>, Option<ClientFrame>) {
+        match frame {
+            ClientFrame::Open { draft, follows, understands } => {
+                let (own, rest) = follows.into_iter().partition(|follow| is_own(&follow.value));
+                let own = Self {
+                    opening: Some(draft.unwrap_or(0)),
+                    changes: Some(understands.contains(&Understood::MetadataChanged)),
+                    follow: own,
+                    unfollow: Vec::new(),
+                };
+                (Some(own), Some(ClientFrame::Open { draft, follows: rest, understands }))
+            }
+            ClientFrame::Follow(follow) if is_own(&follow.value) => {
+                (Some(Self { follow: vec![follow], ..Self::default() }), None)
+            }
+            ClientFrame::Unfollow { value } if is_own(&value) => {
+                (Some(Self { unfollow: vec![value], ..Self::default() }), None)
+            }
+            frame => (None, Some(frame)),
+        }
     }
 }
 
@@ -277,7 +336,8 @@ pub trait LaneSide {
 
     /// The frames that bring the page what it follows here and holds
     /// otherwise, asked as it opens or follows a value and at each mark of
-    /// the conversation.
+    /// the conversation. A new subscription can cancel this read. Advance
+    /// held versions only when returning the frames that carry them.
     fn changed(&self) -> LocalBoxFuture<'_, Vec<ConversationFrame>> {
         Box::pin(std::future::ready(Vec::new()))
     }
@@ -330,10 +390,7 @@ impl Core {
     ) {
         // Counted before any wait, so the core's close waits for this
         // lane; one adopted as the close begins ends at once.
-        let _lane = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
+        let Some(_lane) = self.use_trees() else { return };
         let id = conversation.id;
         let watch = self
             .services()
@@ -344,87 +401,78 @@ impl Core {
             conversation: id.clone(),
         });
         let (connection, mut frames) = self.agent().connect(root_of(&id), resolver.clone());
-        let mut handling: Option<LocalBoxFuture<'_, Handled>> = None;
+        // One waits at most, so a page that sends without reading is read no
+        // further than the replies it has not taken.
+        let (to_page, mut from_reading) = mpsc::channel(1);
+        let mut handling: Option<LocalBoxFuture<'_, bool>> = None;
         let mut shown = Shown::default();
         let mut streamed = StreamedText::default();
-        let relay = async {
-            'relay: loop {
-                let busy = handling.is_some();
-                // The page's own frames come first, in this order, so a
-                // burst of what the agent says never holds back what the page
-                // asked for.
+        let reading = async {
+            loop {
+                let text = match stream.next().await {
+                    Some(LaneMessage::Text(text)) => text,
+                    Some(LaneMessage::Binary(_)) => break Ending::NotJson,
+                    None => break Ending::Gone,
+                };
+                let (core, id, connection, to_page, side) = (&self, &id, &connection, &to_page, &*side);
+                let is_json = handling
+                    .insert(Box::pin(async move { core.handle_message(id, connection, &text, to_page, side).await }))
+                    .await;
+                handling = None;
+                if !is_json {
+                    break Ending::NotJson;
+                }
+            }
+        };
+        let writing = async {
+            let mut showing: Option<Showing<'_>> = None;
+            loop {
                 tokio::select! {
                     biased;
-                    handled = async { handling.as_mut().expect("the branch runs only while a frame is handled").await },
-                        if handling.is_some() =>
+                    current = async { showing.as_mut().expect("the branch runs only while a read is under way").read.as_mut().await },
+                        if showing.is_some() =>
                     {
-                        handling = None;
-                        let replies = match handled {
-                            Handled::Replies(replies) => replies,
-                            Handled::Following { own, frame } => {
-                                let opening = own.opening.is_some();
-                                shown.apply(own, &*side);
-                                // The values the page follows are compared with
-                                // what it holds before the frame is handled, and
-                                // the attachments its open holds are noted.
-                                if !self.show_conversation(&id, &mut page, &mut shown, opening, &*side).await {
-                                    break 'relay Ending::Gone;
-                                }
-                                let Some(frame) = frame else {
-                                    continue 'relay;
-                                };
-                                let core = self.clone();
-                                let connection = &connection;
-                                let id = id.clone();
-                                let side = side.clone();
-                                handling = Some(Box::pin(async move {
-                                    core.handle_frame(&id, connection, frame, &*side).await
-                                }));
-                                continue 'relay;
-                            }
-                            Handled::Opened { replies } => replies,
-                            Handled::OpenRefused { mut replies } => {
-                                replies.push(ServerFrame::Opened);
-                                replies
-                            }
-                            Handled::NotJson => break Ending::NotJson,
-                        };
-                        for reply in replies {
-                            if !self.send_frame(&id, &mut page, &mut streamed, reply).await {
-                                break 'relay Ending::Gone;
-                            }
-                        }
-                    }
-                    // While a frame is handled, the page's next message
-                    // waits for its turn in the lane's credit.
-                    message = stream.next_unless_busy(busy) => match message {
-                        Some(LaneMessage::Text(text)) => {
-                            let core = self.clone();
-                            let connection = &connection;
-                            let id = id.clone();
-                            let side = side.clone();
-                            handling = Some(Box::pin(async move {
-                                core.handle_message(&id, connection, text.as_str(), &*side).await
-                            }));
-                        }
-                        Some(LaneMessage::Binary(_)) => break Ending::NotJson,
-                        None => break Ending::Gone,
-                    },
-                    // What changed in the conversation's metadata comes before
-                    // the agent's frames, which never go quiet while it says
-                    // something: the marks coalesce, so this takes the agent no
-                    // more than one pass each time.
-                    () = watch.marked() => {
-                        watch.take();
-                        if !self.show_conversation(&id, &mut page, &mut shown, false, &*side).await {
+                        let heard = showing.take().and_then(|showing| showing.shown);
+                        if let Some(current) = current
+                            && !send_current(&mut page, &mut shown, current).await
+                        {
                             break Ending::Gone;
                         }
+                        if let Some(heard) = heard {
+                            // The reading half waits for it, unless the lane ends.
+                            let _ = heard.send(());
+                        }
+                    }
+                    Some(message) = from_reading.recv() => match message {
+                        ToPage::Replies(replies) => {
+                            for reply in replies {
+                                if !self.send_frame(&id, &mut page, &mut streamed, reply).await {
+                                    return Ending::Gone;
+                                }
+                            }
+                        }
+                        // The read takes the place of one under way, which it
+                        // covers.
+                        ToPage::Follows { own, shown: heard } => {
+                            let opening = own.opening.is_some();
+                            shown.apply(own, &*side);
+                            showing = Some(Showing {
+                                read: self.read_current(&id, &shown, opening, &*side),
+                                shown: heard,
+                            });
+                        }
+                    },
+                    // The marks coalesce while a read is under way: the next
+                    // read finds all that changed meanwhile.
+                    () = watch.marked(), if showing.is_none() => {
+                        watch.take();
+                        showing = Some(Showing { read: self.read_current(&id, &shown, false, &*side), shown: None });
                     }
                     outgoing = frames.recv() => match outgoing {
                         Outgoing::Frames(step) => {
-                                // Every step the outbox holds goes in one
-                                // message, never a step in two: the page
-                                // applies a message as one change.
+                            // Every step the outbox holds goes in one
+                            // message, never a step in two: the page
+                            // applies a message as one change.
                             let mut batch = step;
                             let mut after = None;
                             while let Some(next) = frames.try_recv() {
@@ -453,14 +501,18 @@ impl Core {
                 }
             }
         };
-        // The core's close ends the relay wherever it waits, a send to a
+        // The core's close ends both halves wherever they wait, a send to a
         // page that stopped reading included
         // (`crates/backend/src/backend.rs`).
         let ending = tokio::select! {
             biased;
             () = self.closed() => Ending::Closing,
-            ending = relay => ending,
+            ending = reading => ending,
+            ending = writing => ending,
         };
+        // What the reading half still hands over is dropped, so a frame that
+        // waits for the page to be shown a value waits no more.
+        drop(from_reading);
         // A frame that reached the agent is handled to its end: its session
         // may be in the middle of taking it. What it replies goes nowhere.
         if let Some(handled) = handling.take() {
@@ -469,6 +521,21 @@ impl Core {
         page.end(stream, ending.lane_end());
         // Dropping the connection, last, detaches it from its tree, whose
         // turns go on.
+    }
+
+    /// Retry only the open, releasing the file and settings gates between
+    /// attempts. Never retry the action that needed the tree.
+    pub async fn restore_for_work(
+        &self, conversation: &ConversationId, operation: &'static str,
+    ) -> Result<(), String> {
+        self.retry_handoff(operation, conversation, || async {
+            match self.restore_tree(conversation).await {
+                Err(error @ TreeRefusal::Database(_))
+                | Err(error @ TreeRefusal::Agent(RestoreError::Read(StoreError::Failed(_))
+                    | RestoreError::Continue(StoreError::Failed(_)))) => Err(error),
+                result => Ok(result.map_err(|error| error.to_string())),
+            }
+        }).await.unwrap_or_else(|| Err("the backend is shutting down".to_owned()))
     }
 
     /// Restores the conversation's tree with no page attached, as an `open` does.
@@ -504,19 +571,18 @@ impl Core {
         if ready.is_some() {
             return Ok(());
         }
-        if self.is_closing() {
-            return Err("the backend is shutting down".to_owned());
-        }
+        let opening = self.use_trees().ok_or("the backend is shutting down")?;
         let slot = self.conversations().slot(conversation);
         let Some(files) = slot.file_gate().try_enter(Purpose::Demand) else {
             return Err("the conversation is being closed".to_owned());
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = oneshot::channel();
         let core = self.this();
         let conversation = conversation.clone();
-        self.tree_openers().spawn_local(async move {
-            let result = core.restore_tree_under_gate(&conversation, files).await.map_err(String::from);
-            let _ = tx.send(result);
+        self.tasks().spawn_local(async move {
+            let _opening = opening;
+            let result = core.restore_tree_under_gate(&conversation, files).await;
+            let _ = tx.send(result.map_err(|error| error.to_string()));
         });
         tokio::select! {
             restored = rx => restored.unwrap_or_else(|_| Err("the backend is shutting down".to_owned())),
@@ -536,16 +602,13 @@ impl Core {
                 conversation,
                 &ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() },
             )
-            .await
+            .await?
         {
-            Ok(Prepared::Deliver) => {}
-            Ok(Prepared::Refused(code, message)) => return Err(TreeRefusal::Refused(code, message)),
-            Err(error) => return Err(TreeRefusal::Failed(error.to_string())),
+            Prepared::Deliver => {}
+            Prepared::Refused(code, message) => return Err(TreeRefusal::Refused(code, message)),
         }
-        self.agent()
-            .restore(&root_of(conversation))
-            .await
-            .map_err(|error| TreeRefusal::Failed(error.to_string()))
+        self.agent().restore(&root_of(conversation)).await?;
+        Ok(())
     }
 
     /// Restores the conversation's tree for a read that names its version,
@@ -575,6 +638,13 @@ impl Core {
         conversation: &ConversationId,
         message: SendMessage,
     ) -> FirstMessageAnswer {
+        // The open and the send together are one use of the tree. Neither
+        // the page's later lane nor the HTTP caller owns that interval.
+        let Some(_sending) = self.use_trees() else {
+            return FirstMessageAnswer::Refused {
+                refusal: Refusal::new(ErrorCode::BackendClosing, "The backend is shutting down"),
+            };
+        };
         let resolver = Rc::new(ConversationFiles {
             core: Rc::downgrade(self),
             conversation: conversation.clone(),
@@ -616,7 +686,6 @@ impl Core {
     ) -> LaneAnswer {
         let refused = match self.handle_frame(conversation, connection, frame, &PlainLane).await {
             Handled::Replies(replies) | Handled::Opened { replies } | Handled::OpenRefused { replies } => replies,
-            Handled::Following { .. } | Handled::NotJson => Vec::new(),
         };
         let mut sent = Vec::new();
         while let Some(Outgoing::Frames(step)) = frames.try_recv() {
@@ -650,46 +719,49 @@ impl Core {
         conversation: &ConversationId,
         connection: &jush_agent_server::Connection<super::CoreDevices>,
         text: &str,
+        to_page: &mpsc::Sender<ToPage>,
         side: &dyn LaneSide,
-    ) -> Handled {
-        match decode_client_frame(text) {
-            Ok(ClientFrame::Open { draft, follows, understands }) => {
-                let (own, rest) = OwnFollows::split(follows);
-                Handled::Following {
-                    own: OwnFollows {
-                        opening: Some(draft.unwrap_or(0)),
-                        changes: Some(understands.contains(&Understood::MetadataChanged)),
-                        follow: own,
-                        unfollow: Vec::new(),
-                    },
-                    frame: Some(ClientFrame::Open { draft, follows: rest, understands }),
-                }
+    ) -> bool {
+        let frame = match decode_client_frame(text) {
+            Ok(frame) => frame,
+            Err(FrameError::NotJson(_)) => return false,
+            Err(FrameError::Invalid(error)) => {
+                let refused = refusal(ErrorCode::InvalidFrame, format!("Invalid client frame: {error}"));
+                // The writing half is gone only as the lane ends, when
+                // nothing reaches the page.
+                let _ = to_page.send(ToPage::Replies(vec![refused])).await;
+                return true;
             }
-            Ok(ClientFrame::Follow(follow)) if is_own(&follow.value) => Handled::Following {
-                own: OwnFollows {
-                    opening: None,
-                    changes: None,
-                    follow: vec![follow],
-                    unfollow: Vec::new(),
-                },
-                frame: None,
-            },
-            Ok(ClientFrame::Unfollow { value }) if is_own(&value) => Handled::Following {
-                own: OwnFollows {
-                    opening: None,
-                    changes: None,
-                    follow: Vec::new(),
-                    unfollow: vec![value],
-                },
-                frame: None,
-            },
-            Ok(frame) => self.handle_frame(conversation, connection, frame, side).await,
-            Err(FrameError::NotJson(_)) => Handled::NotJson,
-            Err(FrameError::Invalid(error)) => Handled::Replies(vec![refusal(
-                ErrorCode::InvalidFrame,
-                format!("Invalid client frame: {error}"),
-            )]),
+        };
+        let (own, frame) = OwnFollows::split(frame);
+        if let Some(own) = own {
+            // An `open` is handled once the values the page follows were
+            // compared with what it holds, and the attachments its open holds
+            // were noted. A frame that only follows holds back none after it.
+            let (shown, heard) = frame.is_some().then(oneshot::channel).unzip();
+            if to_page.send(ToPage::Follows { own, shown }).await.is_err() {
+                return true;
+            }
+            if let Some(heard) = heard
+                && heard.await.is_err()
+            {
+                return true;
+            }
         }
+        let Some(frame) = frame else {
+            return true;
+        };
+        let replies = match self.handle_frame(conversation, connection, frame, side).await {
+            Handled::Replies(replies) | Handled::Opened { replies } => replies,
+            Handled::OpenRefused { mut replies } => {
+                replies.push(ServerFrame::Opened { confirms_stops: false });
+                replies
+            }
+        };
+        if !replies.is_empty() {
+            let _ = to_page.send(ToPage::Replies(replies)).await;
+        }
+        true
     }
 
     /// Handles `frame` to its end: an `open` once the page was shown the
@@ -802,7 +874,7 @@ impl Core {
                     ClientFrameKind::Send | ClientFrameKind::SendSaved => ErrorCode::SendFailed,
                     _ => ErrorCode::FrameDeliveryFailed,
                 };
-                Handled::Replies(vec![refused_frame(frame, command, code, error.to_string())])
+                self.refused(connection, command, frame, code, error.to_string()).await
             }
         };
         handled
@@ -917,7 +989,7 @@ impl Core {
             ),
             Some(BlockRead::Block(Block::Steer(steer))) => (
                 steer.content,
-                None,
+                steer.sent_by.map(|sent_by| sent_by.plugin),
                 Attribution { labels: steer.labels, assignment_id: steer.assignment_id },
             ),
             // The session refuses it.
@@ -957,9 +1029,23 @@ impl Core {
         streamed: &mut StreamedText,
         frames: Vec<ServerFrame>,
     ) -> bool {
+        // Opening a follow can carry all the updates the page missed in
+        // the same batch as the acknowledgement.
+        let compressible = frames.iter().all(|frame| matches!(frame,
+            ServerFrame::Opened { .. } | ServerFrame::Stale { .. } | ServerFrame::Rebased { .. }
+            | ServerFrame::TranscriptPatch { .. } | ServerFrame::Agent { .. } | ServerFrame::Agents { .. }
+            | ServerFrame::CacheChart { .. } | ServerFrame::RequestOutput { .. }
+            | ServerFrame::ShellOutput { .. } | ServerFrame::ShellProgress { .. }
+            | ServerFrame::SendResult { .. }
+        ));
+        let single = frames.len() == 1;
+        let mut series = None;
         let mut texts = Vec::with_capacity(frames.len());
         for frame in frames {
             let mut frame = self.present(conversation, streamed, frame).await;
+            if single {
+                series = output_series(&frame);
+            }
             if let ServerFrame::Error { request_id, .. } | ServerFrame::Rejected { request_id, .. } = &mut frame {
                 *request_id = Some(page.request().clone());
             }
@@ -991,7 +1077,11 @@ impl Core {
         } else {
             format!("[{}]", texts.join(","))
         };
-        page.send(text).await.is_ok()
+        if compressible {
+            page.send_compressible(text, series).await.is_ok()
+        } else {
+            page.send(text).await.is_ok()
+        }
     }
 
     /// A server frame as the page receives it: a transcript frame carries
@@ -1033,103 +1123,104 @@ impl Core {
         }
     }
 
-    /// Sends the page what it follows of the conversation itself that differs
-    /// from what it holds, in one message: its metadata, whole or as its
-    /// changed fields, when its entity tag differs from the page's; the
-    /// attachments agents uploaded since its open; and what the lane's side
-    /// brings.
-    ///
-    /// With `opening`, the attachment the open's moment holds is taken as the
-    /// baseline. A failed read is logged and sends nothing, as the next change
-    /// sends what it read; false when the lane is gone.
-    async fn show_conversation(
-        &self,
-        conversation: &ConversationId,
-        page: &mut Lane,
-        shown: &mut Shown,
+    /// Read without blocking the agent's outbox. Only the writing half
+    /// advances the tags held by this page.
+    fn read_current<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        shown: &Shown,
         opening: bool,
-        side: &dyn LaneSide,
-    ) -> bool {
-        if !shown.following {
-            return true;
-        }
-        let read = async {
-            let Some(record) = self.store().conversation(conversation.clone())
-                .await?
-            else {
-                return Ok(None);
+        side: &'a dyn LaneSide,
+    ) -> LocalBoxFuture<'a, Option<Current>> {
+        let follows = shown.following;
+        let metadata = shown.metadata.is_some();
+        let attached = shown.attached_through.filter(|_| !opening);
+        let read = async move {
+            let Some(record) = self.store().conversation(conversation.clone()).await? else { return Ok(None) };
+            let (metadata, last_attachment) = if metadata {
+                let metadata = self.conversation_metadata(record).await?;
+                let last = metadata.last_attachment;
+                (Some(metadata), last)
+            } else {
+                (None, self.summary_facts(conversation).await.last_attachment)
             };
-            let metadata = self.conversation_metadata(record).await?;
-            let uploaded = match shown.attached_through {
-                Some(held) if !opening && metadata.last_attachment > held => self.store().databases()
+            let uploaded = match attached {
+                Some(held) if last_attachment > held => self.store().databases()
                     .read(conversation, move |connection| uploaded_after(connection, held))
                     .await?
                     .unwrap_or_default(),
                 _ => Vec::new(),
             };
-            Ok::<_, StorageError>(Some((metadata, uploaded)))
+            let side = side.changed().await;
+            Ok::<_, StorageError>(Some(Current { metadata, last_attachment, side, uploaded }))
         };
-        let (metadata, uploaded) = match read.await {
-            Ok(Some(read)) => read,
-            Ok(None) => return true,
-            Err(error) => {
+        Box::pin(async move {
+            if !follows { return None }
+            read.await.unwrap_or_else(|error| {
                 tracing::warn!(
                     event = "conversation_view.read_failed",
                     %conversation,
                     error = &error as &dyn std::error::Error,
                     "what a page shows of a conversation was not read"
                 );
-                return true;
-            }
-        };
-        let mut frames = Vec::new();
-        shown.attached_through = Some(metadata.last_attachment);
-        if let Some(held) = &mut shown.metadata {
-            let etag = etag_of(&metadata);
-            // The digests of a metadata the page holds already are kept; a
-            // page that takes only the whole metadata needs none.
-            let unknown = *held != etag || shown.metadata_digests.is_none();
-            let now = (shown.understands_changes && unknown).then(|| {
-                let serde_json::Value::Object(fields) =
-                    serde_json::to_value(&metadata).expect("the metadata serializes to JSON")
-                else {
-                    unreachable!("the metadata serializes to a JSON object");
-                };
-                let digests = metadata_changes::Digests::of(&fields);
-                (fields, digests)
-            });
-            if *held != etag {
-                let changes = match (&shown.metadata_digests, &now) {
-                    (Some(before), Some((fields, digests))) => before.changes(digests, fields),
-                    _ => None,
-                };
-                let base = std::mem::replace(held, etag.clone());
-                frames.push(match changes {
-                    Some(fields) => ConversationFrame::MetadataChanged { base, etag, fields },
-                    None => ConversationFrame::Conversation {
-                        metadata: Box::new(metadata),
-                        etag,
-                    },
-                });
-            }
-            if let Some((_, digests)) = now {
-                shown.metadata_digests = Some(digests);
-            }
-        }
-        frames.extend(side.changed().await);
-        if !uploaded.is_empty() {
-            frames.push(ConversationFrame::Attachments {
-                attachments: uploaded.into_iter().map(|row| row.description()).collect(),
-            });
-        }
-        if frames.is_empty() {
-            return true;
-        }
-        // The frames' types serialize as JSON objects, which serde_json
-        // never refuses.
-        let text = serde_json::to_string(&frames).expect("a conversation frame serializes to JSON");
-        page.send(text).await.is_ok()
+                None
+            })
+        })
     }
+}
+
+/// Sends the page what of `current` differs from what it holds, `shown`, in
+/// one message: the metadata and each list with their entity tags, the draft
+/// and the attachments; false when the lane is gone.
+async fn send_current(page: &mut Lane, shown: &mut Shown, current: Current) -> bool {
+    let Current { metadata, last_attachment, side, uploaded } = current;
+    let mut frames = Vec::new();
+    shown.attached_through = Some(last_attachment);
+    if let (Some(held), Some(metadata)) = (&mut shown.metadata, metadata) {
+        let etag = etag_of(&metadata);
+        // The digests of a metadata the page holds already are kept; a
+        // page that takes only the whole metadata needs none.
+        let unknown = *held != etag || shown.metadata_digests.is_none();
+        let now = (shown.understands_changes && unknown).then(|| {
+            let serde_json::Value::Object(fields) =
+                serde_json::to_value(&metadata).expect("the metadata serializes to JSON")
+            else {
+                unreachable!("the metadata serializes to a JSON object");
+            };
+            let digests = metadata_changes::Digests::of(&fields);
+            (fields, digests)
+        });
+        if *held != etag {
+            let changes = match (&shown.metadata_digests, &now) {
+                (Some(before), Some((fields, digests))) => before.changes(digests, fields),
+                _ => None,
+            };
+            let base = std::mem::replace(held, etag.clone());
+            frames.push(match changes {
+                Some(fields) => ConversationFrame::MetadataChanged { base, etag, fields },
+                None => ConversationFrame::Conversation {
+                    metadata: Box::new(metadata),
+                    etag,
+                },
+            });
+        }
+        if let Some((_, digests)) = now {
+            shown.metadata_digests = Some(digests);
+        }
+    }
+    frames.extend(side);
+    if !uploaded.is_empty() {
+        frames.push(ConversationFrame::Attachments {
+            attachments: uploaded.into_iter().map(|row| row.description()).collect(),
+        });
+    }
+    if frames.is_empty() {
+        return true;
+    }
+    // The frames' types serialize as JSON objects, which serde_json
+    // never refuses.
+    let text = serde_json::to_string(&frames).expect("a conversation frame serializes to JSON");
+    page.send(text).await.is_ok()
 }
 
 /// What the backend decided about a frame before the agent sees it.
@@ -1215,8 +1306,10 @@ pub enum TreeRefusal {
     /// or its model or provider is.
     #[error("{0}: {1}")]
     Refused(ErrorCode, String),
-    #[error("{0}")]
-    Failed(String),
+    #[error(transparent)]
+    Database(#[from] StorageError),
+    #[error(transparent)]
+    Agent(#[from] RestoreError),
 }
 
 impl From<TreeRefusal> for String {
@@ -1305,7 +1398,7 @@ fn started_by(frame: &ClientFrame) -> Option<Starts> {
         | ClientFrame::CancelPendingSteer { .. }
         | ClientFrame::DequeueMessage { .. }
         | ClientFrame::ClearMessageQueue {}
-        | ClientFrame::Abort {}
+        | ClientFrame::Abort { .. }
         | ClientFrame::AbortSubagents {}
         | ClientFrame::AbortSubagent { .. }
         | ClientFrame::Clear {}
@@ -1359,6 +1452,29 @@ fn blocks_added(patches: &[TranscriptPatch]) -> Vec<Block> {
             TranscriptPatch::AppendText { .. } | TranscriptPatch::Truncate { .. } => Vec::new(),
         })
         .collect()
+}
+
+/// Only an append by itself or progress of one command may be a dictionary.
+/// In particular, the attachment and plugin facts added when presenting an
+/// append aren't part of the stream of words.
+fn output_series(frame: &ServerFrame) -> Option<Series> {
+    match frame {
+        ServerFrame::TranscriptPatch { node, patches, version, attachments, reply_blocks, failures: None }
+            if attachments.is_empty() && reply_blocks.is_empty() =>
+        {
+            let [TranscriptPatch::AppendText { index, .. }] = patches.as_slice() else {
+                return None;
+            };
+            Some(Series::Block(node.clone(), *index, version.clone()))
+        }
+        ServerFrame::ShellProgress { node, status } => {
+            let ShellStatus::Running { command, .. } = status.as_ref() else {
+                return None;
+            };
+            Some(Series::Command(node.clone(), command.command_id.clone()))
+        }
+        _ => None,
+    }
 }
 
 /// A frame's JSON text. A frame that may carry many blocks, a rewrite's
@@ -1446,11 +1562,13 @@ impl ContentResolver for ConversationFiles {
             if !uploads.is_empty() {
                 // One at a time, so the numbers follow the content's order.
                 let device_core = core.device_core();
+                let tree = core.agent().tree(&root_of(&self.conversation));
+                let webp = tree.is_some_and(|tree| tree.root().session().reads_webp());
                 let mut writes = Vec::with_capacity(uploads.len());
                 for (reference, file_name) in uploads {
                     writes.push(
                         device_core
-                            .resolve_upload(&self.conversation, reference, file_name)
+                            .resolve_upload(&self.conversation, reference, file_name, webp)
                             .await
                             .map_err(refused)?,
                     );

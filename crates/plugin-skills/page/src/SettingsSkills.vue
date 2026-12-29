@@ -117,6 +117,9 @@ function sourceStatuses(source: SettingsSkillSource): SettingsRowStatus[] {
   if (source.fetcher.kind === 'removed') {
     return [{ label: t('fetcher.removedLabel'), tone: 'warning', detail: t('fetcher.removedDetail') }]
   }
+  if (source.fetcher.kind === 'device' && source.fetcher.restricted) {
+    return [{ label: t('fetcher.restrictedLabel'), tone: 'warning', detail: t('fetcher.restrictedDetail', { name: source.fetcher.name }) }]
+  }
   // An offline device fetches nothing: what it last answered no longer says what comes next.
   if (source.fetcher.kind === 'device' && !source.fetcher.online) {
     return [{ label: t('fetcher.waiting', { name: source.fetcher.name }) }]
@@ -300,7 +303,7 @@ async function confirmRemove(): Promise<void> {
                 :icon="RefreshCw"
                 spin-on-click
                 :spinning="source.fetching"
-                :disabled="source.fetching || (source.fetcher.kind === 'device' && !source.fetcher.online) || source.fetcher.kind === 'removed'"
+                :disabled="source.fetching || (source.fetcher.kind === 'device' && (!source.fetcher.online || source.fetcher.restricted)) || source.fetcher.kind === 'removed'"
                 :operation="operation('update_source', source.id)"
                 :aria-label="t('sources.update')"
                 @click="onUpdate?.(source.id)"

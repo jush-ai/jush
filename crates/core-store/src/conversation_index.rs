@@ -562,7 +562,7 @@ fn uses_of(connection: &Connection, device: &DeviceId) -> Result<Vec<DeviceUse>,
 /// Creates the conversation `id` with `start` in `transaction`, the
 /// caller's, which commits it: or answers the one of that id that exists, or
 /// why it creates none, an id another keeps or a device the core has not.
-pub(crate) fn create_in(
+pub fn create_in(
     transaction: &Transaction<'_>,
     id: &ConversationId,
     start: &ConversationStart,
@@ -683,28 +683,48 @@ pub fn conversation_by_id(
     connection: &Connection,
     id: &ConversationId,
 ) -> Result<Option<ConversationRecord>, StorageError> {
-    let mut statement = connection.prepare(&format!(
+    let mut statement = connection.prepare_cached(&format!(
         "SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1"
     ))?;
     let mut rows = statement.query([id.as_str()])?;
     rows.next()?.map(conversation_row).transpose()
 }
 
+/// A list needs the model and resolved directory, not the conversation's
+/// waits, prompt, plugin versions and other settings.
+pub fn execution_settings(
+    connection: &Connection, id: &ConversationId,
+) -> Result<Option<(ExecutionTarget, Option<ModelSelection>)>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT target_device_id, target_path, model FROM conversations WHERE id = ?1",
+    )?;
+    let mut rows = statement.query([id.as_str()])?;
+    let Some(row) = rows.next()? else { return Ok(None) };
+    let (target, model) = target_and_model(row)?;
+    Ok(Some((execution_target(connection, &target)?, model)))
+}
+
+fn target_and_model(row: &Row<'_>) -> Result<(ConversationTarget, Option<ModelSelection>), StorageError> {
+    const TABLE: &str = "conversations";
+    let target = ConversationTarget {
+        device: decode(TABLE, "target_device_id", DeviceId::try_from(row.get::<_, String>("target_device_id")?))?,
+        path: row.get("target_path")?,
+    };
+    let model: Option<String> = row.get("model")?;
+    Ok((target, model.map(|text| json(TABLE, "model", &text)).transpose()?))
+}
+
 /// A `conversations` row, read from its columns in `CONVERSATION_COLUMNS`.
 fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
     const TABLE: &str = "conversations";
-    let model: Option<String> = row.get("model")?;
-    let model = model.map(|text| json(TABLE, "model", &text)).transpose()?;
+    let (target, model) = target_and_model(row)?;
     Ok(ConversationRecord {
         id: decode(
             TABLE,
             "id",
             ConversationId::try_from(row.get::<_, String>("id")?),
         )?,
-        target: ConversationTarget {
-            device: decode(TABLE, "target_device_id", DeviceId::try_from(row.get::<_, String>("target_device_id")?))?,
-            path: row.get("target_path")?,
-        },
+        target,
         context_version: decode(
             TABLE,
             "context_version",
@@ -753,24 +773,25 @@ impl CoreStore {
     /// The devices beside its primary one where the conversation left
     /// something, first reached first.
     pub async fn reached_devices(&self, id: ConversationId) -> Result<Vec<DeviceId>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT device_id FROM conversation_devices WHERE conversation_id = ?1
-                 ORDER BY reached_at, rowid",
-            )?;
-            let mut rows = statement.query([id.as_str()])?;
-            let mut reached = Vec::new();
-            while let Some(row) = rows.next()? {
-                reached.push(decode(
-                    "conversation_devices",
-                    "device_id",
-                    DeviceId::try_from(row.get::<_, String>(0)?),
-                )?);
-            }
-            Ok(reached)
-        })
-        .await
+        self.call(move |connection, _| reached_in(connection, &id)).await
     }
+}
+
+pub(crate) fn reached_in(connection: &Connection, id: &ConversationId) -> Result<Vec<DeviceId>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT device_id FROM conversation_devices WHERE conversation_id = ?1
+         ORDER BY reached_at, rowid",
+    )?;
+    let mut rows = statement.query([id.as_str()])?;
+    let mut reached = Vec::new();
+    while let Some(row) = rows.next()? {
+        reached.push(decode(
+            "conversation_devices",
+            "device_id",
+            DeviceId::try_from(row.get::<_, String>(0)?),
+        )?);
+    }
+    Ok(reached)
 }
 
 /// The two ends of a target switch.

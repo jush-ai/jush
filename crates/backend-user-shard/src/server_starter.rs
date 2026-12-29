@@ -4,15 +4,17 @@ use std::collections::{BTreeSet, HashMap};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use jush_agent_session::AskedTurnEnd;
+use jush_agent_session::AskedEnd;
 use jush_backend_product_store::projects::ProjectsChanged;
 use jush_backend_cloud::CloudSide;
 use jush_backend_cloud::user_core::{CloudOfCore, UserCloud};
+use jush_core::control::Control;
 use jush_core::extensions::Extensions;
 use jush_core::pool::Opener;
 use jush_core_store::store::CoreStore;
 use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
+use jush_plugin_subagents::Runtime;
 use jush_provider_registry::entry::ProviderEntry;
 use jush_runner_client::DeviceLog;
 use jush_runner_protocol::wire::LinkedWorktree;
@@ -32,7 +34,7 @@ use crate::services::Services;
 use jush_core::Core;
 use crate::lent_media::LentJobs;
 use jush_core::starter::Starter;
-use jush_plugin_notifications::{Notified, Reach};
+use jush_plugin_notifications::{Delivery, Notified, Reach};
 
 /// What the server gives its pool: each user's store, opened with the user's
 /// list at the user's first call, and the server's starter and side for each
@@ -52,7 +54,7 @@ impl Opener for ServerOpener {
     }
 
     fn extensions(&self, user: &UserId) -> Extensions {
-        let list = self.0.product_stores.opened(user).expect("a user's list opens with the user's store");
+        let list = self.0.product_stores.list(user);
         Extensions::default()
             .with(ServerSide::new(self.0.clone(), ConversationList::new(list.clone())))
             .with(CloudSide::new(self.0.control.clone(), list, self.0.cloud.clone()))
@@ -70,13 +72,16 @@ impl Opener for ServerOpener {
 pub struct ServerStarter {
     user: UserId,
     services: Arc<Services>,
+    control: Rc<Runtime>,
     /// Weak: the core owns its starter.
     core: Weak<Core>,
 }
 
 impl ServerStarter {
     pub fn new(user: UserId, services: Arc<Services>, core: Weak<Core>) -> Self {
-        Self { user, services, core }
+        let control = Rc::new(Runtime::new(core.clone(), services.product_stores.members(&user))
+            .on_change(crate::list::pools::member_changed));
+        Self { user, services, core, control }
     }
 
     /// The server's route `path` as it is reached from outside; none while
@@ -94,7 +99,19 @@ impl ServerStarter {
     async fn schedules_message(&self, message: serde_json::Value) -> Result<serde_json::Value, String> {
         use jush_plugin_schedules::ToServer;
         let message: ToServer = serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+        let core = self.core.upgrade().ok_or("the core is closing")?;
+        use crate::list::schedules;
+        use jush_conversation_list_protocol::encode;
         match message {
+            ToServer::Commit { changes, secret } => Ok(encode(&schedules::commit(&core, changes, secret).await.map_err(|e| e.to_string())?)),
+            ToServer::Target { conversation } => Ok(encode(&schedules::target(&core, conversation).await.map_err(|e| e.to_string())?)),
+            ToServer::Receipt { conversation, id, unread, facts } => {
+                Ok(encode(&schedules::receipt(&core, conversation, id, unread, facts).await.map_err(|e| e.to_string())?))
+            }
+            ToServer::Result { conversation, id } => Ok(encode(&schedules::result(&core, conversation, id).await?)),
+            ToServer::Finish { source, end, to } => {
+                Ok(encode(&schedules::finish(&core, source, end, to).await.map_err(|e| e.to_string())?))
+            }
             ToServer::Owns { schedule } => {
                 self.services
                     .control
@@ -154,18 +171,27 @@ impl ServerStarter {
     /// it.
     async fn notify(&self, message: PushMessage) -> Result<Notified, StorageError> {
         let Some(core) = self.core.upgrade() else {
-            return Ok(Notified::Nowhere {});
+            return Ok(Notified { marked: false, delivery: Delivery::Nowhere {} });
         };
         let side = ServerSide::of(&core);
         let in_use = side.pages.in_use();
         let recipients = side.recipients(&self.user, &message, &in_use).await?;
-        let notified = match (recipients.now.len(), recipients.shown) {
-            (0, 0) => Notified::Nowhere {},
-            (0, _) => Notified::Shown {},
-            (to, _) => Notified::Sending { to },
+        let marked = match &message {
+            PushMessage::Agent { conversation_id, .. } => {
+                if let Some(shown) = ConversationList::of(&core).store().mark_notified(conversation_id.clone()).await? {
+                    core.mark(jush_core_sync::Part::Conversation(shown));
+                    true
+                } else { false }
+            }
+            _ => false,
+        };
+        let delivery = match (recipients.now.len(), recipients.shown) {
+            (0, 0) => Delivery::Nowhere {},
+            (0, _) => Delivery::Shown {},
+            (to, _) => Delivery::Sending { to },
         };
         ServerSide::deliver(&core, message, recipients);
-        Ok(notified)
+        Ok(Notified { marked, delivery })
     }
 
     /// Tells the schedules plugin that an agent notified the user while it
@@ -261,9 +287,30 @@ impl ServerCore for Core {
 }
 
 impl Starter for ServerStarter {
+    fn control(&self) -> Rc<dyn Control> { self.control.clone() }
+
+    fn hold_for_delivery<'a>(
+        &'a self, id: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<Option<jush_shared_gates::GateLease>, String>> {
+        Box::pin(async move {
+            let core = self.core.upgrade().ok_or("the backend is shutting down")?;
+            ConversationList::of(&core).hold_for_delivery(&core, id).await
+        })
+    }
+
+    fn metadata<'a>(
+        &'a self, id: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<jush_core::starter::HostMetadata, StorageError>> {
+        Box::pin(async move {
+            let core = self.core.upgrade().ok_or(StorageError::Closed)?;
+            crate::list::pools::metadata(&core, id).await
+        })
+    }
+
     fn opened(&self) -> LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             let Some(core) = self.core.upgrade() else { return };
+            crate::list::pools::follow(&core);
             if let Err(error) = port_forwards::give(&core).await {
                 // They run from the next change on.
                 tracing::error!(event = "port_forwards.read_failed", user = %self.user, error = &error as &dyn std::error::Error, "the core was not given the user's port forwards");
@@ -401,7 +448,7 @@ impl Starter for ServerStarter {
 
     /// A turn that an ACP client shows is the client's, as a page in front of
     /// the user shows it.
-    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd> {
+    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedEnd>) -> Option<AskedEnd> {
         match self.core.upgrade() {
             Some(core) => ShownTurns::of(&core).unshown(conversation, ends),
             None => ends.into_iter().last(),
@@ -437,6 +484,11 @@ impl Starter for ServerStarter {
                 jush_plugin_notifications::PLUGIN => self.notifications_message(message).await,
                 jush_plugin_credentials::PLUGIN => self.credentials_message(message).await,
                 jush_plugin_schedules::PLUGIN => self.schedules_message(message).await,
+                jush_plugin_workflows::PLUGIN => {
+                    let core = self.core.upgrade().ok_or("the core is closing")?;
+                    let request = serde_json::from_value(message).map_err(|error| format!("the message does not read: {error}"))?;
+                    crate::list::pools::answer(&core, request).await
+                }
                 jush_plugin_conversations::PLUGIN => {
                     let core = self.core.upgrade().ok_or("the core is closing")?;
                     let message =

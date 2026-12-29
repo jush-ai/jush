@@ -8,6 +8,8 @@
 //!
 //! The closure it takes is synchronous and ends before any await. Each
 //! change's events reach the listeners after the state is released.
+//! The core compares each waiting collection only after mutable access.
+//! Streaming more text doesn't walk the queues or copy waiting input.
 //!
 //! ```text
 //!   connection
@@ -32,9 +34,9 @@
 //! The phase, the visible queue and whether the session has settled are derived
 //! from one status and the waiting actions; no second flag records them.
 //!
-//! - The session is idle only once the save that ends an action has committed
-//!   and no other action starts. A client that sees `idle` can edit at once,
-//!   and what it then reads from the backend includes the finished turn.
+//! - Idle means the action's last save returned and no other action
+//!   started. A failed save leaves changes in the session. Only the save
+//!   order can say whether the store has caught up.
 //! - A send is never refused for being busy: it waits in the queue, and its
 //!   message id makes a repeated send harmless.
 //! - `retry`, `resume` and `compact` need an idle session.
@@ -44,10 +46,38 @@
 //! - A steer is never refused while the session is open: one no model's turn
 //!   takes opens the next turn.
 //!
+//! # Taking input
+//!
+//! `core::mail` commits an ordinary agent message in the checkpoint queue
+//! before publishing it to the session. Rejecting it leaves nothing for
+//! another turn to take. An assignment append, report, requested reply
+//! or product notice keeps its own recovery rules.
+//!
+//! The worker asks `turn::opening` to send, continue, retry, resume, or
+//! edit. Only the turn module can enter its request loop. A new action
+//! must account for work already in the history, not just what the loop
+//! takes from the queue. The loop names the boundary it reached.
+//! `core::intake` requires assignment admission for a member's requested
+//! reply, checks the address again after admission, takes input in one
+//! state change and saves what must survive before the model sees it.
+//! Closing a turn can also record input, but starts no request. Stop needn't
+//! wait for that save.
+//!
+//! A timer identifies a failure. An owned turn must recover the original
+//! opening from its checkpoint and obtain admission before rewriting it.
+//! Saving mail while admission is pending does not start a new turn.
+//!
 //! # Cancellation
 //!
 //! A turn races provider streams, tools, backoff sleeps and admission waits
-//! against its cancellation token and drops them. It never races a store save.
+//! against its cancellation token and drops them. Stop needn't wait for a
+//! reply check after withdrawal. A hold that can still record a reply
+//! checks its address at the stop. An unchecked reply waits even if an
+//! older failed turn could take it without running an action. Only its
+//! own admitted opening goes ahead of the queue on recovery. No
+//! cancellation races a store save. The stopping page gets the result
+//! before the closing save. A separate check follows that stop, not the
+//! session's latest change or its next idle phase.
 //!
 //! Work that must outlive its waiter is owned by a task of the session, never
 //! by the waiting future.
@@ -89,7 +119,7 @@ pub mod testing {
 
 use tracing::Instrument as _;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::HashSet,
     future::Future,
     pin::Pin,
@@ -100,7 +130,7 @@ use std::{
 };
 
 use jush_agent_store::{
-    Checkpoint, CheckpointUpdate, Kind, RunningCommand, SessionStore, StoreError, Watch, media::HeldMedia,
+    Checkpoint, CheckpointUpdate, ExecutionInput, Kind, RunningCommand, SessionStore, StoreError, media::HeldMedia,
 };
 use jush_agent_transcript::{
     Earlier, ForkEnd, IdSource, TranscriptLog, last_answer, last_failure, nothing_to_clear,
@@ -109,7 +139,7 @@ use jush_conversation_lane_protocol::{AbortResult, AgentCode, Refusal, RequestOu
 use jush_provider_common::{Ahead, ProviderFailure, ProviderRuntime, RequestLimits};
 use jush_shared_gates::SerialGate;
 use jush_shared_types::{Attribution, Labels, MessageComment,
-    AgentMessage, SentBy, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
+    SentBy, Block, BlockId, Clock, ContextUsage, ErrorBlock, ModelSelection, NodeId, PendingCall,
     PendingSteer, PictureCopy, ProviderErrorDiagnostics, QueuedMessage, SessionPhase, ShellToolView, ShellViewStatus,
     TextBlock, Timestamp, ToolResultContentBlock, ToolView, TurnId, UserContentBlock,
 };
@@ -120,20 +150,23 @@ use tokio_util::task::AbortOnDropHandle;
 
 pub use compaction::{CompactionConfig, compaction_refusal, token_threshold};
 pub use editing::ForkError;
+pub use input::Notice;
+pub use jush_agent_transcript::AskedEnd;
+pub use persist::StopSave;
 pub use editing::{
     Edit, EditCheck, EditComment, EditContent, EditError, EditSubmission, ForkSeed, accepted, edit_digest, fork_seed, regenerate_digest,
 };
 pub use retry::RetryPolicy;
 pub use window::{LatestPage, latest_page};
 pub use runtime::{
-    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt,
+    Arrival, Arrived, CallCommand, CommandLook, ContextMeta, InputDecision, InputOwner, InputPolicy, NewContext, PromptLayer, RunningWork, SeenContext, SessionRuntime, StartedCommand, SystemPrompt, TurnAdmission, TurnSource,
     StepOutcomes, ToolEffect, ToolFailure, ToolInvocation, ToolOutcome,
 };
 
 use self::{
     bus::EventBus,
     cancel::TurnCancel,
-    core::{AbortStep, ActionKind, CoreParts, ProviderSlot, SessionCore},
+    core::{AbortStep, ActionKind, CoreParts, ProviderSlot, Resume, SessionCore},
     input::InputQueue,
     reports::Watched,
 };
@@ -188,8 +221,13 @@ pub struct Continuation {
     /// The checkpoint says a turn was running: the process died in it, or
     /// dispose stopped it.
     pub interrupted: bool,
+    /// The owner may already have committed an opening from the checkpoint.
+    pub first_input: Option<ExecutionInput>,
     /// The messages queued in the checkpoint, in order.
     pub queued: Vec<QueuedMessage>,
+    /// The same commands that matched the interrupted calls. The node
+    /// takes them up before the session starts watching them.
+    pub running: Vec<RunningCommand>,
 }
 
 /// A change of the model selection, with the runtime it needs when its
@@ -250,6 +288,14 @@ pub enum ActionEnd {
 pub(crate) type ActionResult = Result<ActionEnd, Box<ErrorReport>>;
 
 type ActionReply = oneshot::Sender<ActionResult>;
+
+/// Identifies one running action across a wait. A retry takes over the
+/// original turn ID after the rewind, but keeps its own cancellation.
+pub struct ActiveTurn(Rc<TurnCancel>);
+
+impl PartialEq for ActiveTurn {
+    fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
+}
 
 /// Resolves when an admitted action ends. Dropping it does nothing.
 pub struct ActionHandle(oneshot::Receiver<ActionResult>);
@@ -320,6 +366,30 @@ impl SteerError {
     }
 }
 
+/// The coordinator's exclusive turn for the conversation receiving work.
+pub type InputPermit = jush_shared_gates::KeyedPermit<NodeId>;
+
+/// Whether an admitted agent message woke the session (or queued into a
+/// running turn) or was held in the transcript of a failed turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentMessageDelivery {
+    /// Queued into a running turn or opened a new continuation turn.
+    Woke,
+    /// Written into the last failed turn, whose failure has not passed yet.
+    HeldByFailure,
+}
+
+/// What a failed turn that took input while it waited does once its failure
+/// has passed ([`AgentSession::failure_passed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TakenInput {
+    /// The turn goes on with it.
+    GoesOn,
+    /// It stays for what arrives next, as for a turn that failed long before
+    /// its conversation opened.
+    Stays,
+}
+
 /// Why an agent message was refused (`crates/agent-session/src/input.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AgentMessageError {
@@ -335,7 +405,7 @@ pub enum AgentMessageError {
     Closed,
     #[error("A message edit is being prepared")]
     Editing,
-    /// The admission is not durable: its save failed.
+    /// The session could not check or save the message.
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -497,6 +567,13 @@ impl From<StoreError> for TurnError {
     }
 }
 
+/// The event that can resume an idle root. A timer can identify a
+/// failure, never choose an assignment or turn a resume into a wake.
+pub enum AutomaticResume<'a> {
+    AtRetry(&'a BlockId),
+    AfterRestart(&'a str),
+}
+
 /// Whether the session will do anything more by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
@@ -514,17 +591,19 @@ pub struct Status {
     pub settle: Settle,
     /// An agent message or a command report waits for a boundary.
     pub input: bool,
-    /// A command the session's calls left running still runs, and will
-    /// report to it (`crates/agent-session/src/reports.rs`).
+    /// The session still watches a command, including a service, for its
+    /// end report. The command may have exited before the result is readable.
     pub commands: bool,
     /// One of those commands is not a service: its end is what the session
     /// waits for, where one that runs until stopped is not waited for.
     pub awaited: bool,
+    /// A turn runs that nothing has stopped. One that ended or was stopped
+    /// still saves its end for a moment, during which the session acts and
+    /// may begin the next.
+    pub turn_goes_on: bool,
 }
 
-/// What a session is doing, as a supervisor observes it
-/// (`crates/agent-server/src/server/tree/supervisor.rs`); not the phase that
-/// `phase` frames carry.
+/// What a session is doing, not the phase that `phase` frames carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Execution {
@@ -584,9 +663,6 @@ pub(crate) struct SessionShared {
     persist_wake: Rc<Notify>,
     /// Tells a waiting fork that the runtime is back in its slot.
     runtime_returned: Notify,
-    /// Whether a dispose saved, or is saving, the final checkpoint: only the
-    /// first does.
-    finalized: Cell<bool>,
     runtime: Rc<dyn SessionRuntime>,
     store: Rc<dyn SessionStore>,
     ids: Rc<dyn IdSource>,
@@ -658,6 +734,19 @@ impl SessionShared {
     fn return_runtime(&self, runtime: Box<dyn ProviderRuntime>) {
         self.update(|core| core.provider = ProviderSlot::Held(runtime));
         self.runtime_returned.notify_waiters();
+    }
+}
+
+/// The immediate answer to Stop, and a save to check only if it stopped something.
+pub struct Stopped {
+    pub result: AbortResult,
+    pub save: Option<StopSave>,
+}
+
+impl Stopped {
+    /// A member that changed turns while Stop waited had no target either.
+    pub fn nothing(can_abort_again: bool) -> Self {
+        Self { result: AbortResult { target: None, can_abort_again, given_back: None }, save: None }
     }
 }
 
@@ -733,6 +822,7 @@ impl AgentSession {
             edits: Vec::new(),
             account: None,
             turn_speed: None,
+            progress: None,
             one_request: false,
             request_turn: None,
             ids: deps.ids.clone(),
@@ -745,24 +835,22 @@ impl AgentSession {
     /// A session from its checkpoint.
     ///
     /// A tool call still marked executing completes as interrupted and never
-    /// runs again. `running` is the node's commands that the conversation
-    /// records as running. When it holds one of the call's commands, the call
-    /// names that command, which then reports to the node as one a call left
-    /// running does.
+    /// runs again. A command the call registered reports to the node even
+    /// if it has already left `running`, the commands still to take up.
     ///
     /// The restored session:
     ///
     /// - is idle;
-    /// - watches again the commands its calls left running;
-    /// - hands back its queue and whether a turn was interrupted.
+    /// - watches its commands again at [`Self::wake`];
+    /// - hands back its commands, queue and whether a turn was interrupted.
     ///
     /// Waiting input arrives only once the restored hold is in place, before
     /// any watch starts:
     ///
     /// - A root's interrupted turn ends with its interruption record, which
     ///   holds what arrives as any failed root's turn does.
-    /// - A child is held until its supervisor looks at it or its next action
-    ///   starts (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// - An owner can hold a session until it checks its work or the next
+    ///   action starts.
     ///
     /// The session holds the checkpoint's window. Of a checkpoint that holds
     /// its whole path, such as a Fork's seed, it holds the blocks from its last
@@ -773,7 +861,7 @@ impl AgentSession {
         id: NodeId,
         runtime: Box<dyn ProviderRuntime>,
         deps: SessionDeps,
-        running: &[RunningCommand],
+        running: Vec<RunningCommand>,
     ) -> Result<(Self, Continuation), RestoreError> {
         let Checkpoint {
             state,
@@ -804,29 +892,15 @@ impl AgentSession {
             .starting_at(start, earlier);
         // Every row it holds is stored.
         transcript.release_before(transcript.replay_start());
-        let mut watched = Watched::default();
-        for watch in &state.watches {
-            watched.add(watch.command_id.clone(), watch.watch);
-        }
-        for call in transcript.pending_tool_calls() {
-            let started = running
-                .iter()
-                .find(|running| running.tool_use_id == call.tool_use_id);
-            let command = started.map(|running| running.command.clone());
-            core::log_interrupted(&deps.runtime.log_span(), &id, None, &call, &core::CallEnd::Crashed, command.as_ref());
-            let text = core::interrupted_text(&core::CallEnd::Crashed, command.as_ref());
-            // The call keeps naming the command it started, which runs as
-            // far as the conversation knows, so that its later report and
-            // notice find their call.
-            let view = command
-                .clone()
-                .map(|command| ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running)));
-            if let Some(started) = started
-                && watched.get(&started.command).is_none()
-            {
-                // It wakes the node as its call asked, which its record kept.
-                watched.add(started.command.clone(), Watch::started(started.service));
-            }
+        let interrupted_calls = transcript.pending_tool_calls();
+        let watched = Watched::restored(&state.watches, &interrupted_calls);
+        for call in interrupted_calls {
+            let command = call.command.as_ref();
+            core::log_interrupted(&deps.runtime.log_span(), &id, None, &call, &core::CallEnd::Crashed, command);
+            let text = core::interrupted_text(&core::CallEnd::Crashed, command);
+            let view = call.command.map(|command| {
+                ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running))
+            });
             transcript.complete_tool_call(
                 &call.tool_use_id,
                 vec![ToolResultContentBlock::Text { text }],
@@ -848,16 +922,14 @@ impl AgentSession {
             edits: state.edits,
             account: state.account,
             turn_speed: state.turn_speed,
+            progress: state.progress,
             one_request: false,
             request_turn: None,
             ids: deps.ids.clone(),
             clock: deps.clock.clone(),
             runtime: deps.runtime.clone(),
         };
-        let continuation = Continuation {
-            interrupted,
-            queued: state.queue,
-        };
+        let continuation = Continuation { interrupted, first_input: None, queued: state.queue, running };
         let user_recovers = deps.runtime.user_recovers_turns();
         let session = Self::start(SessionCore::new(parts), deps);
         // The rows the store holds are current; the completed calls mark
@@ -870,18 +942,15 @@ impl AgentSession {
             } else if interrupted {
                 core.record_interruption();
             }
+            core.note_restored_failure();
             core.commit();
         });
-        let commands = session.shared.read(|core| core.watched.commands());
-        for command in &commands {
-            reports::start_watch(&session.shared, command);
-        }
         Ok((session, continuation))
     }
 
     fn start(core: SessionCore, deps: SessionDeps) -> Self {
         let span = core.span.clone();
-        let status = core.status();
+        let status = core.published_status();
         let send_now = core.send_now_pending();
         let arrivals = core.arrivals();
         let shared = Rc::new(SessionShared {
@@ -894,7 +963,6 @@ impl AgentSession {
             work: Rc::new(Notify::new()),
             persist_wake: Rc::new(Notify::new()),
             runtime_returned: Notify::new(),
-            finalized: Cell::new(false),
             runtime: deps.runtime,
             store: deps.store,
             ids: deps.ids,
@@ -925,6 +993,7 @@ impl AgentSession {
     pub fn first_checkpoint(&self) -> CheckpointUpdate {
         self.shared.read(|core| CheckpointUpdate {
             state: core.checkpoint_state(),
+            withdrawn_schedules: Vec::new(),
             changed_blocks: Vec::new(),
             block_count: 0,
             moved_from: None,
@@ -968,6 +1037,12 @@ impl AgentSession {
     /// What the vendor of the model current now takes in one request.
     pub fn request_limits(&self) -> RequestLimits {
         self.shared.read(|core| core.request_limits())
+    }
+
+    /// Whether a picture may enter the transcript as WebP, for the model
+    /// current now.
+    pub fn reads_webp(&self) -> bool {
+        self.shared.read(|core| core.request_limits().reads_webp(&core.model.model))
     }
 
     /// The transcript's version, without copying its blocks.
@@ -1048,7 +1123,7 @@ impl AgentSession {
         self.shared.read(SessionCore::queued_messages)
     }
 
-    /// The human steers accepted and not yet written.
+    /// The steers accepted and not yet written.
     pub fn pending_steers(&self) -> Vec<PendingSteer> {
         self.shared.read(SessionCore::pending_steers)
     }
@@ -1056,7 +1131,7 @@ impl AgentSession {
     /// The message the running turn started with, until its `user` block is
     /// written.
     pub fn starting(&self) -> Option<QueuedMessage> {
-        self.shared.read(SessionCore::starting)
+        self.shared.read(|core| core.starting().cloned())
     }
 
     /// The calls the model is writing.
@@ -1079,11 +1154,10 @@ impl AgentSession {
             .read(|core| last_failure(core.transcript.blocks()).map(|error| error.id.clone()))
     }
 
-    /// The block that ended the latest ended turn, the one a conversation's
-    /// summary names: what a turn that ends later is told apart from.
-    pub fn ended_turn(&self) -> Option<BlockId> {
-        self.shared
-            .read(|core| jush_agent_transcript::ended_turn(core.transcript.blocks()).map(|block| block.id().clone()))
+    /// Takes the terminal block the last execution wrote since the previous
+    /// rest. This identifies what to look up, not evidence of a saved answer.
+    pub fn take_execution_end(&self) -> Option<BlockId> {
+        self.shared.update(|core| core.execution_end.take())
     }
 
     /// The latest ended turn as it ended: the block that ended it, how, and
@@ -1123,7 +1197,7 @@ impl AgentSession {
             match core.transcript.find(&message) {
                 Some(Block::AgentMessage(joined)) => core.runs_turn(&joined.turn_id).then_some(LiveTurn::Running),
                 Some(_) => None,
-                None => core.inputs.contains(message.as_str()).then_some(LiveTurn::Queued),
+                None => core.awaiting_input(&message).then_some(LiveTurn::Queued),
             }
         })
     }
@@ -1133,29 +1207,18 @@ impl AgentSession {
         self.shared.read(|core| core.unfinished_turn().cloned())
     }
 
-    /// Takes the turns the user asked for that ended with an answer or an
+    /// Takes the turns the user is to hear of that ended with an answer or an
     /// error since the last take, as they ended, in order.
     ///
-    /// The user asked for a turn that their own message or steer started or
-    /// joined, or that continues work they last asked for; not one a
-    /// plugin's message or another conversation's started, nor one that
-    /// continues it, until the user writes again. Each turn is judged as its
+    /// That is a turn the user's own message or steer started or joined, or
+    /// the message of a schedule whose runs mark the conversation unread; not
+    /// one another schedule's or another conversation's message started. One a
+    /// command's end or a subagent's message woke is as the turn before it was
+    /// ([`jush_agent_store::work_of`]). Each turn is judged as its
     /// inputs and its end arrive, so a compaction or a retry since changes
     /// nothing.
-    pub fn take_turn_ends_asked_by_user(&self) -> Vec<AskedTurnEnd> {
-        let ends = self.shared.update(|core| core.transcript.take_asked_ends());
-        ends.into_iter()
-            .map(|end| AskedTurnEnd {
-                request: end.request,
-                end: EndedTurn {
-                    id: end.id,
-                    at: end.at,
-                    outcome: if end.error.is_some() { TurnOutcome::Failed } else { TurnOutcome::Answered },
-                    answer: end.answer,
-                    error: end.error,
-                },
-            })
-            .collect()
+    pub fn take_turn_ends_asked_by_user(&self) -> Vec<AskedEnd> {
+        self.shared.update(|core| core.transcript.take_asked_ends())
     }
 
     /// The record of the last turn when it failed: the `error` block that
@@ -1199,8 +1262,15 @@ impl AgentSession {
     }
 
     /// Submits a message, which may be a plugin's.
-    pub fn send_message(&self, message: QueuedMessage) -> Result<ActionHandle, AdmissionError> {
-        self.shared.update(|core| core.admit_send(message))
+    pub fn send_message(&self, mut message: QueuedMessage) -> Result<ActionHandle, AdmissionError> {
+        let author = message.sent_by.take().into();
+        self.shared.update(|core| core.admit_send(message, author))
+    }
+
+    /// Submits the owner's required opening. The owner verifies this
+    /// exact input again when the turn starts, including after recovery.
+    pub fn send_opening(&self, message: QueuedMessage) -> Result<ActionHandle, AdmissionError> {
+        self.shared.update(|core| core.admit_send(message, core::Author::Owner))
     }
 
     /// Rewinds the last input turn and runs it again.
@@ -1214,10 +1284,24 @@ impl AgentSession {
     /// own for a resume of its own, such as a subagent's after a backend
     /// restart.
     pub fn resume(&self, reason: Option<&str>) -> Result<ActionHandle, AdmissionError> {
+        self.shared.update(|core| core.admit(ActionKind::Resume(Resume::User(reason.map(str::to_owned)))))
+    }
+
+    /// Check and enqueue in one step. Admission to the assignment comes
+    /// later, under the action's lease and before any change to history.
+    pub fn resume_automatically(&self, event: AutomaticResume<'_>) -> Result<bool, AdmissionError> {
         self.shared.update(|core| {
-            core.admit(ActionKind::Resume {
-                reason: reason.map(str::to_owned),
-            })
+            if core.phase() != SessionPhase::Idle { return Ok(false) }
+            let Some(failure) = core.transcript.turn_failure() else { return Ok(false) };
+            let resume = match event {
+                AutomaticResume::AtRetry(id) if id == &failure.id => Resume::AtRetry(id.clone()),
+                AutomaticResume::AfterRestart(reason) if failure.code.as_deref() == Some(jush_agent_store::INTERRUPTED_CODE) => {
+                    Resume::AfterRestart(reason.to_owned())
+                }
+                _ => return Ok(false),
+            };
+            drop(core.admit(ActionKind::Resume(resume))?);
+            Ok(true)
         })
     }
 
@@ -1244,6 +1328,15 @@ impl AgentSession {
     /// session's estimate at the moment this returns.
     pub async fn held_context_usage(&self) -> Option<ContextUsage> {
         compaction::held_context_usage(&self.shared).await
+    }
+
+    /// The estimated tokens of the session's next request, without reading a
+    /// blob or computing the context card's breakdown rows.
+    ///
+    /// None while a model switch is pending or a weighed block references a
+    /// medium the session holds nothing for.
+    pub async fn held_context_tokens(&self) -> Option<u64> {
+        compaction::held_context_tokens(&self.shared).await
     }
 
     /// Why the user's `compact` would be refused now, or none when it is taken.
@@ -1303,25 +1396,46 @@ impl AgentSession {
     /// Adds input to the running turn at its next boundary, or starts a turn
     /// with it when no turn takes it.
     pub fn steer(&self, content: Vec<UserContentBlock>, id: BlockId) -> Result<(), SteerError> {
-        self.steer_message(content, Vec::new(), Attribution::default(), id)
+        self.steer_with_attribution(content, Vec::new(), Attribution::default(), id)
     }
 
     /// A steer as a page or a program sends it: with comments on the
     /// reply's words, which the model reads before its content, its labels,
     /// and the assignment it continues when it opens a turn of its own.
-    pub fn steer_message(
+    pub fn steer_with_attribution(
         &self,
         content: Vec<UserContentBlock>,
         comments: Vec<MessageComment>,
         attribution: Attribution,
         id: BlockId,
     ) -> Result<(), SteerError> {
-        self.shared.update(|core| core.steer(id, content, comments, attribution))
+        let id = TurnId::try_from(id.into_string()).expect("a block id is not empty");
+        self.steer_message(QueuedMessage {
+            id, content, comments, sent_by: None,
+            labels: attribution.labels, assignment_id: attribution.assignment_id,
+        })
+    }
+
+    /// [`steer_with_attribution`](Self::steer_with_attribution) with a message,
+    /// which may be a schedule's run's. Its id becomes its `steer` block's.
+    pub fn steer_message(&self, message: QueuedMessage) -> Result<(), SteerError> {
+        self.steer_ordered(message, None)
+    }
+
+    /// Does not let a new steer overtake an earlier queued message from
+    /// the same plugin with the same value of its ordering fact.
+    pub fn steer_ordered(&self, message: QueuedMessage, order_by: Option<&str>) -> Result<(), SteerError> {
+        self.shared.update(|core| core.steer(message, order_by))
     }
 
     /// Withdraws a pending steer; an id that is not pending changes nothing.
     pub fn cancel_pending_steer(&self, id: &BlockId) -> bool {
         self.shared.update(|core| core.cancel_steer(id))
+    }
+
+    /// Withdraws every pending steer.
+    pub fn clear_pending_steers(&self) {
+        self.shared.update(SessionCore::clear_steers);
     }
 
     /// Delivers a pending steer now: the running round is cut short
@@ -1331,41 +1445,26 @@ impl AgentSession {
         self.shared.update(|core| core.steer_now(id))
     }
 
-    /// Admits a message from another agent of the tree; it returns once the
-    /// admission is saved (`crates/agent-session/src/input.rs`).
-    pub async fn accept_agent_message(
-        &self,
-        message: AgentMessage,
-    ) -> Result<(), AgentMessageError> {
-        if let Err(report) = garde::Validate::validate(&message) {
-            return Err(AgentMessageError::Invalid(report.to_string()));
+    /// An interrupted turn can take waiting input before its first model
+    /// request. Check the member's address before releasing the checkpoint.
+    pub async fn restore_inbox(&self) -> Result<(), String> {
+        if self.shared.read(SessionCore::needs_inbox_check) {
+            let policy = self.shared.runtime.input_policy().await?;
+            self.shared.update(|core| core.restore_inbox(&policy))?;
         }
-        // A message whose block is before the window is admitted once too:
-        // its block is read from the store, while the save order keeps the
-        // window where it is.
-        if self.shared.read(|core| core.transcript.start()) == 0 {
-            self.shared.update(|core| core.admit_agent_message(message, None))?;
-        } else {
-            let _turn = self.shared.persist_gate.acquire().await;
-            let unheld = self.shared.read(|core| {
-                core.transcript.start() > 0
-                    && core.transcript.position(&message.id).is_none()
-                    && !core.inputs.contains(message.id.as_str())
-            });
-            let stored = match unheld {
-                true => match self.shared.store.position(&message.id).await? {
-                    Some(at) => self.shared.store.blocks(at..at + 1).await?.blocks.pop(),
-                    None => None,
-                },
-                false => None,
-            };
-            self.shared
-                .update(|core| core.admit_agent_message(message, stored.as_ref()))?;
-        }
-        // A message admitted before is saved already, or its save is under
-        // way ahead of this one; either way it is durable when this returns.
-        persist::flush(&self.shared).await?;
         Ok(())
+    }
+
+    /// Restore a committed opening before replaying later queued messages.
+    /// An uncommitted reply still yields to the user's next message.
+    pub fn restore_opening(&self, first: &TurnId) {
+        self.shared.update(|core| core.restore_opening(first));
+    }
+
+    /// Retire unconsumed replies when the assignment changes. A saved
+    /// transcript block is never withdrawn.
+    pub fn retain_replies(&self, policy: &InputPolicy) -> Result<(), String> {
+        self.shared.update(|core| core.retain_replies(policy))
     }
 
     /// What the session knows of an edit request before its uploads are
@@ -1439,6 +1538,10 @@ impl AgentSession {
         self.shared.read(|core| core.took(id))
     }
 
+    pub fn knows_turn(&self, id: &TurnId) -> bool {
+        self.shared.read(|core| core.knows_turn(id))
+    }
+
     /// Whether the tool call `id` is on the transcript's current path.
     pub fn holds_call(&self, id: &BlockId) -> bool {
         self.shared.read(|core| core.transcript.holds_call(id))
@@ -1452,7 +1555,7 @@ impl AgentSession {
 
     /// Whether the input `id` waits to be taken into a turn.
     pub fn waits(&self, id: &BlockId) -> bool {
-        self.shared.read(|core| core.transcript.position(id).is_none() && core.inputs.contains(id.as_str()))
+        self.shared.read(|core| core.transcript.position(id).is_none() && core.inputs().contains(id.as_str()))
     }
 
     /// The node's checkpoint store, where the blocks before the window
@@ -1538,9 +1641,11 @@ impl AgentSession {
         fork_seed(&*self.shared.store, start, &window, state, end).await
     }
 
-    /// Opens a continuation for input that waits, when nothing runs: the
-    /// node's policy calls it once a restored session may act.
+    /// Resumes the watches and opens a continuation for waiting input.
+    /// Only after the node took up the commands and said which ones end
+    /// with earlier work: a watch must not race to adopt the same job.
     pub fn wake(&self) {
+        reports::resume_watches(&self.shared);
         self.shared.update(SessionCore::wake);
     }
 
@@ -1553,11 +1658,39 @@ impl AgentSession {
         self.shared.update(SessionCore::hold);
     }
 
+    /// Says that the node's work ended, and `commands`, which its calls left
+    /// running, end with it: their ends wait for the node's next turn and open
+    /// none (`crates/agent-session/src/reports.rs`).
+    pub fn end_with_work(&self, commands: Vec<jush_shared_types::CommandId>) {
+        self.shared.update(|core| core.end_with_work(commands));
+    }
+
+    /// The commands that end with work of the node that has ended.
+    pub fn ending_commands(&self) -> Vec<jush_shared_types::CommandId> {
+        self.shared.read(|core| core.watched.ending())
+    }
+
+    /// Commands the session still watches or whose report can wake it.
+    pub fn pending_commands(&self) -> Vec<jush_shared_types::CommandId> {
+        self.shared.read(|core| {
+            let mut commands = core.watched.commands();
+            commands.extend(core.inputs().report_commands().cloned());
+            commands
+        })
+    }
+
     /// Says that the failure of the failed turn whose record is `failure` has
     /// passed: a request could succeed again, so input that arrives from now on
-    /// opens a turn. The turn's Resume stays the user's.
-    pub fn failure_passed(&self, failure: &BlockId) {
-        self.shared.update(|core| core.failure_passed(failure));
+    /// opens a turn, and the turn goes on with what it took as `taken` says.
+    /// Without any, its Resume stays the user's. Answers whether it goes on.
+    pub fn failure_passed(&self, failure: &BlockId, taken: TakenInput) -> bool {
+        self.shared.update(|core| core.failure_passed(failure, taken))
+    }
+
+    /// Whether the last turn failed before the session was restored and took
+    /// nothing since, so what it holds may be of any age.
+    pub fn failed_before_restore(&self) -> bool {
+        self.shared.read(SessionCore::failed_before_restore)
     }
 
     /// Lets waiting input open a continuation again after
@@ -1566,29 +1699,36 @@ impl AgentSession {
         self.shared.update(SessionCore::release);
     }
 
+    /// A member's Stop must still refer to this turn after the coordinator
+    /// has waited for the assignment and closed its return address.
+    pub fn active_turn(&self) -> Option<ActiveTurn> {
+        self.shared.read(|core| core.active_turn().cloned().map(ActiveTurn))
+    }
+
     /// Stops one thing: the running action, which has recorded the stop
     /// when this returns; else the first waiting action. Whether another
     /// `abort` would stop more is read when the stop is recorded.
     pub async fn abort(&self) -> AbortResult {
-        match self.shared.update(SessionCore::abort_step) {
+        self.abort_with_save().await.result
+    }
+
+    /// Answers at the same point as `abort`. Checking the save later can't
+    /// stop the next action or mistake that action's changes for this stop.
+    pub async fn abort_with_save(&self) -> Stopped {
+        let (target, can_abort_again, given_back, position) = match self.shared.update(SessionCore::abort_step) {
             AbortStep::Running { target, cancel } => {
-                let can_abort_again = cancel.recorded().await;
-                AbortResult {
-                    target: Some(target),
-                    can_abort_again,
-                    given_back: cancel.take_given_back(),
-                }
+                let (again, position) = cancel.recorded().await;
+                (target, again, cancel.take_given_back(), position)
             }
-            AbortStep::Removed(target) => AbortResult {
-                target: Some(target),
-                can_abort_again: self.shared.read(SessionCore::can_abort_again),
-                given_back: None,
-            },
-            AbortStep::Nothing => AbortResult {
-                target: None,
-                can_abort_again: false,
-                given_back: None,
-            },
+            AbortStep::Removed(target) => {
+                let position = self.shared.core.borrow_mut().persist.stopped();
+                (target, self.shared.read(SessionCore::can_abort_again), None, position)
+            }
+            AbortStep::Nothing => return Stopped::nothing(false),
+        };
+        Stopped {
+            result: AbortResult { target: Some(target), can_abort_again, given_back },
+            save: Some(StopSave { session: self.shared.clone(), position }),
         }
     }
 
@@ -1671,9 +1811,42 @@ impl AgentSession {
         }
     }
 
-    /// Saves now, after the saves ahead in the session's order.
+    /// Saves now, after the saves ahead in the session's order. A caller
+    /// behind the final save can't write to a later session's database.
     pub async fn flush(&self) -> Result<(), StoreError> {
-        persist::flush(&self.shared).await
+        persist::request(&self.shared, None).await
+    }
+
+    /// Tries to save until this session closes or `stop` ends the retries.
+    /// Keep a handle to the save order between attempts, not a permit:
+    /// another save can succeed in that interval. An idle unload mustn't
+    /// then cancel the caller before it can act on that success.
+    pub async fn flush_until(
+        &self, stop: impl Future<Output = ()>, failed: impl Fn(&StoreError),
+    ) -> Option<()> {
+        let _writer = self.shared.persist_gate.clone();
+        tokio::select! {
+            biased;
+            () = self.closed() => None,
+            saved = jush_shared_gates::retry_handoff(stop, || self.flush(), failed) => saved,
+        }
+    }
+
+    /// Whether an idle tree can let go of this session now. The save
+    /// order's other handles include writes that already took the dirty
+    /// rows, queued callers, and callers waiting to retry.
+    pub fn prepare_unload(&self) -> bool {
+        if self.shared.persist_gate.is_shared() { return false }
+        if self.shared.update(SessionCore::checkpoint_due) {
+            self.shared.persist_wake.notify_one();
+            return false;
+        }
+        true
+    }
+
+    async fn closed(&self) {
+        let mut status = self.status_watch();
+        let _ = status.wait_for(|status| status.settle == Settle::Closed).await;
     }
 
     /// Stops the session for good, at once and without waiting: it refuses
@@ -1693,26 +1866,17 @@ impl AgentSession {
     /// The error is a final checkpoint that could not be saved.
     pub async fn dispose(&self) -> Result<(), StoreError> {
         self.stop();
-        let mut status = self.shared.status.subscribe();
-        // The sender lives in the session this handle keeps alive.
-        let _ = status
-            .wait_for(|status| status.settle == Settle::Closed)
-            .await;
-        if self.shared.finalized.replace(true) {
-            return Ok(());
-        }
+        self.closed().await;
         let saved = {
             let _turn = self.shared.persist_gate.acquire().await;
-            // With the order held, the persister is between saves.
-            self.shared.persister.borrow_mut().take();
+            // The persister is between saves. Only the caller that takes
+            // it can write the final checkpoint and close the runtimes.
+            if self.shared.persister.borrow_mut().take().is_none() {
+                return Ok(());
+            }
             persist::write_if_dirty(&self.shared).await
         };
-        // The commands' watches end with the session; the final checkpoint
-        // keeps the commands.
-        let runtimes = self.shared.update(|core| {
-            core.watched.stop_watching();
-            core.take_runtimes()
-        });
+        let runtimes = self.shared.update(SessionCore::take_runtimes);
         for mut runtime in runtimes {
             runtime.close().await;
         }
@@ -1740,6 +1904,14 @@ impl AgentSession {
     /// at once unless the end of a turn holds them (`bus`).
     pub async fn delivered(&self) {
         self.shared.bus.delivered().await;
+    }
+
+    /// An admission saved in the queue can still need a wake after a
+    /// restart. Keep the sender's obligation until the session takes its
+    /// inputs and saves again, or closes for recovery to take over.
+    pub async fn inputs_taken(&self) {
+        let mut status = self.status_watch();
+        let _ = status.wait_for(|s| !s.input || s.settle == Settle::Closed).await;
     }
 
     pub fn status_watch(&self) -> watch::Receiver<Status> {
@@ -1779,6 +1951,9 @@ fn check_restored_input(
     let mut ids = HashSet::new();
     for input in agent_inputs {
         let message = &input.message;
+        if !input::valid_purpose(message, &input.purpose) {
+            return Err(RestoreError::Input(format!("agent message {} has inconsistent delivery", message.id)));
+        }
         if &message.recipient_id != node {
             return Err(RestoreError::Input(format!(
                 "agent message {} is addressed to {}",
@@ -1828,13 +2003,4 @@ pub struct EndedTurn {
     pub answer: Option<String>,
     /// What a failed turn failed with; none for any other.
     pub error: Option<ErrorBlock>,
-}
-
-/// The end of a turn the user asked for, as
-/// [`AgentSession::take_turn_ends_asked_by_user`] takes it: the request it
-/// answers, which the latest message before it names, and how it ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AskedTurnEnd {
-    pub request: Option<TurnId>,
-    pub end: EndedTurn,
 }

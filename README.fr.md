@@ -74,7 +74,7 @@ chaque option.
 - **Code** : modifiez des dépôts, lancez builds et tests, relisez chaque changement sous forme de diff.
 - **Recherche** : cherchez sur le web et lisez pages, PDF et documents.
 - **Vrai navigateur** : Jush pilote Chrome. Regardez-le et reprenez la main à tout moment.
-- **Apps mobiles** : installez et testez des apps sur simulateurs iOS et émulateurs Android.
+- **Apps mobiles** : installez et testez des apps sur simulateurs iOS, émulateurs Android et téléphones Android via adb.
 - **Fichiers et données** : documents, tableurs et images, rendus en pièces jointes.
 - **Images, vidéo et audio** : créés via les fournisseurs de modèles que vous ajoutez.
 - **Commentaires et questions** : sélectionnez des mots d’une réponse pour poser une question.

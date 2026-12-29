@@ -160,6 +160,14 @@ export const movedReceiptMessage: AgentMessage = {
   content: 'The user moved this conversation from Cloud (/home/jush/sessions/0f4e2a1c) to MacBook Pro (/Users/alex/code/photo-album). Files did not move. Check what this means for the work so far, and tell the user.',
   event: { type: 'moved', device: 'MacBook Pro', path: '/Users/alex/code/photo-album', home: '/Users/alex' },
 }
+/** A plugin's notice: the user went on with a Skydive task in its window, and it stopped. */
+export const pluginReceiptMessage: AgentMessage = {
+  id: 'plugin:skydive:7d0f2c1a',
+  recipientId: 'gallery-parent',
+  timestamp: '2026-09-12T12:10:00.000Z',
+  content: 'The user went on with sd1 on Browser t1 in its window.\nThe user: Yes, place it.\nSkydive: Order placed. Order number: 4821.\nsd1 stopped after 2 s.\nAnswer or go on with jush skydive send sd1 "<text>".\n',
+  event: { type: 'plugin_notice', plugin: 'Skydive', subject: 'Browser t1' },
+}
 /** A decision on a request to reach a device, and Jush's notice that a move the agent asked for failed. */
 export const organizeReceiptMessages: AgentMessage[] = [
   {
@@ -314,14 +322,11 @@ export const returnedShellTool = toolCall({
   }),
 })
 
-/**
- * Another call that returned while its command runs on; its command, which
- * the gallery runs beside the Running jobs, exits 1.
- */
+/** An interrupted call: only the device's later exit 1 marks its command failed. */
 export const returnedFailingShellTool = toolCall({
   id: 'tool-shell-returned-failing',
   toolName: 'shell',
-  status: 'completed',
+  status: 'error',
   input: JSON.stringify({ script: 'bun run typecheck --watch', description: 'Watch the type check' }),
   view: shellView({
     commandId: '13',
@@ -1172,22 +1177,28 @@ export const stopTool = toolCall({
   }),
 })
 
-/**
- * A command that failed: its result is an error to the model, and its row
- * says so with its tag, and in words above its output once opened.
- */
-export const errorTool = toolCall({
-  id: 'tool-error',
-  toolName: 'shell',
-  status: 'error',
-  input: JSON.stringify({ script: 'rm /tmp/jush.lock', description: 'Remove the stale lock file' }),
-  output: [{ type: 'text', text: "status: exited\nexitCode: 1\ncommandId: 23\noutput:\nrm: cannot remove '/tmp/jush.lock': Permission denied\n" }],
-  view: shellView({
-    commandId: '23',
-    exitCode: 1,
-    chunks: [{ stream: 'stderr', text: "rm: cannot remove '/tmp/jush.lock': Permission denied\n" }],
-  }),
-})
+function failedCommand(id: string, commandId: string, description: string, script: string, stderr: string): ToolCallBlock {
+  return toolCall({
+    id,
+    toolName: 'shell',
+    status: 'error',
+    input: JSON.stringify({ script, description }),
+    output: [{ type: 'text', text: `status: exited\nexitCode: 1\ncommandId: ${commandId}\noutput:\n${stderr}\n` }],
+    view: shellView({ commandId, exitCode: 1, chunks: [{ stream: 'stderr', text: `${stderr}\n` }] }),
+  })
+}
+
+export const errorTool = failedCommand('tool-error', '23', 'Remove the stale lock file', 'rm /tmp/jush.lock',
+  "rm: cannot remove '/tmp/jush.lock': Permission denied")
+
+const sendProof = "jush conversation send 00000000-0000-4000-8000-000000000041 --wake-when-done <<'END'\nCheck the page count.\nEND"
+
+export const sendFailures = [
+  failedCommand('send-refused', '41', 'Ask the printer to check the page count', sendProof,
+    'jush conversation send: message not sent. You can retry after fixing the problem: SQLite failed: database is locked'),
+  failedCommand('reply-refused', '42', 'Send the request again after the database is available', sendProof,
+    "jush conversation send: the message was delivered. Don't send it again: the request for a reply could not be saved: SQLite failed: database is locked"),
+]
 
 /**
  * The calls the end specimens show:

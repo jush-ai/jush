@@ -116,12 +116,7 @@ fn all<'a>(tree: &'a [RawElement], keep: &dyn Fn(&RawElement) -> bool) -> Vec<&'
 
 /// `element` with a ref of its own on `open`.
 pub fn referenced(open: &OpenDevice, element: &RawElement) -> (ElementRef, Listed) {
-    let listed = Listed {
-        role: element.role.clone(),
-        label: element.label.clone(),
-        identifier: element.identifier.clone(),
-        frame: element.frame,
-    };
+    let listed = Listed::of(element);
     let display = open.device.screen().borrow().fold.map(crate::driver::Folded::display);
     let mut refs = open.refs.lock().expect("the refs are intact");
     refs.on(display);

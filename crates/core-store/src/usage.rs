@@ -296,6 +296,54 @@ pub struct MadeVideoCall {
     pub job: String,
 }
 
+/// The source ledgers of a view, by physical conversation id. Each entry
+/// names the conversation and number under which to count its root. An
+/// explicitly named ledger always takes precedence over an alias, so a
+/// call is counted once even when the caller names overlapping views.
+#[derive(Default)]
+pub struct UsageScope(pub(crate) BTreeMap<String, (String, u64)>);
+
+impl UsageScope {
+    /// One ordering and projection for a full cost breakdown and a page of
+    /// calls. With a page size, retain one extra row to decide whether more follow.
+    fn calls(
+        self, connection: &Connection, start: (i64, i64), page: Option<usize>,
+    ) -> Result<Vec<(String, LedgerCall)>, StorageError> {
+        let mut statement = connection.prepare_cached(&format!(
+            "SELECT rowid, id, {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
+             WHERE conversation_id = ?1 AND (ended_at, rowid) > (?2, ?3) AND (?4 OR agent = 0)
+             ORDER BY ended_at, rowid LIMIT ?5"
+        ))?;
+        // Each range scan can stop as soon as it reaches the end of
+        // the page collected so far. Equal end times use the same
+        // tie-breaker as the cursor, including across conversations.
+        let limit = page.map_or(-1, |size| i64::try_from(size + 1).expect("a page is small"));
+        let mut calls = BTreeMap::new();
+        for (source, (_, number)) in self.0 {
+            let mut rows = statement.query(params![source, start.0, start.1, number == 0, limit])?;
+            while let Some(row) = rows.next()? {
+                let key = (row.get::<_, i64>("ended_at")?, row.get::<_, i64>("rowid")?);
+                if page.is_some_and(|size| calls.len() > size) {
+                    if calls.last_key_value().is_some_and(|(last, _)| *last < key) { break }
+                    calls.pop_last();
+                }
+                let mut call = ledger_call(row)?;
+                if number != 0 { call.agent = Some(number) }
+                calls.insert(key, (row.get("id")?, call));
+            }
+        }
+        Ok(calls.into_values().collect())
+    }
+
+    pub fn include(&mut self, id: ConversationId, numbered: Vec<(ConversationId, u64)>) {
+        let root = id.to_string();
+        self.0.insert(root.clone(), (root.clone(), 0));
+        for (source, number) in numbered {
+            self.0.entry(source.to_string()).or_insert_with(|| (root.clone(), number));
+        }
+    }
+}
+
 impl CoreStore {
     /// The newest of `user`'s answered video calls that made a video whose
     /// SHA-256 is `digest`; none when no call did.
@@ -361,25 +409,61 @@ impl CoreStore {
         .await
     }
 
-    /// When the conversation's first call ended; none before it made one.
-    pub async fn conversation_first_call(&self, conversation: ConversationId) -> Result<Option<Timestamp>, StorageError> {
-        self.call(move |connection, _| {
-            let first: Option<i64> = connection
-                .prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?
-                .query_row([conversation.as_str()], |row| row.get(0))?;
-            first
-                .map(|first| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(first)))
-                .transpose()
+    /// The root (`agent = 0`) kept cost for each conversation in `ids`.
+    pub async fn conversation_root_costs(
+        &self,
+        ids: Vec<ConversationId>,
+    ) -> Result<std::collections::HashMap<ConversationId, AgentCost>, StorageError> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        self.read(move |connection, _| {
+            let mut out = std::collections::HashMap::with_capacity(ids.len());
+            for id in ids {
+                let cost = kept_cost(connection, id.as_str(), Some(0))?;
+                out.insert(id, cost);
+            }
+            Ok(out)
         })
         .await
     }
 
-    /// What the conversation's calls that ended in `window` cost, by agent,
-    /// and the share of each agent's turn calls' prompt tokens that the cache
-    /// served, as of the control store's clock.
-    pub async fn conversation_recent(&self, conversation: ConversationId, window: CostWindow) -> Result<Vec<RecentAgent>, StorageError> {
-        self.call(move |connection, now| {
-            recent(connection, conversation.as_str(), now.as_millisecond() - window_ms(window))
+    /// When the first call in the displayed ledgers ended, if any.
+    pub async fn conversation_first_call(
+        &self, conversation: ConversationId, additional: Vec<ConversationId>,
+    ) -> Result<Option<Timestamp>, StorageError> {
+        self.read(move |connection, _| {
+            let mut query = connection.prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?;
+            let mut first: Option<i64> = None;
+            for id in std::iter::once(conversation).chain(additional) {
+                if let Some(at) = query.query_row([id.as_str()], |row| row.get::<_, Option<i64>>(0))? {
+                    first = Some(first.map_or(at, |kept| kept.min(at)));
+                }
+            }
+            first.map(|at| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(at))).transpose()
+        })
+        .await
+    }
+
+    /// Project each additional ledger's root onto its number in the
+    /// requested view. The same cutoff applies to every ledger.
+    pub async fn conversation_recent(
+        &self, scope: UsageScope, window: CostWindow,
+    ) -> Result<Vec<RecentAgent>, StorageError> {
+        self.read(move |connection, now| {
+            let since = now.as_millisecond() - window_ms(window);
+            let mut agents = Vec::new();
+            for (id, (_, number)) in scope.0 {
+                for mut entry in recent(connection, &id, since)? {
+                    if number != 0 {
+                        if entry.agent != Some(0) { continue }
+                        entry.agent = Some(number);
+                    }
+                    agents.push(entry);
+                }
+            }
+            agents.sort_by_key(|entry| entry.agent);
+            Ok(agents)
         })
         .await
     }
@@ -436,22 +520,12 @@ impl CoreStore {
         .await
     }
 
-    /// Every row of the conversation, in the order the calls ended, and the
-    /// control store's time of the read.
-    pub async fn conversation_calls(&self, conversation: ConversationId) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
-        self.call(move |connection, now| {
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
-                 WHERE conversation_id = ?1 ORDER BY ended_at, rowid"
-            ))?;
-            let mut rows = statement.query([conversation.as_str()])?;
-            let mut calls = Vec::new();
-            while let Some(row) = rows.next()? {
-                calls.push(ledger_call(row)?);
-            }
-            Ok((calls, now))
-        })
-        .await
+    /// Every call in this view in the order it ended, and the time of the read.
+    pub async fn conversation_calls(&self, scope: UsageScope) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
+        self.read(move |connection, now| {
+            let calls = scope.calls(connection, (i64::MIN, 0), None)?;
+            Ok((calls.into_iter().map(|(_, call)| call).collect(), now))
+        }).await
     }
 
     /// A page of the conversation's rows, each with its id, in the order the
@@ -459,39 +533,29 @@ impl CoreStore {
     /// follow; none when the conversation has no row `after`.
     pub async fn conversation_calls_after(
         &self,
-        conversation: ConversationId,
+        scope: UsageScope,
         after: Option<String>,
     ) -> Result<Option<(Vec<(String, LedgerCall)>, bool)>, StorageError> {
-        self.call(move |connection, _| {
+        self.read(move |connection, _| {
             let start: (i64, i64) = match after {
                 None => (i64::MIN, 0),
                 Some(after) => {
-                    let row = connection
-                        .prepare_cached("SELECT ended_at, rowid FROM usage_ledger WHERE id = ?1 AND conversation_id = ?2")?
-                        .query_row([after.as_str(), conversation.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-                        .optional()?;
-                    let Some(row) = row else {
-                        return Ok(None);
-                    };
-                    row
+                    let row = connection.prepare_cached(
+                        "SELECT conversation_id, agent, ended_at, rowid FROM usage_ledger WHERE id = ?1",
+                    )?.query_row([after], |row| Ok((
+                        row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get(2)?, row.get(3)?,
+                    ))).optional()?;
+                    let Some((id, agent, at, row)) = row else { return Ok(None) };
+                    let Some((_, number)) = scope.0.get(&id) else { return Ok(None) };
+                    if *number != 0 && agent != Some(0) { return Ok(None) }
+                    (at, row)
                 }
             };
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT id, {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
-                 WHERE conversation_id = ?1 AND (ended_at, rowid) > (?2, ?3)
-                 ORDER BY ended_at, rowid LIMIT ?4"
-            ))?;
-            let limit = i64::try_from(CALLS_PER_PAGE + 1).expect("a page is small");
-            let mut rows = statement.query(params![conversation.as_str(), start.0, start.1, limit])?;
-            let mut calls = Vec::new();
-            while let Some(row) = rows.next()? {
-                calls.push((row.get("id")?, ledger_call(row)?));
-            }
+            let mut calls = scope.calls(connection, start, Some(CALLS_PER_PAGE))?;
             let more = calls.len() > CALLS_PER_PAGE;
             calls.truncate(CALLS_PER_PAGE);
             Ok(Some((calls, more)))
-        })
-        .await
+        }).await
     }
 
     /// The rows of the conversation's agent `agent` that belong to one of

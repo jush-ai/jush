@@ -51,6 +51,7 @@
       "fromAgent": "來自智慧體的訊息",
       "fromConversation": "來自對話的訊息",
       "fromPlugin": "來自外掛程式的訊息",
+      "pluginNotice": "來自 {plugin} 的訊息",
       "finished": "智慧體已完成",
       "failed": "智慧體失敗",
       "stopped": "智慧體已停止",
@@ -212,6 +213,11 @@
     "sendToConversation": "傳送到對話",
     "sendToNew": "新對話",
     "sendFailed": "無法傳送到對話"
+  },
+  "stopFailed": "無法停止",
+  "stopSave": {
+    "title": "無法確認是否已儲存",
+    "message": "「{title}」中的工作已停止，但在 Jush 重新啟動後仍可能執行。"
   },
   "subagents": {
     "mainAgent": "主智慧體",
@@ -386,7 +392,9 @@
     "failed": "無法讀取工作流程",
     "unavailable": "工作流程無法使用",
     "gone": "此工作流程已不在專案中。請選擇其他工作流程。",
-    "worktree": "工作樹 {name}"
+    "worktree": "工作樹 {name}",
+    "poolTag": "工作池",
+    "poolProjectOnly": "工作池工作流只能從專案主目錄啟用。"
   },
   "context": {
     "window": "上下文視窗",
@@ -398,6 +406,7 @@
     "untilCompaction": "距離壓縮還有 {tokens}",
     "afterTurn": "輪次結束後可用",
     "availableFrom": "上下文達到 {from} 後可用（目前 {now}）",
+    "compactedByProvider": "由供應商自動壓縮",
     "nothingToClear": "沒有可清空的內容",
     "usageLimits": "使用上限",
     "refreshUsage": "重新整理用量",

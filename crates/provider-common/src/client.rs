@@ -4,7 +4,9 @@
 //! An entry that connects through one of its owner's devices sends every
 //! request to the backend's [`DeviceRoute`], which hands it to that device's
 //! runner; the runner makes it as any program on the device would. Every other
-//! entry's requests go to the network from the backend.
+//! entry's requests go to the network from the backend. Its WebSockets
+//! ([`ProviderHttp::websocket`]) go the same two ways: through a device, the
+//! runner carries the connection's bytes, and its TLS ends here.
 //!
 //! Every request to the entry's endpoint carries the entry's own headers
 //! ([`ProviderHeader`]) after the ones its provider sets, which a header of
@@ -14,16 +16,27 @@
 //! file's download, carries none, as it carries none of the entry's key.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use async_compression::tokio::bufread::GzipDecoder;
 use bytes::Bytes;
 use jush_shared_types::ProviderHeader;
+use futures_util::TryStreamExt as _;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use hyper_util::client::{legacy::connect::proxy::Tunnel, proxy::matcher::Matcher};
 use reqwest::{IntoUrl, Url};
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{self, client::IntoClientRequest as _},
+};
+use tokio_util::io::{ReaderStream, StreamReader};
+use tower_service::Service as _;
 
 /// A request an entry makes through a device, as the route hands it on.
 #[derive(Debug, Clone)]
@@ -59,10 +72,50 @@ pub enum DeviceRefusal {
     Failed(String),
 }
 
+/// Where a connection an entry makes through a device goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAddress {
+    /// The device it goes out from, by id.
+    pub device: String,
+    /// A name, as the device resolves it, or an address.
+    pub host: String,
+    pub port: u16,
+}
+
+/// Bytes each way.
+pub trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
+/// A connection to an endpoint, from the backend or through a device.
+pub type Connection = Box<dyn Duplex>;
+
+/// An open WebSocket to an endpoint.
+pub type Socket = WebSocketStream<MaybeTlsStream<Connection>>;
+
 /// The backend's way to the user's devices.
 pub trait DeviceRoute: Send + Sync + 'static {
     /// Sends `request` from its device, one of `owner`'s devices.
     fn send(&self, owner: &str, request: DeviceRequest) -> BoxFuture<'static, Result<DeviceAnswer, DeviceRefusal>>;
+
+    /// Connects over TCP from `to`'s device, one of `owner`'s devices. The
+    /// connection ends with the box.
+    fn connect(&self, owner: &str, to: DeviceAddress) -> BoxFuture<'static, Result<Connection, DeviceRefusal>>;
+}
+
+/// Why a WebSocket did not open.
+#[derive(Debug, thiserror::Error)]
+pub enum SocketError {
+    /// The endpoint answered the handshake with another status, such as a
+    /// refused key's, or that of an address without WebSockets.
+    #[error("the endpoint answered the handshake with HTTP {}", .0.status().as_u16())]
+    Refused(http::Response<Vec<u8>>),
+    /// The device the entry connects through made no connection.
+    #[error(transparent)]
+    Device(DeviceRefusal),
+    /// The connection or the handshake failed, as `0` says.
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// Why a request got no answer.
@@ -158,11 +211,45 @@ impl ProviderHttp {
         }
     }
 
-    /// Whether its requests go out from a device, which carries an HTTP
-    /// request and its answer and nothing else: a caller that would open a
-    /// WebSocket sends HTTP instead.
-    pub fn goes_through_device(&self) -> bool {
-        self.through.is_some()
+    /// Opens a WebSocket at the `http` or `https` address `url`, with
+    /// `headers` and the entry's own, for a request that serves
+    /// `conversation`; the answer to the handshake comes with it.
+    pub async fn websocket(
+        &self,
+        url: &Url,
+        headers: &HeaderMap,
+        conversation: Option<&str>,
+    ) -> Result<(Socket, http::Response<()>), SocketError> {
+        let mut address = url.clone();
+        let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
+        address.set_scheme(scheme).expect("an HTTP URL takes a WebSocket scheme");
+        let failed = |error: tungstenite::Error| SocketError::Failed(error.to_string());
+        let mut request = address.as_str().into_client_request().map_err(failed)?;
+        request.headers_mut().extend(headers.clone());
+        if let Some(own) = self.headers.as_ref().filter(|own| url.origin() == own.endpoint.origin()) {
+            add_headers(request.headers_mut(), &own.list, conversation);
+        }
+        let connection: Connection = match &self.through {
+            None => Box::new(dial(url).await.map_err(SocketError::Failed)?),
+            Some(through) => {
+                let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+                    return Err(SocketError::Failed("the endpoint names no host".into()));
+                };
+                let to = DeviceAddress {
+                    device: through.device.to_string(),
+                    // A URL writes an IPv6 address in brackets, which are no
+                    // part of it.
+                    host: host.trim_start_matches('[').trim_end_matches(']').to_owned(),
+                    port,
+                };
+                through.route.connect(&through.owner, to).await.map_err(SocketError::Device)?
+            }
+        };
+        match tokio_tungstenite::client_async_tls_with_config(request, connection, None, None).await {
+            Ok((socket, answer)) => Ok((socket, answer.map(|_| ()))),
+            Err(tungstenite::Error::Http(answer)) => Err(SocketError::Refused((*answer).map(Option::unwrap_or_default))),
+            Err(error) => Err(failed(error)),
+        }
     }
 
     /// The same way, to the network or through the device, on a client that
@@ -199,6 +286,7 @@ impl ProviderHttp {
             follows: self.follows,
             headers: self.headers.clone(),
             conversation: None,
+            gzip: false,
             inner: self.client.request(method, url),
         }
     }
@@ -212,6 +300,8 @@ pub struct RequestBuilder {
     /// The conversation the request serves; none for one that serves none,
     /// such as a model list.
     conversation: Option<String>,
+    /// Whether the answer is asked for compressed.
+    gzip: bool,
     inner: reqwest::RequestBuilder,
 }
 
@@ -249,12 +339,23 @@ impl RequestBuilder {
         self.map(|inner| inner.timeout(timeout))
     }
 
+    /// Asks for the answer compressed with gzip, which every endpoint that
+    /// compresses knows, and decompresses it as it is read. It is for a long
+    /// answer read whole, such as a model list: a vendor that compresses an
+    /// answer it streams may hold its words back.
+    pub fn gzip(self) -> Self {
+        let mut asked = self.header(http::header::ACCEPT_ENCODING, "gzip");
+        asked.gzip = true;
+        asked
+    }
+
     fn map(self, change: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder) -> Self {
         Self {
             through: self.through,
             follows: self.follows,
             headers: self.headers,
             conversation: self.conversation,
+            gzip: self.gzip,
             inner: change(self.inner),
         }
     }
@@ -262,6 +363,12 @@ impl RequestBuilder {
     /// Sends the request: through the entry's device when it connects
     /// through one, otherwise to the network.
     pub async fn send(self) -> Result<reqwest::Response, SendError> {
+        let gzip = self.gzip;
+        let answer = self.exchange().await?;
+        Ok(if gzip { gunzipped(answer) } else { answer })
+    }
+
+    async fn exchange(self) -> Result<reqwest::Response, SendError> {
         let (client, request) = self.inner.build_split();
         let mut request = request?;
         if let Some(own) = self.headers.as_ref().filter(|own| request.url().origin() == own.endpoint.origin()) {
@@ -315,6 +422,25 @@ impl RequestBuilder {
             "The address redirected more than {REDIRECTS} times"
         ))))
     }
+}
+
+/// `answer`, decompressed as it is read when it came as gzip.
+fn gunzipped(answer: reqwest::Response) -> reqwest::Response {
+    let coding = answer.headers().get(http::header::CONTENT_ENCODING);
+    if !coding.is_some_and(|coding| coding.as_bytes().eq_ignore_ascii_case(b"gzip")) {
+        return answer;
+    }
+    let mut plain = http::Response::new(());
+    *plain.status_mut() = answer.status();
+    *plain.headers_mut() = answer.headers().clone();
+    // They say how the compressed body is.
+    plain.headers_mut().remove(http::header::CONTENT_ENCODING);
+    plain.headers_mut().remove(http::header::CONTENT_LENGTH);
+    let mut decoder = GzipDecoder::new(StreamReader::new(answer.bytes_stream().map_err(std::io::Error::other)));
+    // A gzip body may have several members (RFC 1952 § 2.2). Looking for the
+    // next one also reads the answer to its end, so one cut off fails.
+    decoder.multiple_members(true);
+    plain.map(|()| reqwest::Body::wrap_stream(ReaderStream::new(decoder))).into()
 }
 
 /// Puts the entry's `headers` on a request serving `conversation`, each in
@@ -381,6 +507,32 @@ fn redirected(hop: &DeviceRequest, answer: &DeviceAnswer) -> Option<DeviceReques
         }
     }
     Some(next)
+}
+
+/// A connection from the backend to `url`'s host, the way reqwest makes one for
+/// the entry's requests: through the proxy the backend's environment names for
+/// the address, or straight.
+async fn dial(url: &Url) -> Result<TcpStream, String> {
+    static PROXIES: LazyLock<Matcher> = LazyLock::new(Matcher::from_system);
+    // With its port written out: a tunnel takes 443 for one that is not.
+    let to = url
+        .host_str()
+        .zip(url.port_or_known_default())
+        .and_then(|(host, port)| format!("{}://{host}:{port}/", url.scheme()).parse::<Uri>().ok())
+        .ok_or("the endpoint names no host")?;
+    let mut connector = jush_shared_tcp::connector();
+    let connection = match PROXIES.intercept(&to) {
+        None => connector.call(to).await.map_err(|error| jush_shared_tcp::cause(&error))?,
+        Some(proxy) if proxy.uri().scheme_str() == Some("http") => {
+            let mut tunnel = Tunnel::new(proxy.uri().clone(), connector);
+            if let Some(auth) = proxy.basic_auth() {
+                tunnel = tunnel.with_auth(auth.clone());
+            }
+            tunnel.call(to).await.map_err(|error| jush_shared_tcp::cause(&error))?
+        }
+        Some(_) => return Err("the backend's proxy for it is no HTTP proxy".to_owned()),
+    };
+    Ok(connection.into_inner())
 }
 
 /// A file's download goes the provider's way, to the network or through

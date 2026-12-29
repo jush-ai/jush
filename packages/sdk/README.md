@@ -603,10 +603,16 @@ the ones the app has:
 | --- | --- |
 | `send(input, messageId?, options?)` | Sends a message, queued behind a running turn; resolves once the conversation holds it; `options` as `run` takes them |
 | `steer(input, steerId?, options?)` | Hands a message to the running turn; resolves once the turn took it; `options` as `run` takes them |
-| `abort()` | Stops the running turn |
+| `abort()` | Stops the current work and returns the draft without waiting for the save |
 | `retry()` | Runs the latest turn again from your message |
 | `resume()` | Finishes a turn that did not finish |
 | `compact()` | Summarizes the conversation so far, to free its context |
+
+The result of `await conversation.abort()` includes `saveConfirmed`. It is
+`null` if nothing stopped or the server doesn't support confirmations.
+Otherwise, `await result.saveConfirmed` is `true` once the stop is saved.
+`false` means the save wasn't confirmed, not necessarily that it failed.
+Don't repeat `abort()` to check: it could stop the next turn.
 
 A model request that fails in a way waiting can fix, such as a gateway that
 refuses connections while it restarts, an HTTP 5xx or throttling, is sent
@@ -727,30 +733,48 @@ A conversation whose provider was removed, or that has no model yet, cannot
 run: its loop tells what it holds and, as an `error` event, why, and goes on
 once you chose a model with `update` and sent a message.
 
-`conversation.events(node)` follows a subagent, named by its id in
-`conversation.agents`, in the same way: its transcript and what its commands
-write, and the conversation's agents, whose entries say how each one stands.
-`conversation.close()` stops following the conversation; its agents go on in
+With the `subagents` plugin, a `subagents` event lists the targets of the
+transcript's agent links. These are separate conversations, not nodes of
+this one. Use `subagents.of(conversation).events(id)` to read one.
+
+`conversation.sideQuestions.events(id)` follows a side question.
+`conversation.close()` stops following the conversation. Its work goes on in
 the core, and the next action follows it again.
 
-`conversation.agents` lists the conversation's agents: the root, whose id is
-the conversation's, and each subagent, with its role, phase and queue. The
-`agents` and `agent` events say they changed.
+### Delegating work
 
-`conversation.sendToAgent(node, text, messageId?, options?)` sends a message
-to one subagent, named by its id in `conversation.agents`. A subagent at work
-takes it as a steer, an idle one starts a turn with it, and one that ended is
-resumed with it. Give the message an id when you may send it again, such as
-after a lost answer: the subagent takes a message once, however often it
-arrives. `options` names its labels and the work it continues, as `run`
-takes them.
+Install `subagents` to give an agent `jush agent`. For example, when a build
+finishes, tell the tester the writer started:
 
 ```ts
-const tester = conversation.agents.find((agent) => agent.role.kind === 'subagent' && agent.role.profile === 'tester')
+import { Jush } from '@jush-agent/sdk'
+import { subagents } from '@jush-agent/sdk/plugins'
+
+const jush = await Jush.start({ plugins: [subagents] })
+const core = await jush.open('/srv/editor/alex')
+const writer = core.conversations.open(writerId)
+const team = subagents.of(writer)
+await writer.get()
+const tester = team.agents.find((agent) => agent.profile === 'tester')
 if (tester) {
-  await conversation.sendToAgent(tester.id, 'The build finished.', 'reminder-7')
+  await team.sendToAgent(tester.id, 'The build finished.', 'reminder-7')
 }
 ```
+
+`team.agents` lists the members below the writer, by number. It is empty
+until you read the writer with `get()` or open its lane. The lane follows
+changes to the list. Each member has a conversation of its own. Use
+`team.events(id)` for its transcript and commands, and `await team.history(id)`
+for its history. The member's id is the root node of that history.
+
+`team.sendToAgent(id, text, messageId?, options?)` steers a member at work
+or starts a turn for one at rest. Reuse the message id to retry a send whose
+answer you lost. `options` names the labels and assignment as for `run`.
+
+Without the plugin, an agent can't delegate, even if its `commands` name
+`agent`. Calling the plugin returns `plugin_disabled`. Opening a core without
+it leaves its pending assignments and reports on hold. Finish or stop the work
+before turning it off in a running core.
 
 ### A conversation with the history it had before
 
@@ -818,7 +842,7 @@ naming its place in the history and why:
 ## Plugins
 
 A core has no plugin until your program adds it. Without any, its agents
-have `jush agent`, `jush history` and `jush shell`. Add Jush's plugins and
+have `jush history` and `jush shell`. Add Jush's plugins and
 your own in one list:
 
 ```ts
@@ -838,6 +862,7 @@ a conversation's [`commands`](#conversations) narrow what its agents have.
 
 | Import | What it gives |
 | --- | --- |
+| `subagents` | `jush agent`: [delegates work and receives reports](#delegating-work) |
 | `file` | `jush file edit` and `jush file view`: changes files, and shows the agent media |
 | `web` | `jush web`: fetches pages, and searches the web once you turn that on |
 | `browser` | `jush browser`: a browser on the device |
@@ -962,10 +987,15 @@ or sends the title `null`.
 
 A core notifies no one: your program tells your users what they should hear.
 What an agent has to say is a command of your own, such as `jush chat send`
-above. The end of a turn reaches `onConversationRunning`: once a conversation
-stopped running, `askedTurn` is the turn the user asked for that ended
-meanwhile, with its `outcome`, its `answer` and its `error`. It is absent when
-a plugin's message started the turn, and when the user stopped the last one.
+above. `onConversationRunning` reports live changes without `saved`. A
+separate call with `saved` confirms the end on disk, even if another turn
+has started. Use only live changes to start and stop timers. The next
+confirmation for this conversation waits for this call to return.
+
+On a confirmation, `askedTurn` is the turn the user asked for that ended
+before the conversation stopped, with its `outcome`, its `answer` and its
+`error`. It is absent when a plugin's message started the turn or the user
+stopped the last turn.
 When your program stops during a call, the call comes again with `port.resent`
 true; `port.request` is its number, as for a command:
 
@@ -1046,8 +1076,9 @@ const rules = definePlugin({
 
 ### The subagents of a conversation
 
-An agent starts subagents by profile, `jush agent spawn --profile billing`.
-`core.subagents` holds the profiles that every conversation of the core has. A
+With `subagents` installed, an agent can choose a profile with
+`jush agent spawn --profile billing`.
+`subagents.settings(core)` holds the profiles that every conversation of the core has. A
 plugin with `subagents` gives a conversation profiles of its own. The
 following plugin gives the finance team's chats one, and leaves the others as
 they are:
@@ -1067,7 +1098,7 @@ const team = definePlugin({
   },
   subagents({ conversation }) {
     if (!financeChats.has(conversation)) {
-      return // The profiles of `core.subagents`.
+      return // The profiles of `subagents.settings(core)`.
     }
     return {
       type: 'profiles',
@@ -1089,9 +1120,9 @@ const chat = await core.conversations.create({ model, target, pluginOptions: { t
   an agent can start. `off` means the conversation has no subagents.
   `unavailable`, with a `name` and a `reason`, fails a start with the reason,
   for example when a file your plugin reads is missing. With nothing, the next
-  plugin that has `subagents` is asked, and `core.subagents` decides after the
+  plugin that has `subagents` is asked, and `subagents.settings(core)` decides after the
   last.
-- `withSettings: true` puts the enabled profiles of `core.subagents` after
+- `withSettings: true` puts the enabled profiles of `subagents.settings(core)` after
   yours. `instructions` beside `profiles` is what every subagent of the
   conversation reads before its profile's own.
 - A profile without a `model` uses its parent's. `model.provider` is the name
@@ -1502,7 +1533,7 @@ never hold the same bucket.
 `conversations` keeps the calls of the conversations it names, and
 `agents` those of the agents of them it names; an empty list keeps none.
 An agent is the number its conversation knows it by: 0 for the main agent,
-and a subagent's `number` in `conversation.agents`, whose `parent` names
+and a subagent's `number` in `subagents.of(conversation).agents`, whose `spawnerId` names
 the agent that started it, once the conversation is open
 (`await conversation.open()`). To count what a subagent did, name it and
 the subagents below it; a call in a minute bucket falls in the minute it
@@ -1510,10 +1541,10 @@ ended:
 
 ```ts
 // Agent 3 and every subagent below it, by number.
-const agents = conversation.agents
+const agents = subagents.of(conversation).agents
 const below = (parent: string): number[] => agents.flatMap((each) =>
-  each.role.kind === 'subagent' && each.role.parent === parent ? [each.role.number, ...below(each.id)] : [])
-const reviewer = agents.find((each) => each.role.kind === 'subagent' && each.role.number === 3)!
+  each.spawnerId === parent ? [each.number, ...below(each.id)] : [])
+const reviewer = agents.find((each) => each.number === 3)!
 const review = await core.usage.report({
   from: startedAt,
   to: new Date(),
@@ -1704,12 +1735,12 @@ Every capability of a core has a method, on the object it acts on, and its
 input and answer types are exported from `@jush-agent/sdk`:
 
 ```ts
-import { changes } from '@jush-agent/sdk/plugins'
+import { changes, subagents } from '@jush-agent/sdk/plugins'
 
 // The root agent's transcript, whose id is the conversation's.
 const page = await conversation.history.transcript(conversation.id, { latest: true })
 const changed = await changes.of(conversation).status()
-await core.subagents.update({ enabled: false })
+await subagents.settings(core).update({ enabled: false })
 ```
 
 | Object | Methods |
@@ -1728,7 +1759,8 @@ await core.subagents.update({ enabled: false })
 | `core.history` | `search(text, options)` |
 | `core.models` | `search(text)`, `refresh()`, `ask` |
 | `core.providers` | `list`, `create`, `update`, `remove`, `catalog`, `order`, `status`, `quota`, `test`, `cli`, `installCli`, `accounts(id)`, `signIn` |
-| `core.subagents` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
+| `subagents.of(conversation)` | `agents`, `sendToAgent`, `events(id)`, `history(id)` |
+| `subagents.settings(core)` | `get()`, `update(patch)`, `profiles.create`, `profiles.update`, `profiles.remove` |
 | `core.plugins` | `enable(plugin, on)`, `enableFeature(plugin, feature, on)`, `call(plugin, method, input)` |
 | `core.devices` | `list`, `of(id)` |
 | `device` | `connect`, `spawn`, `online`, `token`, `exec`, `update`, `announce`, `remove` |
@@ -1771,7 +1803,7 @@ async function answer(request: Request): Promise<Response> {
 | The transcript, as it streams | `events()`, with `<jush-transcript>` or your own view |
 | Older parts, and a long block whole | `conversation.history.transcript` and `conversation.history.block` |
 | What a running command writes | the `shell_output` events |
-| A subagent's transcript | `events(node)` |
+| A subagent's transcript | `subagents.of(conversation).events(id)` |
 | An image or another file of a message | `core.blob(sha256)` |
 | A chart or a small page in a reply | `widget.of(conversation).document(id)` |
 | A composer, a Stop button, a choice of model | your own controls, with `send`, `steer`, `abort` and `update` |

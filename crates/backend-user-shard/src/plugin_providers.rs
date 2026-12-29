@@ -3,26 +3,25 @@
 //! settings page (`crates/core/src/provider_settings.rs`), with its checks and
 //! its words.
 
-use std::collections::HashMap;
-
 use garde::Validate;
 use jush_core::Core;
-use jush_core::agent_profiles::Scope;
+use jush_core::model_scope::Scope;
 use jush_core::provider_settings::{ProviderRefusal, named};
 use jush_core_device_access::root_of;
 use jush_core_providers::vault::accounts as vault_accounts;
 use jush_core_providers::vault::entries::Vault;
 use jush_core_sync::Part;
 use jush_plugin_providers::protocol::{
-    AddedModel, Caller, ConnectsThrough, EntryAccounts, ListedAccount, ListedEntry, ModelContext, ModelFields, ModelSource,
+    AccountLimit, AccountList, AddedModel, Caller, ConnectsThrough, ListedAccount, ListedEntry, ModelContext, ModelFields, ModelSource,
     RemovedEntry, ServedEntry, ServedModel, StartedList, ToServer,
 };
 use jush_provider_registry::entry::{EntryCredential, ProviderEntry};
-use jush_shared_types::{AccountInfo, ModelSelection, ThinkingForm, applied_context_limit, context_word, model_reads_images};
+use jush_provider_registry::rotation::ReadAgain;
+use jush_shared_types::{AccountInfo, ModelSelection, ThinkingForm, Timestamp, output::one_line, applied_context_limit, context_word, model_reads_images};
 use jush_web_api_protocol::error::problems;
 use jush_web_api_protocol::ids::{CredentialId, ProviderId};
 use jush_web_api_protocol::providers::{
-    Availability, CatalogProvider, ConfiguredModel, ConfiguredModels, CreateProvider, ModelKind, ModelMatch, ProviderPatch,
+    Availability, CatalogProvider, CredentialKind, ConfiguredModel, ConfiguredModels, CreateProvider, ModelKind, ModelMatch, ProviderPatch,
 };
 use jush_web_api_protocol::settings::{ContextLimitChange, HiddenModel, PreferencesPatch};
 use jush_web_api_protocol::text::Trimmed;
@@ -63,7 +62,7 @@ pub(crate) async fn answer(core: &Core, message: ToServer) -> Result<Value, Stri
         }
         ToServer::ShowInMenu { entry, model, shown } => encode(&show_in_menu(core, &entry, model, shown).await?),
         ToServer::Context { entry, model, limit } => encode(&set_context(core, &entry, model, limit).await?),
-        ToServer::Accounts { entry } => encode(&list_accounts(core, &entry).await?),
+        ToServer::Accounts { entries } => encode(&list_accounts(core, entries).await?),
         ToServer::ActivateAccount { entry, account } => encode(&activate_account(core, &entry, &account).await?),
         ToServer::OrderAccounts { entry, accounts } => encode(&order_accounts(core, &entry, &accounts).await?),
         ToServer::SearchModels { query } => {
@@ -308,13 +307,78 @@ async fn set_context(core: &Core, name: &str, model: String, limit: Option<u32>)
     })
 }
 
-/// A user who only infers with the entry sees no account, as in Settings.
-async fn list_accounts(core: &Core, name: &str) -> Result<EntryAccounts, String> {
-    let entries = core.provider_entries().await.map_err(words)?;
-    let id = named(&entries, name)?.id.clone();
-    let entry = core.services().scoped_entry(core.user(), id.as_str()).await.map_err(words)?;
-    let disclose = Vault::manages(core.user(), &entry);
-    accounts_of(core, &entry, disclose).await
+/// Resolve the whole list before probing. A user who can only infer with
+/// an entry can neither read its accounts nor make the vendor read them.
+async fn list_accounts(core: &Core, names: Option<Vec<String>>) -> Result<AccountList, String> {
+    let mut answer = AccountList::default();
+    let explicit = names.is_some();
+    let available = core.provider_entries().await.map_err(words)?;
+    let mut entries: Vec<ProviderEntry> = Vec::new();
+    match names {
+        None => {
+            let preferences = core.store().preferences().await.map_err(words)?;
+            entries.extend(available.into_iter().filter(|entry| {
+                entry.kind() == CredentialKind::Subscription && Vault::manages(core.user(), entry)
+                    && !preferences.hides_provider(&entry.id)
+            }));
+        }
+        Some(names) => {
+            for name in names {
+                let entry = named(&available, &name)?;
+                if entry.kind() == CredentialKind::ApiKey {
+                    answer.notes.push(format!("{} has an API key, and no accounts", entry.label));
+                } else if !Vault::manages(core.user(), entry) {
+                    answer.notes.push(format!("the accounts of {} are shown to the user who configures it", entry.label));
+                } else if !entries.iter().any(|listed| listed.id == entry.id) {
+                    entries.push(entry.clone());
+                }
+            }
+        }
+    }
+    let registry = &core.services().provider_registry;
+    let read = futures_util::future::join_all(entries.iter().map(|entry| registry.candidates(entry, ReadAgain::OldLimits))).await;
+    // One moment after the last read, so a limit that reset meanwhile is
+    // whole in every column.
+    let now = registry.now();
+    answer.limits_at = Some(now);
+    for (entry, read) in entries.iter().zip(read) {
+        let (candidates, mut warnings) = match read {
+            Ok(candidates) => (candidates, Vec::new()),
+            // The accounts still list, with their kept reports.
+            Err(error) => (Vec::new(), vec![format!("the limits of {} could not be read: {}", entry.label, reason(&error))]),
+        };
+        let listed = accounts_of(core, entry, Some(now)).await?;
+        if explicit && listed.is_empty() {
+            let what = format!("{} has no account; the user signs in to one in Settings > Providers", entry.label);
+            answer.notes.push(what);
+        }
+        for account in &listed {
+            let unread = candidates.iter().find(|candidate| candidate.id.as_str() == account.id).and_then(|candidate| candidate.unread.as_ref());
+            if account.signed_out {
+                warnings.push(format!(
+                    "the vendor signed {} of {} out; the user signs in to it again in Settings > Providers",
+                    account.label, entry.label
+                ));
+            } else if let Some(error) = unread {
+                warnings.push(format!("the limits of {} of {} could not be read: {}", account.label, entry.label, reason(error)));
+            }
+        }
+        answer.warnings.extend(warnings);
+        answer.accounts.extend(listed);
+    }
+    Ok(answer)
+}
+
+/// `error` as a warning says it: on one line, and its first 300 characters.
+/// A subscription's command-line tool can fail with 64 KiB of its own output,
+/// which the agent would read at each call until the account is read again;
+/// the server's log has it whole.
+fn reason(error: &impl ToString) -> String {
+    let words = one_line(&error.to_string());
+    match words.char_indices().nth(300) {
+        Some((end, _)) => format!("{}…", &words[..end]),
+        None => words,
+    }
 }
 
 /// The entry `name` names, when the user manages it: changing its accounts
@@ -325,7 +389,7 @@ async fn managed(core: &Core, name: &str) -> Result<ProviderEntry, String> {
     core.services().managed_entry(core.user(), id.as_str()).await.map_err(words)
 }
 
-async fn activate_account(core: &Core, name: &str, account: &str) -> Result<EntryAccounts, String> {
+async fn activate_account(core: &Core, name: &str, account: &str) -> Result<AccountList, String> {
     let entry = managed(core, name).await?;
     let services = core.services();
     let listed = vault_accounts::list(&services.vault, &entry, true).await.map_err(words)?;
@@ -335,10 +399,10 @@ async fn activate_account(core: &Core, name: &str, account: &str) -> Result<Entr
         vault_accounts::activate(&services.vault, &services.provider_registry, &entry, account).await.map_err(words)?;
     }
     let entry = managed(core, entry.id.as_str()).await?;
-    accounts_of(core, &entry, true).await
+    Ok(AccountList { accounts: accounts_of(core, &entry, None).await?, ..AccountList::default() })
 }
 
-async fn order_accounts(core: &Core, name: &str, accounts: &[String]) -> Result<EntryAccounts, String> {
+async fn order_accounts(core: &Core, name: &str, accounts: &[String]) -> Result<AccountList, String> {
     let entry = managed(core, name).await?;
     let services = core.services();
     let listed = vault_accounts::list(&services.vault, &entry, true).await.map_err(words)?;
@@ -347,7 +411,7 @@ async fn order_accounts(core: &Core, name: &str, accounts: &[String]) -> Result<
         let _held = services.hold_entry(&entry).map_err(words)?;
         vault_accounts::reorder(&services.vault, &entry, order).await.map_err(words)?;
     }
-    accounts_of(core, &entry, true).await
+    Ok(AccountList { accounts: accounts_of(core, &entry, None).await?, ..AccountList::default() })
 }
 
 /// The account `named` names among `accounts`: by its id, else by its
@@ -377,37 +441,39 @@ fn account_named(accounts: &[AccountInfo], named: &str) -> Result<CredentialId, 
     CredentialId::try_from(account.id.as_str()).map_err(words)
 }
 
-/// The entry's accounts in their order; none unless `disclose`.
-async fn accounts_of(core: &Core, entry: &ProviderEntry, disclose: bool) -> Result<EntryAccounts, String> {
-    let vault = &core.services().vault;
-    // Refuses an entry that is no subscription, whoever asks.
-    let listed = vault_accounts::list(vault, entry, disclose).await.map_err(words)?;
-    if !disclose {
-        return Ok(EntryAccounts { entry: entry.label.clone(), accounts: None });
-    }
-    // An account whose CLI runs on the server's machines connects through
-    // the server or a proxy.
-    let mut through = HashMap::new();
-    if core.services().provider_registry.cli(entry).is_some() {
-        let cloud = &core.server_services().cloud;
-        for record in vault.accounts(entry.id.clone()).await.map_err(words)? {
+/// The accounts may have changed while the probes ran. Use the current
+/// order and only the latest report still belonging to each account.
+async fn accounts_of(
+    core: &Core, entry: &ProviderEntry, limits: Option<Timestamp>,
+) -> Result<Vec<ListedAccount>, String> {
+    let registry = &core.services().provider_registry;
+    let cloud = &core.server_services().cloud;
+    let mut accounts = Vec::new();
+    for record in registry.store().accounts(entry.id.clone()).await.map_err(words)? {
+        let connects_through = if registry.cli(entry).is_some() {
             let machine = record.device.as_ref().and_then(|device| cloud.account_machine(device));
-            let connects = match machine.and_then(|machine| machine.proxy) {
+            Some(match machine.and_then(|machine| machine.proxy) {
                 Some(proxy) => ConnectsThrough::Proxy {
                     name: cloud.proxy_name(&proxy).await.map_err(words)?.unwrap_or_else(|| proxy.to_string()),
                 },
                 None => ConnectsThrough::Server,
-            };
-            through.insert(record.id.into_string(), connects);
-        }
+            })
+        } else { None };
+        let snapshot = registry.quotas().latest(&entry.id, &record);
+        let windows = snapshot.as_ref().filter(|_| !record.signed_out).map_or(&[][..], |snapshot| &snapshot.windows);
+        accounts.push(ListedAccount {
+            entry_id: entry.id.as_str().to_owned(),
+            entry: entry.label.clone(),
+            active: entry.active() == Some(&record.id),
+            id: record.id.into_string(),
+            label: record.label,
+            signed_out: record.signed_out,
+            connects_through,
+            limits: limits.map(|now| windows.iter().map(|window| AccountLimit::at(window, now)).collect()),
+            plan: snapshot.and_then(|snapshot| snapshot.plan).map(|plan| plan.label),
+        });
     }
-    let accounts = listed.accounts.into_iter().map(|account| ListedAccount {
-        active: listed.active.as_ref().is_some_and(|active| active.as_str() == account.id),
-        connects_through: through.remove(&account.id),
-        id: account.id,
-        label: account.label,
-    });
-    Ok(EntryAccounts { entry: entry.label.clone(), accounts: Some(accounts.collect()) })
+    Ok(accounts)
 }
 
 async fn add_model(

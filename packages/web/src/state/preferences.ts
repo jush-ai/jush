@@ -140,6 +140,8 @@ export const usePreferences = defineStore('preferences', () => {
   const suggestedReplies = computed(() => product.snapshot?.preferences?.suggestedReplies ?? true)
   /** Whether conversations show the model's output speed (Settings › Agent); absent means yes. */
   const outputSpeed = computed(() => product.snapshot?.preferences?.outputSpeed ?? true)
+  /** Whether the agent and its browser learn the user's local time (Settings › Agent); absent means yes. */
+  const shareLocalTime = computed(() => product.snapshot?.preferences?.shareLocalTime ?? true)
   /** The windows pinned to every conversation's taskbar, in order; absent means none. */
   const taskbarPins = computed<readonly string[]>(() => product.snapshot?.preferences?.taskbarPins ?? [])
   /** The file tree beside a file as the user left it; absent means shown at its default width. */
@@ -406,6 +408,7 @@ export const usePreferences = defineStore('preferences', () => {
     smallModelSameProvider,
     suggestedReplies,
     outputSpeed,
+    shareLocalTime,
     taskbarPins,
     fileTree,
     contextLimit,

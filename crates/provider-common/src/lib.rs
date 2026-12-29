@@ -14,7 +14,8 @@
 //! - the credential pool, its refresh protocol and the account operations in
 //!   [`credentials`];
 //! - an account's quota in [`quota`];
-//! - the media roles in [`media`], [`images`], [`videos`] and [`audio`];
+//! - the media roles in [`media`], [`images`], [`videos`] and [`audio`], and
+//!   the role of realtime sessions in [`realtime`];
 //! - the models.dev document in [`models_dev`];
 //! - a value read from a vendor's service and kept for a while in [`kept`];
 //! - behind the `testing` feature, scripted runtimes and a scripted vendor for
@@ -48,6 +49,8 @@ mod contract;
 pub mod credentials;
 mod endpoint;
 mod failure;
+pub mod files;
+pub mod form;
 mod http_record;
 pub mod images;
 pub mod kept;
@@ -59,8 +62,11 @@ mod model_words;
 pub mod oauth;
 pub mod openai_request;
 pub mod quota;
+pub mod realtime;
 pub mod release;
+pub mod responses_socket;
 mod secret;
+mod sending;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod thinking;
@@ -69,12 +75,13 @@ pub mod wire;
 
 pub use body::{FormBody, encode_body, json_body};
 pub use client::{
-    DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute, ProviderHttp, RequestBuilder, SendError,
+    Connection, DeviceAddress, DeviceAnswer, DeviceRefusal, DeviceRequest, DeviceRoute, Duplex, ProviderHttp,
+    RequestBuilder, SendError, Socket, SocketError,
 };
 pub use contract::{
     AccountSwitch, Ahead, AudioLimits, CallEvent, CallOutcome, CatalogError, ContextAuthor, EntriesOf, InferenceItem, InferenceRequest,
     OutputBlocks,
-    MediaBytes, Medium, OfferedModel, OpaqueStep, PromptCache, Provider, ProviderEvent, ProviderRun, ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits,
+    ContextKeeper, MediaBytes, Medium, OfferedModel, OpaqueStep, PromptCache, Provider, ProviderEvent, ProviderRun, ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits,
     RequestPurpose, ResultPart, RuntimeEnv, Searches, RuntimeError, ToolCall, ToolDefinition, MediaKinds, UserPart, VendorCall,
     offers,
 };
@@ -83,4 +90,5 @@ pub use failure::{EarlyEnd, ErrorCode, FailureReader, ProviderFailure, request_i
 pub use http_record::{HttpFailureRecord, http_failure, read_http_failure, refusal_words, retry_at};
 pub use model_words::{is_snapshot, model_words};
 pub use secret::{Secret, SecretError};
+pub use sending::Sending;
 pub use model_wires::ModelWires;

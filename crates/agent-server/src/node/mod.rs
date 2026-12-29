@@ -1,45 +1,9 @@
 //! A node of a conversation's tree and its assembly.
 //!
-//! Every node, the root and each subagent, is one kind of node built by one
-//! assembly, the one place that creates a node's session. Parent and child are
-//! a relationship the tree manages, never a second runtime, so the supervisor
-//! asks the assembly for a node and never builds one itself.
-//!
-//! What differs between nodes is configuration:
-//!
-//! - instructions;
-//! - model and provider runtime;
-//! - the spawn restriction;
-//! - the role that sets the lifecycle policy.
-//!
-//! The role is never a depth, and every child has its parent's commands. A
-//! node's commands change while it lives when the product's do, as a plugin
-//! turned on or off changes them, but its capability index, part of its system
-//! prompt, stays as it was rendered.
-//!
-//! A child starts with an empty transcript: isolation is the point, so Jush
-//! never rewrites or summarizes the parent's conversation into it. Its context
-//! is:
-//!
-//! - the system prompt (a profile's instructions added to the product's, never
-//!   replacing them; the inherit profile copies its parent's whole);
-//! - a preamble naming its identity;
-//! - the brief as its first user message, which Jush neither inspects nor pads.
-//!
-//! The context sources tell it what they tell the parent. Its provider runtime
-//! is its own, closed with its session; a model switch changes the root's
-//! selection only.
-//!
-//! A node works in a place, a device and a working directory there:
-//!
-//! - The root's is the conversation's, and a move of the conversation moves
-//!   it.
-//! - A child's is its parent's when it is spawned, or the directory `--cwd`
-//!   names on its parent's device, and changes only by its own `jush agent
-//!   cwd`, on the same device. A move of the conversation leaves it, so work
-//!   a child started goes on where it started.
-//! - A child's instructions are read from its own directory; its skills are the
-//!   conversation's.
+//! A tree has a root and its side questions. Each uses the same assembly
+//! path with a separate session, provider runtime and command selection.
+//! Live command changes reach the next request through context sources;
+//! the index in the system prompt is rendered only once.
 
 mod reply_files;
 
@@ -54,56 +18,48 @@ use std::{
 use jush_agent_session::{
     AgentSession, CommandLook, Continuation, ForkSeed, NewContext, RestoreError, RunningWork, SeenContext,
     SessionConfig, SessionDeps, SessionInit, SessionRuntime, StepOutcomes, SystemPrompt,
-    ToolInvocation,
+    ToolInvocation, TurnAdmission,
 };
 use jush_agent_store::{
-    AgentTreeStore, Checkpoint, NodeRecord, NodeSetup, Placement, RunningCommand, StoreError,
+    AgentTreeStore, Checkpoint, ExecutionInput, NodeRecord, Placement, RunningCommand, StoreError,
     StoredCommand, StoredOutput,
     media::store_result,
 };
 use jush_agent_tools::{
     CallError, ContextSources, EndOf, Environments, DeviceResolver, ModelIdentity, NodeContext, OwnPlacement,
-    SeenBlock, ShellAccess, ShellEnvironmentFactory, Stopper, StoreNumbers, definitions, diff_capabilities,
+    SeenBlock, ShellAccess, ShellEnvironmentFactory, Stopper, StoreNumbers, definitions,
     end_report, fill_output, interrupted_look, progress_report, report_media, runs_together,
     stored_running_commands, system_prompt, whole_status,
 };
 use jush_agent_transcript::{IdSource, TextBudget};
 use jush_device_interface::{
-    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, FileKind, Device, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
+    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
     ShellEnvironment,
 };
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{
-    Attribution, Clock, CommandEnd, CommandId, CommandReport, ContextBlockKind, ContextPlace, ModelSelection, NODE_CAPABILITIES_SOURCE,
+    Attribution, Clock, CommandEnd, CommandId, CommandReport, ContextBlockKind, ContextPlace, ModelSelection,
     NodeId, QueuedMessage, ReportEvent, TurnId, WORKING_DIRECTORY_SOURCE,
 };
 use futures_util::{FutureExt, future::LocalBoxFuture};
 
-use crate::server::{AgentServer, ProductPrompt, ProviderResolver, commands::SubagentCapability};
-
-/// What made Jush resume a child's turn the process interrupted, as its
-/// model reads it.
-const RESTARTED: &str = "Jush resumed this turn after the backend restarted.";
+use crate::server::{AgentServer, ExecutionSetup, ProductPrompt, ProviderResolver};
 
 /// A node's place in its tree, which sets its lifecycle policy.
 ///
-/// - A child resumes a turn the process interrupted and closes once it is
-///   quiescent.
-/// - The root leaves both to its client.
+/// - The root leaves restart resumption and closing to its client / product.
 /// - A side question closes once it is quiescent, and its interrupted turn is
 ///   its card's to retry, as the root's is its client's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NodeRole {
     Root,
-    Child,
     Side,
 }
 
 /// One live node: its role, its session, and its runtime, which holds its
 /// record.
 pub struct Node<H: DeviceResolver> {
-    role: NodeRole,
     session: AgentSession,
     runtime: Rc<NodeRuntime<H>>,
     /// Keeps with each text it completes which of its code spans name
@@ -116,19 +72,21 @@ impl<H: DeviceResolver> Node<H> {
         &self.runtime.node
     }
 
-    /// The node's record as it is now: a child's place changes with `jush
-    /// agent cwd`.
+    /// The node's record as it is now.
     pub fn record(&self) -> NodeRecord {
         self.runtime.record.borrow().clone()
     }
 
-    /// The node that spawned it; none for the root.
-    pub(crate) fn parent(&self) -> Option<NodeId> {
-        self.runtime.record.borrow().parent.clone()
-    }
+    pub(crate) fn command_number(&self) -> u64 { self.runtime.number.get() }
 
     pub fn session(&self) -> &AgentSession {
         &self.session
+    }
+
+    /// Keep a caller's path stable from checking the dispatch site until
+    /// the session accepts a report. An edit already in progress wins.
+    pub fn hold_path(&self) -> Option<GateLease> {
+        self.runtime.lifecycle.try_enter(Purpose::Demand)
     }
 
     /// Where the conversation works now.
@@ -136,93 +94,40 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.conversation_placement().await
     }
 
-    /// The name of the device whose device is `device`, as the pages name it;
-    /// none when it is not known.
-    pub(crate) async fn device_name(&self, device: &str) -> Option<String> {
-        self.runtime.devices.device_name(device).await
-    }
-
-    /// The node's place while the conversation works at `conversation`: a
-    /// child's own, the conversation's for the root.
-    pub(crate) fn placement_at(&self, conversation: &Placement) -> Placement {
-        self.runtime.placement_at(conversation)
-    }
-
-    /// The node's working directory while the conversation works at
-    /// `conversation`.
-    pub(crate) fn directory_at(&self, conversation: &Placement) -> String {
-        self.placement_at(conversation).directory
-    }
-
-    /// The place `dir`, read against the node's working directory while the
-    /// conversation works at `conversation`, names on the node's device, when
-    /// that is a directory the device access reaches.
-    ///
-    /// Otherwise the error says why it is not.
-    pub(crate) async fn existing_directory(&self, dir: &str, conversation: &Placement) -> Result<Placement, String> {
-        let base = self.placement_at(conversation);
-        // On the device of the placement read, not wherever the conversation
-        // works by now, which is where the answer says the directory is.
-        let remote = self
-            .runtime
-            .devices
-            .device(self.runtime.context_in(Some(&base)))
-            .await
-            .map_err(|error| error.to_string())?;
-        let path = remote.identity().paths.resolve(&base.directory, dir);
-        match remote.fs().stat(&path).await {
-            Ok(stat) if stat.kind == FileKind::Directory => Ok(Placement {
-                device: base.device,
-                directory: path,
-            }),
-            Ok(_) => Err(format!("{path}: not a directory")),
-            Err(error) if error.code() == Some("ENOENT") => {
-                Err(format!("{path}: no such directory on this agent's device"))
+    pub(crate) fn apply_root_setup(&self, setup: Option<ExecutionSetup>) {
+        match setup {
+            Some(setup) => {
+                self.runtime.instructions.borrow_mut().added = setup.instructions.as_deref().map(Rc::from);
+                self.runtime.preamble.replace((!setup.preamble.is_empty()).then_some(setup.preamble));
+                let mut record = self.runtime.record.borrow_mut();
+                self.runtime.number.set(setup.number);
+                record.web_search = setup.web_search;
+                record.context_limit = setup.context_limit;
             }
-            Err(error) => Err(format!("{path}: {error}")),
+            None => {
+                self.runtime.instructions.borrow_mut().added = None;
+                self.runtime.preamble.replace(None);
+                let mut record = self.runtime.record.borrow_mut();
+                self.runtime.number.set(0);
+                record.web_search = true;
+                record.context_limit = None;
+            }
         }
     }
 
-    /// Moves the child to `placement`, a directory on its own device, from its
-    /// next `shell` call on: recorded, then the node's.
-    pub(crate) async fn set_placement(&self, placement: Placement) -> Result<(), StoreError> {
-        self.runtime.store.set_placement(&self.runtime.node, &placement).await?;
-        self.runtime.record.borrow_mut().placement = Some(placement);
-        Ok(())
-    }
-
-    /// The child runs on `setup` from its next request on, with `preamble`
-    /// naming its spawning right: recorded, then the node's. Its session
-    /// takes the model by its own switch, and its commands are replaced by
-    /// the caller.
-    pub(crate) async fn take_setup(&self, setup: NodeSetup, preamble: String) -> Result<(), StoreError> {
-        self.runtime.store.set_setup(&self.runtime.node, &setup).await?;
-        self.runtime.instructions.borrow_mut().added = setup.instructions.as_deref().map(Rc::from);
-        self.runtime.preamble.replace(Some(preamble));
-        self.runtime.record.borrow_mut().take_setup(setup);
-        Ok(())
-    }
-
-    /// The commands the node's shell offers: the product's, with the
-    /// `jush agent` group grafted. The backend's command router dispatches
-    /// the node's `rpc` calls through them.
     pub fn commands(&self) -> Rc<CommandSet> {
         self.runtime.commands.borrow().clone()
     }
 
-    /// The node's commands are `commands`, `inherited` with the node's
-    /// `jush agent` group grafted for `subagent_capability`, from now on: its
-    /// shells' jobs offer them as they start, and its jobs' calls run in them.
-    /// Its static capability index stays.
+    /// Updates live shells as well as new ones. The initial index stays in
+    /// the system prompt; context sources describe subsequent changes.
     pub(crate) fn replace_commands(
         &self,
         inherited: Rc<CommandSet>,
         commands: Rc<CommandSet>,
-        subagent_capability: SubagentCapability,
-    ) {
+    ) -> bool {
         self.runtime.inherited.replace(inherited);
         self.runtime.commands.replace(commands.clone());
-        self.runtime.subagent_capability.set(subagent_capability);
         if let Err(error) = self.runtime.environments.replace_commands(&commands) {
             // The catalog serves every set the product composes, so this is a
             // defect; the shell keeps the commands it had.
@@ -233,7 +138,9 @@ impl<H: DeviceResolver> Node<H> {
                 %error,
                 "a shell refused the node's new commands"
             );
+            return false;
         }
+        true
     }
 
     /// Stops a running command through the node's environment that runs it,
@@ -358,10 +265,13 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.environments.stop_waiting().await;
     }
 
-    /// Ends the node's shells on every device, their running commands with
-    /// them; a later tool call makes fresh ones.
-    pub(crate) async fn end_shells(&self) {
-        self.runtime.environments.end_all().await;
+    pub(crate) async fn end_shells(&self, until: jush_device_interface::CommandWait) {
+        self.runtime.environments.end_all(until).await;
+    }
+
+    /// Asks the commands the node runs to end, and waits for none.
+    pub(crate) fn end_commands(&self) {
+        self.runtime.environments.end_commands();
     }
 
     /// Takes up the commands that the closed node `closed` ran and the
@@ -370,7 +280,7 @@ impl<H: DeviceResolver> Node<H> {
     /// Commands that `held` says shells hold already are excepted. The rest are
     /// taken up in shells made for it with this node's means and telling the
     /// pages through `feed`. It asks each to stop again and hands the shells
-    /// over (`crates/agent-server/src/server/tree/supervisor.rs`). A command
+    /// over. A command
     /// whose device cannot be reached now stays recorded running for the next
     /// restore.
     pub(crate) async fn take_up_closed(
@@ -413,73 +323,38 @@ impl<H: DeviceResolver> Node<H> {
             call_window_ms: runtime.call_window_ms,
         };
         // One left recorded running is tried again at the next restore.
-        let _ = adopt_all(access, &running, runtime.clock.now().as_millisecond()).await;
-        environments.stop_all().await
+        let _ = adopt_all(access, &running, runtime.clock.now().as_millisecond(), |_| true).await;
+        environments.forget_all()
     }
 
     /// Asks the node's commands on every device to stop and hands over its
     /// shells.
     ///
     /// The shells follow the commands until their runners report their ends;
-    /// the node's disposal lets none of them go
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// the node's disposal lets none of them go.
     pub(crate) async fn stop_shells(&self) -> Vec<Rc<dyn ShellEnvironment>> {
         self.runtime.environments.stop_all().await
     }
 
-    /// The product's commands a child of this node inherits: this node's,
-    /// before the `jush agent` graft, which every node of the tree shares.
-    pub(crate) fn inherited_commands(&self) -> Rc<CommandSet> {
-        self.runtime.inherited.borrow().clone()
-    }
-
-    /// The instructions of the node's system prompt now, which a child without
-    /// a profile inherits whole.
     pub(crate) fn instructions(&self) -> Instructions {
         self.runtime.instructions.borrow().clone()
     }
 
-    /// Held by each start and close of the node's children, and reserved by
-    /// an edit of its transcript.
-    pub(crate) fn lifecycle(&self) -> &ActivityGate {
-        &self.runtime.lifecycle
-    }
-
-    /// Runs what a restored or new node has yet to run, under its role's policy
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
-    ///
-    /// - A child resumes the turn the process interrupted, while the root,
-    ///   whose restore recorded the interruption, leaves the turn to its
-    ///   client.
-    /// - The queued messages run again in order.
-    /// - Waiting input wakes the root, or is written into its last turn when
-    ///   that failed or was interrupted. It wakes a child only once its
-    ///   supervisor has looked at it, which closes it instead when it is
-    ///   quiescent.
-    ///
-    /// What this changed is saved at once.
+    /// Restore the committed opening before releasing the rest of the queue.
     pub(crate) async fn continue_from(&self, continuation: Continuation) -> Result<(), StoreError> {
-        // The commands the node left running go on where their device kept them
-        // (`crates/runner-client/src/device_jobs.rs`). They are taken up
-        // as last recorded, on a device that admits nothing: no wait for the
-        // device, no wake of its Cloud, and the runner's hello says what
-        // became of each.
-        //
-        // One whose device cannot be resolved stays recorded running. The
-        // failure is logged, and a report or an rpc call of it tries again.
-        let _ = self.runtime.take_up(|_| true).await;
         let session = &self.session;
-        // The restore held a child, which its supervision releases at its
-        // first look, and ended a root's interrupted turn with its record.
-        if continuation.interrupted && self.role == NodeRole::Child {
-            // The action reports its course as events, and a refusal means
-            // the session is closing.
-            drop(session.resume(Some(RESTARTED)));
-        }
+        let ending = session.ending_commands();
+        let _ = adopt_all(self.runtime.shell_access(), &continuation.running,
+            self.runtime.clock.now().as_millisecond(), |command| ending.contains(command)).await;
+        if let Some(ExecutionInput::Planned(first)) = &continuation.first_input { session.restore_opening(first) }
         for message in continuation.queued {
             // A restored session is live and has run nothing, so it admits
             // them; the actions report their course as events.
-            drop(session.send_message(message));
+            if matches!(&continuation.first_input, Some(ExecutionInput::Required(first)) if first == &message.id) {
+                drop(session.send_opening(message));
+            } else {
+                drop(session.send_message(message));
+            }
         }
         session.wake();
         session.flush().await
@@ -493,6 +368,7 @@ async fn adopt_all<H: DeviceResolver>(
     access: ShellAccess<'_, H>,
     running: &[RunningCommand],
     now: i64,
+    ending: impl Fn(&CommandId) -> bool,
 ) -> Option<String> {
     let mut left = None;
     let mut failed = 0_u64;
@@ -500,7 +376,7 @@ async fn adopt_all<H: DeviceResolver>(
     for command in running {
         // A clock that went back counts no time.
         let ran = u64::try_from(now - command.started.as_millisecond()).unwrap_or(0);
-        if let Err(error) = access.adopt(command, std::time::Duration::from_millis(ran)).await {
+        if let Err(error) = access.adopt(command, std::time::Duration::from_millis(ran), ending(&command.command)).await {
             tracing::warn!(
                 event = "command.adopt_failed",
                 conversation = %access.root,
@@ -541,8 +417,6 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     server: Weak<AgentServer<H>>,
     /// Where the window in use for a model comes from.
     providers: Rc<dyn ProviderResolver>,
-    /// The node's record, the one live copy: `jush agent cwd` changes a
-    /// child's place in it.
     record: RefCell<NodeRecord>,
     devices: Rc<H>,
     /// The instructions of its system prompt: a child's added ones change
@@ -550,15 +424,14 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     instructions: RefCell<Instructions>,
     /// The capability index of its commands, rendered once.
     index: CapabilityIndex,
-    /// A child's identity, the text before each of its user turns; it names
-    /// its spawning right, which changes with its setup.
+    /// The command environment can name this root differently outside
+    /// the conversation. Its own ledger and transcript still use 0.
+    number: Cell<u64>,
     preamble: RefCell<Option<String>>,
     /// The product's context sources, in their order.
     context: Rc<dyn ContextSources>,
     inherited: RefCell<Rc<CommandSet>>,
     commands: RefCell<Rc<CommandSet>>,
-    /// The subagent capability currently installed in `commands`.
-    subagent_capability: Cell<SubagentCapability>,
     admission: ActivityGate,
     lifecycle: ActivityGate,
     store: Rc<dyn AgentTreeStore>,
@@ -569,8 +442,6 @@ pub(crate) struct NodeRuntime<H: DeviceResolver> {
     feed: Rc<dyn PageFeed>,
     /// The conversation's command numbers, from the tree store.
     numbers: Rc<dyn Numbers>,
-    /// The node's number in its tree.
-    number: u64,
     /// The longest a call watches a command that is not a service,
     /// in milliseconds.
     call_window_ms: u32,
@@ -590,7 +461,7 @@ impl<H: DeviceResolver> OwnPlacement for NodeRuntime<H> {
 fn working_directory_text(cwd: &str, device: Option<&str>) -> String {
     let on = device.map(|device| format!(" on {device}")).unwrap_or_default();
     format!(
-        "Your working directory is {cwd}{on}: your shell calls start there, and the relative paths you write are read against it. `jush agent cwd <dir>` changes it."
+        "Your working directory is {cwd}{on}: your shell calls start there, and the relative paths you write are read against it."
     )
 }
 
@@ -681,8 +552,7 @@ impl<H: DeviceResolver> NodeRuntime<H> {
     /// (`crates/runner-client/src/device_jobs.rs`).
     ///
     /// Answers whether `which` picked one, or why one stays recorded running
-    /// without being taken up, as when its device cannot be reached now; the next
-    /// restore tries again.
+    /// without being taken up. A watch retries a failed handoff.
     async fn take_up(&self, which: impl Fn(&RunningCommand) -> bool) -> Result<bool, String> {
         let running = self.store.running_commands(&self.node).await.map_err(|error| {
             tracing::warn!(
@@ -694,14 +564,15 @@ impl<H: DeviceResolver> NodeRuntime<H> {
             );
             error.to_string()
         })?;
-        let picked: Vec<RunningCommand> = running.into_iter().filter(|command| which(command)).collect();
-        let unheld: Vec<RunningCommand> = picked
-            .iter()
-            .filter(|command| self.environments.owning(&command.command).is_none())
-            .cloned()
-            .collect();
-        let left = adopt_all(self.shell_access(), &unheld, self.clock.now().as_millisecond()).await;
-        left.map_or(Ok(!picked.is_empty()), Err)
+        let mut picked: Vec<_> = running.into_iter().filter(which).collect();
+        if picked.is_empty() { return Ok(false) }
+        picked.retain(|command| self.environments.owning(&command.command).is_none());
+        if picked.is_empty() { return Ok(true) }
+        let ending = self.server.upgrade().and_then(|server| server.node(&self.root, &self.node))
+            .map(|node| node.session().ending_commands()).unwrap_or_default();
+        let left = adopt_all(self.shell_access(), &picked, self.clock.now().as_millisecond(),
+            |command| ending.contains(command)).await;
+        left.map_or(Ok(true), Err)
     }
 
     /// The node as its context sources and resolver see it, with
@@ -728,64 +599,13 @@ impl<H: DeviceResolver> NodeRuntime<H> {
             node: &self.node,
             root: &self.root,
             placement: self,
-            number: self.number,
+            number: self.number.get(),
             agent: SessionRuntime::agent(self),
             commands: &self.commands,
             feed: &self.feed,
             numbers: &self.numbers,
             call_window_ms: self.call_window_ms,
         }
-    }
-
-    /// How `command`, which one of the node's environments held, ended.
-    ///
-    /// It ended as the conversation's record of it keeps it
-    /// (`crates/core-store/src/command_outputs.rs`), which the record
-    /// holds before the command reads as ended. A command no record keeps, as
-    /// in a product without a keeper, ended as its environment says.
-    async fn end_of(&self, command: &CommandId) -> EndOf {
-        let recorded = self.store.command_end(command).await.unwrap_or_else(|error| {
-            tracing::warn!(
-                event = "command_end.read_failed",
-                conversation = %self.root,
-                node = %self.node,
-                %command,
-                %error,
-                "how a command ended could not be read"
-            );
-            None
-        });
-        let stopper = self.environments.stopper(command);
-        let end = recorded.or_else(|| {
-            let environment = self.environments.owning(command)?;
-            match environment.ended(command).now_or_never()?.ok()? {
-                Ending::Exited(exit_code) => Some(CommandEnd::Exited { exit_code }),
-                Ending::Aborted => Some(CommandEnd::Stopped),
-                Ending::Lost(reason) => Some(CommandEnd::Lost { reason }),
-            }
-        });
-        match end {
-            Some(CommandEnd::Exited { exit_code }) => EndOf::Exited(exit_code),
-            Some(CommandEnd::Stopped) => EndOf::Stopped(stopper),
-            Some(CommandEnd::Lost { reason }) => EndOf::Lost(reason),
-            Some(CommandEnd::Unrecorded) | None => EndOf::Unrecorded,
-        }
-    }
-
-    /// What the conversation stored of `command`, which ended and no
-    /// environment holds any more; none when it stored nothing of it.
-    async fn stored(&self, command: &CommandId) -> Option<StoredCommand> {
-        self.store.command_output(command).await.unwrap_or_else(|error| {
-            tracing::warn!(
-                event = "command_output.read_failed",
-                conversation = %self.root,
-                node = %self.node,
-                %command,
-                %error,
-                "the output of an ended command could not be read"
-            );
-            None
-        })
     }
 
     /// What `command`, which ended and no environment holds any more, shows of
@@ -817,6 +637,34 @@ impl<H: DeviceResolver> NodeRuntime<H> {
 }
 
 impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
+    fn holds_input(&self, turn: &jush_agent_session::InputPermit, path: Option<&GateLease>) -> bool {
+        self.node == self.root && turn.key() == &self.root
+            && path.is_none_or(|lease| self.lifecycle.issued(lease))
+            && self.server.upgrade().is_some_and(|server| server.control().issued(turn))
+    }
+
+    fn input_policy(&self) -> LocalBoxFuture<'_, Result<jush_agent_session::InputPolicy, String>> {
+        Box::pin(async move {
+            if self.node != self.root {
+                return Ok(jush_agent_session::InputPolicy::Local);
+            }
+            let server = self.server.upgrade().ok_or("the server is closing")?;
+            server.control().input_policy(&self.root).await
+        })
+    }
+
+    fn begin_turn(
+        &self, turn: TurnId, source: jush_agent_session::TurnSource,
+    ) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
+        Box::pin(async move {
+            if self.node != self.root {
+                return Ok(TurnAdmission::Local);
+            }
+            let server = self.server.upgrade().ok_or("the server is closing")?;
+            server.control().begin_turn(&self.root, turn, source).await
+        })
+    }
+
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease> {
         Box::pin(self.admission.enter(Purpose::Demand))
     }
@@ -827,9 +675,6 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         Box::pin(self.directory_now())
     }
 
-    /// A root's turns and a side question's, whose card offers Retry: a
-    /// child's report says what it could not do, and its parent's turn
-    /// decides.
     fn user_recovers_turns(&self) -> bool {
         self.node == self.root || self.record.borrow().side.is_some()
     }
@@ -837,21 +682,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     fn reserve_edit(&self) -> LocalBoxFuture<'_, Result<Option<Reservation>, String>> {
         Box::pin(async move {
             let reservation = self.lifecycle.try_reserve().ok_or_else(|| {
-                "Cannot edit while a child lifecycle operation is in progress".to_owned()
+                "Cannot edit while a lifecycle operation is in progress".to_owned()
             })?;
-            let children = self
-                .store
-                .children(&self.node)
-                .await
-                .map_err(|error| error.to_string())?;
-            if children
-                .iter()
-                .any(|child| child.closed.is_none() || !child.delivered)
-            {
-                return Err(
-                    "Cannot edit while children or completion notifications are pending".to_owned(),
-                );
-            }
+            let server = self.server.upgrade().ok_or("the server is closing")?;
+            server.control().check_edit(&self.root).await?;
             Ok(Some(reservation))
         })
     }
@@ -962,59 +796,6 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 }
             }
             news.sort_by_key(|news| news.kind.place);
-            if let Some(server) = self.server.upgrade()
-                && let Some(tree) = server.tree(&self.root)
-            {
-                let node_can_spawn = match self.role {
-                    NodeRole::Root => true,
-                    NodeRole::Child => self.record.borrow().can_spawn_subagents,
-                    NodeRole::Side => false,
-                };
-                let mut capability = tree
-                    .subagent_capability(&server, self.role, node_can_spawn)
-                    .await;
-                if capability != self.subagent_capability.get() {
-                    if let Err(error) = tree.refresh_commands(&server).await {
-                        tracing::error!(
-                            event = "node_commands.reconcile_failed",
-                            conversation = %self.root,
-                            node = %self.node,
-                            %error,
-                            "could not reconcile node commands before building context"
-                        );
-                    }
-                    capability = self.subagent_capability.get();
-                }
-                let entries: Vec<_> = capability.entry().into_iter().collect();
-                let own_seen: Vec<SeenBlock<'_>> = seen
-                    .iter()
-                    .filter(|seen| seen.source == NODE_CAPABILITIES_SOURCE)
-                    .map(|seen| SeenBlock {
-                        text: seen.text,
-                        facts: seen.facts,
-                        current: seen.current,
-                        created_at: seen.created_at,
-                        capabilities: seen.capabilities,
-                    })
-                    .collect();
-                if let Some(answer) = diff_capabilities(&entries, &own_seen, ContextBlockKind::NODE_CAPABILITIES) {
-                    let after_shared = news
-                        .iter()
-                        .take_while(|item| item.kind.place == ContextPlace::Shared)
-                        .count();
-                    news.insert(
-                        after_shared,
-                        NewContext {
-                            source: NODE_CAPABILITIES_SOURCE.to_owned(),
-                            text: answer.text,
-                            kind: answer.kind,
-                            facts: answer.facts,
-                            cwd: None,
-                            capabilities: answer.capabilities,
-                        },
-                    );
-                }
-            }
             if let Some(cwd) = working_directory(
                 placement.map(|placement| placement.directory),
                 device.as_deref(),
@@ -1047,8 +828,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     fn is_below(&self, node: &NodeId) -> bool {
         self.server
             .upgrade()
-            .and_then(|server| server.tree(&self.root))
-            .is_some_and(|tree| tree.is_below(node, &self.node))
+            .is_some_and(|server| server.control().is_response(&self.node, node))
     }
 
     /// The node's lines name its conversation and itself; its work outlives
@@ -1065,20 +845,9 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     ///   subagents with identical profile instructions share their Call-1
     ///   prefix cache while distinct profiles spread across shards.
     fn affinity(&self) -> Option<String> {
-        let record = self.record.borrow();
-        if record.side.is_some() {
-            return Some(self.root.to_string());
-        }
-        if self.node == self.root {
-            return None;
-        }
-        match record.profile.as_deref() {
-            Some(profile) => Some(format!("{}:profile:{profile}", self.root)),
-            None => Some(self.root.to_string()),
-        }
+        (self.node != self.root).then(|| self.root.to_string())
     }
 
-    /// A tree's root is named by its conversation's ID.
     fn conversation(&self) -> Option<String> {
         Some(self.root.to_string())
     }
@@ -1108,17 +877,12 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 (view.command_id, title)
             })
             .collect();
-        let subagents = self
-            .server
-            .upgrade()
-            .and_then(|server| server.tree(&self.root))
-            .map(|tree| tree.live_children_of(&self.node))
-            .unwrap_or_default();
         Box::pin(async move {
-            RunningWork {
-                commands,
-                subagents,
-            }
+            let notes = match self.server.upgrade() {
+                Some(server) => server.control().running_notes(&self.node).await,
+                None => Vec::new(),
+            };
+            RunningWork { commands, notes }
         })
     }
 
@@ -1137,12 +901,12 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     /// node was restored.
     fn command_ended<'a>(&'a self, command: &'a CommandId) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move {
-            // A command its device cannot be reached for now has not ended:
-            // it reports nothing until the node takes it up.
-            if self.environments.owning(command).is_none()
-                && self.take_up(|running| running.command == *command).await.is_err()
-            {
-                std::future::pending::<()>().await;
+            // The watch ends with the session. A failed read or device
+            // resolution isn't an end and must not strand the watch.
+            if self.environments.owning(command).is_none() {
+                jush_shared_gates::retry_handoff(std::future::pending(), || {
+                    self.take_up(|running| running.command == *command)
+                }, |_| {}).await;
             }
             if let Some(environment) = self.environments.owning(command) {
                 // An environment that forgot the command answers an error:
@@ -1220,28 +984,48 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 let title = environment.title(command).unwrap_or_default();
                 return Some(progress_report(command, &title, environment.attribution(command), running_ms, idle_ms));
             }
-            if self.environments.stopper(command) == Some(Stopper::Itself) {
+            let stopper = self.environments.stopper(command);
+            if stopper == Some(Stopper::Itself) {
                 dropped("end", "stopped_by_node");
                 return None;
             }
-            let end = self.end_of(command).await;
-            // Its record names it by the title of the call that started it,
-            // whatever became of that call, and names the labels and the
-            // assignment of that call's work
-            // (`crates/agent-session/src/reports.rs`).
-            let (title, attribution, status) = match self.environments.owning(command) {
-                Some(environment) => (environment.title(command).unwrap_or_default(), environment.attribution(command), None),
-                None => match self.stored(command).await {
-                    Some(stored) => {
-                        // Its record keeps them without their bytes, so the
-                        // report names their attachments.
-                        media.clone_from(&stored.media);
-                        let title = stored.title.clone();
-                        let attribution = Attribution { labels: stored.labels.clone(), assignment_id: stored.assignment_id.clone() };
-                        (title, attribution, self.stored_status(command, stored))
+            // A live environment publishes only saved results. Without it,
+            // read the end, output and media together. A failed read isn't
+            // an empty result: keep the watch until it can deliver one.
+            let (title, attribution, end, status) = match self.environments.owning(command) {
+                Some(environment) => {
+                    let end = match environment.ended(command).await {
+                        Ok(Ending::Exited(code)) => EndOf::Exited(code),
+                        Ok(Ending::Aborted) => EndOf::Stopped(stopper),
+                        Ok(Ending::Lost(reason)) => EndOf::Lost(reason),
+                        Err(_) => EndOf::Unrecorded,
+                    };
+                    (environment.title(command).unwrap_or_default(), environment.attribution(command), end, None)
+                }
+                None => {
+                    let saved = jush_shared_gates::retry_handoff(std::future::pending(), || {
+                        self.store.command_output(command)
+                    }, |error| {
+                        tracing::warn!(event = "command_output.read_failed", conversation = %self.root,
+                            node = %self.node, %command, %error);
+                    }).await?;
+                    match saved {
+                        Some(stored) => {
+                            let end = match &stored.end {
+                                CommandEnd::Exited { exit_code } => EndOf::Exited(*exit_code),
+                                CommandEnd::Stopped => EndOf::Stopped(stopper),
+                                CommandEnd::Lost { reason } => EndOf::Lost(reason.clone()),
+                                CommandEnd::Unrecorded => EndOf::Unrecorded,
+                            };
+                            media.clone_from(&stored.media);
+                            let attribution = Attribution {
+                                labels: stored.labels.clone(), assignment_id: stored.assignment_id.clone(),
+                            };
+                            (stored.title.clone(), attribution, end, self.stored_status(command, stored))
+                        }
+                        None => (String::new(), Attribution::default(), EndOf::Unrecorded, None),
                     }
-                    None => (String::new(), Attribution::default(), None),
-                },
+                }
             };
             let mut report = end_report(command, &title, attribution, end, status.as_ref());
             if !media.is_empty() {
@@ -1354,12 +1138,6 @@ impl Origin {
         }
     }
 
-    /// The model selection the node runs its next request on: its record's,
-    /// or [`model`](Self::model) for the root and a side question, whose
-    /// records name none.
-    pub(crate) fn target(&self) -> &ModelSelection {
-        self.record().model.as_ref().unwrap_or_else(|| self.model())
-    }
 }
 
 /// The instructions of a node's system prompt: the product's identity and
@@ -1413,7 +1191,6 @@ pub(crate) struct NodeSpec<H: DeviceResolver> {
     /// `inherited` with the node's `jush agent` group grafted.
     pub(crate) commands: Rc<CommandSet>,
     /// The subagent capability installed in `commands`.
-    pub(crate) subagent_capability: SubagentCapability,
     pub(crate) store: Rc<dyn AgentTreeStore>,
     pub(crate) shells: Rc<dyn ShellEnvironmentFactory<H::Device>>,
     /// Where the node's environments tell the pages of its commands: the
@@ -1468,7 +1245,6 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         context,
         inherited,
         commands,
-        subagent_capability,
         store,
         shells,
         feed,
@@ -1492,15 +1268,14 @@ pub(crate) async fn assemble<H: DeviceResolver>(
         devices,
         instructions: RefCell::new(instructions),
         index,
+        number: Cell::new(record.number),
         preamble: RefCell::new(preamble),
         context,
         inherited: RefCell::new(inherited),
         commands: RefCell::new(commands),
-        subagent_capability: Cell::new(subagent_capability),
         admission,
         lifecycle: ActivityGate::new(),
         numbers: Rc::new(StoreNumbers(store.clone())),
-        number: record.number,
         call_window_ms,
         store: store.clone(),
         shells,
@@ -1527,14 +1302,14 @@ pub(crate) async fn assemble<H: DeviceResolver>(
                 let ended = !matches!(report.event, ReportEvent::Running { .. });
                 let recorded = running.iter().any(|running| running.command == report.command_id);
                 if ended && report.output.is_empty() && !recorded
-                    && let Some(stored) = node_runtime.stored(&report.command_id).await
+                    && let Some(stored) = store.command_output(&report.command_id).await?
                     && let Some(status) = node_runtime.stored_status(&report.command_id, stored)
                 {
                     fill_output(report, &status);
                 }
             }
             let (session, continuation) =
-                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, &running).await?;
+                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, running).await?;
             (session, Some(continuation))
         }
         Origin::Forked { seed, .. } => {
@@ -1554,7 +1329,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
             };
             // A new node has no commands of its own yet.
             let (session, continuation) =
-                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, &[]).await?;
+                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, Vec::new()).await?;
             (session, Some(continuation))
         }
         Origin::New {
@@ -1573,7 +1348,9 @@ pub(crate) async fn assemble<H: DeviceResolver>(
             store.create_node(record.clone(), initial).await?;
             let continuation = first_message.map(|message| Continuation {
                 interrupted: false,
+                first_input: None,
                 queued: vec![message],
+                running: Vec::new(),
             });
             (session, continuation)
         }
@@ -1581,7 +1358,6 @@ pub(crate) async fn assemble<H: DeviceResolver>(
     let following = reply_files::follow(&session, Rc::downgrade(&node_runtime), reply_files);
     Ok(Assembled {
         node: Node {
-            role,
             session,
             runtime: node_runtime,
             _reply_files: following,

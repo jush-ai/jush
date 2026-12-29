@@ -1,7 +1,8 @@
 //! What the plugin keeps, as its values:
 //!
-//! - `conversation.<id>`: a conversation's choice and its board's rows, in one
+//! - `conversation.<id>`: a conversation's choice and boards, in one
 //!   value, so a change of the choice and a change of a row never cross.
+//! - `project.<id>`: the shared boards, one per pool workflow.
 //! - `starting`: the choice the user last made outside projects and in each
 //!   project, which a new conversation starts with.
 //! - `list.<device>.<directory's SHA-256>`: the workflows a directory last had,
@@ -20,7 +21,8 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Mutex;
 
-use crate::board::{BoardRow, BoardSchema};
+use crate::binding::{self, Owner, ToServer};
+use crate::board::{BoardRow, BoardSchema, BoardSort};
 use crate::protocol::{DirectoryWorkflows, StartingWorkflows, WorkflowChoice};
 
 /// The key of the last choices.
@@ -31,9 +33,40 @@ pub const STARTING: &str = "starting";
 #[serde(deny_unknown_fields)]
 pub struct KeptConversation {
     pub choice: WorkflowChoice,
-    /// Its task board; none before its first row.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board: Option<KeptBoard>,
+    /// The empty ID is a board kept before boards belonged to workflows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub boards: BTreeMap<String, KeptBoard>,
+}
+
+impl KeptConversation {
+    pub(crate) fn take_board(&mut self) -> Option<KeptBoard> {
+        let WorkflowChoice::Workflow { id, .. } = &self.choice else { return None };
+        self.boards.remove(id)
+    }
+
+    fn adopt(&mut self, id: &str) {
+        if !self.boards.contains_key(id) && let Some(board) = self.boards.remove("") {
+            self.boards.insert(id.to_owned(), board);
+        }
+    }
+
+    pub(crate) fn change_board<R>(
+        &mut self,
+        expected: &WorkflowChoice,
+        change: impl FnOnce(&mut Option<KeptBoard>) -> R,
+    ) -> Option<R> {
+        let WorkflowChoice::Workflow { id, .. } = expected else { return None };
+        if self.choice != *expected {
+            return None;
+        }
+        self.adopt(id);
+        let mut board = self.take_board();
+        let result = change(&mut board);
+        if let Some(board) = board {
+            self.boards.insert(id.clone(), board);
+        }
+        Some(result)
+    }
 }
 
 /// A conversation's task board.
@@ -45,6 +78,8 @@ pub struct KeptBoard {
     pub schema: BoardSchema,
     /// In the order they were added.
     pub rows: Vec<BoardRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<BoardSort>,
 }
 
 /// The last choices, each none before the first.
@@ -135,8 +170,26 @@ impl Store {
         port: &PluginPort,
         conversation: &ConversationId,
     ) -> Result<KeptConversation, PluginError> {
-        let key = conversation_key(conversation.as_str());
-        read(&key, port.value(&key).await?)
+        Ok(binding::view(port, conversation).await?.kept)
+    }
+
+    /// A read can claim an unlabelled board, but only once, and only for
+    /// a workflow whose board is enabled when we read it.
+    pub(crate) async fn board(
+        &self,
+        port: &PluginPort,
+        conversation: &ConversationId,
+        kept: &mut KeptConversation,
+        enabled: bool,
+    ) -> Result<Option<KeptBoard>, PluginError> {
+        let WorkflowChoice::Workflow { id, .. } = &kept.choice else { return Ok(None) };
+        if enabled && !kept.boards.contains_key(id) && kept.boards.contains_key("") {
+            let (board, _) = self.change_conversation(port, conversation, |current| {
+                current.change_board(&kept.choice, |board| board.clone()).flatten()
+            }).await?;
+            return Ok(board);
+        }
+        Ok(kept.take_board())
     }
 
     pub(crate) async fn last_choices(&self, port: &PluginPort) -> Result<LastChoices, PluginError> {
@@ -235,7 +288,54 @@ impl Store {
         conversation: &ConversationId,
         change: impl FnOnce(&mut KeptConversation) -> R,
     ) -> Result<(R, bool), PluginError> {
-        self.change(port, conversation_key(conversation.as_str()), change).await
+        self.change_bound(port, conversation, None, None, change).await
+    }
+
+    /// The column header and the row commands write the same board. Keep
+    /// the other half of its latest value even when the clicks and commands
+    /// interleave, and never follow a changed binding to a different board.
+    pub(crate) async fn update_board<R>(
+        &self, port: &PluginPort, conversation: &ConversationId, owner: &Owner,
+        choice: &WorkflowChoice, job: Option<String>, change: impl FnOnce(&mut Option<KeptBoard>) -> R,
+    ) -> Result<R, PluginError> {
+        let (result, _) = self.change_bound(port, conversation, Some(owner), job, |kept| {
+            kept.change_board(choice, change)
+        }).await?;
+        result.ok_or_else(|| PluginError::failed("this conversation's workflow changed while updating the task board"))
+    }
+
+    pub(crate) async fn change_bound<R>(
+        &self, port: &PluginPort, conversation: &ConversationId, expected: Option<&Owner>, job: Option<String>,
+        change: impl FnOnce(&mut KeptConversation) -> R,
+    ) -> Result<(R, bool), PluginError> {
+        let _changing = self.changing.lock().await;
+        let mut view = binding::view(port, conversation).await?;
+        let moved = || PluginError::failed("the conversation's workflow changed before this operation finished");
+        if expected.is_some_and(|owner| *owner != view.owner) { return Err(moved()) }
+        let before = view.kept.clone();
+        let answer = change(&mut view.kept);
+        let changed = view.kept != before;
+        if changed {
+            let update = ToServer::Write { conversation: conversation.clone(), view, job };
+            if !update.ask::<bool>(port).await? { return Err(moved()) }
+        }
+        Ok((answer, changed))
+    }
+
+    /// Creation and forking keep the private choice underneath any
+    /// currently active pool. Turning off sharing will uncover it again.
+    pub(crate) async fn initial(
+        &self, port: &PluginPort, conversation: &ConversationId, choice: WorkflowChoice, inherited: bool,
+    ) -> Result<(), PluginError> {
+        let _changing = self.changing.lock().await;
+        let init = ToServer::Initial { conversation: conversation.clone(), choice, inherited };
+        if !init.ask::<bool>(port).await? {
+            return Err(PluginError::Refused {
+                reason: "pool_confirmation_required".to_owned(),
+                message: "Choose the worker pool for the project in the Workflow menu".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// Remembers `choice` as the user's last in `project`, or outside
@@ -270,13 +370,8 @@ impl Store {
         from: &ConversationId,
         conversation: &ConversationId,
     ) -> Result<(), PluginError> {
-        let key = conversation_key(conversation.as_str());
-        let _changing = self.changing.lock().await;
-        if port.value(&key).await?.is_none() {
-            let choice = self.conversation(port, from).await?.choice;
-            port.write_value(key, encode(&KeptConversation { choice, board: None }), None).await?;
-        }
-        Ok(())
+        let choice = self.conversation(port, from).await?.choice;
+        self.initial(port, conversation, choice, true).await
     }
 
     /// Forgets `conversation`, which was deleted.

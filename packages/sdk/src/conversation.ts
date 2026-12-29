@@ -18,10 +18,12 @@ import {
   reconnectWait,
   resetTranscript,
   SessionError,
+  subagentLink,
   transcriptEvents,
   windowOf,
   type ClientSessionEvent,
   type HeldTranscript,
+  type StopResult,
   type TranscriptRead,
   type TranscriptWindow,
 } from '@jush-agent/conversation-client'
@@ -33,11 +35,8 @@ import {
   messageResultsSchema,
   pluginStateAnswerSchema,
   recentCostSchema,
-  subagentMessageAnswerSchema,
   transcriptPageSchema,
   turnStateSchema,
-  type AbortResult,
-  type AgentEntry,
   type Block,
   type ConversationDetail,
   type ConversationMetadata,
@@ -51,6 +50,7 @@ import {
   type TurnState,
 } from '@jush-agent/protocol'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { z } from 'zod'
 import { isAbout, joined, plainEvent, type ConversationEvent } from './events'
 import { conversationFiles, type ConversationFiles } from './files'
@@ -100,6 +100,33 @@ function cannotRun(error: unknown): boolean {
 }
 
 let readRoutes: (conversation: Conversation) => CoreRoutes
+let follow: (conversation: Conversation, node: string, left: AbortSignal) => AsyncGenerator<ConversationEvent, void, undefined>
+
+/** An installed plugin reads the lane's current metadata and opens another conversation by id. */
+export let viewOf: (conversation: Conversation) => {
+  metadata: ConversationMetadata | null
+  open(id: string): Conversation
+}
+
+/** Leaving an idle event loop has to wake its pending step before calling `return`. */
+export function eventsOf(
+  resolve: (signal: AbortSignal) => Conversation | Promise<Conversation>,
+  node?: string,
+): AsyncGenerator<ConversationEvent, void, undefined> {
+  const left = new AbortController()
+  const events = (async function* () {
+    const conversation = await resolve(left.signal)
+    if (!left.signal.aborted) {
+      yield* follow(conversation, node ?? conversation.id, left.signal)
+    }
+  })()
+  const leave = events.return.bind(events)
+  events.return = (value) => {
+    left.abort()
+    return leave(value)
+  }
+  return events
+}
 
 /** The routes `conversation` calls, which a built-in plugin's methods on one call too (`plugins.ts`). */
 export function routesOf(conversation: Conversation): CoreRoutes {
@@ -109,6 +136,11 @@ export function routesOf(conversation: Conversation): CoreRoutes {
 export class Conversation {
   static {
     readRoutes = (conversation) => conversation.routes
+    viewOf = (conversation) => ({
+      metadata: conversation.metadata,
+      open: (id) => conversation.registry.open(id),
+    })
+    follow = (conversation, node, left) => conversation.follow(node, left)
   }
 
   private client: ConversationClient | null = null
@@ -117,7 +149,7 @@ export class Conversation {
   private transcript: HeldTranscript = EMPTY_TRANSCRIPT
   private metadata: ConversationMetadata | null = null
   private readonly listeners = new Set<(event: ClientSessionEvent) => void>()
-  /** How many loops of `events()` read each subagent, whose transcript the lane follows while one does. */
+  /** How many loops of `events()` read each side question, whose transcript the lane follows while one does. */
   private readonly followed = new Map<string, number>()
   /** What waits for a change of the transcript or the metadata, and fails once the conversation closes. */
   private readonly waiters = new Set<{ changed: () => void; closed: () => void }>()
@@ -140,7 +172,7 @@ export class Conversation {
     private readonly registry: { open(id: string): Conversation; removed(id: string): void },
   ) {
     this.history = conversationHistory(routes, id)
-    this.sideQuestions = sideQuestions(routes, id)
+    this.sideQuestions = sideQuestions(routes, id, (side) => eventsOf(() => this, side))
     this.files = conversationFiles(routes, id)
     const plugin = (name: string) => `/conversations/${segment(id)}/plugins/${segment(name)}`
     this.plugins = {
@@ -175,10 +207,6 @@ export class Conversation {
         },
         transcript: (node, signal) => this.latestPage(node, signal),
       },
-      // The program follows the root and its agents as a page that shows
-      // the conversation does: a read again after a stale version starts
-      // at once.
-      shows: (node) => node === null || node === this.id,
       conversationFrame: (frame) => {
         const parsed = conversationFrameSchema.safeParse(frame)
         if (!parsed.success) {
@@ -204,7 +232,7 @@ export class Conversation {
       }
       throw error
     }
-    // The subagents of loops that began while the conversation could not run.
+    // The side questions of loops that began while the conversation could not run.
     for (const { id } of client.agentEntries()) {
       if (this.followed.has(id)) {
         void client.followNode(id)
@@ -234,7 +262,7 @@ export class Conversation {
         for (const node of this.followed.keys()) {
           this.client?.unfollowNode(node)
         }
-        this.reopen()
+        // The client releases the lane after delivering `closed`.
         break
       case 'disconnected':
         this.reopen()
@@ -285,6 +313,8 @@ export class Conversation {
             if (this.client !== client) {
               throw error
             }
+            // A refusal can leave the lane connected but without a tree.
+            client.disconnect()
             await new Promise((resolve) => setTimeout(resolve, reconnectWait(failures)))
           }
         }
@@ -321,15 +351,6 @@ export class Conversation {
   }
 
   /**
-   * The conversation's agents as its lane holds them: the root's entry,
-   * whose id is the conversation's, each subagent's, whose id `sendToAgent`
-   * takes, and each side question's. Empty until the lane opens.
-   */
-  get agents(): AgentEntry[] {
-    return this.client?.agentEntries() ?? []
-  }
-
-  /**
    * Sends a message; resolves once it is in the transcript or the queue.
    * The conversation takes it once however often it is sent under
    * `messageId`, which messages and steers share.
@@ -349,8 +370,14 @@ export class Conversation {
   }
 
   /** The conversation as the list shows it, with its metadata and its agents. */
-  get(): Promise<ConversationDetail> {
-    return this.routes.json('GET', `/conversations/${segment(this.id)}`, conversationDetailSchema)
+  async get(): Promise<ConversationDetail> {
+    const before = this.metadata
+    const detail = await this.routes.json('GET', `/conversations/${segment(this.id)}`, conversationDetailSchema)
+    // A lane update during the read already supplied a newer view.
+    if (before === this.metadata && !this.client) {
+      this.takeMetadata(detail.metadata)
+    }
+    return detail
   }
 
   /**
@@ -396,24 +423,6 @@ export class Conversation {
   }
 
   /**
-   * Sends `text` to the subagent `node`, the id of one of `agents` whose
-   * role is a subagent's, which takes it once however often it is sent
-   * under `messageId`: a live one as a steer, and an ended one is resumed
-   * with it. Resolves with the message's id, the one made for it when
-   * `messageId` is absent.
-   */
-  async sendToAgent(node: string, text: string, messageId?: string, options: MessageOptions = {}): Promise<string> {
-    const path = `/conversations/${segment(this.id)}/agents/${segment(node)}/messages`
-    const { id } = await this.routes.json('POST', path, subagentMessageAnswerSchema, {
-      id: messageId,
-      text,
-      labels: options.labels,
-      assignmentId: options.assignmentId,
-    })
-    return id
-  }
-
-  /**
    * Steers the running turn with `input`; resolves once the turn took it.
    * The conversation takes it once however often it is sent under
    * `steerId`, which messages and steers share.
@@ -423,7 +432,12 @@ export class Conversation {
     await client.steer(content(input), steerId, [], options)
   }
 
-  async abort(): Promise<AbortResult> {
+  /**
+   * Returns the draft at once. When present, `saveConfirmed` resolves to
+   * true once this stop is saved. A lost confirmation also resolves to
+   * false. Don't repeat Stop: it could stop the next turn.
+   */
+  async abort(): Promise<StopResult> {
     return (await this.open()).abort()
   }
 
@@ -574,7 +588,7 @@ export class Conversation {
     if (this.reopening || !client || !agents || !client.heldVersion(this.id)) {
       return null
     }
-    const root = this.agents.find((agent) => agent.role.kind === 'root')
+    const root = client.agentEntries().find((agent) => agent.role.kind === 'root')
     const phase = root?.phase ?? 'idle'
     const last = this.metadata?.lastTurn ?? null
     const accounted = (phase !== 'idle' && phase !== 'compacting_idle')
@@ -633,31 +647,22 @@ export class Conversation {
   /**
    * What an agent holds now, the conversation's agents (`agents`) and its
    * transcript's latest page (`transcript_reset`), then each change, until
-   * the loop that reads it stops or the conversation closes: the main agent,
-   * or the subagent whose id in `agents` is `node`. Each loop starts anew, so
+   * the loop that reads it stops or the conversation closes. Each loop starts anew, so
    * a page that joins late sees what an earlier one saw. A conversation that
    * cannot run now, since its provider was removed or no model is chosen,
    * tells what it holds, and its changes from the action that opens it.
    */
-  events(node: string = this.id): AsyncGenerator<ConversationEvent, void, undefined> {
-    const left = new AbortController()
-    const events = this.follow(node, left.signal)
-    // A generator's `return` waits for the step it is in, which an idle
-    // agent never ends.
-    const leave = events.return.bind(events)
-    events.return = (value) => {
-      left.abort()
-      return leave(value)
-    }
-    return events
+  events(): AsyncGenerator<ConversationEvent, void, undefined> {
+    return eventsOf(() => this)
   }
 
-  /** The loop of `events(node)`, until `left` aborts. */
+  /** Follow the main agent or a side question until `left` aborts. */
   private async *follow(node: string, left: AbortSignal): AsyncGenerator<ConversationEvent, void, undefined> {
     let waiting = this.client?.agentsNow().filter((event) => isAbout(event, node, this.id)) ?? []
     let held: (event: ClientSessionEvent) => boolean = () => false
     let wake: (() => void) | null = null
     let closed = false
+    let linked: ConversationMetadata['subagents']
     const listener = (event: ClientSessionEvent) => {
       if (isAbout(event, node, this.id) && !held(event)) {
         waiting.push(event)
@@ -665,7 +670,11 @@ export class Conversation {
       }
     }
     const waiter = {
-      changed: () => {},
+      changed: () => {
+        if (linked !== this.metadata?.subagents) {
+          wake?.()
+        }
+      },
       closed: () => {
         // What the conversation hears once it is opened again is a later loop's.
         this.listeners.delete(listener)
@@ -707,6 +716,20 @@ export class Conversation {
         }
       }
       for (;;) {
+        // An agents snapshot replaces the view, including its links. A
+        // later metadata update can change a link without a transcript patch.
+        if (waiting[0]?.type === 'agents') {
+          linked = undefined
+        } else if (linked !== this.metadata?.subagents) {
+          const before = linked
+          linked = this.metadata?.subagents
+          const agents = linked?.map(subagentLink) ?? []
+          // Usage and context updates don't change a link.
+          if (!before || !linked || !isDeepStrictEqual(agents, before.map(subagentLink))) {
+            yield { type: 'subagents', agents }
+            continue
+          }
+        }
         const event = waiting.shift()
         if (event !== undefined) {
           yield plainEvent(event)

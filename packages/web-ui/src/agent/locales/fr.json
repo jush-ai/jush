@@ -51,6 +51,7 @@
       "fromAgent": "Message d’un agent",
       "fromConversation": "Message d’une conversation",
       "fromPlugin": "Message d’un plug-in",
+      "pluginNotice": "Message de {plugin}",
       "finished": "Agent terminé",
       "failed": "Échec de l’agent",
       "stopped": "Agent arrêté",
@@ -212,6 +213,11 @@
     "sendToConversation": "Envoyer à une conversation",
     "sendToNew": "Nouvelle conversation",
     "sendFailed": "Impossible d’envoyer à la conversation"
+  },
+  "stopFailed": "Impossible d’arrêter",
+  "stopSave": {
+    "title": "Enregistrement non confirmé",
+    "message": "La tâche dans « {title} » a été arrêtée, mais elle pourrait s’exécuter au redémarrage de Jush."
   },
   "subagents": {
     "mainAgent": "Agent principal",
@@ -386,7 +392,9 @@
     "failed": "Impossible de lire les flux de travail",
     "unavailable": "Flux de travail indisponibles",
     "gone": "Ce flux de travail n’est plus dans le projet. Choisissez-en un autre.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Les workflows de pool de workers ne peuvent être activés que depuis le répertoire principal du projet."
   },
   "context": {
     "window": "Fenêtre de contexte",
@@ -398,6 +406,7 @@
     "untilCompaction": "{tokens} avant le compactage",
     "afterTurn": "Disponible à la fin du tour",
     "availableFrom": "Disponible à partir de {from} de contexte (actuellement {now})",
+    "compactedByProvider": "Compactage automatique par le fournisseur",
     "nothingToClear": "Rien à effacer",
     "usageLimits": "Limites d’utilisation",
     "refreshUsage": "Actualiser l’utilisation",

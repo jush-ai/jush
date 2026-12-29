@@ -3,18 +3,21 @@
 //!
 //! It speaks the Responses API or, for OpenAI-compatible endpoints, Chat
 //! Completions, sending thinking back as each model of the entry wants it,
-//! with the standard reading of its failure records. The key also makes
-//! media:
+//! with the standard reading of its failure records. A session's Responses
+//! requests share a WebSocket where the endpoint has one (`socket.rs`), so
+//! each sends only what is new. The key also makes media:
 //!
 //! - an OpenAI or xAI vendor entry's key makes images;
 //! - an xAI vendor entry's key makes videos;
 //! - an OpenAI vendor entry's key makes speech.
 
 mod audio;
+mod files;
 mod images;
 mod models;
 mod request;
 mod run;
+mod socket;
 mod videos;
 
 pub use audio::compatible_audio;
@@ -25,8 +28,11 @@ use jush_provider_common::{
     InferenceRequest, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
     AudioLimits, ModelWires, RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, endpoint_url, read_http_failure,
     audio::AudioMaker,
+    files::Files,
+    form::BodyForm,
     images::ImageMaker,
     media::MediaVendor,
+    responses_socket::{KeptSocket, SocketPause},
     videos::VideoMaker,
 };
 use jush_shared_types::{
@@ -38,6 +44,8 @@ use futures_util::{
     future::{BoxFuture, LocalBoxFuture},
 };
 use reqwest::{Url, header::HeaderValue};
+
+use files::FilesApi;
 
 /// The vendor of an entry that names none, a compatible API, as the
 /// prefix of its reasoning items names it.
@@ -123,6 +131,13 @@ struct Shared {
     wire: WireApi,
     models: ModelWires,
     cache_ttl: Option<CacheTtl>,
+    /// The images the entry's vendor holds as files, where it has files that
+    /// a request can name.
+    files: Option<Arc<Files>>,
+    form: BodyForm,
+    /// Whether the entry's requests are offered to a WebSocket.
+    over_socket: bool,
+    socket_pause: SocketPause,
     clock: Arc<dyn Clock>,
 }
 
@@ -160,16 +175,29 @@ impl OpenAiProvider {
             None => format!("{COMPATIBLE}:{}:", config.entry_id),
         });
         let label = Arc::from(config.label.as_str());
+        let authorization = config.api_key.as_ref().map(Secret::bearer);
+        let files = authorization
+            .clone()
+            .and_then(|authorization| FilesApi::at(&base, authorization))
+            .map(|api| Files::new(api, clock.clone()));
         Self {
             shared: Arc::new(Shared {
-                authorization: config.api_key.as_ref().map(Secret::bearer),
+                authorization,
                 models_url: config.lists_models.then(|| endpoint_url(&base, "/models")),
                 signature_tag,
                 label,
+                form: BodyForm::at(&endpoint_url(&base, path)),
                 url: endpoint_url(&base, path),
                 wire: config.wire,
                 models: config.models,
                 cache_ttl: config.cache_ttl,
+                // Only the Responses API has one, and not at a vendor whose
+                // files the entry names: Ark has none, and xAI's forgets each
+                // response it gives with `store: false`, whatever its
+                // documentation says, so a request on it could never go on.
+                over_socket: config.wire == WireApi::Responses && files.is_none(),
+                files,
+                socket_pause: SocketPause::default(),
                 clock,
             }),
             images,
@@ -232,29 +260,49 @@ impl Provider for OpenAiProvider {
         Ok(Box::new(OpenAiRuntime {
             shared: self.shared.clone(),
             http: env.http,
+            socket: KeptSocket::default(),
+            owns_socket: true,
         }))
     }
 }
 
-/// A session's runtime: it holds nothing between runs.
+/// A session's runtime, which keeps its WebSocket between runs.
 struct OpenAiRuntime {
     shared: Arc<Shared>,
     http: jush_provider_common::ProviderHttp,
+    socket: KeptSocket,
+    /// Whether closing the runtime closes `socket`: not in the copy a
+    /// compaction pass borrows the session's with.
+    owns_socket: bool,
 }
 
 impl ProviderRuntime for OpenAiRuntime {
     fn run(&mut self, request: InferenceRequest) -> ProviderRun<'_> {
-        run::run(self.shared.clone(), self.http.clone(), request).boxed_local()
+        run::run(self.shared.clone(), self.http.clone(), self.socket.clone(), request).boxed_local()
     }
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {
         Box::new(OpenAiRuntime {
             shared: self.shared.clone(),
             http: self.http.clone(),
+            socket: KeptSocket::default(),
+            owns_socket: true,
+        })
+    }
+
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(OpenAiRuntime {
+            shared: self.shared.clone(),
+            http: self.http.clone(),
+            socket: self.socket.clone(),
+            owns_socket: false,
         })
     }
 
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
+        if self.owns_socket {
+            self.socket.close();
+        }
         Box::pin(async {})
     }
 
@@ -273,6 +321,7 @@ impl ProviderRuntime for OpenAiRuntime {
                 .then_some(AudioLimits::OPENAI_RESPONSES),
             messages: kinds,
             tool_results: kinds,
+            webp: self.shared.form.webp(),
             ..RequestLimits::OPENAI
         }
     }

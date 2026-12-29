@@ -64,10 +64,15 @@ impl Core {
     /// Where the conversation `id` stands, and what its summary reads of its
     /// database.
     async fn standing(&self, id: &ConversationId) -> (ConversationStatus, SummaryFacts) {
-        let live = self
-            .agent()
-            .tree(&root_of(id))
-            .map(|tree| (LiveRun::of(tree.is_running(), tree.agents_work()), tree.root().session().phase()));
+        let waiting = self.control().working(id);
+        let live = match self.agent().tree(&root_of(id)) {
+            Some(tree) => Some((
+                LiveRun::of(tree.is_running() || waiting, tree.agents_work() || waiting),
+                tree.root().session().phase(),
+            )),
+            None if waiting => Some((LiveRun::Working, SessionPhase::Idle)),
+            None => None,
+        };
         let facts = self.summary_facts(id).await;
         let resuming = self.restart_resumes().contains(id);
         (status(live, resuming, &facts), facts)
@@ -109,9 +114,11 @@ impl Core {
             .find(|kept| kept.agent.is_none())
             .map(|kept| kept.cost)
             .unwrap_or_default();
-        let first_call_at = self.store().conversation_first_call(record.id.clone()).await?;
+        let host = self.starter().metadata(&record.id).await?;
+        let first_call_at = self.store().conversation_first_call(record.id.clone(), host.ledgers).await?;
         let ended_commands = self.ended_commands(&record.id).await;
         Ok(ConversationMetadata {
+            extensions: host.extensions,
             model: record.model.as_ref().map(settings).transpose()?,
             browser_profile: record.browser_profile,
             system_prompt: record.system_prompt,

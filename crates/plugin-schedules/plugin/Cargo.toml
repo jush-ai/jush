@@ -15,6 +15,7 @@ bench = false
 jush-conversation-list-protocol = { path = "../../conversation-list-protocol" }
 jush-device-interface = { path = "../../device-interface" }
 jush-plugin-interface = { path = "../../plugin-interface" }
+jush-shared-gates = { path = "../../shared-gates" }
 jush-shared-types = { path = "../../shared-types" }
 jush-web-api-protocol = { path = "../../web-api-protocol" }
 base64.workspace = true

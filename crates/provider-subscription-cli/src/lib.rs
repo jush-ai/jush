@@ -47,7 +47,7 @@ pub use releases::{Distribution, Fetch, FollowedReleases};
 pub use tools::{ToolEvent, ToolServer, tool_result};
 pub use placement::{
     AccountDevices, AccountWork, CliSite, CliStart, CliStarter, CliSystem, CliWork, ConfigDir,
-    DeviceTarget, Handover, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
+    DeviceTarget, Handover, SESSIONS_OF, Placed, Placement, StartError, StartStage, StartSteps, WorkLease,
 };
 
 /// A subscription's CLI, as a device runs it.

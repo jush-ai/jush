@@ -42,10 +42,20 @@ const TARGET_UTILIZATION_FRACTION: f64 = 0.95;
 /// How long after its last chunk left a probe still takes acknowledgements.
 const CLUSTER_HISTORY: Duration = Duration::from_secs(1);
 
+/// What the rate control wants to know from a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Search,
+    CheckForDrop,
+    ConfirmDrop,
+    Recovery,
+}
+
 /// A probe as it was planned.
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeCluster {
     pub id: u32,
+    pub purpose: Purpose,
     /// The rate it is sent at.
     pub target: Bitrate,
     /// The chunks it is sent in.
@@ -106,13 +116,13 @@ impl ProbeEstimator {
     }
 
     /// The page acknowledged `packet` of probe `id`: what the probe
-    /// measured, with its plan, when this chunk completes its measure.
-    pub fn update(&mut self, id: u32, packet: &AckedPacket) -> Option<(ProbeCluster, Bitrate)> {
+    /// measured, with its plan and actual send rate, once per cluster.
+    pub fn update(&mut self, id: u32, packet: &AckedPacket) -> Option<(ProbeCluster, Bitrate, Bitrate)> {
         let state = self.states.iter_mut().find(|state| state.cluster.id == id && !state.measured)?;
         state.update(packet);
-        let bitrate = state.bitrate()?;
+        let (sent, measured) = state.bitrate()?;
         state.measured = true;
-        Some((state.cluster, bitrate))
+        Some((state.cluster, sent, measured))
     }
 
     /// Forgets the probes whose acknowledgements stopped counting.
@@ -145,7 +155,7 @@ impl State {
         self.count += 1;
     }
 
-    fn bitrate(&self) -> Option<Bitrate> {
+    fn bitrate(&self) -> Option<(Bitrate, Bitrate)> {
         if self.count < MIN_CLUSTER_SIZE
             || (self.count as f64) < self.cluster.chunks as f64 * MIN_RECEIVED_PROBES_RATIO
             || self.bytes.as_bytes_f64() < self.cluster.bytes.as_bytes_f64() * MIN_RECEIVED_BYTES_RATIO
@@ -154,7 +164,7 @@ impl State {
         }
         let send = self.last_send?.saturating_duration_since(self.first_send?);
         let receive = self.last_receive?.saturating_duration_since(self.first_receive?);
-        if send.is_zero() || send > MAX_PROBE_INTERVAL || receive.is_zero() || receive > MAX_PROBE_INTERVAL {
+        if send > MAX_PROBE_INTERVAL || receive.is_zero() || receive > MAX_PROBE_INTERVAL {
             return None;
         }
         let sent = self.bytes.saturating_sub(self.size_last_send);
@@ -162,14 +172,24 @@ impl State {
         if sent <= DataSize::ZERO || received <= DataSize::ZERO {
             return None;
         }
-        let send_rate = sent / send;
+        // A short check can leave in one timer tick. Its target is then a
+        // lower bound on the send rate, enough to identify a slower path.
+        let send_rate = if !send.is_zero() {
+            sent / send
+        } else if self.cluster.purpose == Purpose::CheckForDrop {
+            self.cluster.target
+        } else {
+            return None;
+        };
         let receive_rate = received / receive;
         if receive_rate.as_f64() / send_rate.as_f64() > MAX_VALID_RATIO {
             return None;
         }
-        if receive_rate.as_f64() < send_rate.as_f64() * MIN_RATIO_FOR_UNSATURATED_LINK {
-            return Some(receive_rate * TARGET_UTILIZATION_FRACTION);
-        }
-        Some(send_rate.min(receive_rate))
+        let measured = if receive_rate.as_f64() < send_rate.as_f64() * MIN_RATIO_FOR_UNSATURATED_LINK {
+            receive_rate * TARGET_UTILIZATION_FRACTION
+        } else {
+            send_rate.min(receive_rate)
+        };
+        Some((send_rate, measured))
     }
 }

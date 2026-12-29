@@ -14,6 +14,7 @@ const {
   agents,
   terminals,
   enabled,
+  sort,
   board,
   simulateUpdate,
   clearRows,
@@ -49,6 +50,7 @@ Click any subagent cell to inspect its live transcript, or use the top-right but
         @abort="abortAllAgents"
         @abort-agent="abortAgent"
         @abort-terminal="abortTerminal"
+        @sort-board="(by) => (sort = by)"
       >
         <div class="flex h-full flex-col justify-center px-6 py-4">
           <div class="mx-auto w-full max-w-[46rem]">

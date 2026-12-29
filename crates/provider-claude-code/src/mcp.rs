@@ -126,7 +126,7 @@ impl Mcp {
                     "capabilities": {},
                     "clientInfo": {
                         "name": "jush",
-                        "version": jush_shared_artifacts::BUILD_VERSION,
+                        "version": jush_shared_artifacts::build_version(),
                     },
                 },
             }))

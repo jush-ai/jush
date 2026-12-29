@@ -50,6 +50,11 @@
 //! encoder. On the relay each hop forwards only what the next accepts, so a
 //! slow page holds the window full rather than filling backend memory.
 //!
+//! # Another program as the viewer
+//!
+//! [`surface`] offers the same source to a program on the device over a
+//! private local socket, with whole pictures and no pacing of its own.
+//!
 //! The crate knows no source, no conversation and no way a source is owned.
 
 mod bwe;
@@ -61,4 +66,6 @@ mod rate;
 #[cfg(feature = "testing")]
 pub mod testing;
 pub mod stream;
+pub mod surface;
+pub mod viewer;
 pub mod writer;

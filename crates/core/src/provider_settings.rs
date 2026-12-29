@@ -101,6 +101,10 @@ pub enum ProviderRefusal {
     /// Sharing an entry another server shares; it names the entry.
     #[error("{0} is shared by another server; it can’t be shared again.")]
     Borrowed(String),
+    /// Sharing an entry whose CLI keeps the conversations' sessions; it names
+    /// the entry.
+    #[error("{0} keeps its conversations with its account; it can’t be shared with another server.")]
+    KeepsSessions(String),
     /// Sharing while the server cannot say where it is reached.
     #[error("{0}")]
     Unlendable(String),
@@ -149,6 +153,10 @@ pub enum ProviderRefusal {
     /// accounts.
     #[error("Rotation needs at least two accounts")]
     RotationNeedsAccounts,
+    /// A rotation other than manual for an entry whose CLI keeps the
+    /// conversations' sessions; it names the entry.
+    #[error("{0} keeps each conversation with its account; its accounts can’t rotate.")]
+    NeverRotates(String),
     /// A switch of a kind for an entry that makes none of it; it names the
     /// entry and the kind.
     #[error("{0} doesn’t make {1}.")]
@@ -171,6 +179,9 @@ pub enum ProviderRefusal {
     /// A device to connect through that is none of the entry owner's.
     #[error("throughDevice: no such device of the provider's owner")]
     UnknownDevice,
+    /// A restricted device cannot route provider requests.
+    #[error("throughDevice: {0} is restricted and can’t route provider requests")]
+    RestrictedDevice(String),
     /// A device for an entry whose family's requests the backend does not
     /// make with the entry's client; it names the entry.
     #[error("throughDevice: {0} makes its requests another way; it can’t connect through a device")]
@@ -560,6 +571,9 @@ impl CoreServices {
         if let Some(rotation) = patch.rotation
             && rotation != Rotation::Manual
         {
+            if self.provider_registry.families().keeps_sessions(&entry.family) {
+                return Err(ProviderRefusal::NeverRotates(entry.label.clone()));
+            }
             let accounts = match &entry.credential {
                 EntryCredential::Subscription { .. } => {
                     self.vault.accounts(entry.id.clone()).await?.len()
@@ -633,8 +647,13 @@ impl CoreServices {
             )
             .await?
             .ok_or(ProviderRefusal::NotFound)?;
-        if reconfigures || retimes || reroutes {
+        // An address of the entry's own, such as `127.0.0.1`, may be another
+        // server from another device, with other models.
+        let own_address = matches!(&entry.credential, EntryCredential::ApiKey(config) if config.base_url.is_some());
+        if reconfigures || (reroutes && own_address) {
             self.provider_registry.invalidate(&entry.id).await?;
+        } else if retimes || reroutes {
+            self.provider_registry.rebuild(&updated);
         }
         if rotates_anew {
             self.provider_registry.rotation().changed(&entry.id);
@@ -901,8 +920,11 @@ impl CoreServices {
             return Err(ProviderRefusal::ConnectsDirectly(label.to_owned()));
         }
         let store = self.vault.stores().store_of(owner).await?;
-        if !store.devices().await?.iter().any(|owned| owned.id == device) {
+        let Some(owned) = store.devices().await?.into_iter().find(|owned| owned.id == device) else {
             return Err(ProviderRefusal::UnknownDevice);
+        };
+        if owned.restricted {
+            return Err(ProviderRefusal::RestrictedDevice(owned.name));
         }
         Ok(Some(device))
     }

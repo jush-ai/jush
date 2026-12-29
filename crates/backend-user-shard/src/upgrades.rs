@@ -163,7 +163,7 @@ impl Upgrades {
         };
         let upgrades = Arc::new(Self {
             request,
-            running: Version::parse(jush_shared_artifacts::BUILD_VERSION).expect("the build version is a version"),
+            running: Version::parse(jush_shared_artifacts::build_version()).expect("the build version is a version"),
             control,
             sync,
             update,

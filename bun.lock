@@ -165,6 +165,21 @@
         "typescript": "^6.0.3",
       },
     },
+    "crates/plugin-skydive/page": {
+      "name": "@jush-agent/plugin-skydive",
+      "version": "0.0.0",
+      "dependencies": {
+        "@jush-agent/plugin-sdk": "workspace:^",
+        "@lucide/vue": "^1.40.0",
+        "vue": "^3.5.38",
+        "zod": "^4.0.0",
+      },
+      "devDependencies": {
+        "@vue/tsconfig": "^0.9.1",
+        "pinia": "^3.0.3",
+        "typescript": "^6.0.3",
+      },
+    },
     "crates/plugin-web/page": {
       "name": "@jush-agent/plugin-web",
       "version": "0.0.0",
@@ -299,6 +314,7 @@
         "@jush-agent/plugin-schedules": "workspace:^",
         "@jush-agent/plugin-sdk": "workspace:^",
         "@jush-agent/plugin-skills": "workspace:^",
+        "@jush-agent/plugin-skydive": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
         "@jush-agent/plugin-widget": "workspace:^",
         "@jush-agent/plugin-workflows": "workspace:^",
@@ -359,6 +375,7 @@
         "@jush-agent/plugin-schedules": "workspace:^",
         "@jush-agent/plugin-sdk": "workspace:^",
         "@jush-agent/plugin-skills": "workspace:^",
+        "@jush-agent/plugin-skydive": "workspace:^",
         "@jush-agent/plugin-web": "workspace:^",
         "@jush-agent/plugin-widget": "workspace:^",
         "@jush-agent/plugin-workflows": "workspace:^",
@@ -422,6 +439,7 @@
         "approx-string-match": "2.0.3",
         "dompurify": "^3.4.11",
         "entities": "7.0.1",
+        "fflate": "0.8.3",
         "fuzzysort": "^4.0.2",
         "katex": "^0.17.0",
         "marked": "^18.0.5",
@@ -731,6 +749,8 @@
     "@jush-agent/plugin-sdk": ["@jush-agent/plugin-sdk@workspace:packages/plugin-sdk"],
 
     "@jush-agent/plugin-skills": ["@jush-agent/plugin-skills@workspace:crates/plugin-skills/page"],
+
+    "@jush-agent/plugin-skydive": ["@jush-agent/plugin-skydive@workspace:crates/plugin-skydive/page"],
 
     "@jush-agent/plugin-web": ["@jush-agent/plugin-web@workspace:crates/plugin-web/page"],
 

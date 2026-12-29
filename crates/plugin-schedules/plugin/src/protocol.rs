@@ -301,16 +301,6 @@ impl Trigger {
     }
 }
 
-/// What a run's message does while its conversation is busy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum IfBusy {
-    /// It waits until the running turn ends.
-    Queue,
-    /// It reaches the running turn, as the composer's Steer does.
-    Steer,
-}
-
 /// What fired a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -421,9 +411,10 @@ pub struct ScheduleDto {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u32>")]
     pub max_runs_per_day: Option<u32>,
-    pub if_busy: IfBusy,
     /// What a single trigger's runs send; a repeat's tasks hold their own.
     pub prompt: String,
+    /// Whether the ends of its runs mark the conversation unread and notify.
+    pub unread: bool,
     pub paused: bool,
     /// When it next fires by itself; null while paused or with no time
     /// left, and for a URL.
@@ -460,7 +451,7 @@ pub struct ScheduleDto {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleAgent {
-    /// Its number in the conversation.
+    /// Its number, by which `jush agent` names it.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub number: u64,
     /// What it was spawned to do; empty for one spawned without a
@@ -493,13 +484,13 @@ pub struct SchedulePatch {
     #[garde(inner(inner(range(min = 1))))]
     pub max_runs_per_day: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
-    #[schemars(with = "IfBusy")]
-    #[garde(skip)]
-    pub if_busy: Option<IfBusy>,
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "String")]
     #[garde(skip)]
     pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub unread: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "bool")]
     #[garde(skip)]
@@ -539,7 +530,8 @@ pub struct ConversationSchedule {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<LastRun>")]
     pub last_run: Option<LastRun>,
-    /// The subagent it wakes; null for the main agent.
+    /// The subagent it wakes; null for the conversation's own agent, which in
+    /// a subagent's conversation is that subagent.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<ScheduleAgent>")]
     pub agent: Option<ScheduleAgent>,

@@ -55,7 +55,7 @@ view.history = {
 }
 view.fileUrl = (sha256, mediaType) => `/chats/42/files/${sha256}?type=${encodeURIComponent(mediaType)}` // core.blob(sha256)
 view.widgetUrl = (id) => `/chats/42/widgets/${id}` // widget.of(conversation).document(id)
-view.addEventListener('agent', (event) => openAgent(event.detail.node)) // conversation.events(node)
+view.addEventListener('agent', (event) => openAgent(event.detail.node)) // subagents.of(conversation).events(node)
 ```
 
 - Every one is optional. Without `history` the transcript starts where the
@@ -68,6 +68,9 @@ view.addEventListener('agent', (event) => openAgent(event.detail.node)) // conve
 - After a lost connection, start `events()` again and show its events to the
   same element: it goes on where it was. The events of another agent take the
   place of the one shown.
+- With the `subagents` plugin, the events include the targets of agent links.
+  To show a chosen member, use `subagents.of(conversation).events(node)` and
+  `await subagents.of(conversation).history(node)` on your server.
 - A page holds as many elements as it likes, such as one for each agent.
 
 ## How it looks

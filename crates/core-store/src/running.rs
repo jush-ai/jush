@@ -1,17 +1,20 @@
 //! The records of commands that run, in their conversation's database.
 //!
-//! The conversation's `running_commands` row of each is written when its job
-//! starts, or as not yet sent while its start waits for its device, and deleted
-//! in the transaction that writes its `command_outputs` row. The control
-//! database keeps an index of their jobs by device (`running_jobs`).
+//! - The `running_jobs` index by device owns dispatch. A start requires
+//!   both the command and the one transition from waiting to sent.
+//! - The conversation owns the command, from its `running_commands`
+//!   insert until the transaction that replaces it with `command_outputs`.
+//!   Keep the index until a checkpoint records the tool result and
+//!   consumes any report that can wake the node.
 //!
 //! A backend that starts again reads them to take the commands up when their
 //! runners connect (`crates/runner-client/src/device_jobs.rs`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use jush_device_interface::{Seen, UnsentStart};
-use jush_shared_types::{CommandEnd, CommandId, Labels, NodeId, Timestamp, TurnId};
+use jush_agent_store::CommandScope;
+use jush_device_interface::Seen;
+use jush_shared_types::{Block, BlockId, CommandEnd, CommandId, Labels, NodeId, ShellToolView, ShellViewStatus, Timestamp, ToolView, TurnId};
 use jush_web_api_protocol::ids::DeviceId;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, instant, json, labels, labels_column, to_json};
 use super::command_outputs::{self, CommandOutput};
+use super::records::{self, Codec, Stored};
 
 /// A command that runs, as its conversation records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,13 +56,10 @@ pub struct RunningCommand {
     /// How far each node that looked at it has seen its output, which a
     /// look or a report moves.
     pub places: BTreeMap<NodeId, Seen>,
-    /// What it starts once its device is back, while its start waits for it
-    /// and was never sent (`crates/core-device-access/src/access.rs`).
-    pub unsent: Option<UnsentStart>,
 }
 
 const COLUMNS: &str =
-    "command_id, node_id, device_id, job_id, tool_use_id, started_at, places, title, service, turn_id, unsent, script, labels, assignment_id";
+    "command_id, node_id, device_id, job_id, tool_use_id, started_at, places, title, service, turn_id, script, labels, assignment_id";
 
 /// How far one node has seen a running command's output, as the `places`
 /// column stores it (command places format 1): any count of bytes is one.
@@ -104,14 +105,13 @@ impl StoredPlaces {
     }
 }
 
-/// Records `running`. A command recorded already keeps its row, except
-/// that one recorded as not yet sent becomes one recorded as `running`
-/// says, sent once its job starts.
-pub fn record(connection: &Connection, running: &RunningCommand) -> Result<(), StorageError> {
-    connection
+/// The command and the call that owns it must survive together. In
+/// particular, the command can finish before the next session save.
+pub fn record(connection: &mut Connection, running: &RunningCommand, block: &BlockId) -> Result<(), StorageError> {
+    let transaction = connection.transaction()?;
+    transaction
         .prepare_cached(&format!(
-            "INSERT INTO running_commands ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-             ON CONFLICT (command_id) DO UPDATE SET unsent = excluded.unsent"
+            "INSERT INTO running_commands ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ))?
         .execute(params![
             running.command.as_str(),
@@ -124,11 +124,26 @@ pub fn record(connection: &Connection, running: &RunningCommand) -> Result<(), S
             running.title,
             running.service,
             running.turn.as_ref().map(TurnId::as_str),
-            running.unsent.as_ref().map(to_json),
             running.script,
             labels_column(&running.labels),
             running.assignment_id.as_ref().map(TurnId::as_str),
         ])?;
+    let node = running.node.as_str();
+    let (idx, stored) = transaction.query_row(
+        "SELECT idx, format, dictionary, body FROM blocks
+         WHERE node_id = ?1 AND id = ?2 AND status = 'executing' AND command IS NULL",
+        params![node, block.as_str()], |row| Ok((row.get(0)?, Stored::of(row, 1)?)),
+    )?;
+    let codec = Codec::new(&transaction);
+    let mut saved = codec.block("blocks", &stored)?;
+    let Block::ToolCall(call) = &mut saved else {
+        return Err(StorageError::Corrupt {
+            table: "blocks", column: "status", reason: format!("executing block {block} is not a tool call"),
+        });
+    };
+    call.view = Some(ToolView::Shell(ShellToolView::named(running.command.clone(), ShellViewStatus::Running)));
+    records::update(&transaction, &codec, node, idx, &saved)?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -172,9 +187,7 @@ pub fn place(connection: &Connection, command: &CommandId, node: &NodeId) -> Res
         .remove(node))
 }
 
-/// Records the command's end, `output`, in place of its record as running,
-/// whose start it keeps, in one transaction; answers the job it ran as,
-/// when it was recorded running.
+/// Replace the running command with its result and return its index key.
 pub fn end(connection: &mut Connection, mut output: CommandOutput) -> Result<Option<String>, StorageError> {
     let transaction = connection.transaction()?;
     let running: Option<(String, i64)> = transaction
@@ -201,6 +214,19 @@ pub fn read(connection: &Connection, command: &CommandId) -> Result<Option<Runni
         .query_row([command.as_str()], |row| Ok(decode_row(row)))
         .optional()?
         .transpose()
+}
+
+/// A scheduled save can replace the watch with a report before the
+/// session writes it into a turn. Reports that wait for the user's next
+/// turn don't need to reopen the conversation.
+pub fn pending_handoff(db: &Connection, command: &CommandId) -> Result<bool, StorageError> {
+    Ok(db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM blocks JOIN nodes ON blocks.node_id = nodes.id
+                       WHERE command = ?1 AND status = 'executing' AND closed_phase IS NULL)
+             OR EXISTS(SELECT 1 FROM nodes WHERE closed_phase IS NULL AND (
+                 EXISTS(SELECT 1 FROM json_each(nodes.state, '$.watches') WHERE json_extract(value, '$.commandId') = ?1)
+              OR EXISTS(SELECT 1 FROM json_each(nodes.state, '$.reports') WHERE json_extract(value, '$.commandId') = ?1)))",
+    )?.query_row([command.as_str()], |row| row.get(0))?)
 }
 
 /// The commands `node` ran that run, oldest first.
@@ -284,22 +310,63 @@ fn decode_row(row: &Row<'_>) -> Result<RunningCommand, StorageError> {
         job: row.get(3)?,
         tool_use_id: row.get(4)?,
         title: row.get(7)?,
-        script: row.get(11)?,
+        script: row.get(10)?,
         service: row.get(8)?,
         turn: row
             .get::<_, Option<String>>(9)?
             .map(|turn| decode(table, "turn_id", TurnId::try_from(turn)))
             .transpose()?,
-        labels: labels(table, "labels", row.get::<_, Option<String>>(12)?.as_deref())?,
+        labels: labels(table, "labels", row.get::<_, Option<String>>(11)?.as_deref())?,
         assignment_id: row
-            .get::<_, Option<String>>(13)?
+            .get::<_, Option<String>>(12)?
             .map(|assignment| decode(table, "assignment_id", TurnId::try_from(assignment)))
             .transpose()?,
         started: instant(row, table, "started_at")?,
         places: json::<StoredPlaces>(table, "places", &row.get::<_, String>(6)?)?.places(),
-        unsent: row
-            .get::<_, Option<String>>(10)?
-            .map(|unsent| json::<UnsentStart>(table, "unsent", &unsent))
-            .transpose()?,
     })
+}
+
+/// Read with the path. An older execution can leave a watch that must not
+/// make the current checkpoint look busy.
+#[derive(Default)]
+pub struct CommandEvidence {
+    previous: HashSet<String>,
+    pub busy: bool,
+    pub recorded: HashSet<String>,
+    pub finished: HashSet<CommandId>,
+}
+
+impl CommandEvidence {
+    pub(crate) fn belongs(&self, command: &CommandId) -> bool {
+        !self.previous.contains(command.as_str())
+    }
+}
+
+pub fn command_evidence(
+    db: &Connection, scope: Option<&CommandScope>, indexed: &[CommandId],
+) -> Result<CommandEvidence, StorageError> {
+    let mut busy = false;
+    let mut recorded = HashSet::new();
+    let mut previous: HashSet<_> = scope.into_iter().flat_map(CommandScope::previous)
+        .map(ToString::to_string).collect();
+    let mut query = db.prepare_cached("SELECT job_id, service, command_id, started_at FROM running_commands")?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let job: String = row.get(0)?;
+        let started = decode("running_commands", "started_at", Timestamp::from_millisecond(row.get(3)?))?;
+        if scope.is_some_and(|scope| !scope.includes(&job, started)) {
+            previous.insert(row.get::<_, String>(2)?);
+        } else {
+            recorded.insert(job);
+            busy |= !row.get::<_, bool>(1)?;
+        }
+    }
+    let mut finished = HashSet::new();
+    let mut output = db.prepare_cached("SELECT EXISTS(SELECT 1 FROM command_outputs WHERE command_id = ?1)")?;
+    for id in indexed {
+        if output.query_row([id.as_str()], |row| row.get::<_, bool>(0))? {
+            finished.insert(id.clone());
+        }
+    }
+    Ok(CommandEvidence { previous, busy, recorded, finished })
 }

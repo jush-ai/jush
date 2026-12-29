@@ -14,6 +14,8 @@
 //!                                                     ios: jush-ios-sim helper
 //!                                                     android: emulator gRPC,
 //!                                                              u2.jar over adb
+//!                                                     a phone: scrcpy's server
+//!                                                              and u2.jar over adb
 //! ```
 //!
 //! # What Jush does
@@ -32,8 +34,11 @@
 //!
 //! # What is supported
 //!
-//! - Only simulators are supported: an iPhone takes no input without a signed
-//!   XCTest runner on it, and a phone holds a person's real accounts.
+//! - Simulators and Android phones are supported: each phone adb reaches, over
+//!   the network or USB, by its own screen and by virtual displays that leave
+//!   that screen as it is (`crates/plugin-mobile/command/src/android/phone.rs`).
+//!   An iPhone is not, as it takes no input without a signed XCTest runner on
+//!   it.
 //! - Only paired devices run them, since a Cloud has neither Xcode nor the
 //!   hardware virtualization the Android Emulator needs.
 //! - Xcode and the Android SDK are the user's. Jush's own helpers, the iOS one
@@ -48,13 +53,13 @@ pub mod devices;
 pub mod driver;
 mod error;
 mod frame;
+mod human;
 pub mod ios;
 mod kept;
 mod keys;
 mod live;
 pub mod log;
 mod operations;
-mod pictures;
 mod refs;
 mod scale;
 mod target;
@@ -231,8 +236,10 @@ impl Handler for JushMobile {
         let devices = self.devices.clone();
         let hub = self.hub.clone();
         Box::pin(async move {
-            hub.close().await;
+            // The devices first: a surface the hub waits for ends with its
+            // device.
             devices.close_all().await;
+            hub.close().await;
             Ok(())
         })
     }
@@ -257,6 +264,14 @@ impl Handler for JushMobile {
                 Err(OperationError::Invalid(error)) => Err(MobileError::Usage(error.to_string())),
             };
             let json = context.request.json == Some(true);
+            // One this program does not read is a newer plugin's: it counts as none set.
+            let settings = context
+                .request
+                .context
+                .settings
+                .get(jush_command_package_mobile_protocol::PLUGIN)
+                .and_then(|settings| serde_json::from_value(settings.clone()).ok())
+                .unwrap_or_default();
             let call = operations::Call {
                 conversation: &context.request.context.conversation,
                 command: &context.request.command,
@@ -267,10 +282,11 @@ impl Handler for JushMobile {
                     .then(|| scratch.clone()),
                 library,
                 agent: context.request.context.caller.agent_number().is_some(),
+                settings,
                 cancel: &context.cancellation,
             };
             let outcome = match operation {
-                Ok(operation) => operations::run(&devices, &call, operation).await,
+                Ok(operation) => operations::run(&devices, &hub, &call, operation).await,
                 Err(error) => Err(error),
             };
             match outcome {

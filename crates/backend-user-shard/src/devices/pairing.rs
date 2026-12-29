@@ -7,7 +7,9 @@
 //! token is the point of no return: until then what was written, a new device
 //! or the token of one whose runner it replaces, is put back when the runner
 //! goes away; from then on the runner holds the device, even when the core
-//! starts to close.
+//! starts to close. Only a replacement that restricts the device, and fails
+//! to record it, still takes the token back, since a machine the user does
+//! not trust is never served as one they do.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -20,7 +22,7 @@ use jush_core_api::runner_socket::{Unknown, closing_refused, refuse};
 use jush_core_devices::devices::{RunnerSocket, send};
 use jush_core_devices::tokens::new_device_token;
 use jush_core_store::StorageError;
-use jush_core_store::devices::{DeviceRecord, NewDevice, new_device_id};
+use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice, new_device_id};
 use jush_core_store::tokens::TokenHash;
 use jush_runner_client::DeviceSession;
 use jush_runner_protocol::wire::{HelloErrorCode, Inbound, RunnerInfo};
@@ -31,6 +33,7 @@ use super::claims::{ClaimGrant, ClaimRefusal, PairOptions};
 use super::codes::ClaimCode;
 use super::listed_device;
 use crate::list::ConversationList;
+use crate::port_forwards;
 use crate::server_starter::ServerCore;
 use crate::services::Services;
 
@@ -117,7 +120,7 @@ async fn pair(core: Rc<Core>, runner: RunnerInfo, instance: u64, grant: ClaimGra
     } else {
         Written::new(&core, &id, &runner, TokenHash::of(token.expose()), &options).await
     };
-    let written = match written {
+    let mut written = match written {
         Ok(written) => written,
         Err(refusal) => {
             let _ = bound.send(Err(refusal));
@@ -138,6 +141,21 @@ async fn pair(core: Rc<Core>, runner: RunnerInfo, instance: u64, grant: ClaimGra
         return;
     }
     if replaces {
+        if options.restricted && !written.device.restricted {
+            let restrict = DeviceChange { restricted: Some(true), ..DeviceChange::default() };
+            if let Err(error) = core.change_device_held(id.clone(), restrict, &gate).await {
+                tracing::error!(event = "runner_adoption.record_failed", device_id = %id, what = "restricted", outcome = "claim_refused", error = &error as &dyn std::error::Error, "a replaced device could not be restricted");
+                if let Err(error) = written.undo(&core).await {
+                    tracing::error!(event = "runner_adoption.rollback_failed", device_id = %id, error = &error as &dyn std::error::Error, "the token of a device that was not replaced could not be put back");
+                }
+                let _ = bound.send(Err(error.into()));
+                return;
+            }
+            written.device.restricted = true;
+            if let Err(error) = port_forwards::restricted(&core, &id).await {
+                tracing::warn!(event = "runner_adoption.record_failed", device_id = %id, what = "port_forwards", error = &error as &dyn std::error::Error, "the forwards a restricted device listened for could not be turned off, and do not run");
+            }
+        }
         let list = ConversationList::of(&core).store();
         if let Err(error) = list.pair_device(id.clone(), options.ephemeral).await {
             tracing::warn!(event = "runner_adoption.record_failed", device_id = %id, what = "row", error = &error as &dyn std::error::Error, "when a replaced device was paired, and whether it is ephemeral, could not be recorded");
@@ -201,6 +219,7 @@ impl Written {
             let new = NewDevice {
                 name: Some(runner.name.clone()),
                 platform: Some(runner.platform),
+                restricted: options.restricted,
                 ..NewDevice::default()
             };
             let written = async {

@@ -31,7 +31,9 @@
     "offline": "{name} 已离线。",
     "removed": "已移除的设备",
     "removedLabel": "设备已移除",
-    "removedDetail": "拉取它的设备已不再配对。请选择另一台设备来拉取。"
+    "removedDetail": "拉取它的设备已不再配对。请选择另一台设备来拉取。",
+    "restrictedLabel": "设备已受限",
+    "restrictedDetail": "{name} 处于受限模式，无法拉取更新。请选择其他设备或服务器。"
   },
   "skill": {
     "warning": "警告",
@@ -84,6 +86,7 @@
     "workspace_not_found": "此工作空间已不存在。",
     "ssh_needs_device": "SSH 地址需要由你的设备拉取。",
     "fetcher_offline": "{name} 已离线。",
-    "fetcher_not_found": "这台设备已不再配对。"
+    "fetcher_not_found": "这台设备已不再配对。",
+    "restricted_device": "{name} 处于受限模式，无法拉取技能。"
   }
 }

@@ -18,6 +18,12 @@
 //! A dependency whose license is not one of [`ACCEPTED`], or whose license
 //! cannot be read, stops the command, so a new dependency never ships without
 //! its notice.
+//!
+//! The crates' notices take minutes: cargo-about compares every file of every
+//! crate with every license's text, for each program again. `--crates` names a
+//! file that keeps them, which the build workflow caches by everything they are
+//! made from. A run that finds the file checks no crate: the run that wrote it
+//! did, and one that fails writes none.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -25,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use clap::ValueEnum as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::native::Executable;
 
@@ -83,6 +89,8 @@ struct Library {
 /// - idb's libraries and guest bridge, in jush-mobile's iOS helper
 ///   (`crates/plugin-mobile/command/build.rs`).
 /// - openatx's UI automation server, jush-mobile's Android helper.
+/// - scrcpy's server, which jush-mobile shows and operates a phone's screens
+///   through (`crates/plugin-mobile/command/build.rs`).
 /// - Cisco's OpenH264 binary, which the device's programs download to encode
 ///   where the device has no hardware encoder and to decode a recording's
 ///   frames, and whose binary license asks the product to credit it
@@ -99,18 +107,28 @@ struct Library {
 ///   runs and the widget plugin serves (`crates/plugin-widget/plugin/src/page.rs`).
 /// - proot and the talloc it links, which run Simple Isolation Clouds
 ///   (`crates/machine-manager/proot/README.md`).
-const LIBRARIES: [Library; 11] = [
+/// - The C libraries whose license is another than that of the crate around
+///   them, the only one cargo-about looks for: jemalloc, the backend's memory
+///   allocator (`crates/backend/src/main.rs`), and Oniguruma, which matches
+///   the regular expressions of the runner's `find`.
+const LIBRARIES: [Library; 14] = [
     Library {
         name: "idb",
         version: "1.7.6",
         license: "MIT",
-        notice: "crates/plugin-mobile/command/ios-sim/LICENSE-idb",
+        notice: "crates/plugin-mobile/command/LICENSE-idb",
     },
     Library {
         name: "android-uiautomator-server-jar",
         version: "0.4.0",
         license: "MIT",
         notice: "crates/plugin-mobile/command/android/LICENSE-u2",
+    },
+    Library {
+        name: "scrcpy-server",
+        version: "5.2",
+        license: "Apache-2.0",
+        notice: "crates/plugin-mobile/command/android/LICENSE-scrcpy",
     },
     Library {
         name: "OpenH264",
@@ -166,6 +184,18 @@ const LIBRARIES: [Library; 11] = [
         license: "LGPL-3.0-or-later",
         notice: "crates/machine-manager/proot/LICENSE-talloc",
     },
+    Library {
+        name: "jemalloc",
+        version: "5.3.0",
+        license: "BSD-2-Clause",
+        notice: "crates/backend/LICENSE-jemalloc",
+    },
+    Library {
+        name: "Oniguruma",
+        version: "6.9.10",
+        license: "BSD-2-Clause",
+        notice: "crates/runner-shell/LICENSE-oniguruma",
+    },
 ];
 
 #[derive(clap::Args)]
@@ -173,6 +203,11 @@ pub struct Options {
     /// The built web app, which the notices are written into.
     #[arg(long, value_name = "DIRECTORY")]
     web: PathBuf,
+    /// Keeps the crates' notices in this file: reads them from it when it
+    /// exists, and otherwise makes them and writes it. Whoever keeps the file
+    /// removes it when a dependency, a program or `notices.rs` changes.
+    #[arg(long, value_name = "FILE")]
+    crates: Option<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,20 +232,29 @@ pub enum Error {
     NoPackage(&'static str),
     #[error("cargo metadata: {0}")]
     Metadata(String),
+    #[error("{}: {error}; remove it to make the crates' notices again", path.display())]
+    Kept {
+        path: PathBuf,
+        error: serde_json::Error,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
 
 pub fn run(options: Options) -> Result<(), Error> {
-    let written = write(&crate::repository(), &options.web)?;
+    let written = write(&crate::repository(), &options.web, options.crates.as_deref())?;
     println!("Third-party notices: {}", written.display());
     Ok(())
 }
 
-/// Writes the notices into the built web app `web` and answers their path.
-pub fn write(repository: &Path, web: &Path) -> Result<PathBuf, Error> {
+/// Writes the notices into the built web app `web` and answers their path. The
+/// crates' are kept in `kept`, when it names a file.
+fn write(repository: &Path, web: &Path, kept: Option<&Path>) -> Result<PathBuf, Error> {
     let packages = npm(web)?;
-    let crates = crates(repository)?;
+    let crates = match kept {
+        Some(kept) => kept_crates(repository, kept)?,
+        None => crates(repository)?,
+    };
     let libraries = libraries(repository)?;
     let path = web.join(WEB_NOTICES);
     std::fs::write(&path, render(&crates, &packages, &libraries))?;
@@ -235,8 +279,32 @@ fn libraries(repository: &Path) -> Result<Vec<Notice>, Error> {
     Ok(notices.into_vec())
 }
 
+/// The crates' notices the file `kept` holds, made and written there when it
+/// does not exist.
+fn kept_crates(repository: &Path, kept: &Path) -> Result<Vec<Notice>, Error> {
+    let unreadable = |error| Error::Kept {
+        path: kept.to_owned(),
+        error,
+    };
+    match std::fs::read(kept) {
+        Ok(notices) => {
+            println!("Third-party notices: the crates' from {}", kept.display());
+            serde_json::from_slice(&notices).map_err(unreadable)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let notices = crates(repository)?;
+            if let Some(directory) = kept.parent() {
+                std::fs::create_dir_all(directory)?;
+            }
+            std::fs::write(kept, serde_json::to_vec(&notices).map_err(unreadable)?)?;
+            Ok(notices)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// One license text and the packages under it.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Notice {
     /// The license's name, as its SPDX expression.
     license: String,
@@ -245,7 +313,7 @@ struct Notice {
 }
 
 /// A package a release ships.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Shipped {
     name: String,
     version: String,

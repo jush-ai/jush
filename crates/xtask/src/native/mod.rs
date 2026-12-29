@@ -4,14 +4,19 @@
 //!
 //! Linux executables link musl statically, so one file runs on any distribution
 //! and inside the Cloud guest, and Windows executables link the C runtime
-//! statically.
+//! statically. The browser, mobile and Skydive programs link the device's glibc
+//! instead, 2.28 or newer: they load Cisco's OpenH264 as they run, and a static
+//! program can load no library. A device without that glibc runs no Chrome
+//! either. Their releases keep the name of the musl target, which is what a
+//! Linux device asks for ([`Executable::cargo_target`]).
 //!
-//! The programs that run on a device allocate with mimalloc on a musl target, and
-//! the server's programs keep musl's (`shared-cli` holds the reasons). Cargo
-//! merges the features of every package one invocation builds, so the device
-//! programs and the server programs are built in separate invocations, here and
-//! in the build workflow: built together, the backend would take mimalloc
-//! too.
+//! On a musl target the programs that run on a device allocate with mimalloc
+//! (`crates/shared-cli/src/lib.rs`), and the backend with jemalloc
+//! (`crates/backend/src/main.rs`). Cargo merges the features of every package one
+//! invocation builds, so the device programs and the server programs are built
+//! in separate invocations, here and in the build workflow: built together, the
+//! server's programs would take mimalloc too, and the backend two allocators,
+//! which does not compile.
 
 mod build;
 mod package;
@@ -58,7 +63,7 @@ pub enum Error {
         target: &'static str,
     },
     #[error(
-        "the Apple targets need the Apple SDK {}: pass --sdk or set SDKROOT, or on a Mac install the Command Line Tools, whose SDK xcrun --show-sdk-path names",
+        "a Mac builds the Apple targets against the Apple SDK {}: install the Command Line Tools, whose SDK xcrun --show-sdk-path names, or name it with --sdk or SDKROOT",
         build::APPLE_SDK_VERSION
     )]
     NoSdk,
@@ -81,8 +86,8 @@ pub enum Error {
         target: &'static str,
         status: std::process::ExitStatus,
     },
-    #[error("{} could not run, which splits a Linux executable's debug information (rustup component add llvm-tools): {source}", tool.display())]
-    Objcopy {
+    #[error("{} could not run (rustup component add llvm-tools): {source}", tool.display())]
+    LlvmTool {
         tool: PathBuf,
         source: std::io::Error,
     },
@@ -91,16 +96,14 @@ pub enum Error {
         path: PathBuf,
         status: std::process::ExitStatus,
     },
+    #[error("{} would not run on every Mac it is for: {reason}", path.display())]
+    Apple { path: PathBuf, reason: String },
     #[error("no build of {} for {target} at {}: run bun xtask native build first", executable.name(), path.display())]
     NotBuilt {
         executable: Executable,
         target: &'static str,
         path: PathBuf,
     },
-    #[error(
-        "jush-mobile for aarch64-apple-darwin carries the iOS helper, which only a Mac with Xcode builds; build that target on a Mac, outside the container"
-    )]
-    IosHelperNeedsMac,
     #[error("the release record is invalid: {0}")]
     Record(String),
     #[error("{} holds another file of that name: the files directory belongs to another build", .0.display())]
@@ -131,6 +134,8 @@ pub enum Executable {
     SubscriptionCli,
     #[value(name = "jush-mobile")]
     Mobile,
+    #[value(name = "jush-skydive")]
+    Skydive,
     #[value(name = "jush-backend")]
     Backend,
     #[value(name = "jush-machine-manager")]
@@ -142,21 +147,23 @@ pub enum Executable {
 impl Executable {
     /// The executables a build makes unless named: the runner and the
     /// command programs.
-    pub const DEFAULT: [Self; 6] = [
+    pub const DEFAULT: [Self; 7] = [
         Self::Runner,
         Self::File,
         Self::Fetch,
         Self::Browser,
         Self::SubscriptionCli,
         Self::Mobile,
+        Self::Skydive,
     ];
     /// The command programs, each the program of a command package.
-    pub const COMMANDS: [Self; 5] = [
+    pub const COMMANDS: [Self; 6] = [
         Self::File,
         Self::Fetch,
         Self::Browser,
         Self::SubscriptionCli,
         Self::Mobile,
+        Self::Skydive,
     ];
 
     /// The executable's name, its Cargo package's but for the process's.
@@ -169,6 +176,7 @@ impl Executable {
             Self::Browser => "jush-browser",
             Self::SubscriptionCli => "jush-subscription-cli",
             Self::Mobile => "jush-mobile",
+            Self::Skydive => "jush-skydive",
             Self::Backend => "jush-backend",
             Self::Machines => "jush-machine-manager",
             Self::Server => "jush-server",
@@ -193,8 +201,35 @@ impl Executable {
             | Self::Fetch
             | Self::Browser
             | Self::SubscriptionCli
-            | Self::Mobile => true,
+            | Self::Mobile
+            | Self::Skydive => true,
             Self::Core | Self::Backend | Self::Machines | Self::Server => false,
+        }
+    }
+
+    /// Whether it links the device's glibc on Linux rather than musl, because
+    /// it loads a library as it runs.
+    pub(crate) fn links_glibc(self) -> bool {
+        match self {
+            Self::Browser | Self::Mobile | Self::Skydive => true,
+            Self::Runner
+            | Self::File
+            | Self::Fetch
+            | Self::SubscriptionCli
+            | Self::Core
+            | Self::Backend
+            | Self::Machines
+            | Self::Server => false,
+        }
+    }
+
+    /// The Rust target that makes its release for `target`, which also names
+    /// its directory in the Cargo target directory.
+    pub(crate) fn cargo_target(self, target: &'static str) -> &'static str {
+        match target {
+            "aarch64-unknown-linux-musl" if self.links_glibc() => "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl" if self.links_glibc() => "x86_64-unknown-linux-gnu",
+            _ => target,
         }
     }
 
@@ -208,7 +243,8 @@ impl Executable {
             | Self::Fetch
             | Self::Browser
             | Self::SubscriptionCli
-            | Self::Mobile => TARGETS,
+            | Self::Mobile
+            | Self::Skydive => TARGETS,
             // Servers run Linux; a developer may also run the backend on a
             // Mac, with the Cloud in a Lima VM.
             Self::Backend => &[
@@ -285,9 +321,9 @@ pub fn targets(
 
 /// Where a build of `executable` for `target` lies in the Cargo target
 /// directory `artifacts`.
-pub fn built(artifacts: &Path, executable: Executable, target: &str) -> PathBuf {
+pub fn built(artifacts: &Path, executable: Executable, target: &'static str) -> PathBuf {
     artifacts
-        .join(target)
+        .join(executable.cargo_target(target))
         .join("release")
         .join(executable.file_name(target))
 }

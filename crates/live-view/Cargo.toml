@@ -19,6 +19,7 @@ testing = []
 bytes.workspace = true
 jush-command-sdk = { path = "../command-sdk" }
 jush-live-view-protocol = { path = "../live-view-protocol" }
+jush-shared-local-socket = { path = "../shared-local-socket" }
 jush-shared-types = { path = "../shared-types" }
 garde.workspace = true
 serde.workspace = true

@@ -49,6 +49,7 @@ export function sidebarRow(
     device: resources.conversationDevice(conversation.target),
     scheduled: schedules.of(conversation.id).length > 0,
     worktree: conversation.worktree,
+    pool: conversation.pool,
   }
 }
 

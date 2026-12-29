@@ -58,7 +58,11 @@
 //!   as the slowest. A resident that ends first leaves them to the sweep in
 //!   `tabs::environment`.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use tokio::{
@@ -97,7 +101,7 @@ use jush_shared_recording::{Answer, Library, Live, Reading};
 use crate::protocol::{
     self, ActionProgress, RecordAction, RecordInput, RecordTarget, BrowserCreatedBy, BrowserErrorCode, BrowserFailure, BrowserInput, BrowserOperation, CapabilitiesResult,
     ContentReadResult, DEFAULT_NODES, FailureDocument, ImageMime, InstallResult,
-    ScreenshotResult, ShowResult, TabCloseResult, TabListResult, TabNewInput, TabNewResult, TabPruneResult,
+    ScreenshotResult, ShowResult, SurfaceResult, TabCloseResult, TabListResult, TabNewInput, TabNewResult, TabPruneResult,
 };
 use crate::tab_record::{self, RecordedTab, TabRecord};
 use jush_command_package_browser_chrome::traced::SpawnTraced as _;
@@ -183,6 +187,21 @@ struct ConversationBrowser {
     recordings: Recordings,
     /// The conversation's downloads, which outlast each browser.
     downloads: Downloads,
+}
+
+/// What says a conversation's tabs while it has no browser, without holding
+/// it: its owner runs until nobody does.
+struct Unlisted {
+    lifecycle: watch::Receiver<Lifecycle>,
+    numbers: TabNumbers,
+}
+
+impl Unlisted {
+    /// No tab, or nothing while the last browser's tabs wait for the next
+    /// resident, which lists them.
+    fn report(&self) -> Option<(u64, Vec<protocol::BrowserTab>)> {
+        (*self.lifecycle.borrow() != Lifecycle::Left).then(|| (self.numbers.list_number(), Vec::new()))
+    }
 }
 
 /// The conversation's recordings on this device.
@@ -318,7 +337,7 @@ impl ConversationBrowser {
             },
             downloads,
         });
-        tasks.spawn_traced(announce(conversation, browser.clone(), messages, announced));
+        tasks.spawn_traced(announce(conversation, Arc::downgrade(&browser), browser.unlisting(), messages, announced));
         browser
     }
 
@@ -328,16 +347,17 @@ impl ConversationBrowser {
     /// never starts a browser.
     async fn report(&self, cancel: &CancellationToken) -> Result<Option<(u64, Vec<protocol::BrowserTab>)>> {
         let Some(environment) = self.environment(None, cancel).await? else {
-            return Ok(self.unlisted());
+            return Ok(self.unlisting().report());
         };
         let (list, listing) = environment.numbered_unbounded(cancel).await?;
         Ok(Some((list, tab_rows(&listing, 0, usize::MAX))))
     }
 
-    /// What a report says while no browser runs: no tab, or nothing while
-    /// the last browser's tabs wait for the next resident, which lists them.
-    fn unlisted(&self) -> Option<(u64, Vec<protocol::BrowserTab>)> {
-        (*self.lifecycle.borrow() != Lifecycle::Left).then(|| (self.numbers.list_number(), Vec::new()))
+    fn unlisting(&self) -> Unlisted {
+        Unlisted {
+            lifecycle: self.lifecycle.clone(),
+            numbers: self.numbers.clone(),
+        }
     }
 
     /// Hands the owner the profile a command names, before the command asks
@@ -1120,11 +1140,12 @@ enum Find {
 /// told the change its end made.
 async fn announce(
     conversation: String,
-    browser: Arc<ConversationBrowser>,
+    browser: Weak<ConversationBrowser>,
+    unlisted: Unlisted,
     mut messages: watch::Receiver<Option<Messages>>,
     owned: CancellationToken,
 ) {
-    let mut changes = browser.numbers.watch_changes();
+    let mut changes = unlisted.numbers.watch_changes();
     loop {
         // The owner's end is told by one last report, of no tabs.
         let last = owned.is_cancelled();
@@ -1133,10 +1154,16 @@ async fn announce(
         // driven without it, as a test's is, tells nobody.
         let sender = messages.borrow_and_update().clone();
         if let Some(sender) = sender {
-            let report = match browser.report(&owned).await {
+            // Held only while it lists: the owner runs until nobody holds the
+            // browser, and this task until the owner ended.
+            let listed = match browser.upgrade() {
+                Some(browser) => browser.report(&owned).await,
+                None => Err(BrowserError::Closed),
+            };
+            let report = match listed {
                 Ok(report) => report,
-                // The owner ended while it listed: no browser.
-                Err(BrowserError::Cancelled | BrowserError::Closed) => browser.unlisted(),
+                // The owner ended, or did while it listed: no browser.
+                Err(BrowserError::Cancelled | BrowserError::Closed) => unlisted.report(),
                 Err(error) => {
                     // The next change tells the list again.
                     tracing::warn!(event = "browser_tabs.list_failed", %conversation, %error, "the conversation's tabs were not listed for the plugin");
@@ -1902,6 +1929,14 @@ impl Conversations {
         }
         if let BrowserOperation::Record(input) = command {
             return start_recording(browser, &environment, tab, input).await;
+        }
+        if matches!(command, BrowserOperation::Surface(_)) {
+            tab.mark_used();
+            let started = browser.started(None, cancellation).await?;
+            let live = started.ok_or(BrowserError::Closed)?.live;
+            return Ok(CommandOutput::Json(output::value(SurfaceResult {
+                address: live.surface(tab).await?,
+            })?));
         }
         if matches!(command, BrowserOperation::Stop(_)) {
             // Only the user stops a load.

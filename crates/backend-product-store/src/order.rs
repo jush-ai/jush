@@ -41,7 +41,7 @@ impl ProductStore {
             let partition = transaction
                 .query_row(
                     "SELECT archived_at IS NOT NULL, pinned, member.project_id
-                     FROM conversations LEFT JOIN members member ON member.conversation_id = conversations.id
+                     FROM roots LEFT JOIN members member ON member.conversation_id = roots.id
                      WHERE id = ?1",
                     params![moved.as_str()],
                     |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<String>>(2)?)),
@@ -52,7 +52,7 @@ impl ProductStore {
             };
             let peers = {
                 let mut statement = transaction.prepare_cached(
-                    "SELECT id FROM conversations LEFT JOIN members member ON member.conversation_id = conversations.id
+                    "SELECT id FROM roots LEFT JOIN members member ON member.conversation_id = roots.id
                      WHERE archived_at IS NULL AND pinned = ?1 AND member.project_id IS ?2
                      ORDER BY sort_order, id",
                 )?;

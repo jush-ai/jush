@@ -10,6 +10,16 @@ use super::StorageError;
 /// How long a statement waits for a lock another connection holds.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Keep the working set of the long-lived indexes parsed. A page reads
+/// many more than the default 16 statements in turn, and parsing one can
+/// cost several indexed reads. Per-conversation connections need far fewer.
+pub fn configure_index(connection: &Connection) -> Result<(), StorageError> {
+    const STATEMENTS_KEPT: usize = 1024;
+    configure(connection)?;
+    connection.set_prepared_statement_cache_capacity(STATEMENTS_KEPT);
+    Ok(())
+}
+
 /// WAL, foreign keys and the busy timeout.
 pub fn configure(connection: &Connection) -> Result<(), StorageError> {
     let mode: String =

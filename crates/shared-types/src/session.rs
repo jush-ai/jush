@@ -45,6 +45,10 @@ pub struct ContextUsage {
     #[schemars(with = "Nullable<u64>")]
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub compact_from: Option<u64>,
+    /// Whether the vendor's harness keeps the context and compacts it
+    /// itself, so no `compact` frame is taken at any estimate.
+    #[garde(skip)]
+    pub kept_by_vendor: bool,
     /// What fills the context, one figure each in the order of
     /// `ContextRowKind`, which the card sorts largest first, a row with no
     /// tokens left out. The rows before the compaction buffer add up to
@@ -110,7 +114,7 @@ pub enum ContextRowKind {
 impl ContextUsage {
     /// Whether the user may compact now.
     pub fn admits_compaction(&self) -> bool {
-        self.compact_from.is_none_or(|from| self.tokens >= from)
+        !self.kept_by_vendor && self.compact_from.is_none_or(|from| self.tokens >= from)
     }
 }
 
@@ -192,8 +196,9 @@ pub struct PendingCall {
     pub description: Option<String>,
 }
 
-/// A human steer the session accepted but has not yet written into the
-/// transcript. It is never saved.
+/// A steer from the user, a program or a plugin that the session accepted but
+/// has not yet written into the transcript. The checkpoint keeps it as a
+/// queued message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingSteer {
@@ -215,6 +220,16 @@ pub struct PendingSteer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub comments: Vec<crate::MessageComment>,
+    /// The plugin that sent it, which its `steer` block keeps; absent for a
+    /// steer the user or a program wrote.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::unwrap_or_skip"
+    )]
+    #[schemars(with = "crate::SentBy")]
+    #[garde(dive)]
+    pub sent_by: Option<crate::SentBy>,
     /// The labels its program gave it, which its `steer` block keeps; omitted
     /// when there are none.
     #[serde(default, skip_serializing_if = "crate::Labels::is_empty")]

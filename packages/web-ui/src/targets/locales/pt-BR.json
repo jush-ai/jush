@@ -4,7 +4,8 @@
     "runOn": "Executar em",
     "addDevice": "Adicionar dispositivo…",
     "attached": "Anexados",
-    "detach": "Desanexar"
+    "detach": "Desanexar",
+    "restricted": "Restrito"
   },
   "lock": {
     "archived": "Esta conversa está arquivada.",

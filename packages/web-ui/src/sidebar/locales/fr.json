@@ -146,7 +146,41 @@
     "move": {
       "one": "Impossible de déplacer {name}",
       "many": "Impossible de déplacer {count} conversations"
-    }
+    },
+    "poolSwitch": "Impossible de basculer le pool de workers",
+    "poolStop": "Impossible d’arrêter les workers du pool"
+  },
+  "pool": {
+    "title": "Pool de workers",
+    "history": "Historique du pool",
+    "searchHistory": "Rechercher dans l’historique du pool",
+    "noHistory": "Aucun worker terminé pour l’instant",
+    "loadingHistory": "Chargement de l’historique du pool…",
+    "failedHistory": "Impossible de charger l’historique du pool",
+    "retryHistory": "Réessayer",
+    "expand": "Déplier",
+    "collapse": "Replier",
+    "stop": "Arrêter",
+    "stopAll": "Tout arrêter",
+    "leave": "Quitter le mode pool…",
+    "running": "{count} en cours",
+    "outcomeError": "Échec",
+    "outcomeAborted": "Arrêté"
+  },
+  "poolSwitch": {
+    "enableTitle": "Activer le pool de workers pour « {project} » ?",
+    "enableBody": "Toutes les conversations de « {project} » passeront à « {workflow} » et partageront un pool de workers et un tableau des tâches. Les choix précédents seront rétablis si vous quittez le mode pool.",
+    "enableSubagentsWarning": "1 sous-agent en cours dans ce projet sera arrêté. | {count} sous-agents en cours dans ce projet seront arrêtés.",
+    "enableAction": "Activer le pool",
+    "switchTitle": "Basculer « {project} » vers « {workflow} » ?",
+    "switchBody": "Toutes les conversations de « {project} » passeront de « {current} » à « {workflow} ».",
+    "switchRunningWarning": "1 worker en cours sera arrêté. | {count} workers en cours seront arrêtés.",
+    "switchAction": "Changer de workflow",
+    "leaveTitle": "Quitter le pool de workers de « {project} » ?",
+    "leaveBodyWithInitiating": "Cette conversation passera à « {choice} ». Toutes les autres conversations de « {project} » retrouveront leur workflow précédent.",
+    "leaveBodyAll": "Toutes les conversations de « {project} » retrouveront leur workflow précédent.",
+    "leaveRunningWarning": "1 worker en cours sera arrêté. | {count} workers en cours seront arrêtés.",
+    "leaveAction": "Quitter le mode pool"
   },
   "layout": {
     "sidebarWidth": "Largeur de la barre latérale",

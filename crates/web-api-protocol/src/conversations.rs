@@ -17,7 +17,7 @@ use serde_json::Value;
 use serde_with::rust::{double_option, unwrap_or_skip};
 
 use crate::error::ErrorCode;
-use crate::ids::{BrowserProfileName, ConversationId, DeviceId, ProviderId};
+use crate::ids::{BrowserProfileName, ConversationId, DeviceId, ProjectId, ProviderId};
 use crate::query::StrictBool;
 use crate::drafts::ConversationDraft;
 use crate::work::{HeldState, Work};
@@ -305,6 +305,161 @@ pub struct ConversationMetadata {
     /// path, newest first. A command that runs is the live frames'.
     #[garde(skip)]
     pub ended_commands: Vec<EndedCommand>,
+    /// Fields supplied by the host and its installed plugins. A bare core
+    /// omits them from the wire.
+    #[serde(flatten, default)]
+    pub extensions: ConversationExtensions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationExtensions {
+    /// Subagent conversations originating from this conversation
+    /// (`root_conversation_id = id`), ordered by number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(dive)]
+    pub subagents: Vec<SubagentConversationSummary>,
+    /// When this conversation is itself a subagent conversation, its subagent
+    /// identity (number, profile, originating conversation, state); absent for
+    /// top-level conversations.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "SubagentIdentity")]
+    #[garde(dive)]
+    pub subagent: Option<SubagentIdentity>,
+    /// Whether this conversation's project currently runs in worker pool mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub pool_mode: bool,
+    /// Pool membership when this conversation is a member of its project's
+    /// active worker pool; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "crate::projects::PoolMemberSummary")]
+    #[garde(skip)]
+    pub pool_member: Option<crate::projects::PoolMemberSummary>,
+    /// When `pool_mode` is true, the project's pool workers that run and those
+    /// the board names, for the Task Board's `subagent` cells and
+    /// `agent:<number>` links. An ended worker that only a message links is in
+    /// the pool's history (`GET /projects/:id/pool/history`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(skip)]
+    pub pool_agents: Vec<crate::projects::PoolAgentEntry>,
+    /// Costs of subagents rooted in this conversation when `pool_mode` omits
+    /// `subagents` from the Agents window, so the context card totals and
+    /// profile breakdown match `jush conversation cost`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(skip)]
+    pub subagent_costs: Vec<SubagentCostEntry>,
+}
+
+/// Lightweight cost entry for a subagent rooted in a conversation when
+/// `pool_mode` hides the per-conversation `subagents` list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentCostEntry {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[garde(skip)]
+    pub cost: AgentCost,
+}
+
+/// Identity of a conversation that is a subagent (`subagent_conversations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentIdentity {
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub root_conversation_id: Option<ConversationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub spawner_conversation_id: Option<ConversationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub workflow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[garde(skip)]
+    pub state: jush_conversation_lane_protocol::JobPhase,
+    #[garde(skip)]
+    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub ended_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub error: Option<String>,
+}
+
+/// Summary of one subagent conversation belonging to a top-level conversation's
+/// `Agents` window, `agent:<number>` links, and cost breakdown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct SubagentConversationSummary {
+    /// The subagent's own conversation id.
+    #[garde(skip)]
+    pub id: ConversationId,
+    /// Immutable 1-based number (`agent:<number>`).
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub number: u64,
+    /// The conversation that spawned this subagent (root or another subagent).
+    #[garde(skip)]
+    pub spawner_id: ConversationId,
+    /// Display title / spawn description.
+    #[garde(skip)]
+    pub description: String,
+    /// Profile name, or null for the inherit profile.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub profile_unavailable: bool,
+    #[garde(dive)]
+    pub model: jush_conversation_lane_protocol::JobModel,
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub round: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<u64>")]
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub forked_from: Option<u64>,
+    #[garde(skip)]
+    pub state: jush_conversation_lane_protocol::JobPhase,
+    #[garde(skip)]
+    pub session_phase: jush_shared_types::SessionPhase,
+    #[garde(skip)]
+    pub started_at: Timestamp,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<Timestamp>")]
+    #[garde(skip)]
+    pub ended_at: Option<Timestamp>,
+    #[garde(skip)]
+    pub cwd: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(skip)]
+    pub device: Option<String>,
+    /// Whether the spawn call block lies on the root conversation's current path.
+    #[garde(skip)]
+    pub on_path: bool,
+    #[garde(dive)]
+    pub cost: AgentCost,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<jush_shared_types::ContextUsage>")]
+    #[garde(dive)]
+    pub context: Option<jush_shared_types::ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub workflow_id: Option<String>,
 }
 
 /// A command a `shell` call left running, its call having returned while it

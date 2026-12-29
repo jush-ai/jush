@@ -86,7 +86,7 @@ export interface TabAttentionSource {
    * which knows nothing of its news and leaves the badge, which the
    * account's other pages share, as they set it.
    */
-  conversations: () => readonly Pick<SidebarConversation, 'status' | 'needsYou' | 'unread'>[] | null
+  conversations: () => readonly Pick<SidebarConversation, 'status' | 'needsYou' | 'unread' | 'pool'>[] | null
   /** The open conversation's title as it shows, or null where none is open. */
   openTitle: () => string | null
 }
@@ -155,6 +155,8 @@ export function followTabAttention(source: TabAttentionSource): () => void {
     const news = computed<TabNews>(() => {
       const counts = { danger: 0, attention: 0, success: 0 }
       for (const conversation of source.conversations() ?? []) {
+        if (conversation.pool)
+          continue
         const tone = conversationDotTone(conversation)
         if (tone === 'danger' || tone === 'attention' || tone === 'success')
           counts[tone] += 1

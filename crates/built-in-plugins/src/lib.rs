@@ -19,19 +19,23 @@ use jush_plugin_image::Image;
 use jush_plugin_interface::PluginFactory;
 use jush_plugin_mobile::Mobile;
 pub use jush_plugin_skills::Skills;
+use jush_plugin_skydive::Skydive;
+pub use jush_plugin_subagents::Subagents;
 use jush_plugin_video::Video;
 use jush_plugin_web::Web;
 use jush_plugin_widget::Widgets;
 
 /// The built-in plugins, with `skills`, which knows the user's workspaces
 /// where there are any.
-pub fn plugins(skills: Skills) -> Vec<Box<dyn PluginFactory>> {
+pub fn plugins(skills: Skills, subagents: Subagents) -> Vec<Box<dyn PluginFactory>> {
     vec![
         Box::new(File::new()),
         Box::new(Attachments::new()),
         Box::new(Browser::new()),
         Box::new(Mobile::new()),
+        Box::new(Skydive::new()),
         Box::new(skills),
+        Box::new(subagents),
         Box::new(Web::new()),
         Box::new(Image::new()),
         Box::new(Video::new()),

@@ -12,6 +12,7 @@ doctest = false
 bench = false
 
 [dependencies]
+jush-plugin-workflows = { path = "../plugin-workflows/plugin" }
 jush-core-device-access = { path = "../core-device-access" }
 jush-core-devices = { path = "../core-devices" }
 jush-conversation-lane-protocol = { path = "../conversation-lane-protocol" }

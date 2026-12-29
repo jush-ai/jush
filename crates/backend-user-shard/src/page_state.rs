@@ -32,7 +32,7 @@ use futures_util::future::LocalBoxFuture;
 
 use crate::devices::listed_devices;
 use crate::list::starting::starting_choices_by_place;
-use crate::list::{ConversationList, listed_conversation, listed_conversations};
+use crate::list::{ConversationList, listed_conversations};
 use crate::page_notifications::OpenPage;
 use crate::page_preferences::page_preferences;
 use crate::port_forwards::port_forwards;
@@ -88,7 +88,7 @@ pub async fn product_state(core: &Core, user: UserDto) -> Result<ProductState, S
         preferences,
         devices,
         workspaces: workspaces.into_iter().map(|workspace| workspace.dto()).collect(),
-        projects: projects.into_iter().map(|project| project.dto()).collect(),
+        projects: crate::list::pools::projects(core, projects).await?,
         conversations,
         user,
         public_url: public_url.as_str().to_owned(),
@@ -193,7 +193,7 @@ async fn read_server_part(
     let control = &services.control;
     let list = ConversationList::of(core).store();
     let event = match part {
-        Part::Conversation(id) => match listed_conversation(core, id).await? {
+        Part::Conversation(id) => match crate::list::rows::one(core, id, true).await? {
             Some(conversation) => SyncEvent::ListedConversation {
                 conversation: Box::new(conversation),
             },
@@ -219,7 +219,7 @@ async fn read_server_part(
             workspaces: list.workspaces().await?.into_iter().map(|workspace| workspace.dto()).collect(),
         },
         Part::Projects => SyncEvent::Projects {
-            projects: list.projects().await?.into_iter().map(|project| project.dto()).collect(),
+            projects: crate::list::pools::projects(core, list.projects().await?).await?,
         },
         Part::StartingChoices => SyncEvent::StartingChoices {
             starting_choices: starting_choices_by_place(&list.preferences().await?, &list.projects().await?),

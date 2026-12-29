@@ -1,16 +1,39 @@
 import { inject, provide, type InjectionKey } from 'vue'
+import type { SubagentLink } from '@jush-agent/conversation-client'
+import type { PoolOutcome } from '../sidebar/types'
 import { agentName, type AgentRun, type SubagentPhase, type SubagentRecord } from './subagents'
 import { t } from './locales/text'
 
+/** The subset of a run needed by agent marks, links, and Board cells. */
+export type MessageAgentRun = Pick<AgentRun, 'phase' | 'sessionPhase' | 'startedAt' | 'endedAt'> & {
+  id: string
+  round?: number
+}
+
 /**
- * An agent a message links as `agent:<number>`: a subagent with its description
- * and its round, whose phase changes as it runs and ends, or the conversation's
- * own agent, number 0, which has no round of its own here.
+ * An agent a message links as `agent:<number>`: a subagent or project pool
+ * worker with its description and run state, or the conversation's own agent,
+ * number 0, which has no round of its own here.
  */
 export interface MessageAgent {
   number: number
   description: string
-  run: AgentRun | null
+  run: MessageAgentRun | null
+}
+
+/** One project pool worker resolved for `agent:<number>` links and Board cells. */
+export interface PoolAgentView {
+  /** Only a live worker can be stopped. History has no current round. */
+  round?: number
+  number: number
+  conversationId: string
+  title: string
+  profile?: string
+  running: boolean
+  working: boolean
+  outcome?: PoolOutcome
+  startedAt: string
+  endedAt?: string
 }
 
 /**
@@ -25,11 +48,8 @@ export interface MessageAgents {
   find(number: number): MessageAgent | null
   /** A click on the link of agent `number`. */
   open(number: number): void
-  /**
-   * Stop Agent in the link's menu: agent `number` and its subtree, while it
-   * runs; absent on a page that acts on no conversation.
-   */
-  stop?(number: number): void
+  /** Stop the assignment the menu showed, not another one with the same number. */
+  stop?(id: string, round: number): void
 }
 
 /**
@@ -45,11 +65,39 @@ export function linkedAgent(target: string): number | null {
  * The agents of a conversation that a message's links find: its own agent, 0,
  * and its subagents by their numbers.
  */
-export function findAgent(agents: readonly SubagentRecord[], number: number): MessageAgent | null {
+export function findAgent(agents: readonly SubagentLink[], number: number): MessageAgent | null {
   if (number === 0)
     return { number: 0, description: t('subagents.mainAgent'), run: null }
   const agent = agents.find((candidate) => candidate.number === number)
   return agent ? { number, description: agentName(agent.name, number), run: agent } : null
+}
+
+/** Resolves `agent:<number>` against a project's Worker Pool members. */
+export function findPoolAgent(agents: readonly PoolAgentView[], number: number): MessageAgent | null {
+  if (number === 0)
+    return { number: 0, description: t('subagents.mainAgent'), run: null }
+  const entry = agents.find((candidate) => candidate.number === number)
+  if (!entry)
+    return null
+  const phase: SubagentPhase = entry.running
+    ? 'running'
+    : entry.outcome === 'error'
+      ? 'error'
+      : entry.outcome === 'aborted'
+        ? 'aborted'
+        : 'completed'
+  return {
+    number,
+    description: entry.title,
+    run: {
+      id: entry.conversationId,
+      round: entry.round,
+      phase,
+      sessionPhase: entry.working ? 'running' : 'idle',
+      startedAt: entry.startedAt,
+      ...(entry.endedAt ? { endedAt: entry.endedAt } : {}),
+    },
+  }
 }
 
 /**

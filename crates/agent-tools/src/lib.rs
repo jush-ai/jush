@@ -116,10 +116,8 @@ pub use result::{
     Look, Moved, VIEW_CHARS, interrupted_look, look_text, report_media, report_output, whole_look_text, whole_status,
 };
 pub use product::{
-    ContextAnswer, ContextSource, ContextSources, SeenBlock, ConversationProfiles,
-    DeviceResolver, Named, OfferedChild, OfferedSubagents,
-    ModelChoice, ModelEdit, NewProfileDraft, NodeContext, Profile, ProfileEdit, ProfileModel,
-    SubagentSettings, SubagentSource, TIER_DEFAULT, Toolset, ToolsetSource, Unavailable, runs_on,
+    ContextAnswer, ContextSource, ContextSources, DeviceResolver, Named, NodeContext,
+    SeenBlock, Toolset, ToolsetSource,
 };
 pub use prompt::{ModelIdentity, system_prompt};
 
@@ -373,7 +371,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
         named: Option<&str>,
     ) -> Result<(Rc<environments::Slot>, Rc<dyn ShellEnvironment>), CallError> {
         let commands = self.commands.borrow().clone();
-        let follows = named.is_none() && self.number == 0;
+        let follows = named.is_none() && self.node == self.root;
         let scope = EnvironmentScope {
             root: self.root,
             node: self.node,
@@ -539,6 +537,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             ),
         };
         let request = ExecRequest {
+            block: Some(call.block),
             script: input.script,
             cwd,
             caller: JobCaller {
@@ -564,7 +563,12 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             stop: Some(stop.clone()),
             call: call.command.clone(),
         };
-        let command = match environment.start(request, stop).await {
+        let shell = environment.clone();
+        let registration = call.command.register(async move {
+            let command = shell.start(request, stop).await?;
+            Ok(StartedCommand { command, service })
+        });
+        let command = match registration.await {
             Ok(command) => command,
             // A device that is offline to the environment runs nothing now:
             // the call's result is its offline error as it is, worded for
@@ -578,10 +582,6 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                 return Err(error.into());
             }
         };
-        call.command.started(StartedCommand {
-            command: command.clone(),
-            service,
-        });
         let (status, arrived) = match hold {
             Hold::Background => (environment.status(&command)?, None),
             Hold::UntilEnd | Hold::Service => {
@@ -589,7 +589,6 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                 watch(environment.as_ref(), &command, window_ms, &call.arrival).await?
             }
         };
-        stopping.disarm();
         let running = matches!(status.state, CommandState::Running { .. });
         let moved = match (arrived, running, hold) {
             (Some(arrived), _, _) => Some(arrived),
@@ -633,6 +632,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
         } else {
             self.release(environment.as_ref(), &command).await;
         }
+        stopping.disarm();
         Ok(outcome)
     }
 
@@ -648,7 +648,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
     /// running and that started `ran` ago, in the node's environment for its
     /// device now
     /// (`crates/runner-client/src/device_jobs.rs`).
-    pub async fn adopt(&self, running: &RunningCommand, ran: Duration) -> Result<(), CallError> {
+    pub async fn adopt(&self, running: &RunningCommand, ran: Duration, ending: bool) -> Result<(), CallError> {
         let placement = self.placement_now();
         let context = NodeContext {
             node: self.node,
@@ -683,8 +683,12 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             service: running.service,
             running: ran,
             seen: running.place,
-            unsent: running.unsent.clone(),
         });
+        // A later command may take time to resolve. Don't let a waiting
+        // start of work that already ended run in the meantime.
+        if ending {
+            let _ = environment.abort(&running.command).await;
+        }
         Ok(())
     }
 

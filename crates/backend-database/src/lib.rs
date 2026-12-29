@@ -22,6 +22,7 @@
 //! +-- users/<userId>/              the user's core (`core-store`)
 //! +-- log.sqlite                   the log of backend, runners and pages
 //! +-- blobs/<userId>/<sha256>      user-owned bytes        (`core-blobs`)
+//! +-- thumbnails/<userId>/<sha256>-<size>.webp  derived from them  (`core-blobs`)
 //! +-- native/, .attributes/        published packages, object attributes
 //! +-- instance-secret              seals credentials, unless configured
 //! +-- snapshots/<version>/         the databases as an upgrade found them

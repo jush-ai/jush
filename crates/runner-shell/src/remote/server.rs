@@ -13,9 +13,9 @@ use jush_command_protocol::EditContext;
 use jush_command_sdk::edits::Recorder;
 use jush_runner_process::{
     job_shell::{JobCommands, JobShell, JobStart, ShellJob},
-    local_socket::{Listener, Stream},
     process::{OutputChunk, ProcessExit, ProcessInput},
 };
+use jush_shared_local_socket::{Listener, Stream};
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use tokio::{
     io::AsyncWriteExt as _,

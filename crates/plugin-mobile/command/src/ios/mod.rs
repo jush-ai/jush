@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use jush_command_package_mobile_protocol::{
     live::{LiveCorner, LiveCornerPoint, LiveCorners},
-    mobile::{Appearance, FoldDisplay, Orientation, MobilePlatform, PowerState, SCREENSHOT_LONG_SIDE},
+    mobile::{Appearance, DeviceKind, FoldDisplay, Orientation, MobilePlatform, PowerState, SCREENSHOT_LONG_SIDE},
 };
 use jush_live_view::stream::CaptureEvent;
 use jush_shared_recording::Sink;
@@ -32,7 +32,7 @@ use jush_shared_recording::Sink;
 use crate::{
     driver::{
         Booting, Button, Device, DeviceCapture, Driver, DriverError, Folded, Frame, FrameArea, Framed, InstalledApp, KeyPress, Launched,
-        PixelRect, Png, Points, RawElement, Rect, Result, Screen, Simulator, TouchPhase,
+        Lifts, PixelRect, Png, Points, RawElement, Rect, Result, Screen, Simulator, TouchPhase,
     },
     keys,
     log::{AppEntries, Log},
@@ -158,7 +158,7 @@ impl Launch for Installed {
             return Some("iOS simulators need a Mac with Apple silicon in this version of Jush".into());
         }
         if !install::carried() {
-            return Some("iOS simulators need a build of Jush made with Xcode on a Mac".into());
+            return Some("this build of Jush carries no iOS helper, which iOS simulators need".into());
         }
         let major = sysinfo::System::os_version()
             .and_then(|version| version.split('.').next()?.parse::<u32>().ok());
@@ -268,6 +268,9 @@ impl Driver for Ios {
                         state,
                         native_id: simulator.udid,
                         name: simulator.name,
+                        default_name: None,
+                link: None,
+                        kind: DeviceKind::Simulator,
                         model: simulator.model,
                         os: simulator.os,
                     }
@@ -747,8 +750,9 @@ impl Device for IosDevice {
         Box::pin(self.input("tap", json!({ "x": at.x, "y": at.y, "seconds": seconds })))
     }
 
-    fn swipe(&self, from: Points, to: Points) -> BoxFuture<'_, Result<()>> {
-        Box::pin(self.input("swipe", json!({ "x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y })))
+    fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>> {
+        let rests = lifts == Lifts::Rested;
+        Box::pin(self.input("swipe", json!({ "x1": from.x, "y1": from.y, "x2": to.x, "y2": to.y, "rests": rests })))
     }
 
     fn press(&self, button: Button) -> BoxFuture<'_, Result<()>> {
@@ -1094,6 +1098,11 @@ impl DeviceCapture for IosCapture {
 
     fn repeat(&self) {
         self.tell("captureRepeat", json!({}));
+    }
+
+    fn mark(&self, mark: u32) {
+        // The helper keeps the largest, whichever message comes last.
+        self.tell("captureMark", json!({ "mark": mark }));
     }
 }
 

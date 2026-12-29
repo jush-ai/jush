@@ -19,16 +19,18 @@ pub async fn delete(core: &Core, id: &ProjectId) -> Result<(), ListRefusal> {
     let list = ConversationList::of(core);
     let _turn = list.archives.acquire().await;
     let store = list.store();
-    let conversations = store.project_conversations(id.clone(), false).await?;
+    let mut conversations = store.project_conversations(id.clone(), false).await?;
+    conversations.sort();
+    let held = store.archive_group(conversations.clone()).await?;
     let deleted = async {
-        match store.delete_project(id.clone(), conversations.clone()).await? {
+        match store.delete_project(id.clone(), conversations, held.clone()).await? {
             ProjectDeletion::Deleted => Ok(()),
             ProjectDeletion::Missing => Err(ListRefusal::ProjectNotFound),
             ProjectDeletion::Changed => Err(ListRefusal::Running),
         }
     };
-    core.release_with(&conversations, deleted).await?;
-    for conversation in &conversations {
+    core.release_with(&held, deleted).await?;
+    for conversation in &held {
         archived(core, conversation);
     }
     core.mark(Part::ConversationOrder);

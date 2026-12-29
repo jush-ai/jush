@@ -26,6 +26,7 @@ import {
 import { MAX_PAGE_MESSAGE_BYTES } from '@jush-agent/protocol'
 import { asError, createId } from '@jush-agent/utils'
 import { requestOutputEvent, transcriptEvents, type ConversationClientListener, type ClientSessionEvent, type ServerFrameOf } from './events'
+import { CommandTails } from './progress'
 import type { HeldEdge, TranscriptRead } from './transcript'
 import { FrameTooLargeError, type ConversationClientTransport } from './transport'
 
@@ -96,13 +97,6 @@ export class SessionError extends Error {
     this.requestId = frame.requestId ?? null
   }
 }
-
-/**
- * The longest a read again of what the page does not show waits after a
- * stale version, at random, so that the pages a backend's restart tells at
- * once spread their reads.
- */
-const STALE_SPREAD_MS = 2_000
 
 /** How long a confirmation may take before its wait gives up. */
 const CONFIRMATION_MS = 30_000
@@ -271,7 +265,7 @@ export interface ConversationClientOptions {
   conversationFrame?: (frame: unknown) => ConversationFrameTake | null
   /** The conversation's own values the client follows, whose frames `conversationFrame` takes; the metadata alone by default. */
   follows?: readonly (keyof ConversationTags)[]
-  /** The frames `conversationFrame` takes that a page takes only when its `open` names them. */
+  /** Optional frames the client or its `conversationFrame` can take on this lane. */
   understands?: readonly Understood[]
   /** Reads what the client follows; required to `open`. */
   reader?: ConversationReader
@@ -285,14 +279,6 @@ export interface ConversationClientOptions {
    * it with, and why a value is read again. Scalars only.
    */
   logged?: (event: string, fields: Record<string, string | number | boolean | null>) => void
-  /**
-   * Whether the page shows `node` now, null for the conversation's agents.
-   * A read again that the backend asks for by telling a version is stale
-   * starts at once for what the page shows, and after a random wait of up
-   * to `STALE_SPREAD_MS` for the rest, so that the pages a backend's restart
-   * tells at once do not read at once. Nothing is shown by default.
-   */
-  shows?: (node: string | null) => boolean
 }
 
 /** What a client that opens again holds already, as a page shows it from a copy on disk. */
@@ -302,6 +288,9 @@ export interface ConversationHeld {
   /** The version each node's latest window is current at. */
   nodes: Readonly<Record<string, Version>>
 }
+
+/** The immediate result of Stop, with a separate check of the save on that connection. */
+export type StopResult = AbortResult & { saveConfirmed: Promise<boolean> | null }
 
 /** What a wait decides about one event: to settle, or to keep waiting. */
 type Decision<T> = { resolve: T } | { reject: Error } | undefined
@@ -338,6 +327,9 @@ export class ConversationClient {
   private readonly listeners = new Set<ConversationClientListener>()
   private readonly actionWaiters: ActionWaiter[] = []
   private readonly abortWaiters: Waiter<AbortResult>[] = []
+  /** Stop replies come in order. Their save checks can finish in either order. */
+  private readonly abortSaves = new Map<string, (confirmed: boolean) => void>()
+  private confirmsStops = false
   /** Whether the client was disposed: it opens no more. */
   private disposed = false
   /** The nodes the page follows, the root's included. */
@@ -375,12 +367,12 @@ export class ConversationClient {
   private readonly refollowing = new Set<keyof ConversationTags>()
   private readonly follows: readonly (keyof ConversationTags)[]
   private readonly understands: readonly Understood[]
+  private commandTails?: CommandTails
   /** Ends the reads when the client is disposed. */
   private readonly detached = new AbortController()
   private readonly reader: ConversationReader | null
   private readonly unapplied: (node: string | null, reason: 'gap' | 'epoch') => void
   private readonly logged: (event: string, fields: Record<string, string | number | boolean | null>) => void
-  private readonly shows: (node: string | null) => boolean
   /** The root's node, the conversation's id; null before `open`. */
   private root: string | null = null
   private queue: QueuedMessage[] = []
@@ -397,7 +389,6 @@ export class ConversationClient {
     this.reader = options.reader ?? null
     this.unapplied = options.unapplied ?? (() => {})
     this.logged = options.logged ?? (() => {})
-    this.shows = options.shows ?? (() => false)
   }
 
   /**
@@ -431,6 +422,9 @@ export class ConversationClient {
     }
     if (this.disposed) {
       throw new Error('Agent connection closed')
+    }
+    if (this.transport) {
+      throw new Error('Agent connection already open')
     }
     this.root = root
     this.held = options.held ?? (() => undefined)
@@ -471,6 +465,7 @@ export class ConversationClient {
 
   /** Connects, and opens the lane with the versions held; the reads came before it. */
   private async attach(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const ended = new AbortController()
     const end = () => ended.abort(signal?.reason ?? this.detached.signal.reason)
     signal?.addEventListener('abort', end, { once: true })
@@ -480,6 +475,15 @@ export class ConversationClient {
       if (this.disposed || ended.signal.aborted) {
         transport.close()
         throw ended.signal.reason ?? new Error('Agent connection closed')
+      }
+      // Another attempt can have connected during the reads or the await.
+      // Two listeners must never advance one lane's command bases.
+      if (this.transport) {
+        transport.close()
+        throw new Error('Agent connection already open')
+      }
+      if (this.understands.includes('shell_progress')) {
+        this.commandTails = new CommandTails()
       }
       const stopFrames = transport.onFrame((frame) => this.receive(frame))
       const stopClose = transport.onClose((error) => this.disconnect(error))
@@ -818,14 +822,29 @@ export class ConversationClient {
     return this.action('clear', null, { type: 'clear' })
   }
 
-  /** Stops one thing; answers what it stopped, in request order. */
-  abort(): Promise<AbortResult> {
+  /**
+   * Stops one thing. Take the draft back at once. `saveConfirmed` is null
+   * when nothing stopped or the server doesn't support the check. Otherwise
+   * it resolves to false if the save or its confirmation was lost. Don't
+   * resend Stop: that would stop the next thing.
+   */
+  abort(): Promise<StopResult> {
     if (!this.transport) {
       return Promise.reject(new Error('Agent connection closed'))
     }
+    const saveId = this.confirmsStops ? createId() : null
     return new Promise((resolve, reject) => {
-      this.abortWaiters.push({ resolve, reject })
-      this.sendFrame({ type: 'abort' })
+      this.abortWaiters.push({
+        resolve: (result) => {
+          // Register before the next frame, even in the same packet.
+          const saveConfirmed = saveId !== null && result.target !== null
+            ? new Promise<boolean>((done) => this.abortSaves.set(saveId, done))
+            : null
+          resolve({ ...result, saveConfirmed })
+        },
+        reject,
+      })
+      this.sendFrame(saveId === null ? { type: 'abort' } : { type: 'abort', saveId })
     })
   }
 
@@ -858,7 +877,7 @@ export class ConversationClient {
       stop: new AbortController(),
     }
     this.subscriptions.set(node, subscription)
-    subscription.ready = this.readNode(node, subscription, retrying, false, attempted)
+    subscription.ready = this.readNode(node, subscription, retrying, attempted)
     if (retrying) {
       // The caller that wants the outcome holds the promise; one that does
       // not hears nothing of a connection that ended.
@@ -907,13 +926,13 @@ export class ConversationClient {
   }
 
   /** Stops one live subagent with its subtree. */
-  abortSubagent(subagentId: string): void {
-    this.sendFrame({ type: 'abort_subagent', subagentId })
+  abortSubagent(subagentId: string, round: number): void {
+    this.sendFrame({ type: 'abort_subagent', subagentId, round })
   }
 
-  /** Stops a running command; its final status arrives as `shell_output`. */
-  shellAbort(commandId: string): void {
-    this.sendFrame({ type: 'shell_abort', commandId })
+  /** Stops a running command, whose final status arrives as `shell_output`; answers whether a lane was there to tell. */
+  shellAbort(commandId: string): boolean {
+    return this.sendFrame({ type: 'shell_abort', commandId })
   }
 
   /** Disposes the conversation's tree, then detaches. */
@@ -944,6 +963,7 @@ export class ConversationClient {
     this.detachTransport()
     transport.close()
     this.refollowing.clear()
+    this.commandTails = undefined
     this.rejectWaiters(error)
     this.emit({ type: 'disconnected', error })
   }
@@ -1188,9 +1208,14 @@ export class ConversationClient {
   }
 
   private rejectAborts(error: Error): void {
+    this.confirmsStops = false
     for (const waiter of this.abortWaiters.splice(0)) {
       waiter.reject(error)
     }
+    for (const done of this.abortSaves.values()) {
+      done(false)
+    }
+    this.abortSaves.clear()
   }
 
   /**
@@ -1229,6 +1254,7 @@ export class ConversationClient {
   private handle(frame: ServerFrame): void {
     switch (frame.type) {
       case 'opened':
+        this.confirmsStops = frame.confirmsStops === true
         this.emit(frame)
         return
       case 'transcript_patch':
@@ -1241,6 +1267,9 @@ export class ConversationClient {
         this.changeAgent(frame)
         return
       case 'stale':
+        if (frame.value.kind === 'transcript') {
+          this.commandTails?.forget(frame.value.node)
+        }
         this.stale(frame.value)
         return
       case 'rebased':
@@ -1266,17 +1295,19 @@ export class ConversationClient {
         this.emit(frame)
         return
       case 'abort_result':
-        this.emit(frame)
         this.abortWaiters.shift()?.resolve(frame.result)
+        this.emit(frame)
+        return
+      case 'abort_save':
+        this.abortSaves.get(frame.saveId)?.(frame.confirmed)
+        this.abortSaves.delete(frame.saveId)
         return
       case 'rejected':
+        if (frame.command === 'abort') {
+          this.abortWaiters.shift()?.reject(new RefusedError(frame))
+        }
         this.emit(frame)
         this.rejectAction(frame.command, frame.messageId ?? null, new RefusedError(frame))
-        if (frame.command === 'abort') {
-          for (const waiter of this.abortWaiters.splice(0)) {
-            waiter.reject(new RefusedError(frame))
-          }
-        }
         return
       case 'error': {
         this.emit(frame)
@@ -1291,7 +1322,7 @@ export class ConversationClient {
             waiter.reject(error)
           }
         }
-        this.rejectAborts(error)
+        // A session error, even a failed save, isn't a reply to Stop.
         return
       }
       case 'closed':
@@ -1311,16 +1342,27 @@ export class ConversationClient {
         for (const waiter of this.actionWaiters.splice(0)) {
           waiter.resolve()
         }
-        this.rejectAborts(new Error('Session closed'))
+        // Closing a tree detaches all its clients, not just the one that
+        // asked. Release this lane before a listener opens the next one.
+        this.disconnect(new Error('Session closed'))
         return
+      case 'shell_reset':
+        this.commandTails?.forget(frame.node)
+        return
+      case 'shell_progress':
       case 'shell_output': {
+        const view = this.commandTails ? this.commandTails.take(frame) : frame
+        if (view?.type !== 'shell_output') {
+          this.disconnect(new Error('Command progress did not follow its output'))
+          return
+        }
         // A command's view pushed while its node's page is read goes after
         // the page's own commands, whichever of the two is older.
         const state = this.subscriptions.get(frame.node)?.state
         if (state?.status === 'reading') {
-          state.frames.push(frame)
-        } else {
-          this.emit(frame)
+          state.frames.push(view)
+        } else if (state?.status === 'current') {
+          this.emit(view)
         }
         return
       }
@@ -1334,9 +1376,8 @@ export class ConversationClient {
 
   /**
    * The backend cannot bring a followed value current from the version the
-   * client holds, and has ended the follow: the client reads the value again,
-   * after a random wait so that pages told at once do not read at once, and
-   * follows it from the version the read names.
+   * client holds, and has ended the follow: the client reads the value again
+   * and follows it from the version the read names.
    */
   private stale(value: Followed): void {
     this.logged('follow.stale', { value: value.kind, ...(value.kind === 'transcript' ? { node: value.node } : {}) })
@@ -1349,9 +1390,7 @@ export class ConversationClient {
         const subscription = this.subscriptions.get(value.node)
         if (subscription) {
           this.readAgain(value.node, subscription, null)
-          if (value.node === this.root || this.shows(value.node)) {
-            this.reopenReads.push(subscription.attempted)
-          }
+          this.reopenReads.push(subscription.attempted)
         }
         return
       }
@@ -1473,7 +1512,7 @@ export class ConversationClient {
     this.agentsReading = true
     const attempted = Promise.withResolvers<void>()
     this.agentsAttempted = attempted.promise
-    this.readConversation(true, reason === null, attempted.resolve)
+    this.readConversation(true, attempted.resolve)
       .finally(attempted.resolve)
       .catch(() => {})
   }
@@ -1483,17 +1522,9 @@ export class ConversationClient {
    * version it names when the connection is open. A failed read is tried
    * again after a wait, unless the open asks it once, which fails with it.
    */
-  /** How long a read again of `node` that a stale version asks for waits first. */
-  private staleDelay(node: string | null): number {
-    return this.shows(node) ? 0 : Math.random() * STALE_SPREAD_MS
-  }
-
-  private async readConversation(retrying: boolean, staled = false, attempted: () => void = () => {}): Promise<void> {
+  private async readConversation(retrying: boolean, attempted: () => void = () => {}): Promise<void> {
     const reader = this.reader!
     this.agentsReading = true
-    if (staled) {
-      await this.sleep(this.staleDelay(null))
-    }
     for (let failures = 0; ; ) {
       if (this.disposed) {
         return
@@ -1676,7 +1707,7 @@ export class ConversationClient {
     subscription.state = { status: 'reading', frames: [] }
     const attempted = Promise.withResolvers<void>()
     subscription.attempted = attempted.promise
-    subscription.ready = this.readNode(node, subscription, true, reason === null, attempted.resolve)
+    subscription.ready = this.readNode(node, subscription, true, attempted.resolve)
     subscription.ready.catch(() => {})
   }
 
@@ -1689,15 +1720,11 @@ export class ConversationClient {
     node: string,
     subscription: Subscription,
     retrying: boolean,
-    staled = false,
     attempted: () => void = () => {},
   ): Promise<void> {
     try {
       const reader = this.reader!
       const live = () => !this.disposed && this.subscriptions.get(node) === subscription
-      if (staled) {
-        await this.sleep(this.staleDelay(node))
-      }
       for (let failures = 0; ; ) {
         if (!live()) {
           return

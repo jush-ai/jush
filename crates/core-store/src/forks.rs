@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use super::StorageError;
 use super::columns::{decode, json, to_json};
 use super::store::CoreStore;
-use super::selection::select;
+use super::selection::{execution_target, select};
 use super::conversation_index::{
-    ConversationRecord, NewConversation, conversation_by_id, insert_conversation,
+    ConversationRecord, ExecutionTarget, NewConversation, TargetSwitch, conversation_by_id, insert_conversation,
 };
 
 /// One creation attempt.
@@ -51,6 +51,12 @@ pub enum ForkPoint {
 pub struct ForkMetadata {
     #[garde(dive)]
     pub target: ConversationTarget,
+    /// Where the source worked, for a destination that works elsewhere: its
+    /// agent reads of the switch before its first request. Absent for one that
+    /// works where the source does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub switched_from: Option<ExecutionTarget>,
     /// The model selection the source's record held, which the destination
     /// inherits; none when the source had none.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -190,7 +196,7 @@ impl CoreStore {
                 })?;
             let metadata = &operation.metadata;
             let target = select(&transaction, &metadata.target)?.unwrap_or_else(|_| metadata.target.clone());
-            insert_conversation(
+            let inserted = insert_conversation(
                 &transaction,
                 &NewConversation {
                     id: &operation.id,
@@ -205,6 +211,20 @@ impl CoreStore {
                     at: metadata.created_at,
                 },
             )?;
+            if inserted == 1
+                && let Some(from) = &metadata.switched_from
+            {
+                let switch = TargetSwitch {
+                    from: from.clone(),
+                    to: execution_target(&transaction, &target)?,
+                };
+                transaction.execute(
+                    "UPDATE conversations SET last_switch = ?2, last_switch_revision = context_version + 1,
+                       context_version = context_version + 1
+                     WHERE id = ?1",
+                    params![operation.id.as_str(), to_json(&switch)],
+                )?;
+            }
             let record = conversation_by_id(&transaction, &operation.id)?
                 .ok_or_else(|| StorageError::Corrupt {
                     table: "conversations",

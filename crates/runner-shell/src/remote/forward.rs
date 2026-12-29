@@ -12,10 +12,8 @@ use jush_command_sdk::{
     Client, Exchange, ExchangeError, Handler, Input, InputSource, InvocationContext, Output,
     OutputSink, ResidentError,
 };
-use jush_runner_process::{
-    command_client::{RAW, Resuming},
-    local_socket,
-};
+use jush_runner_process::command_client::{RAW, Resuming};
+use jush_shared_local_socket as local_socket;
 use tokio_util::task::AbortOnDropHandle;
 
 /// Forwards each invocation to the runner's local endpoint.

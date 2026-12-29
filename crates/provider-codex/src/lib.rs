@@ -10,7 +10,8 @@
 //! - keeps the account's quota from response headers, WebSocket events and
 //!   a free usage probe;
 //! - reads the account's model catalog;
-//! - makes images through the backend's image endpoints.
+//! - makes images through the backend's image endpoints;
+//! - opens the realtime sessions of Skydive.
 
 mod auth;
 mod failure;
@@ -18,6 +19,7 @@ mod images;
 mod login;
 mod models;
 mod quota;
+mod realtime;
 mod releases;
 mod request;
 mod run;
@@ -34,8 +36,11 @@ use jush_provider_common::{
     CatalogError, InferenceRequest, Provider, ProviderRun, ProviderRuntime,
     AudioLimits, RequestLimits, Searches, MediaKinds, RuntimeEnv, RuntimeError,
     credentials::{Accounts, CredentialPool, SubscriptionAccounts},
+    form::BodyForm,
     images::ImageMaker,
     quota::{ProviderQuota, QuotaSnapshotStore},
+    realtime::RealtimeMaker,
+    responses_socket::SocketPause,
 };
 use jush_shared_types::{
     AuthState, Clock, Model, ModelWire, ProviderErrorDiagnostics, ProviderFailureFacts,
@@ -127,20 +132,22 @@ pub struct CodexProvider {
 /// What the provider and all its runtimes share.
 struct Shared {
     responses_url: Url,
+    form: BodyForm,
     searches: Searches,
-    websocket_url: Url,
     /// The catalog's address, without the client version.
     models_url: Url,
     image_generations_url: Url,
     image_edits_url: Url,
+    /// Where a Skydive session is offered, beside the backend's own paths.
+    skydive_url: Url,
     releases: CodexReleases,
     transport: TransportMode,
     header_timeout: Duration,
     connect_timeout: Duration,
     stream_idle_timeout: Option<Duration>,
-    /// Until when the provider's requests go over server-sent events at
-    /// once, set when a WebSocket could not connect at all.
-    websocket_unreachable_until: Mutex<Option<Timestamp>>,
+    /// Whether the provider's requests go over server-sent events at once,
+    /// since a WebSocket could not connect at all or kept cutting answers off.
+    socket_pause: SocketPause,
     user_agent: HeaderValue,
     auth: Arc<CodexAuth>,
     quota: ProviderQuota,
@@ -165,7 +172,7 @@ impl CodexProvider {
     ) -> Self {
         let user_agent = format!(
             "jush-codex-provider/{} ({}; {})",
-            jush_shared_artifacts::BUILD_VERSION,
+            jush_shared_artifacts::build_version(),
             std::env::consts::OS,
             std::env::consts::ARCH
         );
@@ -192,18 +199,19 @@ impl CodexProvider {
         let responses_url = codex_url(&config.backend_url, "/responses");
         Self {
             shared: Arc::new(Shared {
-                websocket_url: websocket_url(&responses_url),
+                form: BodyForm::at(&responses_url),
                 responses_url,
                 searches: config.searches,
                 models_url: codex_url(&config.backend_url, "/models"),
                 image_generations_url: codex_url(&config.backend_url, "/images/generations"),
                 image_edits_url: codex_url(&config.backend_url, "/images/edits"),
+                skydive_url: config.backend_url.join("/realtime/sd").expect("a path joins any HTTP URL"),
                 releases: config.releases,
                 transport: config.transport,
                 header_timeout: config.header_timeout,
                 connect_timeout: config.connect_timeout,
                 stream_idle_timeout: config.stream_idle_timeout,
-                websocket_unreachable_until: Mutex::new(None),
+                socket_pause: SocketPause::default(),
                 user_agent,
                 auth,
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),
@@ -228,17 +236,6 @@ fn codex_url(backend: &Url, path: &str) -> Url {
         jush_provider_common::endpoint_url(backend, "/codex")
     };
     jush_provider_common::endpoint_url(&codex, path)
-}
-
-/// The WebSocket address of a Responses URL: `wss` for `https`, `ws` for
-/// `http`.
-fn websocket_url(responses: &Url) -> Url {
-    let mut url = responses.clone();
-    let scheme = if url.scheme() == "http" { "ws" } else { "wss" };
-    // http and https URLs take either WebSocket scheme.
-    url.set_scheme(scheme)
-        .expect("a WebSocket scheme is valid for an HTTP URL");
-    url
 }
 
 impl Provider for CodexProvider {
@@ -286,6 +283,10 @@ impl Provider for CodexProvider {
     }
 
     fn images(&self) -> Option<&dyn ImageMaker> {
+        Some(self)
+    }
+
+    fn realtime(&self) -> Option<&dyn RealtimeMaker> {
         Some(self)
     }
 
@@ -354,6 +355,7 @@ impl ProviderRuntime for CodexRuntime {
             audio: Some(AudioLimits::OPENAI_RESPONSES),
             messages: MediaKinds::IMAGES_AND_AUDIO,
             tool_results: MediaKinds::IMAGES_AND_AUDIO,
+            webp: self.shared.form.webp(),
             ..RequestLimits::OPENAI
         }
     }

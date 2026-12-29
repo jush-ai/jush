@@ -170,14 +170,18 @@ impl dyn DeviceCore + '_ {
 
     /// The device of the user's paired device `device`, while it is connected.
     async fn git_device(&self, device: &DeviceId) -> Result<RemoteDevice, DeviceGitError> {
-        let paired = self
-            .store()
-            .device(device.clone())
+        let Some(record) = self
+            .command_device(device)
             .await
             .map_err(|error| DeviceGitError::Failed(error.to_string()))?
-            .is_some_and(|record| record.is_device());
-        if !paired {
+        else {
             return Err(DeviceGitError::NotFound);
+        };
+        if record.restricted {
+            return Err(DeviceGitError::Failed(format!(
+                "{} is restricted and cannot fetch skills",
+                record.name
+            )));
         }
         if self.devices().link(device).is_none() {
             return Err(DeviceGitError::Offline);

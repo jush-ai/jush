@@ -38,7 +38,7 @@ impl dyn CloudCore {
             route: Some(DeviceRoute::Server),
             platform: Some(RunnerPlatform::Linux),
             home: Some(CLOUD_HOME.to_owned()),
-            accounts_only: false,
+            ..NewDevice::default()
         };
         let device = self.ensure_device(cloud, new).await?;
         self.marks().mark(Part::Cloud);

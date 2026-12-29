@@ -29,7 +29,7 @@ export interface JushOptions {
   /**
    * The plugins the program's cores have: Jush's, from
    * `@jush-agent/sdk/plugins`, and the program's own. Without any, agents
-   * have `jush agent`, `jush history` and `jush shell`.
+   * have `jush history` and `jush shell`.
    */
   plugins?: readonly (BuiltInPlugin | Plugin)[]
   /**

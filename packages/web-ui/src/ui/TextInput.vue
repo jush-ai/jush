@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, useAttrs, useSlots } from 'vue'
+import { computed, onMounted, ref, useAttrs, useSlots, watch } from 'vue'
 import { Eye, EyeOff } from '@lucide/vue'
 import { keepComposition } from '@jush-agent/utils'
 import { t as shared } from '../locales/text'
@@ -38,6 +38,8 @@ const props = withDefaults(defineProps<{
    *   so a saved login is never offered for it nor taken from it.
    */
   masked?: Masked
+  /** A stored secret's dots stand in for a value the page never received. */
+  revealable?: boolean
   /**
    * A filter or search box: `type=search` with autofill off, so a browser
    * never takes it for the user name of a login form on the same page.
@@ -74,13 +76,26 @@ const props = withDefaults(defineProps<{
   disabledReason?: SentenceText
 }>(), {
   size: 'md',
+  revealable: true,
 })
 
 const revealed = ref(false)
+watch(() => props.revealable, (allowed) => {
+  if (!allowed) revealed.value = false
+})
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
+  /** Focus left the whole field, not just the input for the eye. */
+  leave: []
+  /** Escape in either the input or its eye cancels the same edit. */
+  escape: [event: KeyboardEvent]
 }>()
+
+function leave(event: FocusEvent): void {
+  if (event.relatedTarget instanceof Node && (event.currentTarget as HTMLElement).contains(event.relatedTarget)) return
+  emit('leave')
+}
 
 const slots = useSlots()
 // Layout classes belong to the outer flex item; native attributes stay on the input.
@@ -192,7 +207,9 @@ defineExpose({
     ]"
       :data-bare="bare ? true : undefined"
       @click="!disabled && inputRef?.focus()"
+      @focusout="leave"
       @keydown.capture="keepComposition"
+      @keydown.escape="emit('escape', $event)"
     >
       <div
         v-if="slots['prefix']"
@@ -215,7 +232,13 @@ defineExpose({
         @focus="isFocused = true"
         @blur="isFocused = false"
       />
-      <div v-if="masked" class="flex shrink-0 items-center pr-1">
+      <div
+        v-if="masked"
+        class="flex shrink-0 items-center pr-1"
+        :class="{ invisible: !revealable }"
+        :inert="!revealable"
+        @mousedown.prevent
+      >
         <IconButton
           :icon="revealed ? EyeOff : Eye"
           variant="ghost"

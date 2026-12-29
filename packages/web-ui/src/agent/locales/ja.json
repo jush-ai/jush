@@ -51,6 +51,7 @@
       "fromAgent": "エージェントからのメッセージ",
       "fromConversation": "チャットからのメッセージ",
       "fromPlugin": "プラグインからのメッセージ",
+      "pluginNotice": "{plugin}からのメッセージ",
       "finished": "エージェントが完了しました",
       "failed": "エージェントが失敗しました",
       "stopped": "エージェントが停止しました",
@@ -212,6 +213,11 @@
     "sendToConversation": "チャットに送る",
     "sendToNew": "新しいチャット",
     "sendFailed": "会話に送信できませんでした"
+  },
+  "stopFailed": "停止できませんでした",
+  "stopSave": {
+    "title": "保存を確認できませんでした",
+    "message": "「{title}」のタスクは停止しましたが、Jush の再起動後に実行される可能性があります。"
   },
   "subagents": {
     "mainAgent": "メインエージェント",
@@ -386,7 +392,9 @@
     "failed": "ワークフローを読み込めませんでした",
     "unavailable": "ワークフローを利用できません",
     "gone": "このワークフローはプロジェクトにありません。別のワークフローを選択してください。",
-    "worktree": "ワークツリー {name}"
+    "worktree": "ワークツリー {name}",
+    "poolTag": "プール",
+    "poolProjectOnly": "ワーカープールのワークフローはプロジェクトのメインディレクトリからのみ有効にできます。"
   },
   "context": {
     "window": "コンテキストウィンドウ",
@@ -398,6 +406,7 @@
     "untilCompaction": "圧縮まで {tokens}",
     "afterTurn": "ターンの終了後に使用できます",
     "availableFrom": "コンテキストが {from} になると使用できます（現在 {now}）",
+    "compactedByProvider": "プロバイダーが自動的に圧縮します",
     "nothingToClear": "クリアするものはありません",
     "usageLimits": "利用上限",
     "refreshUsage": "使用量を更新",

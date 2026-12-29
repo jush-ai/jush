@@ -39,6 +39,7 @@ use jush_core_store::devices::DeviceRecord;
 use jush_core_store::seal::CoreSecret;
 use jush_core_store::store::{CORE_DATABASE, CoreStore};
 use jush_core_store::tokens::TokenHash;
+use jush_plugin_subagents::{self as subagents, Program};
 use jush_shared_artifacts::{Mode, Permissions, Publication};
 use jush_web_api_protocol::cores::ProgramDevices;
 use jush_web_api_protocol::error::ErrorCode;
@@ -104,6 +105,7 @@ enum Phase {
 
 /// What the process holds of an open core.
 struct Held {
+    subagents: Program,
     directory: PathBuf,
     store: CoreStore,
     /// Locked while the core is open; dropping it unlocks the directory.
@@ -318,11 +320,13 @@ impl OpenCores {
             MigrationBlobs::new(services.blobs.for_user(id), tokio::runtime::Handle::current()),
         )
         .await?;
+        let subagents = Program::prepare(&store, services.plugins.current().has(subagents::PLUGIN)).await?;
         let closed = CancellationToken::new();
         self.slots().insert(
             id.clone(),
             Slot::Held {
                 core: Held {
+                    subagents,
                     directory: directory.to_owned(),
                     store: store.clone(),
                     _lock: lock,
@@ -537,7 +541,12 @@ impl Opener for ProcessOpener {
     }
 
     fn starter(&self, user: &UserId, core: Weak<Core>) -> Rc<dyn Starter> {
+        let subagents = match self.cores.slots().get(user) {
+            Some(Slot::Held { core, .. }) => core.subagents.clone(),
+            _ => unreachable!("the core's store stays held through the shard's close"),
+        };
         Rc::new(ProgramStarter {
+            control: Rc::new(subagents.start(core.clone())),
             user: user.clone(),
             addresses: self.addresses.clone(),
             keeper: Rc::new(ProgramKeeper::new(user.clone(), core, self.cores.clone(), self.devices.clone(), self.returning)),

@@ -54,8 +54,11 @@ mod scheduler;
 mod store;
 mod watch;
 
+pub use scheduler::new_secret;
+pub use store::holds;
+
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use futures_util::future::LocalBoxFuture;
@@ -63,7 +66,8 @@ use jush_conversation_list_protocol::FromList;
 use jush_plugin_interface::{
     CommandPlugin, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, UserId,
 };
-use jush_shared_types::{B64Bytes, Clock, ScheduleId, ScheduleRunId, SystemClock, Timestamp};
+use jush_shared_types::{B64Bytes, BlobRef, BlockId, Clock, ScheduleId, SystemClock, Timestamp, TurnId};
+use jush_web_api_protocol::ids::ConversationId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, Notify, watch as signal};
@@ -81,6 +85,12 @@ pub const PLUGIN: &str = "schedules";
     deny_unknown_fields
 )]
 pub enum ToServer {
+    /// A value and the calls it keeps, claims or releases change together.
+    Commit { changes: Vec<Change>, secret: Option<SecretChange> },
+    Target { conversation: ConversationId },
+    Receipt { conversation: ConversationId, id: TurnId, unread: bool, facts: Map<String, Value> },
+    Result { conversation: ConversationId, id: TurnId },
+    Finish { source: ConversationId, end: BlockId, to: ConversationId },
     /// The user's core holds the URL schedule `schedule`, to which the
     /// server hands its calls; told before the schedule is written, so its
     /// first call finds it. Answered with null.
@@ -94,6 +104,37 @@ pub enum ToServer {
     Address { schedule: ScheduleId },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Change {
+    Set { key: String, revision: Option<u64>, value: Value, blobs: Vec<BlobRef> },
+    Remove { key: String, revision: u64 },
+}
+
+/// The server generates and seals a fresh value inside the commit. No
+/// plaintext secret passes through a generic starter message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SecretChange {
+    Rotate { name: jush_plugin_interface::SecretName, revision: Option<u64> },
+    Forget { name: jush_plugin_interface::SecretName, revision: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Target { Active, Archived, Stopped, Gone }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Receipt { Saved, Missing, Conflict }
+
+impl ToServer {
+    async fn ask<T: serde::de::DeserializeOwned>(self, port: &PluginPort) -> Result<T, PluginError> {
+        let message = serde_json::to_value(self).expect("a server message encodes");
+        serde_json::from_value(port.starter(message).await?).map_err(|error| PluginError::failed(error.to_string()))
+    }
+}
+
 /// What the server tells the plugin (`Request::Starter`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -103,6 +144,8 @@ pub enum ToServer {
     deny_unknown_fields
 )]
 pub enum FromServer {
+    /// A change to an agent can stop or resume its schedules.
+    TargetChanged { conversation: ConversationId },
     /// A call of the schedule `schedule`'s URL; answered with a
     /// [`CallAnswer`].
     Call { schedule: ScheduleId, call: HookCall },
@@ -204,9 +247,9 @@ pub(crate) struct State {
     /// When each change watch last tried its command, recorded or not, as
     /// for an offline device, from which its next check counts.
     tried: RefCell<HashMap<ScheduleId, Timestamp>>,
-    /// The runs whose message is on its way to their conversation: their
-    /// turn is recorded, but no turn of theirs is there to read yet.
-    carrying: RefCell<HashSet<ScheduleRunId>>,
+    /// One delivery loop per schedule. A new registration leaves a permit
+    /// even when that loop is reading its last input.
+    carrying: RefCell<HashMap<ScheduleId, bool>>,
     /// Held by each change of a schedule, so two never interleave.
     changing: Mutex<()>,
 }
@@ -317,13 +360,8 @@ impl Plugin for Instance {
                     let code = commands::run(state, *invocation, &port).await?;
                     Ok(Reply::Exit { code })
                 }
-                Request::ConversationRunning {
-                    conversation,
-                    running,
-                    last_turn,
-                    ..
-                } => {
-                    state.conversation_running(&conversation, running, last_turn, &port).await;
+                Request::ConversationRunning { conversation, saved, .. } => {
+                    state.conversation_running(&conversation, saved, &port).await;
                     Ok(Reply::Done)
                 }
                 Request::ConversationDeleted { conversation, .. } => {
@@ -346,7 +384,8 @@ impl Plugin for Instance {
                         }
                         // The scheduler looks again, and follows the archive
                         // or the restore it finds (`State::fire_due`).
-                        FromServer::List(FromList::Archived { .. }) => {
+                        FromServer::TargetChanged { conversation } | FromServer::List(FromList::Archived { conversation, .. }) => {
+                            state.target_changed(&port, &conversation).await?;
                             state.changed(&port).await;
                             Value::Null
                         }

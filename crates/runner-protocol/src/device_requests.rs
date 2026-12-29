@@ -3,7 +3,8 @@
 //! (`crates/core/src/device_requests.rs`): the runner
 //! makes it to its URL with its own HTTP client, as any program on the device
 //! reaches an address, and answers its status and headers, the body
-//! travelling as pipes each way.
+//! travelling as pipes each way. A connection it makes the same way, as bytes
+//! alone.
 
 use std::time::Duration;
 

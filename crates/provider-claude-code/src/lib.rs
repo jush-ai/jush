@@ -211,7 +211,7 @@ impl Shared {
         tokio::task::spawn_local(async move {
             match shared.quota.probe(ProbeAsk::Routine).await {
                 Ok(_) => {}
-                Err(QuotaError::Waiting { until }) => tracing::debug!(
+                Err(QuotaError::Waiting { until, .. }) => tracing::debug!(
                     event = "claude_code_flags.refresh_waits",
                     provider = %shared.id,
                     %until,

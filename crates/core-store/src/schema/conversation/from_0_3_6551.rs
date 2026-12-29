@@ -22,8 +22,9 @@ pub(super) const MIGRATION: Migration = Migration::Code(conversation_from_0_3_65
 
 fn conversation_from_0_3_6551(transaction: &Transaction<'_>, _: &dyn ReadBlob) -> rusqlite::Result<()> {
     transaction.execute(
-        "UPDATE blocks SET source = CASE source WHEN 'pinned_documents' THEN 'pins' ELSE 'persistent-mode' END
-         WHERE type = 'context' AND source IN ('pinned_documents', 'persistent_mode')",
+        "UPDATE blocks SET source = CASE source WHEN 'pinned_documents' THEN 'pins'
+                                                WHEN 'project_peers' THEN 'conversations' ELSE 'persistent-mode' END
+         WHERE type = 'context' AND source IN ('pinned_documents', 'persistent_mode', 'project_peers')",
         [],
     )?;
     let states: Vec<(String, String)> = transaction
@@ -37,6 +38,7 @@ fn conversation_from_0_3_6551(transaction: &Transaction<'_>, _: &dyn ReadBlob) -
         let mut changed = false;
         if let Some(Value::Array(inputs)) = value.get_mut("agentInputs") {
             for input in inputs {
+                changed |= super::from_0_3_6551_dev_plugins::identify(input)?;
                 if let Some(message) = input.get_mut("message") {
                     changed |= conversations_sent(message);
                 }

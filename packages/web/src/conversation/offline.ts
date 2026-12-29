@@ -3,7 +3,6 @@ import type { AgentEntry, ProviderFailureFacts, Version } from '@jush-agent/prot
 import { latestWindow, windowEnd, type HeldBlock, type HeldTranscript, type TranscriptWindow } from '@jush-agent/web-ui/transport/protocol'
 import { transcriptShown } from '@jush-agent/web-ui/agent/session-status'
 import type { ContextFacts } from '@jush-agent/web-ui/agent/instructions'
-import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import { NO_COST } from '@jush-agent/web-ui/agent/context-cost'
 import { writeConversationCopy, writeNode, type ConversationCopy, type NodeWrite } from '../state/offline'
 import type { Conversation, SideRecord } from '../state/types'
@@ -323,7 +322,6 @@ function copyOf(conversation: Conversation): ConversationCopy | null {
       pendingSteers: [],
       starting: null,
     },
-    ...conversation.subagents.map((agent) => subagentEntry(toRaw(agent))),
     ...conversation.sides.flatMap((side) => sideEntry(toRaw(side))),
   ]
   return {
@@ -333,37 +331,6 @@ function copyOf(conversation: Conversation): ConversationCopy | null {
     suggestedReplies: toRaw(conversation.suggestedReplies),
     attachments: toRaw(conversation.attachmentDescriptions),
     replyBlocks: knownBlocks(conversation),
-  }
-}
-
-/** A child as its entry says it. */
-function subagentEntry(agent: SubagentRecord): AgentEntry {
-  return {
-    id: agent.id,
-    role: {
-      kind: 'subagent',
-      number: agent.number,
-      parent: agent.parent,
-      description: agent.name,
-      profile: agent.profile,
-      model: toRaw(agent.model),
-      round: agent.round,
-      forkedFrom: agent.forkedFrom,
-      state: agent.phase,
-      startedAt: agent.startedAt,
-      endedAt: agent.endedAt ?? null,
-      cwd: agent.cwd,
-      device: agent.device,
-      onPath: agent.onPath,
-    },
-    phase: agent.sessionPhase,
-    waitedMs: null,
-    pendingCalls: toRaw(agent.pendingCalls),
-    context: toRaw(agent.contextUsage),
-    cost: toRaw(agent.cost),
-    queue: [],
-    pendingSteers: [],
-    starting: null,
   }
 }
 

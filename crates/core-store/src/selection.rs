@@ -33,7 +33,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use rusqlite::{Connection, params};
 
 use super::StorageError;
-use super::columns::{decode, instant};
+use super::columns::{decode, instant, to_json};
 use super::conversation_index::{ExecutionTarget, advance_context};
 use super::devices::device_in;
 use super::store::CoreStore;
@@ -112,7 +112,7 @@ pub(crate) fn settle_home(
 /// The device and the directory that work of a conversation with the target
 /// `target` starts in: the device's home as its runner last reported it, `~`
 /// before it did.
-pub(crate) fn execution_target(
+pub fn execution_target(
     connection: &Connection,
     target: &ConversationTarget,
 ) -> Result<ExecutionTarget, StorageError> {
@@ -184,26 +184,7 @@ impl CoreStore {
         &self,
         of: Option<ConversationId>,
     ) -> Result<BTreeMap<ConversationId, WorkPlace>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT id, target_device_id, target_path, updated_at FROM conversations
-                 WHERE target_path IS NOT NULL AND target_device_id IN (SELECT id FROM devices)
-                   AND (?1 IS NULL OR id = ?1)",
-            )?;
-            let mut rows = statement.query([of.as_ref().map(ConversationId::as_str)])?;
-            let mut directories = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                let id = decode("conversations", "id", ConversationId::try_from(row.get::<_, String>(0)?))?;
-                let place = WorkPlace {
-                    device: decode("conversations", "target_device_id", DeviceId::try_from(row.get::<_, String>(1)?))?,
-                    path: row.get(2)?,
-                    updated_at: instant(row, "conversations", "updated_at")?,
-                };
-                directories.insert(id, place);
-            }
-            Ok(directories)
-        })
-        .await
+        self.call(move |connection, _| directories_in(connection, of.as_ref().map(std::slice::from_ref))).await
     }
 
     /// Whether `path` on the device `device` is its home, as far as the store
@@ -220,4 +201,32 @@ impl CoreStore {
         })
         .await
     }
+}
+
+/// The directory projection on the index writer, for a host that must
+/// check the place and commit its decision without an intervening move.
+pub fn directories_in(
+    connection: &Connection, of: Option<&[ConversationId]>,
+) -> Result<BTreeMap<ConversationId, WorkPlace>, StorageError> {
+    let query = "SELECT id, target_device_id, target_path, updated_at FROM conversations
+                 WHERE target_path IS NOT NULL AND target_device_id IN (SELECT id FROM devices)";
+    let (query, filter) = match of {
+        None => (query.to_owned(), None),
+        Some([]) => return Ok(BTreeMap::new()),
+        Some([id]) => (format!("{query} AND id = ?1"), Some(id.as_str().to_owned())),
+        Some(ids) => (format!("{query} AND id IN (SELECT value FROM json_each(?1))"), Some(to_json(&ids))),
+    };
+    let mut statement = connection.prepare_cached(&query)?;
+    let mut rows = statement.query(rusqlite::params_from_iter(filter))?;
+    let mut directories = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let id = decode("conversations", "id", ConversationId::try_from(row.get::<_, String>(0)?))?;
+        let place = WorkPlace {
+            device: decode("conversations", "target_device_id", DeviceId::try_from(row.get::<_, String>(1)?))?,
+            path: row.get(2)?,
+            updated_at: instant(row, "conversations", "updated_at")?,
+        };
+        directories.insert(id, place);
+    }
+    Ok(directories)
 }

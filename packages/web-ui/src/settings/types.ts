@@ -194,6 +194,8 @@ export interface SettingsDevice extends DeviceReport {
   direct: DirectStatus
   /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
   ephemeral?: boolean
+  /** Whether this paired device is attach-only and denied all backend account RPCs. */
+  restricted?: boolean
   /** Its mark, with the number it shows (`shownMark`); null draws the plain computer. */
   mark: DeviceMark | null
 }
@@ -518,6 +520,13 @@ export interface SettingsProviderEntry {
    * Absent, they don't.
    */
   forbidsThirdParty?: boolean
+  /**
+   * A subscription's: whether its CLI keeps the conversations' sessions with
+   * the account that made them. Its page then has no rotation and no Share,
+   * and a sign-in that moves an account to another machine says first that
+   * its conversations can't go on. Absent, Jush keeps them.
+   */
+  keepsSessions?: boolean
   /**
    * The headers every request of an API key's entry carries. A compatible
    * API's are its user's, in their order, and `{conversation}` in a value is

@@ -194,6 +194,15 @@ pub trait ExecutionHost: Any + Send + Sync {
     }
     /// Reject further execution after cancellation.
     fn check(&self) -> io::Result<()>;
+    /// The host for what a shell still runs once a signal has stopped it, its `EXIT` trap: this
+    /// one, but only a forced stop ends its work. None when the shell ends by a forced stop.
+    fn after_stop(&self) -> Option<Arc<dyn ExecutionHost>> {
+        None
+    }
+    /// The status of a shell a signal stopped, 128 plus the signal's number; none while none has.
+    fn stop_status(&self) -> Option<u8> {
+        None
+    }
     /// Resolves with the cancellation error when the host forcibly stops this shell.
     fn killed(&self) -> futures::future::BoxFuture<'_, io::Error> {
         Box::pin(std::future::pending())

@@ -19,14 +19,18 @@ testing = []
 [dependencies]
 jush-shared-types = { path = "../shared-types" }
 jush-shared-gates = { path = "../shared-gates" }
+jush-shared-tcp = { path = "../shared-tcp" }
 jush-shared-artifacts = { path = "../shared-artifacts" }
+async-compression = { version = "0.4", features = ["gzip", "tokio"] }
 async-stream = "0.3"
 base64.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 eventsource-stream = "0.2"
+flate2 = "1"
 futures-util.workspace = true
 http.workspace = true
 httpdate = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "client-proxy"] }
 indexmap = { version = "2", features = ["serde"] }
 jiff = { workspace = true, features = ["serde"] }
 regex = "1"
@@ -39,6 +43,9 @@ serde_path_to_error = "0.1"
 sha2 = "0.10"
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tokio-util.workspace = true
+tower-service = "0.3"
 tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
+zstd = { version = "0.13", default-features = false }

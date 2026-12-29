@@ -1,5 +1,5 @@
 import { computed, onScopeDispose, shallowRef, watch, type ComputedRef } from 'vue'
-import type { ConversationBoard } from '@jush-agent/web-ui/board/types'
+import type { BoardSort, ConversationBoard } from '@jush-agent/web-ui/board/types'
 import { sameChoice, type WorkflowList } from '@jush-agent/web-ui/agent/workflow-menu'
 import type { StateFeed } from '@jush-agent/web-ui/plugins/page'
 import {
@@ -9,6 +9,7 @@ import {
   workflowsStateSchema,
   type KeptWorkflowList,
   type ListWorkflows,
+  type SortBoard,
   type StartingWorkflows,
   type WorkflowChoice,
   type WorkflowsState,
@@ -105,6 +106,25 @@ export function useConversationBoard(shown: () => Conversation | null | undefine
   return computed(() => state.value?.board)
 }
 
+/** A sort in the window and in each reply is one change of the same feed. */
+export function changeBoardSort(conversation: string, sort: BoardSort | null) {
+  const states = usePluginStates()
+  const held = workflowsStateSchema.safeParse(states.held(PLUGIN, conversation)).data
+  if (!held?.board) return null
+  const params: SortBoard = { choice: held.choice, sort }
+  const change = states.change(PLUGIN, conversation, (read) => {
+    const state = workflowsStateSchema.safeParse(read).data
+    if (!state?.board || !sameChoice(held.choice, state.choice)) return read
+    const { board } = state
+    // Returning the original value releases a change already in the feed,
+    // even when the state arrives before the answer to a later click.
+    return board.sort?.columnId === sort?.columnId && board.sort?.direction === sort?.direction
+      ? read
+      : { ...state, board: { ...board, sort: sort ?? undefined } }
+  })
+  return { params, change }
+}
+
 /**
  * The conversation's choice in the Workflow menu and the workflows the menu
  * lists: for a recorded conversation, the workflows plugin's state of it, which
@@ -121,8 +141,8 @@ export function useConversationWorkflows(conversation: () => Conversation): Comp
   const product = useProduct()
   const store = useConversations()
   const recorded = computed(() => {
-    const { id } = conversation()
-    return product.conversationSummaries?.some((item) => item.id === id) ?? false
+    const { id, persistence } = conversation()
+    return persistence === 'synced' || (product.conversationSummaries?.some((item) => item.id === id) ?? false)
   })
   const state = useWorkflowsState(() => recorded.value ? conversation().id : null)
   // Once the plugin took the pick, the state that brings it, or a later one,

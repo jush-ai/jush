@@ -145,6 +145,7 @@ export function usageOf(tokens: number, window: number | null, shape: UsageShape
     tokens,
     window,
     compactFrom: window === null ? null : Math.floor(window / 2),
+    keptByVendor: false,
     rows: rows.filter((row) => row.tokens > 0),
     account: null,
   }

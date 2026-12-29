@@ -24,7 +24,7 @@ use jush_agent_session::{SessionEvent, Settle, Subscription};
 use jush_agent_store::media::HeldMedia;
 use jush_agent_store::{ClosePhase, NodeClose, NodeRecord, SideOf};
 use jush_agent_tools::DeviceResolver;
-use jush_agent_transcript::ForkEnd;
+use jush_agent_transcript::{Earlier, ForkEnd};
 use jush_provider_common::ProviderRuntime;
 use jush_shared_gates::Purpose;
 use jush_shared_types::{Attachment, Attribution, BlockId, NodeId, QueuedMessage, SessionPhase, TurnId, UserContentBlock, markdown_quote, opened_assignment};
@@ -33,8 +33,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
-    Tree, agents, cut_path, note_agent, note_running,
-    supervisor::{self, OWNER_CLOSING, stop_all},
+    OWNER_CLOSING, Tree, agents, cut_path, note_agent, note_running, stop_all,
     told::{self, Asked},
 };
 use crate::{
@@ -261,6 +260,14 @@ impl<H: DeviceResolver> Tree<H> {
         started.await.map_err(|error| AskError::Failed(format!("the side question did not start: {error}")))?
     }
 
+    async fn history_holds(&self, id: &NodeId, message: &BlockId) -> Result<bool, String> {
+        let store = self.store.session_store(id);
+        let checkpoint = store.load().await.map_err(|error| error.to_string())?;
+        let blocks = checkpoint.map_or(0, |checkpoint| checkpoint.block_count());
+        let earlier = Earlier::read(store.as_ref(), blocks).await.map_err(|error| error.to_string())?;
+        Ok(earlier.holds_input(message))
+    }
+
     /// Sends the follow-up `content` to the side question `id`, under the id
     /// `message` or a new one, with the bytes of its media: its next turn,
     /// after its own history, opening it again when it closed. The side
@@ -277,10 +284,14 @@ impl<H: DeviceResolver> Tree<H> {
         let sent = self.lifecycle.spawn_local(async move {
             let _turn = tree.starts.acquire(id.clone()).await;
             let named = message.clone();
-            let message = message.unwrap_or_else(|| tree.new_turn_id());
+            let message = message.unwrap_or_else(|| {
+                TurnId::try_from(tree.ids.next_id()).expect("an id source never gives an empty id")
+            });
             let assignment_id = opened_assignment(attribution.assignment_id, &message);
-            let attribution = Attribution { assignment_id, ..attribution };
-            let message = supervisor::queued(message, content, attribution);
+            let message = QueuedMessage {
+                id: message, content, comments: Vec::new(), sent_by: None,
+                labels: attribution.labels, assignment_id,
+            };
             if let Some(side) = tree.live_side(&id).await {
                 side.node.session().hold_media(media);
                 return side
@@ -355,7 +366,7 @@ impl<H: DeviceResolver> Tree<H> {
         let server = self.server.upgrade().ok_or_else(|| AskError::Failed("the agent server is gone".to_owned()))?;
         if record.closed.is_some() {
             self.store
-                .reopen_node(id, record.round + 1, self.clock.now(), message, None)
+                .reopen_node(id, record.round + 1, self.clock.now(), message)
                 .await
                 .map_err(failed)?;
         }
@@ -476,13 +487,8 @@ impl<H: DeviceResolver> Tree<H> {
         let activity = self.admission.enter(Purpose::Demand).await;
         let id = origin.record().id.clone();
         let commands_epoch = server.commands_epoch();
-        let inherited = self.root.inherited_commands();
-        let capability = self
-            .subagent_capability(server, NodeRole::Side, false)
-            .await;
-        let commands = server
-            .runtime_commands(&inherited, capability)
-            .map_err(|error| error.to_string())?;
+        let inherited = server.toolset(self.root.id(), true).await?.commands;
+        let commands = server.runtime_commands(&inherited).map_err(|error| error.to_string())?;
         let assembled = node::assemble(NodeSpec {
             origin,
             role: NodeRole::Side,
@@ -496,7 +502,6 @@ impl<H: DeviceResolver> Tree<H> {
             context: deps.context.clone(),
             inherited,
             commands,
-            subagent_capability: capability,
             store: self.store.clone(),
             shells: deps.shells.clone(),
             feed: self.live.feed(Some(id.clone())),
@@ -767,11 +772,11 @@ impl<H: DeviceResolver> Tree<H> {
     /// Stops what every live side question runs and ends their shells, as
     /// a transition of the device the conversation cannot work without does
     /// (`Tree::interrupt`); each closes once quiescent.
-    pub(super) async fn interrupt_sides(&self, hold: &str) {
+    pub(super) async fn interrupt_sides(&self, hold: &str, until: jush_device_interface::CommandWait) {
         let sides: Vec<Rc<Side<H>>> = self.sides.borrow().values().cloned().collect();
         for side in sides {
             side.node.session().stop_running(hold).await;
-            side.node.end_shells().await;
+            side.node.end_shells(until).await;
         }
     }
 

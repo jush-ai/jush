@@ -103,15 +103,7 @@ impl Core {
         let side = NodeId::try_from(request.id).map_err(|_| SideRefusal::Conflict)?;
         let attribution = Attribution { labels: request.labels, assignment_id: request.assignment_id };
         self.before_side_run(&record, Some(&request.question), attribution.clone()).await?;
-        {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = self.tree_openers().token();
-            if self.is_closing() {
-                return Err(SideRefusal::Failed("the backend is shutting down".to_owned()));
-            }
-            self.restore_tree(&record.id).await.map_err(|refusal| SideRefusal::Failed(refusal.into()))?;
-        }
+        let _opening = self.open_for_side(&record.id).await?;
         // The same request again, as one whose answer was lost, finds the
         // side question asked, and resolves its files no second time. Its
         // files are compared once resolved (`Tree::ask`); its place here.
@@ -180,7 +172,7 @@ impl Core {
         let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
         self.before_side_run(&record, Some(&content), attribution.clone()).await?;
-        self.open_for_side(&record.id).await?;
+        let _opening = self.open_for_side(&record.id).await?;
         let (content, media) = self.resolve_question(&record.id, content).await?;
         self.agent().ask_more(&root_of(&record.id), side, message, content, attribution, media).await?;
         Ok(())
@@ -203,7 +195,7 @@ impl Core {
         let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
         self.before_side_run(&record, None, Attribution::default()).await?;
-        self.open_for_side(&record.id).await?;
+        let _opening = self.open_for_side(&record.id).await?;
         self.agent().retry_side(&root_of(&record.id), side).await?;
         Ok(())
     }
@@ -226,7 +218,7 @@ impl Core {
     pub async fn delete_side(&self, id: ConversationId, side: NodeId) -> Result<(), SideRefusal> {
         let record = self.side_conversation(&id).await?;
         self.side_question(&record.id, &side).await?;
-        self.open_for_side(&record.id).await?;
+        let _opening = self.open_for_side(&record.id).await?;
         self.agent().delete_side(&root_of(&record.id), side).await?;
         Ok(())
     }
@@ -256,12 +248,12 @@ impl Core {
             .ok_or(SideRefusal::NotFound)
     }
 
-    async fn open_for_side(&self, conversation: &ConversationId) -> Result<(), SideRefusal> {
-        let _opening = self.tree_openers().token();
-        if self.is_closing() {
-            return Err(SideRefusal::Failed("the backend is shutting down".to_owned()));
-        }
-        self.restore_tree(conversation).await.map_err(|refusal| SideRefusal::Failed(refusal.into()))
+    async fn open_for_side(
+        &self, conversation: &ConversationId,
+    ) -> Result<tokio_util::task::task_tracker::TaskTrackerToken, SideRefusal> {
+        let opening = self.use_trees().ok_or_else(|| SideRefusal::Failed("the backend is shutting down".to_owned()))?;
+        self.restore_tree(conversation).await.map_err(|refusal| SideRefusal::Failed(refusal.into()))?;
+        Ok(opening)
     }
 
     /// The card of the side question `side` of `conversation` changed: the

@@ -15,6 +15,8 @@
 //! - A test may hold the commits of the checkpoints (`CommitHold`) and the
 //!   migrations of the databases (`MigrationHold`).
 
+mod extract;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -166,6 +168,10 @@ impl ConversationStores {
             }),
             opening: KeyedSerialGate::new(),
         })))
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.0.directory
     }
 
     pub fn db(&self, conversation: &ConversationId) -> ConversationDb {

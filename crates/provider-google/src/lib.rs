@@ -21,6 +21,8 @@ use jush_provider_common::{
     InferenceRequest, ModelWires, OfferedModel, Provider, ProviderHttp, ProviderRun, ProviderRuntime,
     RequestLimits, MediaKinds, RuntimeEnv, RuntimeError, Secret, read_http_failure,
     audio::AudioMaker,
+    files::Files,
+    form::BodyForm,
     images::ImageMaker,
     videos::VideoMaker,
 };
@@ -85,6 +87,10 @@ struct Shared {
     base_url: Url,
     clock: Arc<dyn Clock>,
     models: ModelWires,
+    /// The media Google holds as files; none for a compatible endpoint, whose
+    /// files, if it has any, may work otherwise.
+    files: Option<Arc<Files>>,
+    form: BodyForm,
 }
 
 impl Shared {
@@ -108,15 +114,21 @@ impl GoogleProvider {
             Url::parse(GoogleConfig::DEFAULT_BASE_URL).expect("the default base URL parses")
         });
         let key = config.api_key.clone().map(|key| images::GeminiKey::new(key, base_url.clone(), clock.clone()));
+        let files = key
+            .clone()
+            .filter(|_| base_url.host_str() == Some("generativelanguage.googleapis.com"))
+            .map(|key| Files::new(key, clock.clone()));
         let images = key.clone().filter(|_| config.makes_images).map(images::KeyImages);
         let videos = key.clone().filter(|_| config.makes_videos).map(videos::KeyVideos);
         let audio = key.clone().filter(|_| config.makes_audio).map(audio::KeyAudio);
         Self {
             shared: Arc::new(Shared {
                 api_key: config.api_key.as_ref().map(Secret::header_value),
+                form: BodyForm::at(&base_url),
                 base_url,
                 clock,
                 models: config.models,
+                files,
             }),
             key,
             images,
@@ -217,6 +229,7 @@ impl ProviderRuntime for GoogleRuntime {
             // `functionResponse` (`crates/provider-common/src/contract.rs`).
             messages: MediaKinds::ALL,
             tool_results: MediaKinds::ALL,
+            webp: self.shared.form.webp(),
             tool_result_bytes: None,
         }
     }

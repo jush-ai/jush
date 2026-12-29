@@ -35,7 +35,7 @@ use jush_core_store::columns::{count, decode, instant, json, to_json};
 use crate::store::ProductStore;
 use crate::conversations::archived;
 use crate::drafts::{StagedFile, Stored, Version, stored, write};
-use crate::places::members;
+use crate::places::affiliates;
 use crate::projects::ProjectsChanged;
 
 const TABLE: &str = "saved_messages";
@@ -211,7 +211,7 @@ impl ProductStore {
                 SavedScope::Project => {
                     transaction.execute(
                         "UPDATE saved_messages SET project_id = ?1, conversation_id = NULL
-                         WHERE conversation_id IN (SELECT conversation_id FROM members WHERE project_id = ?1)",
+                         WHERE conversation_id IN (SELECT conversation_id FROM affiliates WHERE project_id = ?1)",
                         [project.as_str()],
                     )?;
                 }
@@ -227,8 +227,8 @@ impl ProductStore {
                         };
                         let inside = transaction
                             .query_row(
-                                "SELECT conversation.id FROM conversations conversation
-                                   JOIN members member ON member.conversation_id = conversation.id
+                                "SELECT conversation.id FROM entries conversation
+                                   JOIN affiliates member ON member.conversation_id = conversation.id
                                  WHERE conversation.id = ?1 AND member.project_id = ?2 AND archived_at IS NULL",
                                 params![to.as_str(), project.as_str()],
                                 |row| row.get::<_, String>(0),
@@ -676,7 +676,7 @@ fn raise_list(connection: &Connection, list: &SavedList, now: Timestamp) -> Resu
 pub(crate) fn list_of(connection: &Connection, conversation: &ConversationId) -> Result<SavedList, StorageError> {
     let project: Option<String> = connection
         .prepare_cached(
-            "SELECT project.id FROM members member JOIN projects project ON project.id = member.project_id
+            "SELECT project.id FROM affiliates member JOIN projects project ON project.id = member.project_id
              WHERE member.conversation_id = ?1 AND project.saved_scope = 'project'",
         )?
         .query_row([conversation.as_str()], |row| row.get(0))
@@ -691,7 +691,7 @@ pub(crate) fn list_of(connection: &Connection, conversation: &ConversationId) ->
 fn sharers(connection: &Connection, list: &SavedList) -> Result<Vec<ConversationId>, StorageError> {
     match list {
         SavedList::Conversation(conversation) => Ok(vec![conversation.clone()]),
-        SavedList::Project(project) => members(connection, project),
+        SavedList::Project(project) => affiliates(connection, project),
     }
 }
 
@@ -787,14 +787,14 @@ pub(crate) fn project_ends(
     into: Option<&ProjectId>,
     now: Timestamp,
 ) -> Result<BTreeSet<ConversationId>, StorageError> {
-    let leaving = members(connection, from)?;
+    let leaving = affiliates(connection, from)?;
     let mut changed: BTreeSet<ConversationId> = leaving.iter().cloned().collect();
     match into {
         Some(into) if shared(connection, into)? => {
             connection.execute(
                 "UPDATE saved_messages SET project_id = ?2, conversation_id = NULL
                  WHERE project_id = ?1
-                    OR conversation_id IN (SELECT conversation_id FROM members WHERE project_id = ?1)",
+                    OR conversation_id IN (SELECT conversation_id FROM affiliates WHERE project_id = ?1)",
                 params![from.as_str(), into.as_str()],
             )?;
             changed.extend(raise_list(connection, &SavedList::Project(into.clone()), now)?);
@@ -803,7 +803,7 @@ pub(crate) fn project_ends(
             let last_of = |project: &ProjectId| -> Result<Option<String>, StorageError> {
                 Ok(connection
                     .query_row(
-                        "SELECT conversation_id FROM members WHERE project_id = ?1
+                        "SELECT conversation_id FROM affiliates WHERE project_id = ?1
                          ORDER BY updated_at DESC, conversation_id LIMIT 1",
                         [project.as_str()],
                         |row| row.get(0),

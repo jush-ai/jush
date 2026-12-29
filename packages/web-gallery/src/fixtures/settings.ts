@@ -17,6 +17,7 @@ import type {
 } from '@jush-agent/web-ui/settings/types'
 import type { SkillsState, SourceState } from '@jush-agent/plugin-skills'
 import type { WebState } from '@jush-agent/plugin-web'
+import type { MobileSettings } from '@jush-agent/plugin-mobile'
 import { commitOf } from './plugins'
 import { DAY_SECONDS, HOUR_SECONDS, WEEK_SECONDS, windowNamed } from './usage-limits'
 import { createCredentialState, demoCredentials, manyCredentials } from './credentials'
@@ -248,6 +249,7 @@ function gallerySearch(family: string): MockProvider['search'] {
     case 'grok-build':
       return { web: true, x: false, images: true, videos: true }
     case 'antigravity':
+    case 'antigravity-compat':
     case 'codex':
     case 'claude-code':
       return { web: true, x: null, images: null, videos: null }
@@ -277,11 +279,13 @@ export function provider(
     cliSystemPrompt: partial.family === 'claude-code' ? false : null,
     logo: providerLogo({ kind: partial.kind, providerType: partial.family, vendorId: partial.vendorId ?? null }),
     // As the backend's families say: Claude Code's and Antigravity's CLIs make their requests
-    // on another machine, and Antigravity's terms forbid it through third-party software.
+    // on another machine, Antigravity's terms forbid it through third-party software, and
+    // Antigravity Compat's CLI keeps the conversations.
     ...(partial.kind === 'subscription'
       ? {
-          connectsThrough: partial.family !== 'claude-code' && partial.family !== 'antigravity',
+          connectsThrough: !['claude-code', 'antigravity', 'antigravity-compat'].includes(partial.family),
           forbidsThirdParty: partial.family === 'antigravity',
+          keepsSessions: partial.family === 'antigravity-compat',
         }
       : {}),
     ...partial,
@@ -865,6 +869,45 @@ export function mockProviders(): MockProvider[] {
       ],
     }),
     provider({
+      id: 'antigravity-compat', name: 'Antigravity Compat', kind: 'subscription', family: 'antigravity-compat',
+      // Google's models alone.
+      catalogFetched: ago(6 * MINUTE),
+      accounts: [
+        {
+          id: 'an1',
+          label: 'alex@example.com',
+          plan: 'Google AI Pro',
+          active: true,
+          place: { through: { kind: 'server' }, ownMachine: false },
+          quotaAt: ago(3 * MINUTE),
+          quota: [
+            { id: 'gemini-weekly', name: windowNamed('limit', WEEK_SECONDS, 'Gemini'), used: 9, max: 100, resetsAt: ahead(4 * DAY) },
+            { id: 'gemini-5h', name: windowNamed('limit', 5 * HOUR_SECONDS, 'Gemini'), used: 18, max: 100, resetsAt: ahead(2 * HOUR + 10 * MINUTE) },
+          ],
+        },
+        // Sign In Again asks first: a new machine leaves its conversations behind.
+        {
+          id: 'an2',
+          label: 'alex@family.example',
+          plan: 'Google AI Pro',
+          active: false,
+          signedOut: true,
+          place: { through: { kind: 'proxy', id: 'tokyo' }, ownMachine: true },
+          quota: [],
+        },
+      ],
+      models: [
+        model({
+          id: 'gemini-4-neon', name: 'Gemini 4 Neon', contextWindow: 1_048_576, outputLimit: 65_536, tools: true,
+          extensions: ['.png', '.jpg', '.jpeg', '.gif', '.webp'], efforts: ['low', 'medium', 'high', 'xhigh'],
+        }),
+        model({
+          id: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash', contextWindow: 1_048_576, outputLimit: 65_536, tools: true,
+          extensions: ['.png', '.jpg', '.jpeg', '.gif', '.webp'], efforts: ['low', 'medium', 'high'],
+        }),
+      ],
+    }),
+    provider({
       id: 'anthropic', name: 'Anthropic', kind: 'api_key', family: 'anthropic', vendorId: 'anthropic',
       baseUrl: 'https://api.anthropic.com', wireApi: 'anthropic-messages', apiKey: '', keyConfigured: true, testedIn: '412 ms',
       // The one header Anthropic documents for its user, empty for a key scoped to a workspace.
@@ -1312,6 +1355,12 @@ export function createSettingsState() {
         enabled: true,
       },
       {
+        id: 'mobile',
+        name: 'Simulators',
+        description: 'Gives the agent the iOS simulators of the conversation’s device, which it drives with jush mobile and you watch and use in its window.',
+        enabled: true,
+      },
+      {
         id: 'skills',
         name: 'Skills',
         description: 'Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.',
@@ -1401,6 +1450,7 @@ export function createSettingsState() {
       deviceSkills: false,
     } as SkillsState,
     web: { account: null, key: null, inUse: 'anonymous' } as WebState,
+    simulators: { humanInput: false } as MobileSettings,
     archived: [
       { id: 'oauth', title: 'OAuth refresh token rotation', archivedAt: '2026-09-02T16:42:00Z', project: 'api' },
       { id: 'holiday', title: 'Holiday schedule survey', archivedAt: '2026-08-21T02:05:00Z', project: null },

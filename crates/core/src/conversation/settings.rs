@@ -54,6 +54,9 @@ impl Core {
                 switch.discard().await;
             }
         }
+        if committed.is_ok() {
+            self.follow_model_change(id);
+        }
         committed
     }
 

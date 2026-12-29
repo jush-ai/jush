@@ -91,7 +91,7 @@ impl CoreStore {
         store
             .call(move |connection, _| {
                 schema::CORE.prepare_new(connection)?;
-                sqlite::configure(connection)?;
+                sqlite::configure_index(connection)?;
                 schema::CORE.apply(connection, &path, &())?;
                 Ok(())
             })
@@ -149,9 +149,21 @@ impl CoreStore {
         failures
     }
 
+    /// Read one snapshot across a batch. Outside a transaction, each
+    /// statement would take and release the same file locks.
+    pub async fn read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection, Timestamp) -> Result<T, StorageError> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        self.call(move |connection, now| work(&*connection.transaction()?, now)).await
+    }
+
     /// Runs `work` on the database thread with the time of the operation, in
     /// the whole milliseconds storage keeps.
-    pub(crate) async fn call<T: Send + 'static>(
+    ///
+    /// A trusted in-process extension can transact with the conversation
+    /// index here. No database connection crosses the plugin protocol.
+    pub async fn call<T: Send + 'static>(
         &self,
         work: impl FnOnce(&mut Connection, Timestamp) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {

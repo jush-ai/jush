@@ -7,6 +7,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::State;
 use jiff::tz::TimeZone;
+use jush_core_store::usage::UsageScope;
 use jush_core_store::usage_report::{Grouping, Kept, ReportAsk};
 use jush_shared_types::check_label_key;
 use jush_web_api_protocol::ids::ConversationId;
@@ -28,14 +29,32 @@ pub(crate) async fn totals(
     Ok(Json(UsageTotals { totals }))
 }
 
+/// A host can expose additional ledgers under the numbers of a named
+/// conversation. The core never needs to walk a delegation tree.
+pub(crate) async fn scope(
+    core: &jush_core::Core, ids: Vec<ConversationId>,
+) -> Result<UsageScope, jush_core_store::StorageError> {
+    let mut scope = UsageScope::default();
+    for id in ids {
+        let numbered = match jush_plugin_subagents::Runtime::of(core) {
+            Some(plugin) => plugin.numbered(&id).await?,
+            None => Vec::new(),
+        };
+        scope.include(id, numbered);
+    }
+    Ok(scope)
+}
+
 /// `GET /usage/calls`: a page of a conversation's calls, one by one.
 pub(crate) async fn calls(
     State(state): State<Api>,
     Principal(user): Principal,
     QueryParams(query): QueryParams<UsageCallsQuery>,
 ) -> Result<Json<UsageCalls>, ApiError> {
-    let store = state.services.vault.stores().store_of(&user).await?;
-    let page = store.conversation_calls_after(query.conversation, query.after).await?;
+    let page = state.shards.of(&user).call(move |core, _| async move {
+        let scope = scope(&core, vec![query.conversation]).await?;
+        core.store().conversation_calls_after(scope, query.after).await
+    }).await??;
     let (calls, more) = page.ok_or_else(|| ApiError::invalid_query("after: names no call of the conversation"))?;
     // An account of an entry another user shares is that user's to know.
     let shared = state.shards.of(&user).call(|core, _| async move { jush_core::usage::shared_entries(&core).await }).await?;
@@ -65,7 +84,7 @@ pub(crate) async fn calls(
 /// `GET /usage/report`: the calls of a period, of the conversations and
 /// agents the query names, by bucket and by what the query groups them by.
 pub(crate) async fn report(
-    State(services): State<Arc<CoreServices>>,
+    State(state): State<Api>,
     Principal(user): Principal,
     QueryParams(query): QueryParams<UsageBucketsQuery>,
 ) -> Result<Json<UsageBuckets>, ApiError> {
@@ -115,14 +134,14 @@ pub(crate) async fn report(
                 .into_iter()
                 .map(|id| {
                     ConversationId::try_from(id.clone())
-                        .map(|_| id.clone())
                         .map_err(|_| ApiError::invalid_query(format!("conversations: {id} is no conversation's id")))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let conversations = state.shards.of(&user).call(move |core, _| async move { scope(&core, conversations).await }).await??;
             Kept::Of { conversations, agents }
         }
     };
     let ask = ReportAsk { from: query.from, to: query.to, bucket: query.bucket, zone, group_by, kept };
-    let report = services.vault.stores().store_of(&user).await?.usage_report(ask).await?;
+    let report = state.services.vault.stores().store_of(&user).await?.usage_report(ask).await?;
     Ok(Json(report))
 }

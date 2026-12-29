@@ -33,7 +33,7 @@ pub struct ListLane {
 
 /// What the page holds of the values it follows: the revision of the draft,
 /// and the entity tag of each other; none for a value it does not follow.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Held {
     draft: Option<u64>,
     saved: Option<String>,
@@ -52,39 +52,35 @@ impl ListLane {
 
     /// Adds to `frames` those of the values whose version now is another
     /// than the page holds, which it holds from then on.
-    async fn read(&self, frames: &mut Vec<ConversationFrame>) -> Result<(), StorageError> {
+    async fn read(&self, held: &mut Held, frames: &mut Vec<ConversationFrame>) -> Result<(), StorageError> {
         let store = ConversationList::of(&self.core).store();
         let id = &self.conversation;
-        let (saved, shares, suggested, draft) = {
-            let held = self.held.borrow();
-            (held.saved.is_some(), held.shares.is_some(), held.suggested_replies.is_some(), held.draft)
-        };
-        if saved {
+        if held.saved.is_some() {
             let saved = store.saved_listing(id.clone()).await?;
             let etag = etag_of(&saved);
-            if replaced(&mut self.held.borrow_mut().saved, &etag) {
+            if replaced(&mut held.saved, &etag) {
                 frames.push(ConversationFrame::Saved { saved, etag });
             }
         }
-        if shares {
+        if held.shares.is_some() {
             let shares = shares_of(self.core.server_services(), self.core.user(), id).await?;
             let etag = etag_of(&shares);
-            if replaced(&mut self.held.borrow_mut().shares, &etag) {
+            if replaced(&mut held.shares, &etag) {
                 frames.push(ConversationFrame::Shares { shares, etag });
             }
         }
-        if suggested {
+        if held.suggested_replies.is_some() {
             let replies = store.suggested_replies(id.clone()).await?;
             let etag = etag_of(&replies);
-            if replaced(&mut self.held.borrow_mut().suggested_replies, &etag) {
+            if replaced(&mut held.suggested_replies, &etag) {
                 frames.push(ConversationFrame::SuggestedReplies { replies, etag });
             }
         }
-        if let Some(held) = draft
-            && store.conversation(id.clone()).await?.is_some_and(|row| row.draft_revision > held)
+        if let Some(revision) = held.draft
+            && store.conversation(id.clone()).await?.is_some_and(|row| row.draft_revision > revision)
         {
             let draft = store.draft(id.clone()).await?;
-            self.held.borrow_mut().draft = Some(draft.revision);
+            held.draft = Some(draft.revision);
             frames.push(ConversationFrame::Draft { draft });
         }
         Ok(())
@@ -161,7 +157,10 @@ impl LaneSide for ListLane {
     fn changed(&self) -> LocalBoxFuture<'_, Vec<ConversationFrame>> {
         Box::pin(async move {
             let mut frames = Vec::new();
-            if let Err(error) = self.read(&mut frames).await {
+            // Following a new value cancels a pending read. Its partial
+            // results never reached the page, so neither did their tags.
+            let mut held = self.held.borrow().clone();
+            if let Err(error) = self.read(&mut held, &mut frames).await {
                 tracing::warn!(
                     event = "conversation_view.read_failed",
                     conversation = %self.conversation,
@@ -169,7 +168,7 @@ impl LaneSide for ListLane {
                     "what the list keeps of a conversation was not read for its page"
                 );
             }
-            // What was read counts as held by the page, so it goes.
+            self.held.replace(held);
             frames
         })
     }

@@ -85,6 +85,7 @@
     "notReported": "Pas encore signalé",
     "runner": "Runner",
     "runnerUpdates": "Il se met à jour de lui-même à sa prochaine connexion.",
+    "access": "Accès",
     "lifecycle": "Cycle de vie",
     "ephemeral": "Éphémère",
     "ephemeralValue": "Éphémère · Révoqué après 10 min hors ligne",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "Démarrez le runner sur le nouvel appareil pour remplacer « {device} ». Son nom, ses projets et ses conversations sont conservés, et l’ancien runner se supprime s’il est connecté.",
     "replaceCodeHint": "Saisissez le code de jumelage affiché par le nouveau runner.",
     "replaceDoneHint": "Le nouvel appareil a pris la place de « {device} » et est prêt à l’emploi.",
-    "replaceAction": "Remplacer l’appareil"
+    "replaceAction": "Remplacer l’appareil",
+    "access": "Accès"
+  },
+  "access": {
+    "full": "Complet",
+    "restricted": "Restreint",
+    "fullDescription": "Les commandes sur cet appareil peuvent utiliser votre compte, vos identifiants et vos autres appareils.",
+    "restrictedDescription": "Ne peut pas exécuter de commandes de compte, lire les identifiants, joindre d’autres appareils ni recevoir les compétences synchronisées."
+  },
+  "allowFull": {
+    "title": "Autoriser l’accès complet pour « {device} » ?",
+    "action": "Autoriser l’accès complet",
+    "body": "Les commandes exécutées sur cet appareil pourront lire vos identifiants, joindre vos autres appareils et accéder à vos conversations. N’autorisez l’accès complet que sur les ordinateurs de confiance."
   },
   "revoke": {
     "title": "Révoquer cet appareil ?",

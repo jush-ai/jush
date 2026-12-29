@@ -167,6 +167,9 @@ pub struct CoreServices {
     /// operations wait for in the grace after the start
     /// (`crates/runner-client/src/device_jobs.rs`).
     pub returning: Arc<Returning>,
+    /// Limit concurrent restores when one provider starts accepting
+    /// requests for many conversations at once.
+    pub(crate) failure_openings: Arc<tokio::sync::Semaphore>,
 }
 
 impl CoreServices {
@@ -317,6 +320,7 @@ impl CoreServices {
             lifecycle,
             sync,
             returning: Arc::new(Returning::default()),
+            failure_openings: crate::start_passes::restore_budget(),
         })
     }
 

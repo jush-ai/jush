@@ -20,7 +20,7 @@ use jush_web_api_protocol::listed::{
 };
 
 use super::lane::ARCHIVED;
-use super::targets::core_target;
+use super::targets::{core_target, fork_target};
 use super::{ConversationList, ListRefusal, listed_conversation, projects_marked};
 
 /// What a request to make a conversation came to.
@@ -146,8 +146,9 @@ pub async fn fork(
 ) -> Result<(ListedFork, bool), ForkRefusal> {
     let list = ConversationList::of(core);
     let _turn = list.creations.acquire(id.as_str().to_ascii_lowercase()).await;
+    let target = fork_target(core, &source, &id).await?;
     list.store.add_fork(id.clone(), source.clone()).await?;
-    let forked = core.fork(source, id.clone(), point).await;
+    let forked = core.fork(source, id.clone(), point, target).await;
     remove_unmade(core, &id).await?;
     let created = forked?.created;
     // A repeated request finds the fork as it is by now, which the user may
@@ -263,7 +264,7 @@ fn applied(outcome: RowOutcome) -> Result<(), ListRefusal> {
 /// Titles the conversation `id` `title`, as the user or an agent does.
 pub(crate) async fn rename(core: &Core, id: &ConversationId, title: String) -> Result<(), ListRefusal> {
     applied(ConversationList::of(core).store.rename_conversation(id.clone(), title).await?)?;
-    core.mark(Part::Conversation(id.clone()));
+    super::pools::title_changed(core, id).await;
     Ok(())
 }
 
@@ -273,15 +274,15 @@ pub(crate) async fn rename(core: &Core, id: &ConversationId, title: String) -> R
 async fn archive(core: &Core, id: &ConversationId) -> Result<(), ListRefusal> {
     let list = ConversationList::of(core);
     let _turn = list.archives.acquire().await;
-    match list.store.archived(id.clone()).await? {
-        None => return Err(ChangeRefusal::NotFound.into()),
-        Some(true) => return Ok(()),
-        Some(false) => {}
-    }
-    let ids = vec![id.clone()];
-    let listed = async { Ok::<_, ListRefusal>(list.store.archive_conversations(ids.clone()).await?) };
+    let row = list.store.conversation(id.clone()).await?.ok_or(ChangeRefusal::NotFound)?;
+    if row.archived() { return Ok(()) }
+    if row.member { return Err(ChangeRefusal::NotFound.into()) }
+    let ids = list.store.archive_group(vec![row.id.clone()]).await?;
+    let listed = async {
+        if list.store.archive_conversation(row.id, ids.clone()).await? { Ok(()) } else { Err(ListRefusal::Running) }
+    };
     core.release_with(&ids, listed).await?;
-    archived(core, id);
+    for id in &ids { archived(core, id); }
     core.mark(Part::ConversationOrder);
     Ok(())
 }
@@ -297,20 +298,21 @@ pub(super) fn archived(core: &Core, id: &ConversationId) {
 async fn restore(core: &Core, id: &ConversationId) -> Result<(), ListRefusal> {
     let list = ConversationList::of(core);
     let _turn = list.archives.acquire().await;
-    match list.store.archived(id.clone()).await? {
+    let row = list.store.conversation(id.clone()).await?.ok_or(ChangeRefusal::NotFound)?;
+    if !row.archived() { return Ok(()) }
+    let root = row.private_root.unwrap_or(row.id);
+    match list.store.restore_conversation(root.clone()).await? {
         None => return Err(ChangeRefusal::NotFound.into()),
-        Some(false) => return Ok(()),
-        Some(true) => {}
+        Some(true) => projects_marked(core),
+        Some(false) => {}
     }
-    if list.store.restore_conversation(id.clone()).await? == Some(true) {
-        projects_marked(core);
-    }
-    core.mark(Part::Conversation(id.clone()));
     core.mark(Part::ConversationOrder);
-    tell_archived(core, id, false);
-    if let Err(error) = core.transition(id, RecordChange::Released(false).into()).await {
-        // Restored all the same: its devices hold it again with its next work.
-        tracing::warn!(event = "conversation_restore.not_held", conversation = %id, %error, "a restored conversation's devices do not hold it until its next work");
+    for id in list.store.archive_group(vec![root]).await? {
+        core.mark(Part::Conversation(id.clone()));
+        tell_archived(core, &id, false);
+        if let Err(error) = core.transition(&id, RecordChange::Released(false).into()).await {
+            tracing::warn!(event = "conversation_restore.not_held", conversation = %id, %error, "a restored conversation's devices do not hold it until its next work");
+        }
     }
     Ok(())
 }

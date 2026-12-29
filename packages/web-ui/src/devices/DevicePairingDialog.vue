@@ -22,34 +22,52 @@ import {
   type DeviceSystem,
 } from './installation'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   isOpen: boolean
   overlayStore: OverlayStore
   installCommands: DeviceInstallCommands
   phase: PairingPhase
   /** Name of the existing paired device being replaced in place, if any. */
   replacing?: string | null
+  /** Whether the replaced device is already restricted; replacement keeps restricted access fixed. */
+  replacingRestricted?: boolean
+  /** Whether step 2 offers the Full / Restricted access choice; false when opened from New Project. */
+  allowRestricted?: boolean
   /** Stack on an open dialog, when opened from inside one. */
   stack?: boolean
-}>()
+}>(), {
+  allowRestricted: true,
+})
 const emit = defineEmits<{
   close: []
   next: []
   back: []
-  submit: [code: string]
+  submit: [code: string, restricted: boolean]
 }>()
 const code = ref('')
+const access = ref<'full' | 'restricted'>('full')
 const system = ref<DeviceSystem>(deviceSystemOf(clientPlatform(navigator)))
 const command = computed(() => props.installCommands[system.value])
+const restricted = computed(() => Boolean(props.replacingRestricted || (props.allowRestricted && access.value === 'restricted')))
+const accessOptions = computed(() => [
+  { value: 'full' as const, label: t('access.full') },
+  { value: 'restricted' as const, label: t('access.restricted') },
+])
 watch(
-  () => props.isOpen,
-  () => {
-    code.value = ''
+  [() => props.isOpen, () => props.replacingRestricted],
+  ([open, lockedRestricted]) => {
+    if (open) {
+      code.value = ''
+      access.value = lockedRestricted ? 'restricted' : 'full'
+    } else {
+      code.value = ''
+    }
   },
+  { immediate: true },
 )
 function submit() {
   if (props.phase.kind === 'code' && code.value.trim())
-    emit('submit', code.value.trim())
+    emit('submit', code.value.trim(), restricted.value)
 }
 
 /**
@@ -138,6 +156,25 @@ const actionLabel = computed(() =>
                 :disabled="phase.kind === 'pairing'"
               />
             </template>
+          </SettingsRow>
+          <SettingsRow
+            v-if="allowRestricted || replacingRestricted"
+            :label="t('pairing.access')"
+            :description="restricted ? t('access.restrictedDescription') : t('access.fullDescription')"
+          >
+            <span v-if="replacingRestricted" class="text-chrome text-fg-muted">
+              {{ t('access.restricted') }}
+            </span>
+            <Segmented
+              v-else
+              v-model="access"
+              data-pairing-access
+              size="sm"
+              exact
+              :disabled="phase.kind === 'pairing'"
+              :options="accessOptions"
+              :aria-label="t('pairing.access')"
+            />
           </SettingsRow>
         </div>
         <InlineError

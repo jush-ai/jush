@@ -1,5 +1,6 @@
 //! What a root's failed turn does with the input that arrives after it.
 
+use jush_agent_session::Notice;
 use super::*;
 
 fn answer(text: &str) -> Turn {
@@ -21,34 +22,39 @@ fn asks(request: &jush_provider_common::InferenceRequest, read: &str) -> bool {
 }
 
 /// A root's failed turn holds a message from another agent: it is written
-/// into the failed turn and starts nothing. Once the failure has passed, the
-/// message held before still starts nothing by itself, while the next one
-/// opens a turn that reads both. A later failure holds again.
+/// into the failed turn and starts nothing. Once the failure has passed and
+/// what the turn took stays, the message held before starts nothing by itself,
+/// while the next one opens a turn that reads both. A later failure holds
+/// again, and goes on with what it took once it has passed: the model reads
+/// that last, and nothing Jush adds.
 // One session and four scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
 async fn a_message_after_a_failure_that_passed_opens_a_turn() {
-    let provider = ScriptedRuntime::new([used_up(), answer("read both"), used_up(), answer("unexpected")]);
+    let provider = ScriptedRuntime::new([used_up(), answer("read both"), used_up(), used_up()]);
     let store = MemoryTreeStore::new();
     let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
     session.send(text("build it"), turn("t1")).unwrap().await.unwrap_err();
     let failure = session.failed_turn().expect("the turn failed").id;
 
-    session.accept_agent_message(agent_message("one")).await.unwrap();
+    let first = session.accept_agent_message(Notice::Message, agent_message("one")).await.unwrap();
+    assert_eq!(first, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     let blocks = session.transcript().blocks;
     assert_eq!(kinds(&blocks[blocks.len() - 2..]), ["error", "agent_message"]);
     assert_eq!(provider.requests().len(), 1, "the failed turn holds the message");
 
-    session.failure_passed(&BlockId::try_from("another-failure").unwrap());
-    session.accept_agent_message(agent_message("two")).await.unwrap();
+    session.failure_passed(&BlockId::try_from("another-failure").unwrap(), TakenInput::GoesOn);
+    let second = session.accept_agent_message(Notice::Message, agent_message("two")).await.unwrap();
+    assert_eq!(second, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "another failure passing ends no hold");
 
-    session.failure_passed(&failure);
+    session.failure_passed(&failure, TakenInput::Stays);
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "what the hold wrote starts nothing by itself");
 
-    session.accept_agent_message(agent_message("three")).await.unwrap();
+    let third = session.accept_agent_message(Notice::Message, agent_message("three")).await.unwrap();
+    assert_eq!(third, jush_agent_session::AgentMessageDelivery::Woke);
     until(|| provider.requests().len() == 2).await;
     session.settled().await;
     let requests = provider.requests();
@@ -57,13 +63,255 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     }
     assert!(session.failed_turn().is_none());
 
-    session.accept_agent_message(agent_message("four")).await.unwrap();
+    session.accept_agent_message(Notice::Message, agent_message("four")).await.unwrap();
     until(|| provider.requests().len() == 3).await;
     session.settled().await;
     assert!(session.failed_turn().is_some());
-    session.accept_agent_message(agent_message("five")).await.unwrap();
+    session.accept_agent_message(Notice::Message, agent_message("five")).await.unwrap();
     session.settled().await;
     assert_eq!(provider.requests().len(), 3, "the new failure holds again");
+
+    let failure = session.failed_turn().expect("the turn failed").id;
+    session.failure_passed(&failure, TakenInput::GoesOn);
+    until(|| provider.requests().len() == 4).await;
+    session.settled().await;
+    let request = &provider.requests()[3];
+    assert!(asks(request, "Result five"), "{:?}", request.items);
+    assert!(!asks(request, "Continue from where you left off."), "{:?}", request.items);
+
+    let failure = session.failed_turn().expect("the turn failed again").id;
+    session.failure_passed(&failure, TakenInput::GoesOn);
+    session.settled().await;
+    assert_eq!(provider.requests().len(), 4, "a failure that took nothing starts nothing");
+}
+
+/// Restoring an interrupted turn with waiting input in its checkpoint keeps
+/// the session idle on `wake()`, so restart-resume can still resume with its
+/// restart reason and the waiting input in context.
+#[tokio::test(flavor = "local")]
+async fn restored_interrupted_turn_holds_waiting_input_for_restart_resume() {
+    let provider = ScriptedRuntime::new([
+        Turn::pending(),
+        answer("resumed with waiting input"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+    let _handle = session.send(text("work"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+    // Arrives while the turn runs and stays in the checkpoint on shutdown.
+    let admitted = session.accept_agent_message(Notice::Message, agent_message("waiting")).await.unwrap();
+    assert_eq!(admitted, jush_agent_session::AgentMessageDelivery::Woke);
+    session.dispose().await.unwrap();
+
+    let checkpoint = store.checkpoint(&root()).expect("checkpoint saved");
+    let (restored, _) = restore_session(
+        checkpoint,
+        &store,
+        &provider,
+        test_runtime(Vec::new()),
+        Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
+    )
+    .await;
+    restored.wake();
+    restored.settled().await;
+
+    assert_eq!(restored.phase(), jush_shared_types::SessionPhase::Idle);
+    assert_eq!(provider.requests().len(), 1, "restore wake must not race ahead of restart resume");
+    let failure = restored
+        .failed_turn()
+        .expect("interrupted turn exposes its failure for Resume");
+    assert_eq!(failure.code.as_deref(), Some(jush_agent_transcript::INTERRUPTED_CODE));
+
+    let reason = "Jush resumed this turn after the backend restarted.";
+    restored.resume(Some(reason)).unwrap().await.unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(asks(&requests[1], reason), "restart reason missing from {:?}", requests[1].items);
+    assert!(asks(&requests[1], "Result waiting"), "waiting message missing from {:?}", requests[1].items);
+}
+
+// Two sessions and three scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn a_users_turn_that_a_schedule_joined_stays_theirs_when_it_resumes_after_a_restart() {
+    let (held, release) = gated_turn(vec![event::tool_call("c1", "work", json!({})), event::response(0, 0)]);
+    let provider = ScriptedRuntime::new([held, Turn::pending(), answer("done")]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
+    let session = start(&provider, vec![work], &store, SessionConfig::default()).await;
+    let _handle = session.send(text("work"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+    session.steer_message(scheduled_message("run1")).unwrap();
+    let _ = release.send(());
+    until(|| provider.requests().len() == 2).await;
+    session.dispose().await.unwrap();
+
+    let checkpoint = store.checkpoint(&root()).expect("checkpoint saved");
+    let clock = Arc::new(FixedClock(Timestamp::UNIX_EPOCH));
+    let (restored, _) = restore_session(checkpoint, &store, &provider, test_runtime(Vec::new()), clock).await;
+    restored.resume(Some("Jush resumed this turn.")).unwrap().await.unwrap();
+
+    assert_asked_answer(&restored, &store, "done");
+}
+
+/// An interrupted turn holds command reports and agent messages on restore
+/// (so crashes and `resumeAfterRestart = false` never auto-start), and wakes
+/// on the next agent message once the shard marks the interruption passed.
+#[tokio::test(flavor = "local")]
+async fn interrupted_turn_holds_reports_until_passed_and_then_wakes_on_message() {
+    let provider = ScriptedRuntime::new([
+        Turn::Events(service_call("17", false, "build")),
+        Turn::pending(),
+        answer("woke after failure_passed"),
+    ]);
+    let store = MemoryTreeStore::new();
+    let runtime = test_runtime(Vec::new());
+    let commands = runtime.commands.clone();
+    let session = start_at(
+        &provider,
+        TestRuntime {
+            tools: vec![service_tool(&commands)],
+            ..runtime
+        },
+        &store,
+        SessionConfig::default(),
+        Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
+    )
+    .await;
+    let _handle = session.send(text("start build"), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 2).await;
+    session.dispose().await.unwrap();
+
+    let checkpoint = store.checkpoint(&root()).expect("checkpoint saved");
+    let restored_runtime = test_runtime(Vec::new());
+    let restored_commands = restored_runtime.commands.clone();
+    restored_commands.start("17", "build");
+    let (restored, _) = restore_session(
+        checkpoint,
+        &store,
+        &provider,
+        TestRuntime {
+            tools: vec![service_tool(&restored_commands)],
+            ..restored_runtime
+        },
+        Arc::new(FixedClock(Timestamp::UNIX_EPOCH)),
+    )
+    .await;
+    restored.wake();
+    restored.settled().await;
+    assert!(restored.failed_before_restore());
+    // A command ending after an unresumed interruption must not start a turn.
+    restored_commands.end("17");
+    tokio::task::yield_now().await;
+    restored.settled().await;
+    assert_eq!(provider.requests().len(), 2, "report on interrupted turn stays held");
+
+    let failure = restored.failed_turn().expect("interrupted failure remains").id;
+    let held = restored.accept_agent_message(Notice::Message, agent_message("before-pass")).await.unwrap();
+    assert_eq!(held, jush_agent_session::AgentMessageDelivery::HeldByFailure);
+    restored.settled().await;
+    assert_eq!(provider.requests().len(), 2);
+
+    assert!(!restored.failed_before_restore(), "the turn took input since");
+    restored.failure_passed(&failure, TakenInput::Stays);
+    restored.settled().await;
+    assert_eq!(provider.requests().len(), 2, "passing the hold starts nothing by itself");
+
+    let woke = restored.accept_agent_message(Notice::Message, agent_message("after-pass")).await.unwrap();
+    assert_eq!(woke, jush_agent_session::AgentMessageDelivery::Woke);
+    until(|| provider.requests().len() == 3).await;
+    restored.settled().await;
+    assert!(restored.failed_turn().is_none());
+}
+
+/// Re-admitting an already-delivered duplicate message reports whether *that*
+/// message is held in the failed turn, not merely whether a later turn failed.
+#[tokio::test(flavor = "local")]
+async fn duplicate_agent_message_delivery_tracks_each_message() {
+    let provider = ScriptedRuntime::new([answer("answered earlier"), used_up()]);
+    let store = MemoryTreeStore::new();
+    let session = start(&provider, Vec::new(), &store, SessionConfig::default()).await;
+
+    let earlier = agent_message("earlier");
+    assert_eq!(
+        session.accept_agent_message(Notice::Message, earlier.clone()).await.unwrap(),
+        jush_agent_session::AgentMessageDelivery::Woke
+    );
+    until(|| provider.requests().len() == 1).await;
+    session.settled().await;
+
+    session.send(text("now fail"), turn("t2")).unwrap().await.unwrap_err();
+    let failure = session.failed_turn().expect("second turn failed").id;
+
+    // Duplicate of the earlier answered message is not held by the later failure.
+    assert_eq!(
+        session.accept_agent_message(Notice::Message, earlier).await.unwrap(),
+        jush_agent_session::AgentMessageDelivery::Woke
+    );
+
+    // A message written into the failed turn remains held even if re-sent after `failure_passed`.
+    let held = agent_message("held");
+    assert_eq!(
+        session.accept_agent_message(Notice::Message, held.clone()).await.unwrap(),
+        jush_agent_session::AgentMessageDelivery::HeldByFailure
+    );
+    session.settled().await;
+    session.failure_passed(&failure, TakenInput::Stays);
+    assert_eq!(
+        session.accept_agent_message(Notice::Message, held).await.unwrap(),
+        jush_agent_session::AgentMessageDelivery::HeldByFailure
+    );
+    assert_eq!(provider.requests().len(), 2);
+}
+
+/// An agent message sent during a compaction over a failed turn reports
+/// `HeldByFailure` and does not start a turn when the compaction finishes.
+#[tokio::test(flavor = "local")]
+async fn agent_message_during_compaction_over_failed_turn_is_held() {
+    let (compact_turn, release_compact) = gated_turn(vec![
+        event::text("Summary of earlier work."),
+        event::response(0, 0),
+    ]);
+    let provider = ScriptedRuntime::new([
+        answer("first"),
+        used_up(),
+        compact_turn,
+    ]);
+    let store = MemoryTreeStore::new();
+    let session = start(
+        &provider,
+        Vec::new(),
+        &store,
+        SessionConfig {
+            compaction: CompactionConfig { automatic: false },
+            ..SessionConfig::default()
+        },
+    )
+    .await;
+    let mut small = model_of("stub", "small-model");
+    small.model.context_window = 1_000;
+    session
+        .update_model(ModelSwitch {
+            model: Box::new(small),
+            runtime: None,
+        })
+        .unwrap();
+
+    session.send(text(&"x".repeat(3_000)), turn("t1")).unwrap().await.unwrap();
+    session.send(text("again"), turn("t2")).unwrap().await.unwrap_err();
+
+    let compacting = session.compact().unwrap();
+    until(|| provider.requests().len() == 3).await;
+
+    let delivery = session
+        .accept_agent_message(Notice::Message, agent_message("during-compact"))
+        .await
+        .unwrap();
+    assert_eq!(delivery, jush_agent_session::AgentMessageDelivery::HeldByFailure);
+
+    let _ = release_compact.send(());
+    compacting.await.unwrap();
+    session.settled().await;
+    assert_eq!(provider.requests().len(), 3, "compaction end must not start a turn for a held message");
 }
 
 /// A session whose failed requests are retried at once for up to
@@ -347,6 +595,16 @@ async fn failed_cleanup_save_preserves_original_provider_failure() {
             Result<jush_agent_store::Rows, jush_agent_store::StoreError>,
         > {
             self.inner.blocks(range)
+        }
+
+        fn received_input<'a>(
+            &'a self,
+            id: &'a BlockId,
+        ) -> futures_util::future::LocalBoxFuture<
+            'a,
+            Result<Option<jush_shared_types::Block>, jush_agent_store::StoreError>,
+        > {
+            self.inner.received_input(id)
         }
 
         fn position<'a>(

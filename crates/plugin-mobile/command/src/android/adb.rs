@@ -20,10 +20,28 @@ use crate::driver::{DriverError, Result};
 /// protocol sets it.
 const SYNC_CHUNK: usize = 64 * 1024;
 
+/// A device the adb server knows, as `adb devices -l` lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attached {
+    /// Its serial, or the address of one reached over the network.
+    pub serial: String,
+    /// `device` once it takes commands, or why it does not, such as
+    /// `offline` or `unauthorized`.
+    pub state: String,
+    /// The number of its connection, which another connection changes.
+    pub transport: String,
+}
+
 /// The adb server at its port on this computer.
 #[derive(Debug, Clone, Copy)]
 pub struct Adb {
     pub port: u16,
+}
+
+/// `request` as a failure names it: a pairing's holds its code, which no
+/// message repeats.
+fn service(request: &str) -> &str {
+    if request.starts_with("host:pair:") { "host:pair" } else { request }
 }
 
 fn failed(what: &str, error: impl std::fmt::Display) -> DriverError {
@@ -71,10 +89,26 @@ impl Adb {
                 let length = usize::from_str_radix(std::str::from_utf8(&length).unwrap_or("0"), 16).unwrap_or(0);
                 let mut reason = vec![0u8; length];
                 stream.read_exact(&mut reason).await.map_err(|error| failed(request, error))?;
-                Err(failed(request, String::from_utf8_lossy(&reason)))
+                Err(failed(service(request), String::from_utf8_lossy(&reason)))
             }
             other => Err(failed(request, format!("answered {:?}", String::from_utf8_lossy(other)))),
         }
+    }
+
+    /// What the server answers `request` with, a text that says how it went.
+    pub async fn ask(&self, request: &str) -> Result<String> {
+        let mut stream = self.connect().await?;
+        Self::request(&mut stream, request).await?;
+        // The text's length in four hex digits, and the text, which ends the
+        // connection.
+        let mut said = Vec::new();
+        stream.read_to_end(&mut said).await.map_err(|error| failed("server", error))?;
+        Ok(String::from_utf8_lossy(said.get(4..).unwrap_or_default()).trim().to_owned())
+    }
+
+    /// Every device the server knows, whether or not it takes commands.
+    pub async fn devices(&self) -> Result<Vec<Attached>> {
+        Ok(attached(&self.ask("host:devices-l").await?))
     }
 
     /// Waits until the emulator `serial` is online in adb.
@@ -170,6 +204,26 @@ impl Adb {
         }
         file.flush().await.map_err(failure)
     }
+}
+
+/// The devices of `adb devices -l`'s lines: the serial, the state, which may
+/// be several words, and `key:value` pairs.
+fn attached(listed: &str) -> Vec<Attached> {
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let serial = words.next()?.to_owned();
+            let rest: Vec<&str> = words.collect();
+            let state: Vec<&str> = rest.iter().copied().take_while(|word| !word.contains(':')).collect();
+            let transport = rest.iter().find_map(|word| word.strip_prefix("transport_id:")).unwrap_or_default();
+            Some(Attached {
+                serial,
+                state: state.join(" "),
+                transport: transport.to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn sync_header(id: &[u8; 4], length: usize) -> [u8; 8] {

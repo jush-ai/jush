@@ -46,16 +46,17 @@ const deviceProjects = keptComputed(() =>
       disabled: project.targetKind === 'device' && !(project.device.kind === 'paired' && project.device.state === 'online'),
     })),
 )
-const devices = keptComputed(() =>
-  browserDevices(resources.devices).map((offered) => {
-    const device = resources.devices.find((each) => each.id === offered.id)!
+const devices = keptComputed(() => {
+  const selectable = resources.devices.filter((device) => !device.restricted)
+  return browserDevices(selectable).map((offered) => {
+    const device = selectable.find((each) => each.id === offered.id)!
     return {
       ...offered,
       source: fileSourceFor(device),
       places: placesFor(device, workspaceProjects.value),
     }
-  }),
-)
+  })
+})
 
 const moveQuestion = useMoveQuestion()
 

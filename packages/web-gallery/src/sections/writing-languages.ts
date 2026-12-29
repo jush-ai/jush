@@ -35,6 +35,8 @@ export interface LanguageWriting {
   glossary: readonly (readonly [string, string, string?])[]
 }
 
+const saveConfirmation = 'Excel distinguishes a lost confirmation from a failed save. Use Stop and Restart as elsewhere. Name the conversation because the reader may have switched to another one.'
+
 const SIMPLIFIED: LanguageWriting = {
   language: 'zh-Hans',
   title: '简体中文',
@@ -168,6 +170,7 @@ const SIMPLIFIED: LanguageWriting = {
     ['Running', '正在运行', 'ChatGPT'],
     ['Service', '服务', 'Microsoft Learn’s Windows 服务, a 长时间运行的可执行应用程序; Apple’s Mac help uses 服务 for another sense'],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
+    ['Save Not Confirmed', '无法确认是否已保存', saveConfirmation],
     ['Resume', '恢复', 'ChatGPT, one of its two words; 继续 stays for Continue'],
     ['Continue', '继续', 'Codex, ChatGPT, Apple'],
     ['Retry', '重试', 'Codex, ChatGPT, Apple'],
@@ -362,6 +365,7 @@ const TRADITIONAL: LanguageWriting = {
     ['Running', '執行中', 'ChatGPT. Apple’s 跑步 is a workout'],
     ['Service', '服務', 'Microsoft Learn’s Windows 服務, 長時間執行的進程; Apple’s Mac help uses 服務 for another sense'],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
+    ['Save Not Confirmed', '無法確認是否已儲存', saveConfirmation],
     ['Resume', '恢復', 'ChatGPT and Apple use 繼續 for both; Jush shows both together, so Resume (after a stop) is 恢復'],
     ['Continue', '繼續', 'Codex, ChatGPT, Apple'],
     ['Retry', '重試', 'Codex, ChatGPT. Apple’s 再試一次 is Try again'],
@@ -554,6 +558,7 @@ const JAPANESE: LanguageWriting = {
     ['Running', '実行中', 'ChatGPT; Apple’s ランニング is a sport'],
     ['Service', 'サービス', 'Microsoft Learn’s Windows サービス, an 実行時間の長い実行可能アプリケーション; Apple’s Mac help uses サービス for another sense'],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
+    ['Save Not Confirmed', '保存を確認できませんでした', saveConfirmation],
     ['Resume', '再開', 'ChatGPT, Apple'],
     ['Continue', '続ける', 'Codex, ChatGPT, Claude, Apple'],
     ['Retry', '再試行', 'Codex, ChatGPT, Apple'],
@@ -748,6 +753,7 @@ const KOREAN: LanguageWriting = {
     ['Running', '실행 중', 'ChatGPT'],
     ['Service', '서비스', 'Microsoft Learn’s Windows 서비스, a 장기 실행 프로세스; Apple’s Mac help uses 서비스 for another sense'],
     ['Stop', '중지', 'Codex, ChatGPT, not Apple’s 중단'],
+    ['Save Not Confirmed', '저장 여부를 확인할 수 없음', saveConfirmation],
     ['Resume', '재개', 'Apple, ChatGPT'],
     ['Continue', '계속', 'Codex, ChatGPT, Claude, Apple'],
     ['Retry', '다시 시도', 'Codex, ChatGPT'],
@@ -954,6 +960,7 @@ const GERMAN: LanguageWriting = {
     ['Running', 'Läuft', 'ChatGPT'],
     ['Service', 'Dienst', 'Windows Dienste, a long-running process'],
     ['Stop', 'Stoppen', 'ChatGPT, VS Code'],
+    ['Save Not Confirmed', 'Speichern nicht bestätigt', saveConfirmation],
     ['Resume', 'Fortsetzen', 'macOS'],
     ['Continue', 'Fortfahren', 'macOS'],
     ['Retry', 'Wiederholen', 'ChatGPT; Erneut versuchen where a sentence asks'],
@@ -1159,6 +1166,7 @@ const SPANISH: LanguageWriting = {
     ['Running', 'En ejecución', 'VS Code'],
     ['Service', 'servicio', 'Windows Servicios, a long-running process'],
     ['Stop', 'Detener', 'ChatGPT, VS Code'],
+    ['Save Not Confirmed', 'No se pudo confirmar el guardado', saveConfirmation],
     ['Resume', 'Reanudar', 'macOS'],
     ['Continue', 'Continuar', 'macOS, ChatGPT'],
     ['Retry', 'Reintentar', 'ChatGPT'],
@@ -1364,6 +1372,7 @@ const FRENCH: LanguageWriting = {
     ['Running', 'En cours', 'ChatGPT'],
     ['Service', 'service', 'Windows Services, a long-running process'],
     ['Stop', 'Arrêter', 'ChatGPT, VS Code'],
+    ['Save Not Confirmed', 'Enregistrement non confirmé', saveConfirmation],
     ['Resume', 'Reprendre', 'macOS'],
     ['Continue', 'Continuer', 'macOS, ChatGPT'],
     ['Retry', 'Réessayer', 'ChatGPT'],
@@ -1569,6 +1578,7 @@ const PORTUGUESE: LanguageWriting = {
     ['Running', 'Em execução', 'VS Code'],
     ['Service', 'serviço', 'Windows Serviços, a long-running process'],
     ['Stop', 'Parar', 'ChatGPT, VS Code'],
+    ['Save Not Confirmed', 'Não foi possível confirmar o salvamento', saveConfirmation],
     ['Resume', 'Retomar', 'macOS'],
     ['Continue', 'Continuar', 'macOS, ChatGPT'],
     ['Retry', 'Tentar novamente', 'ChatGPT'],

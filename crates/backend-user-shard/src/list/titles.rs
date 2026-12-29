@@ -19,7 +19,6 @@ use jush_backend_product_store::ProductStore;
 use jush_core::Core;
 use jush_core::conversation::small_requests::SmallRequestFailure;
 use jush_core_store::StorageError;
-use jush_core_sync::Part;
 use jush_shared_types::ModelSelection;
 use jush_web_api_protocol::ids::ConversationId;
 use tokio_util::sync::CancellationToken;
@@ -63,7 +62,7 @@ pub(super) async fn title_first_message(core: &Core, id: &ConversationId, text: 
     if !list.store().title_from_first_message(id.clone(), title.clone()).await? {
         return Ok(());
     }
-    core.mark(Part::Conversation(id.clone()));
+    super::pools::title_changed(core, id).await;
     if core.services().conversation_tuning.titles && !core.is_closing() {
         start(core, id.clone(), text.to_owned(), title);
     }
@@ -89,7 +88,7 @@ fn start(core: &Core, id: ConversationId, message: String, from: String) {
             let titled = generate(&held, &store, &id, &message, from, &cancel, &mut answering).await;
             log(&id, answering.as_ref(), started, &titled);
             in_flight.borrow_mut().remove(&id);
-            held.mark(Part::Conversation(id));
+            if matches!(titled, Ok("set")) { super::pools::title_changed(&held, &id).await; }
         }
         .in_current_span(),
     );
@@ -127,8 +126,7 @@ async fn generate(
     let Some(title) = answer.as_deref().and_then(title_from_response) else {
         return Ok("empty");
     };
-    store.generated_title(id.clone(), title, from).await?;
-    Ok("set")
+    Ok(if store.generated_title(id.clone(), title, from).await? { "set" } else { "unchanged" })
 }
 
 /// The line that ends a title request. `small` is the small model that

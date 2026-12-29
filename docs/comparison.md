@@ -63,7 +63,7 @@ The following table compares the products feature by feature:
 | iOS Simulator | ✓ | | ◐¹⁸ | ✓ | | | | |
 | iOS device | | | | | | | | |
 | Android Emulator | ✓ | | ◐¹⁸ | ✓ | | | | |
-| Android device | | | ◐¹⁸ | ✓ | | | | |
+| Android device | ✓ | | ◐¹⁸ | ✓ | | | | |
 | **Media generation** | | | | | | | | |
 | Image generation and editing | ✓ | ◐²¹ | ◐²¹ | ◐²¹ | ◐²¹ | | ◐²² | ◐²¹ |
 | Video generation | ✓ | | | | | | | |

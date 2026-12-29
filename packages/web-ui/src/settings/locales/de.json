@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "Eingabetaste,neue Zeile,Zeilenumbruch,Tastatur,Telefon,Handy,mobil,enter",
       "restartKeywords": "Neustart,Update,fortsetzen,restart",
       "retryKeywords": "Nutzungslimit,Kontingent,zurücksetzen,quota",
+      "shareLocalTimeKeywords": "Zeitzone,Datum,Uhrzeit,Datenschutz,time zone",
       "compactIdleKeywords": "Komprimierung,komprimieren,Prompt-Cache,inaktiv,Zusammenfassung,compact",
       "idleLifetimeKeywords": "Prompt-Cache,Lebensdauer,TTL",
       "idleContextKeywords": "Kontext,Tokens,Schwelle,Minimum"
@@ -960,6 +961,8 @@
       "active": "Aktiv",
       "limitReached": "Limit erreicht",
       "signInAgain": "Erneut anmelden",
+      "signInAgainTitle": "Erneut bei {account} anmelden?",
+      "signInLosesSessions": "Das Konto erhält einen neuen Rechner, und {name} bewahrt seine Unterhaltungen auf dem alten auf. Sie bleiben lesbar, können aber nur mit dem Modell eines anderen Anbieters fortgesetzt werden.",
       "activate": "Aktivieren",
       "refreshUsage": "Nutzung aktualisieren",
       "test": "Verbindung testen",
@@ -1007,6 +1010,7 @@
       "throughDevice": "Anfragen gehen von {device} aus, das den Endpunkt in seinem eigenen Netzwerk erreicht.",
       "throughDeviceSubscription": "Anfragen gehen von {device} aus.",
       "throughOffline": "{device} ist offline: Anfragen schlagen fehl, bis es sich verbindet.",
+      "throughRestricted": "{device} ist eingeschränkt und kann keine Anfragen weiterleiten. Wähle ein anderes Gerät oder den Server.",
       "throughRemoved": "Entferntes Gerät",
       "throughRemovedDescription": "Das Gerät wurde entfernt: Anfragen schlagen fehl, bis du ein anderes wählst.",
       "throughProxyIncomplete": "Unvollständiger Proxy"

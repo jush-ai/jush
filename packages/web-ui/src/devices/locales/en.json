@@ -85,6 +85,7 @@
     "notReported": "Not reported yet",
     "runner": "Runner",
     "runnerUpdates": "It updates itself the next time it connects.",
+    "access": "Access",
     "lifecycle": "Lifecycle",
     "ephemeral": "Ephemeral",
     "ephemeralValue": "Ephemeral · Revoked after 10 min offline",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "Start the runner on the new device to replace “{device}”. Its name, projects, and conversations stay, and the previous runner removes itself if connected.",
     "replaceCodeHint": "Enter the pairing code printed by the new runner.",
     "replaceDoneHint": "The new device has taken “{device}”’s place and is ready to use.",
-    "replaceAction": "Replace Device"
+    "replaceAction": "Replace Device",
+    "access": "Access"
+  },
+  "access": {
+    "full": "Full",
+    "restricted": "Restricted",
+    "fullDescription": "Commands on this device can use your account, credentials, and other devices.",
+    "restrictedDescription": "Cannot run account commands, read credentials, reach other devices, or receive synced skills."
+  },
+  "allowFull": {
+    "title": "Allow full access for “{device}”?",
+    "action": "Allow Full Access",
+    "body": "Commands running on this device will be able to read your credentials, reach your other devices, and access your conversations. Only allow full access on computers you trust."
   },
   "revoke": {
     "title": "Revoke this device?",

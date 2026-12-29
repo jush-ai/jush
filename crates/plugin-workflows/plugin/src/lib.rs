@@ -22,11 +22,14 @@
 //!
 //! The plugin is fixed: every user has it on.
 
+pub mod binding;
 pub mod board;
 mod board_commands;
 pub mod format;
 mod offer;
 mod page;
+#[cfg(feature = "server")]
+pub mod pools;
 pub mod protocol;
 mod search;
 pub mod store;
@@ -46,7 +49,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use page::Lists;
-use protocol::{ChooseWorkflow, ListWorkflows, ListedWorkflows, RememberWorkflow, StartingWorkflows, WorkflowsState};
+use protocol::{ChooseWorkflow, ListWorkflows, ListedWorkflows, RememberWorkflow, SortBoard, StartingWorkflows, WorkflowsState};
 use store::Store;
 
 /// The plugin's id, which its blocks name as their source.
@@ -76,6 +79,7 @@ impl Workflows {
                 // conversation does.
                 .conversation_state(PageState::new::<WorkflowsState>().held())
                 .method(Method::new::<ChooseWorkflow, ()>("choose", Scope::Conversation))
+                .method(Method::new::<SortBoard, ()>("sort", Scope::Conversation))
                 .method(Method::new::<RememberWorkflow, ()>("remember", Scope::User))
                 .method(Method::new::<ListWorkflows, ListedWorkflows>("list", Scope::User)),
         );
@@ -150,7 +154,7 @@ impl Plugin for Instance {
                 }
                 Request::Subagents { conversation, .. } => {
                     let choice = store.conversation(&port, &conversation).await?.choice;
-                    Ok(Reply::Subagents { offer: offer::offer(&port, choice).await? })
+                    Ok(Reply::Subagents { offer: offer::offer(&port, &conversation, choice).await? })
                 }
                 Request::Context { side: true, seen, .. } => Ok(offer::aside(seen.last())),
                 // A subagent reads what is for it with its profile's
@@ -174,6 +178,10 @@ impl Plugin for Instance {
                         ("choose", Some(conversation), _) => {
                             let ChooseWorkflow { choice } = params(given)?;
                             page::user_chooses(store, &port, &conversation, choice).await?;
+                            Value::Null
+                        }
+                        ("sort", Some(conversation), _) => {
+                            page::sort_board(store, &port, &conversation, params(given)?).await?;
                             Value::Null
                         }
                         ("remember", None, _) => {

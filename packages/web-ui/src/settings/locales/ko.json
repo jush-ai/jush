@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "Enter,줄 바꿈,키보드,휴대폰,모바일",
       "restartKeywords": "재시작,업데이트,계속",
       "retryKeywords": "사용량 한도,할당량,재설정",
+      "shareLocalTimeKeywords": "시간대,타임존,날짜,시계,개인정보",
       "compactIdleKeywords": "압축,프롬프트 캐시,유휴,요약",
       "idleLifetimeKeywords": "프롬프트 캐시,유지 시간,TTL",
       "idleContextKeywords": "컨텍스트,토큰,임계값,최소"
@@ -960,6 +961,8 @@
       "active": "활성",
       "limitReached": "한도에 도달함",
       "signInAgain": "다시 로그인",
+      "signInAgainTitle": "{account}에 다시 로그인하시겠습니까?",
+      "signInLosesSessions": "계정에 새 머신이 할당되지만 {name}의 대화는 이전 머신에 보관되어 있습니다. 대화는 계속 읽을 수 있지만 다른 제공업체의 모델로만 이어 갈 수 있습니다.",
       "activate": "활성화",
       "refreshUsage": "사용량 새로 고침",
       "test": "연결 테스트",
@@ -1007,6 +1010,7 @@
       "throughDevice": "요청은 {device}에서 보내며, 해당 네트워크에서 엔드포인트에 연결합니다.",
       "throughDeviceSubscription": "요청은 {device}에서 보냅니다.",
       "throughOffline": "{device}이(가) 오프라인입니다. 연결될 때까지 요청이 실패합니다.",
+      "throughRestricted": "{device}은(는) 제한 모드여서 요청을 전달할 수 없습니다. 다른 기기나 서버를 선택하세요.",
       "throughRemoved": "제거된 기기",
       "throughRemovedDescription": "기기가 제거되었습니다. 다른 기기를 선택할 때까지 요청이 실패합니다.",
       "throughProxyIncomplete": "미완료 프록시"

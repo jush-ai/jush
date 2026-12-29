@@ -740,6 +740,17 @@ impl ExecutionHost for Scope {
         self.check()
     }
 
+    fn after_stop(&self) -> Option<Arc<dyn brush_core::execution_host::ExecutionHost>> {
+        self.stop
+            .signalled()
+            .then(|| Arc::new(self.with_cancellation(self.stop.kill.child_token())) as _)
+    }
+
+    fn stop_status(&self) -> Option<u8> {
+        self.check().err()?;
+        self.stop.stopped_by().map(|signal| (128 + signal) as u8)
+    }
+
     fn killed(&self) -> futures_util::future::BoxFuture<'_, io::Error> {
         Box::pin(async {
             self.stop.kill.cancelled().await;
@@ -1090,6 +1101,10 @@ impl uucore::context::Control for UtilityControl {
         }
         if matches!(context.name, crate::nested::SH | crate::nested::BASH) {
             return crate::nested::start(self, context, args);
+        }
+        if context.name == crate::process_builtins::KILL {
+            let shell = [crate::nested::BASH, "-c", "builtin kill \"$@\""].map(Into::into);
+            return crate::nested::start(self, context, shell.into_iter().chain(args).collect());
         }
         let cancellation = self.scope.cancellation.child_token();
         let running = self.scope.work.utility(context.name);

@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "enter,nueva línea,salto de línea,teclado,teléfono,celular,móvil",
       "restartKeywords": "reiniciar,actualización,continuar",
       "retryKeywords": "límite de uso,cuota,restablecer",
+      "shareLocalTimeKeywords": "zona horaria,fecha,reloj,privacidad",
       "compactIdleKeywords": "compactación,compactar,caché del prompt,inactivo,resumen",
       "idleLifetimeKeywords": "caché del prompt,duración,TTL",
       "idleContextKeywords": "contexto,tokens,umbral,mínimo"
@@ -960,6 +961,8 @@
       "active": "Activa",
       "limitReached": "Límite alcanzado",
       "signInAgain": "Volver a iniciar sesión",
+      "signInAgainTitle": "¿Volver a iniciar sesión en {account}?",
+      "signInLosesSessions": "La cuenta recibe una máquina nueva, y {name} guarda sus conversaciones en la anterior. Se podrán leer, pero solo podrán continuar con el modelo de otro proveedor.",
       "activate": "Activar",
       "refreshUsage": "Actualizar uso",
       "test": "Probar conexión",
@@ -1007,6 +1010,7 @@
       "throughDevice": "Las solicitudes salen de {device}, que llega al endpoint en su propia red.",
       "throughDeviceSubscription": "Las solicitudes salen de {device}.",
       "throughOffline": "{device} está sin conexión: las solicitudes fallan hasta que se conecte.",
+      "throughRestricted": "{device} está restringido y no puede enrutar solicitudes. Elige otro dispositivo o el servidor.",
       "throughRemoved": "Dispositivo eliminado",
       "throughRemovedDescription": "Se eliminó el dispositivo: las solicitudes fallan hasta que elijas otro.",
       "throughProxyIncomplete": "Proxy incompleto"

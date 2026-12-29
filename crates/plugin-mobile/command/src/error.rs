@@ -33,6 +33,12 @@ pub enum MobileError {
     Timeout(String),
     #[error("{0}")]
     Unavailable(String),
+    #[error("{0}")]
+    NoAdb(String),
+    #[error("{0}")]
+    NotPaired(String),
+    #[error("{0}")]
+    Unreachable(String),
     #[error("{0} is recording already")]
     Recording(DeviceId),
     #[error("{0}")]
@@ -52,7 +58,7 @@ pub enum MobileError {
 }
 
 fn no_simulator(query: &str, unavailable: &[String]) -> String {
-    let mut message = format!("no simulator named {query:?} on this device; jush mobile list shows them");
+    let mut message = format!("no simulator or phone named {query:?} on this device; jush mobile list shows them, and jush mobile connect adds a phone");
     for reason in unavailable {
         message.push_str("; ");
         message.push_str(reason);
@@ -66,7 +72,7 @@ fn ambiguous(name: &str, candidates: &[(String, String, String)]) -> String {
         .map(|(id, os, state)| format!("{id} ({os}, {state})"))
         .collect();
     format!(
-        "{} simulators are named {name:?}: {}; open the one you mean by its id",
+        "{} devices are named {name:?}: {}; open the one you mean by its id",
         listed.len(),
         listed.join(" and ")
     )
@@ -82,6 +88,9 @@ impl MobileError {
             Self::StaleRef(_) => MobileErrorCode::StaleRef,
             Self::Timeout(_) => MobileErrorCode::Timeout,
             Self::Unavailable(_) => MobileErrorCode::Unavailable,
+            Self::NoAdb(_) => MobileErrorCode::AdbMissing,
+            Self::NotPaired(_) => MobileErrorCode::PairingFailed,
+            Self::Unreachable(_) => MobileErrorCode::PhoneUnreachable,
             Self::Recording(_) => MobileErrorCode::Recording,
             Self::NoRecording(_) => MobileErrorCode::RecordingNotFound,
             Self::TooManyRecordings => MobileErrorCode::TooManyRecordings,

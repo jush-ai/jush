@@ -1,7 +1,7 @@
 //! Deleting a conversation (`crates/core-store/src/deletions.rs`).
 //!
-//! Nothing refuses a deletion. Its work stops as Stop stops it, its subagents
-//! and commands included, and its streams and device operations end as a release
+//! Nothing refuses a deletion. Its work stops as Stop stops it, including
+//! commands, and its streams and device operations end as a release
 //! ends them. Then, in order:
 //!
 //! 1. One transaction of the control database removes its records and records
@@ -17,6 +17,7 @@
 //! The owner's blob namespace is collected after it (`lifecycle::collection`).
 
 use jush_core_store::StorageError;
+use jush_device_interface::CommandWait;
 use jush_core_device_access::access::Leaving;
 use jush_core_device_access::root_of;
 use jush_core_sync::Part;
@@ -55,7 +56,7 @@ impl Core {
         // Stop stops it, its children are aborted and its commands end, so
         // the file gate their jobs hold comes free.
         let mut stopped = match self.agent().tree(&root) {
-            Some(tree) => Some(tree.interrupt("the conversation is being deleted").await),
+            Some(tree) => Some(tree.interrupt("the conversation is being deleted", CommandWait::Device).await),
             None => None,
         };
         let _transfers = slot.transfers.close().await;
@@ -66,31 +67,44 @@ impl Core {
         if stopped.is_none()
             && let Some(tree) = self.agent().tree(&root)
         {
-            stopped = Some(tree.interrupt("the conversation is being deleted").await);
+            stopped = Some(tree.interrupt("the conversation is being deleted", CommandWait::Device).await);
         }
         // Step 1: from this commit on, no request finds the conversation. A
         // fork of it under way finishes first, its plugins told
         // (`fork.rs`).
         let lifecycle = self.lifecycle().acquire().await;
-        let Some(id) = self.store().delete_conversation(record.id).await? else {
-            return Ok(false);
-        };
-        self.mark(Part::Conversation(id.clone()));
-        self.agent().close_tree(&root).await;
-        drop(stopped);
-        self.titles().abort(&id);
-        self.stop_idle(&id);
-        // Step 3: its devices let go of what they hold for it, its Chrome with
-        // its tabs among them; nothing waits for them.
-        access.tell_release(&id, &devices, true);
-        // The conversation is gone for every request already, so a failure
-        // of what is left refuses nothing: the deletion stays pending.
-        let finished = self.finish_deletion(&id).await;
-        drop(lifecycle);
-        if let Err(error) = finished {
-            tracing::error!(event = "conversation_deletion.failed", conversation = %id, stage = "step_3", outcome = "pending", error = &error as &dyn std::error::Error, "the deletion stays pending until the next start");
-            return Ok(true);
+        let removed = self.control().remove(self.store(), record.id).await?;
+        if removed.is_empty() { return Ok(false) }
+        let _deletions: Vec<_> = removed.iter().skip(1).map(|r| Deleting::of(self, &r.id)).collect();
+        for record in &removed {
+            let id = &record.id;
+            let tree_id = root_of(id);
+            if tree_id != root {
+                let slot = self.conversations().slot(id);
+                for device in &record.devices {
+                    if !self.devices().connected(device) { slot.leave_jobs_on(device, Leaving::Every); }
+                }
+                if let Some(tree) = self.agent().tree(&tree_id) {
+                    stopped = Some(tree.interrupt("the conversation is being deleted", CommandWait::Device).await);
+                }
+            }
+            self.mark(Part::Conversation(id.clone()));
+            self.agent().close_tree(&tree_id).await;
+            drop(stopped.take());
+            self.titles().abort(id);
+            self.failure_waits().forget(id);
+            self.idle_compactions().forget(id);
+            self.forget_idle(id);
+            access.tell_release(id, &record.devices, true);
         }
+        // Every record is gone already. Keep a failed cleanup pending and
+        // continue with the others, each retried separately on startup.
+        for record in &removed {
+            if let Err(error) = self.finish_deletion(&record.id).await {
+                tracing::error!(event = "conversation_deletion.failed", conversation = %record.id, stage = "step_3", outcome = "pending", error = &error as &dyn std::error::Error, "the deletion stays pending until the next start");
+            }
+        }
+        drop(lifecycle);
         self.collect_blobs();
         Ok(true)
     }

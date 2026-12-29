@@ -188,6 +188,8 @@ impl Core {
     fn runner_forwards(&self, device: &DeviceId, list: &[PortForward], devices: &[DeviceRecord]) -> Vec<Forward> {
         let find = |id: &DeviceId| devices.iter().find(|device| device.id == *id);
         list.iter()
+            // A restricted device opens no connection to another one.
+            .filter(|forward| find(&forward.listen_device).is_some_and(|listen| !listen.restricted))
             .filter_map(|forward| {
                 let connect = &forward.connect_device;
                 let listens = forward.listen_device == *device;
@@ -285,6 +287,10 @@ impl Core {
                 return;
             }
         };
+        if devices.iter().any(|each| each.id == device && each.restricted) {
+            link.forward_opened(id, Err("Restricted devices cannot listen on port forwards".into()));
+            return;
+        }
         let record = self
             .port_forwards()
             .into_iter()
@@ -337,9 +343,11 @@ impl Core {
                 // Either runner opens the pair's peer, for a forward between
                 // them or for a pipe that may go direct.
                 let between = |one: &DeviceId, two: &DeviceId| {
-                    records
-                        .iter()
-                        .any(|record| record.listen_device == *one && record.connect_device == *two)
+                    records.iter().any(|record| {
+                        record.listen_device == *one
+                            && record.connect_device == *two
+                            && find(one).is_some_and(|listen| !listen.restricted)
+                    })
                 };
                 let linked = between(&device, &other)
                     || between(&other, &device)

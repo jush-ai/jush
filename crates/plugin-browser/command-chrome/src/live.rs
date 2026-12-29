@@ -63,5 +63,6 @@ mod frames;
 mod input;
 mod observers;
 mod stream;
+mod surface;
 mod uploads;
 mod writer;

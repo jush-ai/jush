@@ -62,23 +62,39 @@ impl Installed {
         emulator.is_file().then_some(emulator)
     }
 
-    /// The adb server, started with the SDK's `adb` when it does not run.
-    async fn adb(&self) -> Result<Adb> {
+    /// Why no emulator boots here, or none.
+    fn no_emulator(&self) -> Option<String> {
+        if self.sdk.is_none() {
+            return Some(
+                "no Android SDK; install Android Studio, or set ANDROID_HOME to the SDK's directory".into(),
+            );
+        }
+        if self.emulator().is_none() {
+            return Some("no Android emulator; install the Android SDK's emulator package (sdkmanager \"emulator\")".into());
+        }
+        None
+    }
+
+    /// The `adb` program: the SDK's, or the one the shell finds.
+    fn adb_program(&self) -> Option<PathBuf> {
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        let installed = self.sdk.as_ref().map(|sdk| sdk.join("platform-tools").join(name));
+        let found = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).map(|each| each.join(name)).collect::<Vec<_>>());
+        installed.into_iter().chain(found.into_iter().flatten()).find(|adb| adb.is_file())
+    }
+
+    /// The adb server, started with the `adb` program when it does not run.
+    async fn started_adb(&self) -> Result<Adb> {
         self.adb_started
             .get_or_try_init(|| async {
                 if self.adb.running().await {
                     return Ok(());
                 }
-                let adb = self
-                    .sdk
-                    .as_ref()
-                    .map(|sdk| sdk.join("platform-tools").join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-                    .filter(|adb| adb.is_file())
-                    .ok_or_else(|| {
-                        DriverError::Failed(
-                            "no adb; install the Android SDK's platform tools (sdkmanager \"platform-tools\")".into(),
-                        )
-                    })?;
+                let adb = self.adb_program().ok_or_else(|| {
+                    DriverError::Failed(
+                        "no adb; install the Android SDK's platform tools (sdkmanager \"platform-tools\")".into(),
+                    )
+                })?;
                 let status = tokio::process::Command::new(adb)
                     .arg("start-server")
                     .stdin(std::process::Stdio::null())
@@ -264,15 +280,17 @@ fn emulators() -> Vec<(String, Process)> {
 
 impl Sdk for Installed {
     fn unavailable(&self) -> Option<String> {
-        if self.sdk.is_none() {
-            return Some(
-                "no Android SDK; install Android Studio, or set ANDROID_HOME to the SDK's directory".into(),
-            );
-        }
-        if self.emulator().is_none() {
-            return Some("no Android emulator; install the Android SDK's emulator package (sdkmanager \"emulator\")".into());
-        }
-        None
+        // A phone needs adb alone.
+        self.no_emulator().filter(|_| self.adb_program().is_none())
+    }
+
+    fn adb(&self) -> BoxFuture<'_, Result<Option<Adb>>> {
+        Box::pin(async {
+            if self.adb_program().is_none() {
+                return Ok(None);
+            }
+            self.started_adb().await.map(Some)
+        })
     }
 
     fn avds(&self) -> BoxFuture<'_, Result<Vec<Avd>>> {
@@ -319,7 +337,7 @@ impl Sdk for Installed {
         Box::pin(async move {
             let emulator = self
                 .emulator()
-                .ok_or_else(|| DriverError::Failed(self.unavailable().unwrap_or_default()))?;
+                .ok_or_else(|| DriverError::Failed(self.no_emulator().unwrap_or_default()))?;
             // An emulator of the AVD that is still ending, as right after a
             // close, holds the AVD until it ended.
             let ending: Vec<Running> =
@@ -413,7 +431,7 @@ impl Sdk for Installed {
 
     fn guest<'a>(&'a self, serial: &'a str) -> BoxFuture<'a, Result<Arc<dyn Guest>>> {
         Box::pin(async move {
-            let adb = self.adb().await?;
+            let adb = self.started_adb().await?;
             adb.wait_for(serial).await?;
             Ok(U2::new(adb, serial.to_owned()) as Arc<dyn Guest>)
         })

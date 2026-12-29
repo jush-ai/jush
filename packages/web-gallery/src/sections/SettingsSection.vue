@@ -16,6 +16,7 @@ import GallerySettingsFull from '../components/GallerySettingsFull.vue'
 import GallerySettingsRows from '../components/GallerySettingsRows.vue'
 import GallerySkillsShowcase from '../components/GallerySkillsShowcase.vue'
 import GallerySkillsCalls from '../components/GallerySkillsCalls.vue'
+import GallerySimulatorsSettings from '../components/GallerySimulatorsSettings.vue'
 import GalleryWebSearchCalls from '../components/GalleryWebSearchCalls.vue'
 import GalleryWebSearchShowcase from '../components/GalleryWebSearchShowcase.vue'
 import GallerySpecimen from '../components/GallerySpecimen.vue'
@@ -28,7 +29,7 @@ import {
 } from '@jush-agent/web-ui/settings/sections'
 import GallerySettingsProviders from '../components/GallerySettingsProviders.vue'
 import { createSettingsState, gallerySessions, incompleteProviders, mockProviders } from '../fixtures/settings'
-import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
+import { galleryPageHost, openExaSignIn, skillsPlugin, simulatorsPlugin, webPlugin } from '../fixtures/plugins'
 import { PLUGIN_PAGES } from '../generated/pages'
 import { providePageHost, withPluginSections } from '@jush-agent/web-ui/plugins/page'
 import { useGalleryView } from '../gallery-views'
@@ -181,6 +182,10 @@ sharedKeys.providerDetailOpen = true
 const connecting = createSettingsState()
 connecting.selectedProviderId = 'claude-code'
 connecting.providerDetailOpen = true
+/** Antigravity Compat, whose CLI keeps the conversations with each account. */
+const keeping = createSettingsState()
+keeping.selectedProviderId = 'antigravity-compat'
+keeping.providerDetailOpen = true
 const incomplete = createSettingsState()
 incomplete.providers = incompleteProviders()
 incomplete.selectedProviderId = 'google'
@@ -259,7 +264,7 @@ const noMailSessions = reactive<SettingsSessionHost>({
 // fixture's Plugins page has their plugin on, as the product's do.
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(full.skills), web: webPlugin(full.web) },
+    { skills: skillsPlugin(full.skills), web: webPlugin(full.web), mobile: simulatorsPlugin(full.simulators) },
     { openLink: openExaSignIn },
   ),
 )
@@ -351,7 +356,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Devices · Direct Channel"
-        note="A device’s row names it and says its system and its state; the reason waits on the device’s own page, which the row opens and whose back button returns to the list. The page’s header names the device and its state, Connected via This Computer, LAN or P2P by the kind of path the peer stands on, or Connected via relay, its dot the state’s colour, green while online whichever path; its icon is as tall as the name and status lines together. Connection is one group of rows, as macOS’s Wi-Fi settings: Route, Automatic, Prefer P2P or Relay Only, with one line for the chosen one; P2P, while the device is online and not Relay Only, its subtitle why it is not connected, in the design table’s words, or the kind and the address it is connected through, LAN · 192.168.1.20, with Try Again, there without a P2P connection and loading only for the attempt it started, and Details…, which opens Connection Details; and Latency, both paths’ figures from this browser’s last measurement, the peer’s path by its kind, with when they were taken under them, Not measured before the first and Measuring… while it runs, with Measure, which measures again and is loading only for the measurement it started; showing the page measures nothing, only Measure and a change of the path in use do, and the figures stay until the new ones replace them. studio-pc was never measured from this browser; it runs Windows with its account’s limited rights, so Administrator rights reads No, with Request, which is busy while the prompt shows on the device, whoever asked, and the row reads Yes once it was allowed there; front-desk’s Windows account is not an administrator, so its row reads No and says why, with no Request. Rename… renames; Replace… opens the pairing dialog to swap a new runner into the same slot while keeping its name, projects and conversations; Revoke… asks first, and the device leaves the list. build-01 is offline: its header gives the command that starts it, with Copy, and, since lingering is off for its user, says it starts only once alex logs in, with the command that turns lingering on. lab-workstation-with-a-long-hostname runs no systemd: its header says that it won’t start Jush by itself after a restart, and why, whatever its state. gpu-worker is ephemeral: its row marks it Ephemeral and its Device group shows a Lifecycle row saying it is revoked after 10 min offline. Set alex-mbp’s path to see each state, LAN, This Computer and P2P being the three kinds of P2P path; the Cloud’s page says only that it is connected via relay."
+        note="A device’s row names it and says its system and its state; the reason waits on the device’s own page, which the row opens and whose back button returns to the list. The page’s header names the device and its state, Connected via This Computer, LAN or P2P by the kind of path the peer stands on, or Connected via relay, its dot the state’s colour, green while online whichever path; its icon is as tall as the name and status lines together. Connection is one group of rows, as macOS’s Wi-Fi settings: Route, Automatic, Prefer P2P or Relay Only, with one line for the chosen one; P2P, while the device is online and not Relay Only, its subtitle why it is not connected, in the design table’s words, or the kind and the address it is connected through, LAN · 192.168.1.20, with Try Again, there without a P2P connection and loading only for the attempt it started, and Details…, which opens Connection Details; and Latency, both paths’ figures from this browser’s last measurement, the peer’s path by its kind, with when they were taken under them, Not measured before the first and Measuring… while it runs, with Measure, which measures again and is loading only for the measurement it started; showing the page measures nothing, only Measure and a change of the path in use do, and the figures stay until the new ones replace them. studio-pc was never measured from this browser; it runs Windows with its account’s limited rights, so Administrator rights reads No, with Request, which is busy while the prompt shows on the device, whoever asked, and the row reads Yes once it was allowed there; front-desk’s Windows account is not an administrator, so its row reads No and says why, with no Request. Rename… renames; Replace… opens the pairing dialog to swap a new runner into the same slot while keeping its name, projects and conversations; Revoke… asks first, and the device leaves the list. build-01 is offline: its header gives the command that starts it, with Copy, and, since lingering is off for its user, says it starts only once alex logs in, with the command that turns lingering on. lab-workstation-with-a-long-hostname runs no systemd: its header says that it won’t start Jush by itself after a restart, and why, whatever its state. gpu-worker is restricted and ephemeral: its row marks it Restricted and Ephemeral, its Device group shows Access (switching Restricted to Full asks for confirmation; Full to Restricted applies at once) and Lifecycle (revoked after 10 min offline). Set alex-mbp’s path to see each state, LAN, This Computer and P2P being the three kinds of P2P path; the Cloud’s page says only that it is connected via relay."
       >
         <div class="flex w-full max-w-2xl flex-col gap-4">
           <Segmented v-model="directScenario" :options="DIRECT_SCENARIOS" size="sm" />
@@ -366,6 +371,7 @@ const noCredentials = createCredentialState([])
               :claim-device="directDevices.claim"
               @show="directDevices.shown.value = $event"
               @set-route="directDevices.setRoute"
+              @set-restricted="directDevices.setRestricted"
               @try-now="directDevices.tryNow"
               @measure="directDevices.measure"
               @revoke="directDevices.revoke"
@@ -475,6 +481,15 @@ const noCredentials = createCredentialState([])
       >
         <div class="h-[640px] w-full max-w-4xl @container rounded-xl border border-line bg-surface-dialog p-6">
           <GallerySettingsProviders :state="connecting" />
+        </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Providers · Conversations Kept by the CLI"
+        note="Antigravity Compat’s CLI keeps each conversation with the account that started it, so its page has no Rotation for its two accounts and no Share. alex@family.example, on a machine of its own, is signed out: Sign In Again asks first, saying a new machine leaves its conversations behind. alex@example.com is on the shared Subscriptions machine: a proxy chosen for it says the same before it signs in again. Unlike Antigravity’s, its Add Account warns of no terms."
+      >
+        <div class="h-[640px] w-full max-w-4xl @container rounded-xl border border-line bg-surface-dialog p-6">
+          <GallerySettingsProviders :state="keeping" />
         </div>
       </GallerySection>
 
@@ -654,7 +669,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Credentials"
-        note="About two hundred credentials in a wide rail beside the one selected. The rail searches names, notes and visible values; Sort By orders it by name, use or addition, under letter or age headings that stay at the top while the list scrolls. An entry’s second line is its first visible value, else its note. ⌘-click and Shift-click select several, which the detail deletes together; on a phone, Select does. New Credential creates one at once, with a missing password, and opens it. Every field saves as it is left: a field’s name is edited in place, a secret takes a new value and never shows it, and a field emptied is missing again. A name another credential has is refused under Name. Every write waits a beat."
+        note="About two hundred credentials in a wide rail beside the one selected. The rail searches names, notes and visible values; Sort By orders it by name, use or addition, under letter or age headings that stay at the top while the list scrolls. An entry’s second line is its first visible value, else its note. ⌘-click and Shift-click select several, which the detail deletes together; on a phone, Select does. New Credential creates one at once, with a missing password, and opens it. Every field saves as it is left. Edit a field’s name in place. Show reveals only the secret you’re typing. A stored secret shows dots without a Show button, and a field emptied is missing again. A name another credential has is refused under Name. Every write waits a beat."
       >
         <div class="h-[36rem] max-w-4xl rounded-xl border border-line bg-surface p-6">
           <GalleryCredentials :state="full.credentials" />
@@ -771,6 +786,22 @@ const noCredentials = createCredentialState([])
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
             <GalleryWebSearchCalls />
+          </div>
+        </GallerySpecimen>
+      </GallerySection>
+
+      <GallerySection
+        title="Simulators"
+        note="The simulators plugin’s page over a plugin of its own. Human input starts off, as a new user finds it, and turns on or off after a beat, its switch working until then. The agent has no command for it. Each connected device lists the phones its adb knows: one ready, one on a cable, which has no Disconnect, one whose person has not allowed debugging and one offline; a device without phones says so. Disconnect works until its phone is gone from the list. Connect a Phone… opens the dialog: a phone reads each QR code after five seconds; studio-pc doesn’t find the phone it paired, so the dialog asks for its address; the pairing code 000000 is refused, and nothing answers at port 9. In the narrow one, studio-pc’s phones can’t be read at first, and Retry reads them."
+      >
+        <GallerySpecimen variant="Wide" wide>
+          <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">
+            <GallerySimulatorsSettings />
+          </div>
+        </GallerySpecimen>
+        <GallerySpecimen variant="On, Narrow · 360px">
+          <div class="w-[360px] max-w-full rounded-xl border border-line bg-surface-dialog p-4">
+            <GallerySimulatorsSettings human-input :failing="['studio']" />
           </div>
         </GallerySpecimen>
       </GallerySection>

@@ -1,11 +1,12 @@
 //! One run: the request, then the Messages API's event stream mapped onto
 //! provider events (`crates/provider-common/src/contract.rs`).
 
-use std::{collections::HashMap, sync::Arc};
+use std::{cell::Cell, collections::HashMap, sync::Arc};
 
 use jush_provider_common::{
-    CallEvent, CallOutcome, EarlyEnd, ErrorCode, InferenceRequest, OpaqueStep, PromptCache, ProviderEvent, ProviderFailure, ToolCall, encode_body,
-    http_failure, read_http_failure, tagged_wire,
+    CallEvent, CallOutcome, EarlyEnd, ErrorCode, InferenceRequest, OpaqueStep, PromptCache, ProviderEvent, ProviderFailure, Sending, ToolCall,
+    read_http_failure, tagged_wire,
+    files::Named,
     wire::{
         NonEmpty, ReportedString, Tagged, decode_tagged,
         messages::{CallUsage, MessagesUsage},
@@ -49,60 +50,55 @@ pub(crate) fn run(
             .as_ref()
             .filter(|_| matches!(request.prompt_cache, PromptCache::Session { .. }))
             .map(CacheTtl::duration);
-        // A body with images is megabytes of base64, built off the core.
         let form = shared.models.of(&request.model_id).thinking_form;
         let ttl = shared.cache_ttl.clone();
+        let sent = Cell::new(0);
+        let sending = Sending {
+            label: LABEL,
+            http: &http,
+            clock: &*shared.clock,
+            // A thinking block's signature binds everything before it as it was
+            // written: a picture's bytes, and each file of the same picture,
+            // count as different content. One that changed its form would have
+            // every later request refused.
+            files: None,
+            form: &shared.form,
+            sent: &sent,
+        };
         let controls = shared.binding_controls;
-        let encoded = match encode_body(LABEL, move || {
-            request::encode(&request, form, ttl.as_ref().map(CacheTtl::as_str), controls)
-        })
-        .await
-        {
-            Ok(encoded) => encoded,
+        let encode = move |request: &InferenceRequest, _: &Named| {
+            let encoded = request::encode(request, form, ttl.as_ref().map(CacheTtl::as_str), controls);
+            (encoded.body.into(), encoded.binding)
+        };
+        let sending = sending.send(Arc::new(request), encode, |body, binding| {
+            let mut post = http.post(shared.messages_url.clone()).for_conversation(conversation.as_deref());
+            if let Some(key) = &shared.api_key {
+                post = post.header("x-api-key", key.clone());
+            }
+            if binding {
+                post = post.header("anthropic-beta", request::THINKING_BINDING_BETA);
+            }
+            post.header("anthropic-version", ANTHROPIC_VERSION)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "text/event-stream")
+                .body(body)
+        });
+        let response = tokio::select! {
+            biased;
+            () = cancel.cancelled() => None,
+            response = sending => Some(response),
+        };
+        yield ProviderEvent::Call(CallEvent::Sent(sent.get()));
+        let Some(response) = response else {
+            return;
+        };
+        let response = match response {
+            Ok(response) => response,
             Err(failure) => {
                 yield ProviderEvent::Error(failure);
                 return;
             }
         };
-        let mut send = http.post(shared.messages_url.clone()).for_conversation(conversation.as_deref());
-        if let Some(key) = &shared.api_key {
-            send = send.header("x-api-key", key.clone());
-        }
-        if encoded.binding {
-            send = send.header("anthropic-beta", request::THINKING_BINDING_BETA);
-        }
-        let send = send
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "text/event-stream")
-            .body(encoded.body)
-            .send();
-        let sent = tokio::select! {
-            biased;
-            () = cancel.cancelled() => None,
-            sent = send => Some(sent),
-        };
-        let Some(sent) = sent else {
-            return;
-        };
-        let response = match sent {
-            Ok(response) => response,
-            Err(error) => {
-                yield ProviderEvent::Error(ProviderFailure::transport(LABEL, error));
-                return;
-            }
-        };
-        if !response.status().is_success() {
-            let failure = tokio::select! {
-                biased;
-                () = cancel.cancelled() => None,
-                failure = http_failure(response, LABEL, read_http_failure, &*shared.clock) => Some(failure),
-            };
-            if let Some(failure) = failure {
-                yield ProviderEvent::Error(failure);
-            }
-            return;
-        }
         if let Some(lifetime) = lifetime {
             yield ProviderEvent::CacheLifetime(lifetime);
         }

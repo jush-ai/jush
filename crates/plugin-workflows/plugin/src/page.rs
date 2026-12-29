@@ -18,7 +18,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use serde_json::Value;
 
 use crate::board::{BoardSchema, ConversationBoard};
-use crate::protocol::{KeptWorkflowList, ListWorkflows, ListedWorkflows, WorkflowChoice, WorkflowsState};
+use crate::protocol::{KeptWorkflowList, ListWorkflows, ListedWorkflows, SortBoard, WorkflowChoice, WorkflowsState};
 use crate::search::{Found, NoDirectory, Workflows, coming_back, search, starting};
 use crate::store::{KeptBoard, KeptList, Store};
 
@@ -161,10 +161,10 @@ impl Lists {
         port: &PluginPort,
         conversation: &ConversationId,
     ) -> Result<WorkflowsState, PluginError> {
-        let kept = store.conversation(port, conversation).await?;
+        let mut kept = store.conversation(port, conversation).await?;
         let place = place(port, conversation).await?;
         let Some(device) = port.device().await? else {
-            let board = board(None, kept.board);
+            let board = board(None, kept.take_board());
             return Ok(WorkflowsState { choice: kept.choice, list: KeptWorkflowList::Unknown, worktree: None, board });
         };
         let project = place.worktree_of().unwrap_or(&place.directory);
@@ -187,7 +187,8 @@ impl Lists {
             WorkflowChoice::Workflow { id, .. } => schema_in(project_list.as_ref(), id),
             WorkflowChoice::Default | WorkflowChoice::None => None,
         };
-        let board = board(schema, kept.board);
+        let rows = store.board(port, conversation, &mut kept, schema.is_some()).await?;
+        let board = board(schema, rows);
         Ok(WorkflowsState { choice: kept.choice, list, worktree, board })
     }
 
@@ -198,10 +199,10 @@ impl Lists {
         store: &Store,
         port: &PluginPort,
         device: &DeviceId,
-        ListWorkflows { directory, chosen }: ListWorkflows,
+        ListWorkflows { directory, chosen, refresh }: ListWorkflows,
     ) -> Result<ListedWorkflows, PluginError> {
         let directory = directory.as_str();
-        let list = match store.list(port, device, directory).await? {
+        let list = match if refresh { None } else { store.list(port, device, directory).await? } {
             Some(kept) => Ok(kept),
             None => self.first(store, port, device, directory).await?,
         };
@@ -286,6 +287,7 @@ impl Lists {
             }
             choice => choice,
         };
+        let inherited = options.is_none();
         let choice = if let Some(options) = options {
             let crate::protocol::WorkflowOptions { choice } = serde_json::from_value(options)
                 .map_err(|error| PluginError::Usage { message: format!("the options do not read: {error}") })?;
@@ -313,17 +315,17 @@ impl Lists {
                 choice => choice,
             }
         };
-        store.change_conversation(port, conversation, |kept| kept.choice = choice).await?;
+        store.initial(port, conversation, choice, inherited).await?;
         Ok(())
     }
 }
 
 /// Who picks a conversation's workflow.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Picker {
     User,
     /// The main agent, which leaves No Subagents, the user's choice, alone.
-    Agent,
+    Agent(String),
 }
 
 /// Makes `choice` the conversation's, and once its agents' commands follow,
@@ -335,9 +337,15 @@ pub(crate) async fn choose(
     choice: WorkflowChoice,
     picker: Picker,
 ) -> Result<bool, PluginError> {
+    let view = crate::binding::view(port, conversation).await?;
+    if view.member.is_some() || matches!(view.owner, crate::binding::Owner::Project(_)) {
+        return Err(PluginError::failed("only the user can change a project's worker pool in the Workflow menu"));
+    }
+    let job = match picker { Picker::Agent(job) => Some(job), Picker::User => None };
+    let user = job.is_none();
     let (chosen, changed) = store
-        .change_conversation(port, conversation, |kept| {
-            let may = picker == Picker::User || kept.choice != WorkflowChoice::None || choice == WorkflowChoice::None;
+        .change_bound(port, conversation, Some(&view.owner), job, |kept| {
+            let may = user || kept.choice != WorkflowChoice::None || choice == WorkflowChoice::None;
             if may {
                 kept.choice = choice;
             }
@@ -345,7 +353,6 @@ pub(crate) async fn choose(
         })
         .await?;
     if changed {
-        port.changed(Scope::Conversation).await?;
         port.subagents_changed().await?;
     }
     Ok(chosen)
@@ -366,9 +373,21 @@ pub(crate) async fn user_chooses(
             message: "The conversation is archived".to_owned(),
         });
     }
-    remember(store, port, facts.project.map(|project| project.id), choice.clone()).await?;
-    choose(store, port, conversation, choice, Picker::User).await?;
+    choose(store, port, conversation, choice.clone(), Picker::User).await?;
+    remember(store, port, facts.project.map(|project| project.id), choice).await?;
     Ok(())
+}
+
+/// A board gets a record with its first row. Sorting and clearing rows
+/// leave that record and its schema in place, even while the workflow is away.
+pub(crate) async fn sort_board(
+    store: &Store, port: &PluginPort, conversation: &ConversationId, change: SortBoard,
+) -> Result<(), PluginError> {
+    change.validate().map_err(|report| crate::refused(report.to_string()))?;
+    let view = crate::binding::view(port, conversation).await?;
+    store.update_board(port, conversation, &view.owner, &change.choice, None, |board| {
+        if let Some(board) = board { board.sort = change.sort }
+    }).await
 }
 
 /// `remember`: the choice the next conversation in `project` starts with.
@@ -385,17 +404,18 @@ pub(crate) async fn remember(
 }
 
 /// The board of a conversation whose workflow has `schema`, or none: its
-/// rows under the workflow's columns, or rows an earlier workflow left, under
+/// rows under the workflow's columns, or its own earlier rows under
 /// the columns they were written with.
 pub(crate) fn board(schema: Option<BoardSchema>, kept: Option<KeptBoard>) -> Option<ConversationBoard> {
     let enabled = schema.is_some();
-    let (schema, rows) = match (schema, kept) {
-        (Some(schema), kept) => (schema, kept.map(|kept| kept.rows).unwrap_or_default()),
-        (None, Some(kept)) if !kept.rows.is_empty() => (kept.schema, kept.rows),
+    let (schema, rows, sort) = match (schema, kept) {
+        (Some(schema), Some(kept)) => (schema, kept.rows, kept.sort),
+        (Some(schema), None) => (schema, Vec::new(), None),
+        (None, Some(kept)) if !kept.rows.is_empty() => (kept.schema, kept.rows, kept.sort),
         (None, _) => return None,
     };
     let BoardSchema { title, built_in, columns } = schema;
-    Some(ConversationBoard { enabled, built_in, title, columns, rows })
+    Some(ConversationBoard { enabled, built_in, title, columns, rows, sort })
 }
 
 fn schema_in(kept: Option<&KeptList>, id: &str) -> Option<BoardSchema> {

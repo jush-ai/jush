@@ -373,7 +373,8 @@ pub(crate) fn start(
     args: Vec<OsString>,
 ) -> std::io::Result<Box<dyn uucore::context::UtilityRun>> {
     // Killing the child cancels this, which kills what COMMAND runs.
-    let cancellation = control.scope.cancellation.child_token();
+    let caller = control.scope.cancellation.clone();
+    let cancellation = caller.child_token();
     let killed = cancellation.clone();
     let part = UtilityControl {
         scope: control.scope.part(),
@@ -418,7 +419,9 @@ pub(crate) fn start(
                         if let Some(status) = child.try_wait()? {
                             return Ok(crate::scope::shell_status(status));
                         }
-                        if killed.is_cancelled() {
+                        // A signal that stopped the caller too leaves COMMAND
+                        // to end in its own time.
+                        if killed.is_cancelled() && !caller.is_cancelled() {
                             scope.stop.abort();
                         }
                         // Dropping the child kills what it runs.

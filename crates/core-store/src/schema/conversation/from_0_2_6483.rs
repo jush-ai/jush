@@ -27,7 +27,7 @@ fn conversation_from_0_2_6483(transaction: &Transaction<'_>, _: &dyn ReadBlob) -
         let mut changed = false;
         if let Some(Value::Array(queue)) = value.get_mut("queue") {
             for message in queue {
-                changed |= sent_by_schedule(message);
+                changed |= crate::records::schedules_sent(message);
             }
         }
         if changed {
@@ -35,17 +35,4 @@ fn conversation_from_0_2_6483(transaction: &Transaction<'_>, _: &dyn ReadBlob) -
         }
     }
     Ok(())
-}
-
-/// `message` naming the schedule's run that sent it as the schedules
-/// plugin's facts; false for one no schedule sent.
-fn sent_by_schedule(message: &mut Value) -> bool {
-    let Value::Object(fields) = message else {
-        return false;
-    };
-    let Some(run) = fields.remove("schedule") else {
-        return false;
-    };
-    fields.insert("sentBy".to_owned(), serde_json::json!({ "plugin": "schedules", "facts": run }));
-    true
 }

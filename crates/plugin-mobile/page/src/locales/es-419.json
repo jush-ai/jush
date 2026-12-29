@@ -1,6 +1,38 @@
 {
   "window": { "name": "Simuladores" },
-  "open": { "listFailed": "No se pudieron cargar los simuladores", "loading": "Cargando simuladores…", "none": "No hay simuladores", "here": "Abierto", "running": "En ejecución", "elsewhere": "Otro chat lo tiene abierto.", "unavailable": "No disponible", "opening": "Abriendo {name}…", "booting": "Iniciando {name}…" },
+  "open": { "listFailed": "No se pudieron cargar los simuladores", "loading": "Cargando simuladores…", "none": "No hay simuladores", "here": "Abierto", "running": "En ejecución", "elsewhere": "Otro chat lo tiene abierto.", "unavailable": "No disponible", "opening": "Abriendo {name}…", "booting": "Iniciando {name}…", "phoneScreen": "Pantalla del teléfono", "newVirtualDisplay": "Nueva pantalla virtual" },
+  "virtualDisplay": { "name": "{phone} · Pantalla virtual {number}", "new": "{phone} · Pantalla virtual" },
+  "settings": {
+    "keywords": "simulador, emulador, teléfono, Android, iPhone, entrada humana, tocar, deslizar, escribir, human input",
+    "humanInput": "Entrada humana",
+    "humanInputDescription": "El agente y Skydive tocan, deslizan y escriben con el ritmo y los movimientos de una persona. Se aplica a los dispositivos que se abran a partir de ahora.",
+    "connectPhone": "Conectar un teléfono…",
+    "phonesOn": "Teléfonos en {device}",
+    "loadingPhones": "Cargando teléfonos…",
+    "phonesFailed": "No se pudieron cargar los teléfonos",
+    "noPhones": "No hay teléfonos",
+    "disconnect": "Desconectar",
+    "trouble": { "unauthorized": "Permite la depuración en el teléfono", "offline": "Sin conexión", "not-answering": "No responde" }
+  },
+  "connect": {
+    "title": "Conectar un teléfono a {device}",
+    "way": "Forma de conexión",
+    "qrCode": "Código QR",
+    "pairingCode": "Código de vinculación",
+    "address": "Dirección",
+    "qrCodeHint": "En el teléfono, abre “Opciones para desarrolladores › Depuración inalámbrica › Vincular dispositivo mediante código QR”. El teléfono y {device} deben estar en la misma red.",
+    "waiting": "Esperando el teléfono…",
+    "scanFailed": "No se pudo vincular el teléfono. Vuelve a intentarlo y escanea el nuevo código QR.",
+    "pairingCodeHint": "En el teléfono, abre “Opciones para desarrolladores › Depuración inalámbrica › Vincular dispositivo con un código de vinculación” y escribe lo que muestra.",
+    "addressHint": "Para un teléfono ya vinculado. Escribe la dirección IP y el puerto que muestra “Depuración inalámbrica”.",
+    "pairedHint": "El teléfono está vinculado, pero {device} no lo encontró en la red. Escribe la dirección IP y el puerto que muestra “Depuración inalámbrica”.",
+    "addressField": "Dirección IP y puerto",
+    "badAddress": "Escribe la dirección IP y el puerto como los muestra el teléfono.",
+    "badCode": "Escribe los seis dígitos que muestra el teléfono.",
+    "cancel": "Cancelar",
+    "retry": "Reintentar",
+    "connect": "Conectar"
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Girar a la izquierda",
@@ -45,7 +77,9 @@
     "control": "El simulador no pudo hacer eso",
     "open": "No se pudo abrir el simulador",
     "save": "No se pudo guardar el archivo",
-    "deviceFilesUnreachable": "No se puede acceder a los archivos del dispositivo en este momento."
+    "deviceFilesUnreachable": "No se puede acceder a los archivos del dispositivo en este momento.",
+    "setHumanInput": "No se pudo cambiar la entrada humana",
+    "disconnectPhone": "No se pudo desconectar el teléfono"
   },
   "reasons": {
     "invalid_input": "El simulador no puede aceptar eso.",
@@ -62,6 +96,9 @@
     "io_error": "No se pudo escribir el archivo en el dispositivo.",
     "driver_error": "El simulador no pudo hacer eso.",
     "device_lost": "El simulador se detuvo.",
+    "adb_missing": "Este dispositivo no tiene adb.",
+    "pairing_failed": "El teléfono no aceptó el código. Obtén uno nuevo en el teléfono e inténtalo de nuevo.",
+    "phone_unreachable": "El dispositivo no puede conectarse a ese teléfono. Comprueba que ambos estén en la misma red y que el teléfono permita la depuración.",
     "cancelled": "Se canceló la solicitud.",
     "mobile_unavailable": "Los simuladores no pudieron iniciarse en este dispositivo.",
     "capture_failed": "No se pudo mostrar la pantalla del simulador.",

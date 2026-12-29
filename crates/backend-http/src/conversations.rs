@@ -15,6 +15,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
+use jush_backend_product_store::conversations::ReadStatus;
 use jush_backend_user_shard::list::conversations::{Made, apply_patch, create as make, fork as make_fork};
 use jush_backend_user_shard::list::search::search as find;
 use jush_backend_user_shard::list::{ConversationList, ListRefusal, listed_conversation, listed_conversations};
@@ -225,7 +226,7 @@ pub(super) async fn fork(
 
 /// `POST /conversations/:id/read { revision }`: acknowledges the output the
 /// page showed, and what waits for the user there, 204. The read revision
-/// only moves forward; a revision beyond the conversation's output answers
+/// only moves forward; a revision beyond the output and notifications answers
 /// 409 `invalid_revision`. An acknowledgement that changes nothing announces
 /// nothing.
 pub(super) async fn read(
@@ -244,16 +245,16 @@ pub(super) async fn read(
         .await
         .map_err(ApiError::conversation_unreadable)?
         .unwrap_or_default();
-    if revision > output {
-        return Err(ApiError::new(
+    let waits = record.waits.last().copied();
+    let list = services.product_stores.of(&user).await?;
+    match list.mark_conversation_read(record.id.clone(), output, revision, waits).await? {
+        ReadStatus::Advanced => services.sync.mark(&user, Part::Conversation(record.id)),
+        ReadStatus::Unchanged => {}
+        ReadStatus::BeyondCurrent => return Err(ApiError::new(
             StatusCode::CONFLICT,
             ErrorCode::InvalidRevision,
             "Cannot read beyond current output",
-        ));
-    }
-    let waits = record.waits.last().copied();
-    if services.product_stores.of(&user).await?.mark_conversation_read(record.id.clone(), revision, waits).await? {
-        services.sync.mark(&user, Part::Conversation(record.id));
+        )),
     }
     Ok(StatusCode::NO_CONTENT)
 }

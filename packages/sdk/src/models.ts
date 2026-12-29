@@ -57,7 +57,7 @@ export interface UsageReportOptions {
   conversations?: string[]
   /**
    * The numbers of the agents of `conversations` whose calls it counts: 0
-   * for a main agent, a subagent's `number` in `conversation.agents`;
+   * for a main agent, a subagent's `number` in `subagents.of(conversation).agents`;
    * every call of them when absent, none when empty.
    */
   agents?: number[]

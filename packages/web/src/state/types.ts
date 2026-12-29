@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-agent/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-agent/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-agent/web-ui/infra/slot'
-import type { ConversationMetadata, ListedTarget, CostWindow, DeviceKind, RecentCost, SuggestedReplies } from '@jush-agent/protocol'
+import type { ConversationMetadata, ListedTarget, CostWindow, DeviceKind, RecentCost, SubagentIdentity, SuggestedReplies } from '@jush-agent/protocol'
 import type { WorkflowChoice } from '@jush-agent/plugin-workflows'
 import type { HeldTranscript } from '@jush-agent/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -176,13 +176,24 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
    */
   attachmentDescriptions: Record<string, ConversationAttachment>
   /**
+   * Per-subagent attachment descriptions keyed by subagent conversation id,
+   * isolating each independent child's `a1..aN` sequence from the parent's.
+   */
+  subagentAttachments: Record<string, Record<string, ConversationAttachment>>
+  /**
    * The facts of the plugins' reply blocks its replies name, by `tag:id`,
    * such as `widget:w1`, null for a block the user does not have: what the
    * transcript's frames and pages bring. A block's facts never change, so
    * they stand once held.
    */
   replyBlockFacts: Record<string, unknown>
+  /**
+   * Per-subagent reply-block facts keyed by subagent conversation id.
+   */
+  subagentReplyBlocks: Record<string, Record<string, unknown>>
   subagents: SubagentRecord[]
+  /** Identity when this conversation is itself a subagent conversation. */
+  subagent?: SubagentIdentity
   /** The child the Agents window shows; null when it shows none. */
   shownSubagent: string | null
   /**
@@ -247,6 +258,8 @@ export interface Device extends DeviceReport {
   elevationPrompt: boolean
   /** Whether this paired device is revoked automatically after staying offline for 10 minutes. */
   ephemeral: boolean
+  /** Whether this paired device is attach-only and denied all backend account RPCs. */
+  restricted: boolean
   /** Its mark, with the number it shows (`deviceMarkOf`); null for the Cloud. */
   mark: DeviceMark | null
 }
@@ -255,6 +268,8 @@ export type Project = SidebarProject & {
   deviceId: string
   /** The workspace it is in. */
   workspaceId: string
+  /** Server-reported live subagent counts grouped by workflow id across every conversation in this project. */
+  runningSubagents?: readonly { workflowId?: string; count: number }[]
 }
 
 /**

@@ -4,17 +4,18 @@
 
 use jush_command_protocol::{
     BrowserProfile, ColorScheme, CommandCaller, CommandContext, CommandLocale,
-    DEVICE_SCOPE, PROVIDER_SCOPE_PREFIX,
+    DEVICE_SCOPE_PREFIX, PROVIDER_SCOPE_PREFIX,
 };
-use jush_web_api_protocol::ids::{ConversationId, ProviderId};
+use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProviderId};
 
 use jush_core_store::StorageError;
 use jush_core_store::store::CoreStore;
 
 /// The locale commands receive while the preferences hold none.
-pub fn default_locale() -> CommandLocale {
+pub fn default_locale(share_local_time: bool) -> CommandLocale {
     CommandLocale {
         time_zone: "UTC".into(),
+        share_local_time,
         languages: vec!["en-US".into()],
     }
 }
@@ -53,8 +54,8 @@ pub async fn provider_context(
 /// The context of the owner's script on a device, which belongs to no
 /// conversation (`crates/core-device-access/src/scripts.rs`): it names the
 /// device's scope.
-pub async fn device_context(store: &CoreStore) -> Result<CommandContext, StorageError> {
-    context(store, DEVICE_SCOPE.to_owned(), CommandCaller::User {}).await
+pub async fn device_context(store: &CoreStore, device: &DeviceId) -> Result<CommandContext, StorageError> {
+    context(store, format!("{DEVICE_SCOPE_PREFIX}{device}"), CommandCaller::User {}).await
 }
 
 async fn context(
@@ -72,6 +73,7 @@ async fn context(
         locale,
         color_scheme,
         browser_profile: None,
+        settings: store.command_settings().await?,
     })
 }
 
@@ -88,8 +90,12 @@ pub struct Reported {
 /// What the preferences say now, each part the default before one is saved.
 pub async fn reported(store: &CoreStore) -> Result<Reported, StorageError> {
     let preferences = store.preferences().await?;
+    let share_local_time = preferences.shares_local_time();
     Ok(Reported {
-        locale: preferences.command_locale.unwrap_or_else(default_locale),
+        locale: match preferences.command_locale {
+            Some(locale) => CommandLocale { time_zone: locale.time_zone, languages: locale.languages, share_local_time },
+            None => default_locale(share_local_time),
+        },
         color_scheme: preferences.color_scheme.unwrap_or(DEFAULT_COLOR_SCHEME),
     })
 }

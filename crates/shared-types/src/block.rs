@@ -546,6 +546,10 @@ pub struct SentBy {
     /// The plugin's id.
     #[garde(length(min = 1))]
     pub plugin: String,
+    /// Whether an answer to this message should notify the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[garde(skip)]
+    pub unread: bool,
     /// What the plugin says of the message, for the page that knows the
     /// plugin to read.
     #[garde(skip)]
@@ -556,6 +560,17 @@ pub struct SentBy {
 /// core's, says of it for the page that knows the source; the model never
 /// sees it.
 pub type SourceFacts = serde_json::Map<String, Value>;
+
+/// The owner interprets the address. It is not authorization: the host
+/// checks it when admitting an opening and again when taking the input.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputGuard {
+    #[garde(length(min = 1))]
+    pub owner: String,
+    #[garde(skip)]
+    pub address: SourceFacts,
+}
 
 /// What one context source told the node before a request, which the model
 /// receives as a user message.
@@ -945,7 +960,8 @@ pub enum WakeupPlacement {
 serde_plain::derive_display_from_serialize!(WakeupPlacement);
 serde_plain::derive_fromstr_from_deserialize!(WakeupPlacement);
 
-/// A human steer, written at a continuation boundary. Its id is the steer's.
+/// A steer from the user, a program or a plugin, written at a continuation
+/// boundary. Its id is the steer's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SteerBlock {
@@ -976,6 +992,16 @@ pub struct SteerBlock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub comments: Vec<MessageComment>,
+    /// The plugin that sent it, as a `user` block's; absent for a steer the
+    /// user or a program wrote.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "SentBy")]
+    #[garde(dive)]
+    pub sent_by: Option<SentBy>,
     /// The labels its program gave it, as a `user` block's; omitted when
     /// there are none.
     #[serde(default, skip_serializing_if = "Labels::is_empty")]
@@ -1618,6 +1644,15 @@ pub struct ShellCommand {
     #[serde(rename = "description")]
     pub title: String,
     pub script: String,
+}
+
+impl ShellCommand {
+    /// How a saved call asked its command to report, including older
+    /// calls that didn't have all the fields needed to show the script.
+    pub fn starts_service(input: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(input).ok()
+            .and_then(|input| input["service"].as_bool()).unwrap_or_default()
+    }
 }
 
 impl ToolCallBlock {

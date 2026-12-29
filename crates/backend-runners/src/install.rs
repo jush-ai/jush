@@ -459,9 +459,13 @@ $jushHanded = $null
 $jushArtifacts = @{
 @ARTIFACTS@
 }
-switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
-  'Arm64' { $jushTarget = 'aarch64-pc-windows-msvc' }
-  'X64' { $jushTarget = 'x86_64-pc-windows-msvc' }
+# The system's architecture as Windows records it for the machine, whatever
+# process this is. .NET's RuntimeInformation does not tell it: in a Windows
+# PowerShell window, PSReadLine's own type of that name, which has no
+# architecture, is found first.
+switch ([Environment]::GetEnvironmentVariable('PROCESSOR_ARCHITECTURE', 'Machine')) {
+  'ARM64' { $jushTarget = 'aarch64-pc-windows-msvc' }
+  'AMD64' { $jushTarget = 'x86_64-pc-windows-msvc' }
   default { throw 'Unsupported runner architecture' }
 }
 # A server's release may lack this platform's runner, as a development
@@ -638,10 +642,10 @@ function Install-JushGit {
   if (-not $everyone) {
     try {
       $choices = @(
-        [Management.Automation.Device.ChoiceDescription]::new('&Every user', 'Asks for an administrator''s name and password.'),
-        [Management.Automation.Device.ChoiceDescription]::new('&Me only', 'Installs in your own folder and asks for nothing.')
+        [Management.Automation.Host.ChoiceDescription]::new('&Every user', 'Asks for an administrator''s name and password.'),
+        [Management.Automation.Host.ChoiceDescription]::new('&Me only', 'Installs in your own folder and asks for nothing.')
       )
-      $everyone = $Device.UI.PromptForChoice('Git for Windows', 'Jush runs the utilities of Git for Windows, such as ls and grep, and it is not installed. Install it for:', $choices, 1) -eq 0
+      $everyone = $Host.UI.PromptForChoice('Git for Windows', 'Jush runs the utilities of Git for Windows, such as ls and grep, and it is not installed. Install it for:', $choices, 1) -eq 0
     } catch {
       $everyone = $false
     }

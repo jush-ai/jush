@@ -245,6 +245,8 @@ pub struct DirectAdmission {
 /// Whose a job is, recorded when it starts and read by its calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobOrigin {
+    /// The shell job that owns the command, also across `device shell` hops.
+    pub invoking_job: String,
     /// The device that started the job.
     pub device: DeviceKey,
     /// What the job's declared commands receive.
@@ -342,6 +344,10 @@ impl Eq for Link {}
 pub struct WeakLink(Weak<Inner>);
 
 impl WeakLink {
+    pub(crate) fn upgrade(&self) -> Option<Link> {
+        self.0.upgrade().map(Link)
+    }
+
     /// Whether `link` is the connection this names.
     pub fn is(&self, link: &Link) -> bool {
         Weak::ptr_eq(&self.0, &Rc::downgrade(&link.0))
@@ -419,8 +425,9 @@ struct State {
     residents: HashMap<String, ResidentEntry>,
     artifact_requests: HashSet<String>,
     numbers_requests: HashSet<String>,
-    /// The manifest this connection last carried, which later jobs share.
-    manifest: Option<String>,
+    /// The hashes of the manifests this connection carried, which later jobs
+    /// share.
+    manifests: HashSet<String>,
     /// The runner's own count of its jobs, from its last pong.
     pong_jobs: u64,
     /// The subscriptions the connection's pages hold.
@@ -461,10 +468,10 @@ enum Liveness {
     Paused,
 }
 
-/// The id a prefetch of `release` waits for its answer under, apart from
-/// every request's own.
-fn prefetch_id(release: &str) -> String {
-    format!("prefetch:{release}")
+/// What the prefetch `id` waits for its answer under, apart from every
+/// request's own id.
+fn prefetch_id(id: &str) -> String {
+    format!("prefetch:{id}")
 }
 
 /// What a reply must be.
@@ -483,6 +490,7 @@ pub(crate) enum Expected {
     JobMediaRead,
     DirectOffer,
     Http,
+    Connect,
 }
 
 pub(crate) enum Answer {
@@ -652,6 +660,10 @@ impl<E: Clone, C> Shared<E, C> {
             .hints
             .last()
             .map(|(_, hint)| hint.clone())
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.state.borrow().end.is_some()
     }
 
     pub(crate) fn ended(&self) -> Option<E> {
@@ -875,7 +887,7 @@ impl Link {
 
     /// Stops a job the backend has no command for, as a stop does: `TERM`,
     /// then `KILL` after five seconds; its exit releases its directory.
-    fn stop_unknown(&self, job: String) {
+    pub(crate) fn stop_unknown(&self, job: String) {
         self.post(&Inbound::JobKill {
             job_id: job.clone(),
             signal: Some(wire::Signal::Terminate),
@@ -1149,8 +1161,8 @@ impl Link {
     /// Asks the runner to download runner release `release` ahead, whose
     /// executable for its target has `sha256` and `size`, and the programs
     /// of the release's `programs` (`crates/runner/src/update.rs`): done once
-    /// they are in place, or why the executable is not. The runner names its
-    /// answer by the release, which stands for the request's id.
+    /// they are in place, or why the executable is not. The digest of what is
+    /// asked for is the request's id, which the runner's answer names.
     pub async fn prefetch(
         &self,
         release: &str,
@@ -1158,10 +1170,13 @@ impl Link {
         size: u64,
         programs: Option<CommandCatalog>,
     ) -> Result<(), DeviceError> {
-        let answered = self.wait_for(prefetch_id(release), Expected::Prefetch)?;
         let packages = programs.as_ref().map(CommandCatalog::packages).unwrap_or_default();
+        let id = jush_command_protocol::canonical_digest(&(release, &packages))
+            .map_err(|error| DeviceError::failed(None, error.to_string()))?;
+        let answered = self.wait_for(prefetch_id(&id), Expected::Prefetch)?;
         self.0.state.borrow_mut().next_programs = programs;
         self.send(&Inbound::Prefetch {
+            id,
             release: release.to_owned(),
             sha256: sha256.to_owned(),
             size,
@@ -1178,11 +1193,15 @@ impl Link {
     pub fn tell_conversation_release(&self, conversation: &str, over: bool) {
         let link = self.clone();
         let conversation = conversation.to_owned();
-        self.spawn("conversation release", async move {
-            let asked = std::time::Instant::now();
-            let result = link.release_conversation(&conversation, over).await;
-            link.told("conversation", &conversation, 0, asked, result);
-        });
+        self.spawn("conversation release", async move { link.told_conversation_release(&conversation, over).await });
+    }
+
+    /// [`Self::tell_conversation_release`], which ends once the runner
+    /// answered or cannot: for many conversations, told one after another.
+    pub async fn told_conversation_release(&self, conversation: &str, over: bool) {
+        let asked = std::time::Instant::now();
+        let result = self.release_conversation(conversation, over).await;
+        self.told("conversation", conversation, 0, asked, result);
     }
 
     /// Tells the runner, in the background, to stop the residents of
@@ -1396,6 +1415,27 @@ impl Link {
         }
     }
 
+    /// Asks the runner to connect from its device to `host` at `port` over
+    /// TCP, and waits until it did; the connection then takes what `input`
+    /// carries and gives `output` what it reads.
+    pub async fn connect(
+        &self,
+        host: String,
+        port: u16,
+        input: wire::PipeRef,
+        output: wire::PipeRef,
+    ) -> Result<(), DeviceError> {
+        self.call(Expected::Connect, |id| Inbound::Connect {
+            id,
+            host,
+            port,
+            input,
+            output,
+        })
+        .await
+        .map(drop)
+    }
+
     /// Tells the page of peer `peer` what the runner said of it; a page
     /// that went has nobody to tell.
     fn tell_peer(&self, peer: &str, event: PeerEvent) {
@@ -1453,7 +1493,7 @@ impl Link {
     }
 
     /// Sends a job's `start`, after the manifest of its `commands` when the
-    /// connection did not carry that one last. The runner keeps every
+    /// connection has not carried that one. The runner keeps every
     /// manifest the connection carried and the start names the one it pins.
     pub(crate) fn send_job_start(
         &self,
@@ -1462,19 +1502,21 @@ impl Link {
     ) -> Result<(), DeviceError> {
         let sent = (|| {
             if let Some(commands) = commands
-                && self.sent_manifest().as_deref() != Some(commands.hash())
+                && !self.0.state.borrow().manifests.contains(commands.hash())
             {
                 self.send(&Inbound::Manifest {
                     manifest: commands.wire().clone(),
                 })?;
-                self.set_sent_manifest(Some(commands.hash().to_owned()));
+                self.0.state.borrow_mut().manifests.insert(commands.hash().to_owned());
             }
             self.send(start)
         })();
-        if sent.is_err() {
-            // What the runner received is uncertain: the next job sends its
+        if sent.is_err()
+            && let Some(commands) = commands
+        {
+            // What the runner received is uncertain: the next job sends the
             // manifest again.
-            self.set_sent_manifest(None);
+            self.forget_manifest(commands.hash());
         }
         sent
     }
@@ -1533,6 +1575,7 @@ impl Link {
             Expected::JobMediaRead => "job_media_read",
             Expected::DirectOffer => "direct_offer",
             Expected::Http => "http",
+            Expected::Connect => "connect",
         };
         let kind = match expected {
             Expected::Fs(_) => "fs",
@@ -1600,13 +1643,10 @@ impl Link {
         f(&mut StateView(&mut state))
     }
 
-    /// The manifest hash this connection last carried.
-    pub(crate) fn sent_manifest(&self) -> Option<String> {
-        self.0.state.borrow().manifest.clone()
-    }
-
-    pub(crate) fn set_sent_manifest(&self, hash: Option<String>) {
-        self.0.state.borrow_mut().manifest = hash;
+    /// The runner may not hold the manifest `hash`: the next job that pins it
+    /// sends it again.
+    fn forget_manifest(&self, hash: &str) {
+        self.0.state.borrow_mut().manifests.remove(hash);
     }
 
     /// Routes one message from the runner.
@@ -1641,7 +1681,7 @@ impl Link {
                 };
                 // A runner announces a job's media again on each new
                 // connection; the backend keeps each number once.
-                self.0.device_jobs.with(&job_id, |job| {
+                self.0.device_jobs.receiving(&job_id, |job| {
                     let mut media = job.media.borrow_mut();
                     if media.iter().any(|medium| medium.number == number) {
                         return;
@@ -1658,11 +1698,11 @@ impl Link {
                     });
                 });
             }
-            Outbound::Prefetched { release } => {
-                self.answer(&prefetch_id(&release), Expected::Prefetch, Answer::Done);
+            Outbound::Prefetched { id } => {
+                self.answer(&prefetch_id(&id), Expected::Prefetch, Answer::Done);
             }
-            Outbound::PrefetchFailed { release, reason } => {
-                self.refuse(&prefetch_id(&release), DeviceError::failed(None, reason));
+            Outbound::PrefetchFailed { id, reason } => {
+                self.refuse(&prefetch_id(&id), DeviceError::failed(None, reason));
             }
             Outbound::SyncDone { id, error } => match error {
                 None => self.answer(&id, Expected::Sync, Answer::Done),
@@ -1731,7 +1771,10 @@ impl Link {
             Outbound::HttpAnswered { id, status, headers } => {
                 self.answer(&id, Expected::Http, Answer::Http(HttpHead { status, headers }));
             }
-            Outbound::HttpFailed { id, message } => self.refuse(&id, DeviceError::failed(None, message)),
+            Outbound::HttpFailed { id, message } | Outbound::ConnectFailed { id, message } => {
+                self.refuse(&id, DeviceError::failed(None, message));
+            }
+            Outbound::Connected { id } => self.answer(&id, Expected::Connect, Answer::Done),
             Outbound::Usage { usage } => {
                 self.0.usage.send_replace(Some(usage));
             }
@@ -1897,8 +1940,8 @@ impl Link {
                                 .map(|commands| commands.hash().to_owned())
                         })
                         .flatten();
-                    if pinned.is_some() && self.sent_manifest() == pinned {
-                        self.set_sent_manifest(None);
+                    if let Some(pinned) = pinned {
+                        self.forget_manifest(&pinned);
                     }
                 }
                 for call in self.0.session.calls_of(&job_id) {
@@ -1912,11 +1955,10 @@ impl Link {
                     files,
                     path_changes,
                     files_truncated,
-                        };
-                // The exit of a job the backend has no command for, or one
-                // it heard already over a connection that ended, releases
-                // the job's directory.
-                if !self.0.device_jobs.exited(&job_id, end) {
+                };
+                // A repeated exit may still be waiting for a save. Only
+                // an unknown job can be released here.
+                if !self.0.device_jobs.exited(self, &job_id, end) {
                     self.post(&Inbound::JobRelease { job_id });
                 }
             }
@@ -2543,7 +2585,13 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.link.0.state.borrow_mut().waiting.remove(&self.id);
+        // The same request asked again, as a prefetch is, took this one's
+        // place under its id, and still waits for the answer to both.
+        self.receiver.close();
+        let waiting = &mut self.link.0.state.borrow_mut().waiting;
+        if waiting.get(&self.id).is_some_and(|waiting| waiting.answer.is_closed()) {
+            waiting.remove(&self.id);
+        }
     }
 }
 

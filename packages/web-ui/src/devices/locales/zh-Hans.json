@@ -85,6 +85,7 @@
     "notReported": "尚未报告",
     "runner": "运行器",
     "runnerUpdates": "它会在下次连接时自行更新。",
+    "access": "访问权限",
     "lifecycle": "生命周期",
     "ephemeral": "临时设备",
     "ephemeralValue": "临时设备 · 离线 10 分钟后自动撤销",
@@ -152,7 +153,19 @@
     "replaceSetupHint": "在新设备上启动运行器以替换“{device}”。设备名称、项目和对话都会保留，如果原运行器仍在线，它将自行卸载。",
     "replaceCodeHint": "输入新运行器显示的配对码。",
     "replaceDoneHint": "新设备已接替“{device}”，现在可以使用了。",
-    "replaceAction": "替换设备"
+    "replaceAction": "替换设备",
+    "access": "访问权限"
+  },
+  "access": {
+    "full": "完全",
+    "restricted": "受限",
+    "fullDescription": "此设备上的命令可使用你的账户、凭据和其他设备。",
+    "restrictedDescription": "无法运行账户命令、读取凭据、访问其他设备或接收同步的技能。"
+  },
+  "allowFull": {
+    "title": "允许“{device}”获得完全访问权限？",
+    "action": "允许完全访问",
+    "body": "此设备上运行的命令将能读取你的凭据、访问其他设备并查看对话。请仅在信任的计算机上授予完全访问权限。"
   },
   "revoke": {
     "title": "撤销此设备？",

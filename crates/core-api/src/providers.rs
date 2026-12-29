@@ -82,6 +82,8 @@ pub fn refused(refusal: ProviderRefusal) -> ApiError {
         | ProviderRefusal::Headers(_)
         | ProviderRefusal::VendorHeader { .. }
         | ProviderRefusal::ConnectsDirectly(_)
+        | ProviderRefusal::KeepsSessions(_)
+        | ProviderRefusal::NeverRotates(_)
         | ProviderRefusal::KeyFamily(_)
         | ProviderRefusal::Order => {
             return ApiError::invalid_body(message);
@@ -98,6 +100,7 @@ pub fn refused(refusal: ProviderRefusal) -> ApiError {
         }
         ProviderRefusal::UnknownVendor(_) => (StatusCode::BAD_REQUEST, ErrorCode::UnknownVendor),
         ProviderRefusal::UnknownDevice => (StatusCode::BAD_REQUEST, ErrorCode::DeviceNotFound),
+        ProviderRefusal::RestrictedDevice(_) => (StatusCode::CONFLICT, ErrorCode::RestrictedDevice),
         ProviderRefusal::LoginFamily(_)
         | ProviderRefusal::SubscriptionOnly
         | ProviderRefusal::OwnModels(_) => (StatusCode::BAD_REQUEST, ErrorCode::SubscriptionOnly),
@@ -153,6 +156,7 @@ pub(crate) async fn catalog(
             name: family_name(family).to_owned(),
             connects_through: provider_registry.families().connects_through(family),
             forbids_third_party: provider_registry.families().forbids_third_party(family),
+            keeps_sessions: provider_registry.families().keeps_sessions(family),
             login_methods: provider_registry.families().login_methods(family).to_vec(),
             runs_on_machine: provider_registry
                 .family(family)

@@ -1,48 +1,34 @@
-//! A conversation's live tree: its root and every live child, the connections
+//! A conversation's live tree: its root and its side questions, the connections
 //! attached to it, the frames its sessions' events become, and its eviction
 //! once it has stayed detached and quiescent.
 //!
-//! The supervisor operations on its children are in [`supervisor`], and its
-//! commands' live output in [`live`].
+//! Only side questions live beside the root. They share the root's path
+//! without copying its history.
 //!
-//! Every node of the tree, the root, a child or a side question, is one kind of
-//! agent session on the conversation's one socket:
-//!
-//! - A node's transcript goes only to a connection that follows it, at the
-//!   version the page holds ([`following`], [`connection::Follows`]), the
-//!   root's too, so opening a conversation whose five children each hold
-//!   megabytes of output costs the latest page of the nodes it shows.
-//! - What a page shows of every agent, its phase, wait, calls being written,
-//!   context and cost, is its entry in the tree's agents ([`agents`]), which
-//!   every connection that follows the agents follows by version.
-//! - A child's blocks never reach another session's inference transcript: the
-//!   parent never receiving a child's tool history is what subagents are for.
-//!
-//! A connection that closes only detaches. A tree detached and quiescent for
-//! `ServerConfig::idle_tree` is disposed, saving its checkpoints, and the next
-//! open restores it as after a restart. A live child or a running command is
-//! not quiescent, so only an idle root is evicted.
+//! A connection that closes only detaches. After `ServerConfig::idle_tree`
+//! detached and quiescent, the tree can go only if no one holds admission
+//! and its checkpoint is on disk. The next open restores that checkpoint.
+//! A running command or side question is not quiescent.
 
 mod agents;
 mod following;
 mod live;
-mod profiles;
 mod reading;
-mod setups;
 mod sides;
-mod supervisor;
 mod told;
-mod wakes;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     rc::{Rc, Weak},
     sync::Arc,
     time::Duration,
 };
 
-use jush_agent_session::{Continuation, LatestPage, ModelSwitch, SessionEvent, Settle, Status, Subscription};
+use jush_agent_session::{
+    AgentMessageDelivery, AgentMessageError, AgentSession, Continuation, LatestPage, ModelSwitch, Notice,
+    SessionEvent, Settle, Status, SteerError, Subscription,
+};
 use jush_agent_store::{AgentTreeStore, NodeRecord, StoreError};
 use jush_agent_tools::{DeviceResolver, shell_status};
 use jush_agent_transcript::IdSource;
@@ -51,101 +37,122 @@ use jush_conversation_lane_protocol::{
 };
 use jush_device_interface::{PageState, PageView, RegisterError, ShellEnvironment};
 use jush_shared_gates::{ActivityGate, KeyedSerialGate, Reservation};
-use jush_shared_types::{Clock, CommandId, ModelSelection, NodeId, SessionPhase};
+use jush_shared_types::{
+    Timestamp,
+    AgentMessage, Clock, CommandId, ModelSelection, NodeId, QueuedMessage, SessionPhase,
+};
 use futures_util::future::join_all;
 use tokio::sync::watch;
 use tokio_util::task::{AbortOnDropHandle, TaskTracker};
 
 pub use self::agents::{KeptAgents, SideCard};
 pub(crate) use self::following::{Following, compare_stored};
-pub(crate) use self::profiles::{Deleted, ListedProfile, ProfileAnswer};
-pub(crate) use self::setups::Reach;
 pub use self::sides::{AskError, side_instruction};
-pub use self::wakes::Wake;
-pub(crate) use self::supervisor::{ShownAgent, StartInput, Stop, TreeEntry, list_text};
-use self::{agents::Agents, live::LiveOutput, reading::OutputReadings, sides::Side, supervisor::{Child, Summary}};
-use super::{AgentServer, ProductPrompt, ResolveError, connection::{Follows, Outbox}};
+use self::{agents::Agents, live::LiveOutput, reading::OutputReadings, sides::Side};
+use super::{AgentServer, ProductPrompt, Recovery, ResolveError, connection::{Follows, Outbox}};
 use crate::{
     Node,
     node::{self, AssembleError, Instructions, NodeRole, NodeSpec, Origin, TreePrompt},
 };
 
-/// A conversation's live tree.
+/// Message used when an operation arrives while the tree is disposing.
+pub(super) const OWNER_CLOSING: &str = "the conversation is closing";
+
+/// Loops `session.abort()` until no running turn or queued message remains.
+/// The steers that wait go first: each would open a turn after the stop.
+pub(super) async fn stop_all(session: &AgentSession) {
+    session.clear_pending_steers();
+    session.clear_message_queue();
+    while session.abort().await.target.is_some() {}
+}
+
+/// A committed stop wins over a checkpoint written before it. Do not
+/// replay that queue, even when the next open is for a new assignment.
+/// Keep command results as context, not as a reason to run the model.
+pub(super) async fn cancel_input(
+    session: &dyn jush_agent_store::SessionStore, checkpoint: &mut jush_agent_store::Checkpoint,
+) -> Result<(), StoreError> {
+    let state = &mut checkpoint.state;
+    if state.queue.is_empty() && state.agent_inputs.is_empty() && state.reports.is_empty() {
+        return Ok(());
+    }
+    let withdrawn_schedules = state.queue.drain(..)
+        .filter(|message| message.sent_by.is_some()).map(|message| message.id).collect();
+    state.agent_inputs.clear();
+    state.next_turn_reports.append(&mut state.reports);
+    session.save(jush_agent_store::CheckpointUpdate {
+        state: state.clone(), block_count: checkpoint.block_count(), withdrawn_schedules,
+        changed_blocks: Vec::new(), moved_from: None, version: false,
+    }).await
+}
+
+/// Result of delivering a wake message to a conversation's tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeReceipt {
+    /// The node that received the message.
+    pub node: NodeId,
+    /// True when the message was persisted into a failed turn without
+    /// waking the recipient because that turn's failure has not passed yet.
+    pub held: bool,
+}
+
+/// A queued message starts a turn. `Now` cuts the current turn short;
+/// `Steer` joins it at the next boundary instead. A notice always names
+/// its actual recipient before delivery.
+pub enum Wake<'a> {
+    Queue(QueuedMessage),
+    Now(QueuedMessage),
+    Steer { message: QueuedMessage, order_by: Option<String> },
+    Notice(Notice<'a>, AgentMessage),
+}
+
+/// A conversation's live tree (its root session and any side questions).
 pub struct Tree<H: DeviceResolver> {
     server: Weak<AgentServer<H>>,
     root: Rc<Node<H>>,
-    /// Every live child at any depth, by id; with the root, the agent
-    /// directory (`crates/agent-server/src/server/tree/supervisor.rs`). A
-    /// closing child stays until its close is committed.
-    children: RefCell<HashMap<NodeId, Rc<Child<H>>>>,
-    /// The children that left the directory and whose close is not complete
-    /// yet, its notice on its way to the parent: a send waits for one here
-    /// as for one closing in the directory, before it reopens it.
-    leaving: RefCell<HashMap<NodeId, Rc<Child<H>>>>,
-    /// Every live side question, by its node: beside the agent directory, never
-    /// in it.
+    /// Timestamp of the most recent session event on the root node (for `idle (s)`).
+    last_event_at: Rc<Cell<Timestamp>>,
+    /// Timestamp when the root node entered its current `Execution` state.
+    execution_since: Rc<Cell<(jush_agent_session::Execution, Timestamp)>>,
+    /// Every live side question, by its node.
     sides: RefCell<HashMap<NodeId, Rc<Side<H>>>>,
     /// What each closed side question asked, which the conversation's agent
     /// learns of.
     closed_sides: RefCell<HashMap<NodeId, sides::ClosedSide>>,
-    /// Every agent of the conversation as its metadata lists it.
+    /// Every agent of the conversation (root and side questions) as its
+    /// metadata lists it.
     agents: Rc<Agents>,
-    /// Every child of the tree, live and closed, by number: read from the
-    /// store when the tree opens, and changed in the step that changes a
-    /// child, so a page's read of the conversation lists them without an await.
-    summaries: RefCell<BTreeMap<u64, Summary>>,
-    /// Bumped whenever a child starts or closes, which every supervision
-    /// and the eviction watch.
+    /// Bumped whenever a side question starts or closes.
     changes: watch::Sender<u64>,
-    /// Serializes the starts of each node's children.
+    /// Serializes the starts of side questions.
     starts: KeyedSerialGate<NodeId>,
-    /// Serializes the passes that bring children's setups current (`setups`).
-    setups: tokio::sync::Mutex<()>,
     /// Serializes refreshes of the tree's installed command sets so concurrent
-    /// plugin or subagent switches never install stale commands.
+    /// plugin switches never install stale commands.
     commands_refresh: tokio::sync::Mutex<()>,
-    /// One more at each of those passes.
-    setups_epoch: Cell<u64>,
-    /// The starts under way past their owner's check, by owner: a node
-    /// with one is not quiescent, as if the child were live already.
-    starting: RefCell<HashMap<NodeId, usize>>,
-    /// The closed children whose completion their parent has not accepted
-    /// yet, by parent: the tree works until it has, as the completion wakes
-    /// the parent, and a parent with one is not quiescent, as if the child
-    /// were live still.
-    delivering: RefCell<HashMap<NodeId, usize>>,
-    /// The starts past the check of the live limit whose child is not yet
-    /// in `children`, which that check, in this tree and in every other of
-    /// the user's, counts as live.
-    admitted: Cell<usize>,
-    /// Starts past their reservation, and closes: what dispose waits for.
+    /// Lifecycle tasks awaited at disposal.
     lifecycle: TaskTracker,
-    /// Every action of the tree holds a lease on it, and so does a child's
-    /// creation; a target switch or an archive reserves it.
+    /// Every action of the tree holds a lease on it; a target switch or an
+    /// archive reserves it.
     admission: ActivityGate,
     store: Rc<dyn AgentTreeStore>,
     clock: Arc<dyn Clock>,
     ids: Rc<dyn IdSource>,
     disposing: Cell<bool>,
     /// Whether the tree has back what it had when it closed: its commands,
-    /// children and side questions ([`Self::continue_restored`]).
+    /// and side questions ([`Self::continue_restored`]).
     restored: watch::Sender<bool>,
     sink: Rc<FrameSink>,
     /// The commands whose new output waits for the pages.
     live: Rc<LiveOutput>,
-    /// The shells of closed children while a command of theirs still stops
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`), each under the
-    /// key it was kept with.
+    /// The shells of closed side questions while a command of theirs still stops.
     stopping: RefCell<HashMap<u64, StoppingShells>>,
-    /// The key the next shells kept for a closed child go under.
     next_stopping: Cell<u64>,
     /// The root session's events as frames, until the tree is dropped.
     _frames: Subscription,
     /// Changes when a path of the tree is cut, by an edit, a Regenerate, a
     /// switch of versions, a retry or any other rewrite.
     pub(super) paths: watch::Sender<u64>,
-    /// Tells the pages which children a cut path moved on or off the
-    /// current path.
+    /// Notifies the product when the root's path is cut.
     _paths: AbortOnDropHandle<()>,
     /// Disposes the tree once it has stayed detached and quiescent.
     _eviction: AbortOnDropHandle<()>,
@@ -153,20 +160,18 @@ pub struct Tree<H: DeviceResolver> {
     _working: AbortOnDropHandle<()>,
     /// Sends the commands' new output to the attached connections.
     _live: AbortOnDropHandle<()>,
-    /// Sends the root's request output to the attached connections.
     /// Each node's request output, which its pages are sent as it changes.
     readings: Rc<OutputReadings>,
     _reading: AbortOnDropHandle<()>,
 }
 
-/// The shells of a child that closed while its commands still ran
-/// (`crates/agent-server/src/server/tree/supervisor.rs`).
+/// The shells of a node that closed while its commands still ran.
 ///
 /// The pages see each command stopping, any agent can look at it or stop it,
 /// and its environment records its end when its runner reports it.
 pub(crate) struct StoppingShells {
-    /// The closed child whose commands they are.
-    subagent: NodeId,
+    /// The closed side question whose commands they are.
+    node: NodeId,
     environments: Vec<Rc<dyn ShellEnvironment>>,
     /// Forgets them once each of their commands ended.
     _ends: AbortOnDropHandle<()>,
@@ -392,12 +397,14 @@ impl FrameSink {
 /// Why a conversation could not be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum OpenError {
+    #[error("The agent server is shutting down")]
+    Closing,
     #[error(transparent)]
     Resolve(#[from] ResolveError),
     #[error(transparent)]
     Assemble(#[from] AssembleError),
-    /// The product's commands cannot take the `jush agent` group.
-    #[error("the jush agent commands cannot be added: {0}")]
+    /// The product's commands cannot take the `jush shell` group.
+    #[error("the jush shell commands cannot be added: {0}")]
     Commands(#[from] RegisterError),
     /// The product could not say what the tree opens with.
     #[error("the commands the conversation opens with cannot be read: {0}")]
@@ -410,8 +417,8 @@ pub(crate) enum OpenError {
 pub(crate) enum CommandPlace<H: DeviceResolver> {
     /// A node's shells hold it.
     Held(Rc<Node<H>>),
-    /// The shells of a child that closed while it ran hold it until its
-    /// runner reports its end (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// The shells of a node that closed while it ran hold it until its
+    /// runner reports its end.
     Stopping(Rc<dyn ShellEnvironment>),
     /// It ended, its end was given, and the store keeps how it ended.
     Stored,
@@ -420,75 +427,92 @@ pub(crate) enum CommandPlace<H: DeviceResolver> {
 }
 
 impl<H: DeviceResolver> Tree<H> {
-    /// Whether this conversation holds any live or archived subagent.
-    pub(crate) fn has_subagents(&self) -> bool {
-        !self.children.borrow().is_empty() || !self.summaries.borrow().is_empty()
+    /// Timestamp of the most recent session event observed on this tree's root.
+    pub fn last_event_at(&self) -> Timestamp {
+        self.last_event_at.get()
     }
 
-    /// Resolves the active [`super::commands::SubagentCapability`] for a node
-    /// of this tree.
-    pub(crate) async fn subagent_capability(
-        &self,
-        server: &AgentServer<H>,
-        role: NodeRole,
-        node_can_spawn: bool,
-    ) -> super::commands::SubagentCapability {
-        let spawning = server.spawning_allowed(self.root.id()).await;
-        super::commands::SubagentCapability::for_node(
-            role,
-            node_can_spawn,
-            spawning,
-            self.has_subagents(),
-        )
+    /// Current execution state and the timestamp when the root entered it.
+    pub fn execution_since(&self) -> (jush_agent_session::Execution, Timestamp) {
+        self.execution_since.get()
     }
 
-    /// Re-reads the latest product toolset and subagent permission state under
-    /// a per-tree lock and applies the resulting command set synchronously to
-    /// every live node of the tree (root, children, and side questions).
+    /// Serialize reads and installation so a late refresh cannot roll the
+    /// tree back to an earlier toolset.
     pub(crate) async fn refresh_commands(
         &self,
         server: &Rc<AgentServer<H>>,
     ) -> Result<(), String> {
         let _guard = self.commands_refresh.lock().await;
-        let toolset = server.toolset(self.root.id()).await?;
-        let inherited = toolset.commands;
-        let spawning = server.spawning_allowed(self.root.id()).await;
-        let has_subagents = self.has_subagents();
-        let children = self
-            .children
-            .borrow()
-            .values()
-            .map(|child| child.node().clone())
-            .collect::<Vec<_>>();
-        let sides = self
-            .sides
-            .borrow()
-            .values()
-            .map(|side| side.node().clone())
-            .collect::<Vec<_>>();
-        let nodes = std::iter::once((self.root.clone(), NodeRole::Root, true))
-            .chain(children.into_iter().map(|node| {
-                let can_spawn = node.record().can_spawn_subagents;
-                (node, NodeRole::Child, can_spawn)
-            }))
-            .chain(
-                sides
-                    .into_iter()
-                    .map(|node| (node, NodeRole::Side, false)),
-            );
-        for (node, role, can_spawn) in nodes {
-            let capability = super::commands::SubagentCapability::for_node(
-                role,
-                can_spawn,
-                spawning,
-                has_subagents,
-            );
-            let commands = server
-                .runtime_commands(&inherited, capability)
-                .map_err(|error| error.to_string())?;
-            node.replace_commands(inherited.clone(), commands, capability);
+        let result = self.install_commands(server).await;
+        let root = self.root.id();
+        if self.listed(server) {
+            let mut incomplete = server.incomplete_commands.borrow_mut();
+            if matches!(result, Ok(true)) {
+                incomplete.remove(root);
+            } else {
+                incomplete.insert(root.clone());
+            }
         }
-        Ok(())
+        result.map(|_| ())
+    }
+
+    /// A tree can be evicted and replaced while a settings read awaits.
+    fn listed(&self, server: &AgentServer<H>) -> bool {
+        server.trees.borrow().get(self.root.id()).is_some_and(|tree| std::ptr::eq(&**tree, self))
+    }
+
+    /// An edit can commit before an opening tree is listed. Reconcile
+    /// the model with its settings even on that first refresh.
+    async fn follow_model(&self, server: &AgentServer<H>, model: &ModelSelection) -> bool {
+        if *model == self.root.session().latest_model() {
+            return true;
+        }
+        let root = self.root.id();
+        match server.prepare_switch(root, model.clone()).await {
+            Ok(Some(switch)) => {
+                if self.listed(server) {
+                    server.switch_model(root, switch).await;
+                } else {
+                    switch.discard().await;
+                }
+                true
+            }
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(
+                    event = "conversation.model_switch_failed", conversation = %root, %error,
+                    "could not prepare the selected model"
+                );
+                false
+            }
+        }
+    }
+
+    async fn install_commands(&self, server: &Rc<AgentServer<H>>) -> Result<bool, String> {
+        let root = self.root.id();
+        let setup = server.control().setup(root).await?;
+        let mut complete = true;
+        if let Some(model) = setup.as_ref().and_then(|setup| setup.model.as_ref()) {
+            complete = self.follow_model(server, model).await;
+        }
+        let inherited = server.toolset(root, false).await?.commands;
+        let commands = server.runtime_commands(&inherited).map_err(|error| error.to_string())?;
+        let sides = if !self.sides.borrow().is_empty() {
+            let inherited = server.toolset(root, true).await?.commands;
+            let commands = server.runtime_commands(&inherited).map_err(|error| error.to_string())?;
+            Some((inherited, commands))
+        } else { None };
+        if self.listed(server) {
+            self.root.apply_root_setup(setup);
+            complete &= self.root.replace_commands(inherited, commands);
+            if let Some((inherited, commands)) = sides {
+                for side in self.sides.borrow().values() {
+                    complete &= side.node().replace_commands(inherited.clone(), commands.clone());
+                }
+            }
+        }
+        Ok(complete)
     }
 
     /// Gives every node of the tree the product's `prompt` from its next
@@ -509,48 +533,56 @@ impl<H: DeviceResolver> Tree<H> {
     ) -> Result<(Rc<Self>, Option<Continuation>), OpenError> {
         let deps = &server.deps;
         let commands_epoch = server.commands_epoch();
-        let toolset = server.toolset(root).await.map_err(OpenError::Toolset)?;
+        let toolset = server.toolset(root, false).await.map_err(OpenError::Toolset)?;
         let inherited = toolset.commands.clone();
         let store = (deps.stores)(root);
         let admission = ActivityGate::new();
-        let model = deps.providers.selection(root).await?;
-        let stored = Origin::stored(store.as_ref(), root)
+        let root_setup = server.control().setup(root).await.map_err(OpenError::Toolset)?;
+        let model = match root_setup.as_ref().and_then(|setup| setup.model.clone()) {
+            Some(profile_model) => profile_model,
+            None => deps.providers.selection(root).await?,
+        };
+        let mut stored = Origin::stored(store.as_ref(), root)
             .await
             .map_err(AssembleError::from)?;
-        let subagents = store.subagents().await.map_err(AssembleError::from)?;
-        let spawning = server.spawning_allowed(root).await;
-        let capability = super::commands::SubagentCapability::for_node(
-            NodeRole::Root,
-            true,
-            spawning,
-            !subagents.is_empty(),
-        );
-        let commands = server.runtime_commands(&inherited, capability)?;
-        let selections: Vec<ModelSelection> = subagents.iter().map(|stored| stored.model().clone()).collect();
-        let models = deps.subagents.runs_on(&selections).await;
-        let mut summaries = BTreeMap::new();
-        for (stored, runs_on) in subagents.into_iter().zip(models) {
-            summaries.insert(
-                stored.record.number,
-                Summary {
-                    record: stored.record,
-                    runs_on,
-                    started_on_path: stored.started_on_path,
-                    profile_unavailable: false,
-                },
-            );
+        if root_setup.as_ref().is_some_and(|setup| matches!(setup.recovery, Recovery::Stopped))
+            && let Some(Origin::Stored { checkpoint, .. }) = &mut stored
+        {
+            cancel_input(&*store.session_store(root), checkpoint).await.map_err(AssembleError::from)?;
         }
-        let origin = stored.unwrap_or_else(|| Origin::New {
+        let commands = server.runtime_commands(&inherited)?;
+        let mut origin = stored.unwrap_or_else(|| Origin::New {
             record: NodeRecord::root(root.clone(), deps.clock.now()),
             model: model.clone(),
             first_message: None,
         });
-        let runtime = deps.providers.runtime(root, &model).await?;
+        let mut runtime = deps.providers.runtime(root, &model).await?;
+        // The stored model still serves the session until the switch lands: it
+        // compacts a history the new one cannot take, as in a tree that was
+        // live when the user switched. Without its provider, which the user
+        // may have removed, the new model does.
+        let mut switched = None;
+        if let Origin::Stored { checkpoint, .. } = &mut origin
+            && checkpoint.state.model.provider_id != model.provider_id
+        {
+            match deps.providers.runtime(root, &checkpoint.state.model).await {
+                Ok(current) => switched = Some(std::mem::replace(&mut runtime, current)),
+                Err(_) => checkpoint.state.model = model.clone(),
+            }
+        }
         let sink = Rc::new(FrameSink::new());
         let live = LiveOutput::new(sink.clone(), root.clone());
         let agents = Agents::new(deps.ids.next_id(), sink.clone());
         let prompt = deps.prompts.prompt(root).await.map_err(OpenError::Prompt)?;
-        let assembled = node::assemble(NodeSpec {
+        let added_instructions = root_setup
+            .as_ref()
+            .and_then(|setup| setup.instructions.as_deref())
+            .map(Rc::from);
+        let preamble = root_setup
+            .as_ref()
+            .filter(|setup| !setup.preamble.is_empty())
+            .map(|setup| setup.preamble.clone());
+        let mut assembled = node::assemble(NodeSpec {
             origin,
             role: NodeRole::Root,
             root: root.clone(),
@@ -560,13 +592,12 @@ impl<H: DeviceResolver> Tree<H> {
             devices: deps.devices.clone(),
             instructions: Instructions {
                 product: TreePrompt::new(prompt),
-                added: None,
+                added: added_instructions,
             },
-            preamble: None,
+            preamble,
             context: deps.context.clone(),
             inherited,
             commands,
-            subagent_capability: capability,
             store: store.clone(),
             shells: deps.shells.clone(),
             feed: live.feed(None),
@@ -579,13 +610,24 @@ impl<H: DeviceResolver> Tree<H> {
         })
         .await?;
         let session = assembled.node.session().clone();
+        session.restore_inbox().await.map_err(OpenError::Toolset)?;
+        if let Some(setup) = &root_setup && let Some(continuation) = &mut assembled.continuation {
+            let running = continuation.running.iter();
+            session.end_with_work(match &setup.recovery {
+                Recovery::Active { commands, first_input } => {
+                    continuation.first_input = first_input.clone();
+                    running.filter(|command| !commands.includes(&command.job, command.started))
+                        .map(|command| command.command.clone()).chain(commands.previous().cloned()).collect()
+                }
+                Recovery::Ended | Recovery::Stopped => running.map(|command| command.command.clone())
+                    .chain(session.pending_commands()).collect(),
+            });
+        }
         if assembled.continuation.is_some() {
-            // The runtime already serves `model`'s provider. A session just
-            // restored is not closing, so it takes the switch, which holds no
-            // runtime to close either way.
+            // A session just restored is not closing, so it takes the switch.
             let _ = session.update_model(ModelSwitch {
                 model: Box::new(model),
-                runtime: None,
+                runtime: switched,
             });
         }
         let paths = watch::Sender::new(0);
@@ -600,6 +642,9 @@ impl<H: DeviceResolver> Tree<H> {
             entry.starting = session.starting();
         });
         let readings = OutputReadings::new(sink.clone());
+        let opened_at = deps.clock.now();
+        let last_event_at = Rc::new(Cell::new(opened_at));
+        let execution_since = Rc::new(Cell::new((session.execution(), opened_at)));
         let frames = session.subscribe_steps({
             let sink = sink.clone();
             let agents = agents.clone();
@@ -608,8 +653,19 @@ impl<H: DeviceResolver> Tree<H> {
             let idle_compaction_due = deps.idle_compaction_due.clone();
             let root = root.clone();
             let paths = paths.clone();
+            let clock = deps.clock.clone();
+            let last_event_at = last_event_at.clone();
+            let execution_since = execution_since.clone();
+            let observed_session = session.clone();
             // A step's frames go to each page as one change.
-            move |step: &[SessionEvent]| agents.step(|| for event in step {
+            move |step: &[SessionEvent]| agents.step(|| {
+                let now = clock.now();
+                last_event_at.set(now);
+                let exec = observed_session.execution();
+                if execution_since.get().0 != exec {
+                    execution_since.set((exec, now));
+                }
+                for event in step {
                 cut_path(&paths, event);
                 note_agent(&agents, &root, event);
                 if let SessionEvent::OutputChanged { output } = event {
@@ -629,6 +685,7 @@ impl<H: DeviceResolver> Tree<H> {
                 if let SessionEvent::IdleCompactionDue { due } = event {
                     idle_compaction_due(&root, *due);
                 }
+            }
             })
         });
         let changes = watch::Sender::new(0);
@@ -653,24 +710,26 @@ impl<H: DeviceResolver> Tree<H> {
             ));
             let sending = tokio::task::spawn_local(live::send_changes(live.clone()));
             let reading = tokio::task::spawn_local(reading::send_changes(readings.clone()));
-            let following = tokio::task::spawn_local(follow_paths(tree.clone(), paths.subscribe()));
+            let following = tokio::task::spawn_local(follow_paths(
+                tree.clone(),
+                paths.subscribe(),
+                deps.path_changed.clone(),
+            ));
+            let root_node = Rc::new(assembled.node);
+            if let Some(setup) = root_setup {
+                root_node.apply_root_setup(Some(setup));
+            }
             Self {
                 server: Rc::downgrade(server),
-                root: Rc::new(assembled.node),
-                children: RefCell::new(HashMap::new()),
-                leaving: RefCell::new(HashMap::new()),
+                root: root_node,
+                last_event_at,
+                execution_since,
                 sides: RefCell::new(HashMap::new()),
                 closed_sides: RefCell::new(HashMap::new()),
                 agents,
-                summaries: RefCell::new(summaries),
                 changes,
                 starts: KeyedSerialGate::new(),
-                setups: tokio::sync::Mutex::new(()),
                 commands_refresh: tokio::sync::Mutex::new(()),
-                setups_epoch: Cell::new(0),
-                starting: RefCell::new(HashMap::new()),
-                delivering: RefCell::new(HashMap::new()),
-                admitted: Cell::new(0),
                 lifecycle: TaskTracker::new(),
                 admission,
                 store,
@@ -704,7 +763,6 @@ impl<H: DeviceResolver> Tree<H> {
             );
         }
         tree.placement().await;
-        tree.show_subagents();
         // Read once the tree is listed, so a ledger row announced meanwhile
         // reaches it, and what was kept before it stays behind it.
         let (kept, charts) = tokio::join!(deps.agents.kept(root), deps.agents.charts(root));
@@ -723,14 +781,12 @@ impl<H: DeviceResolver> Tree<H> {
         &self.root
     }
 
-    /// The live node `id`: the root, a child at any depth, or a side
-    /// question.
+    /// The live node `id`: the root or a side question.
     pub fn node(&self, id: &NodeId) -> Option<Rc<Node<H>>> {
         if id == self.root.id() {
             return Some(self.root.clone());
         }
-        let child = self.children.borrow().get(id).map(|child| child.node().clone());
-        child.or_else(|| self.side(id).map(|side| side.node().clone()))
+        self.side(id).map(|side| side.node().clone())
     }
 
     /// Takes each live node's context usage into its entry, as its session
@@ -755,25 +811,149 @@ impl<H: DeviceResolver> Tree<H> {
         (self.agents.version(), self.agents.all(waits))
     }
 
-    /// Changes whenever a child starts or closes; closed once the tree is.
+    /// Changes whenever a side question starts or closes; closed once the tree is.
     pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
-    /// The tree's live nodes, the root first, then its children and its
-    /// side questions.
+    /// The tree's live nodes, the root first, then its side questions.
     pub fn nodes(&self) -> Vec<Rc<Node<H>>> {
-        let children = self.children.borrow();
         let sides = self.sides.borrow();
         std::iter::once(self.root.clone())
-            .chain(children.values().map(|child| child.node().clone()))
             .chain(sides.values().map(|side| side.node().clone()))
             .collect()
     }
 
+    /// Reads the root's placement and caches it in `agents`.
+    pub(crate) async fn placement(&self) {
+        if let Ok(placement) = self.root.conversation_placement().await {
+            self.agents.set_placement(Some(placement));
+        }
+    }
+
+    /// Re-reads the root's placement after a conversation target move.
+    pub(crate) async fn placement_changed(&self) {
+        self.placement().await;
+    }
+
+    /// Keeps shells of a closing side question alive until its commands end.
+    pub(super) fn keep_stopping(
+        self: &Rc<Self>,
+        record: &NodeRecord,
+        environments: Vec<Rc<dyn ShellEnvironment>>,
+    ) {
+        let commands: Vec<(Rc<dyn ShellEnvironment>, CommandId)> = environments
+            .iter()
+            .flat_map(|environment| {
+                unended_views(environment.as_ref()).map(|view| (environment.clone(), view.command_id))
+            })
+            .collect();
+        if commands.is_empty() {
+            return;
+        }
+        let key = self.next_stopping.get();
+        self.next_stopping.set(key + 1);
+        let tree = Rc::downgrade(self);
+        let ends = tokio::task::spawn_local(async move {
+            join_all(
+                commands
+                    .iter()
+                    .map(|(environment, command)| environment.ended(command)),
+            )
+            .await;
+            if let Some(tree) = tree.upgrade() {
+                let shells = tree.stopping.borrow_mut().remove(&key);
+                drop(shells);
+            }
+        });
+        self.stopping.borrow_mut().insert(
+            key,
+            StoppingShells {
+                node: record.id.clone(),
+                environments,
+                _ends: AbortOnDropHandle::new(ends),
+            },
+        );
+    }
+
+    /// Aborts the root session completely (clearing queued messages and stopping
+    /// all running commands).
+    pub async fn abort_root_completely(&self) {
+        self.root.session().retain_replies(&jush_agent_session::InputPolicy::Revoked)
+            .expect("a revocation requires no lookup");
+        stop_all(self.root.session()).await;
+        self.root.stop_waiting().await;
+        self.end_commands_with_work();
+    }
+
+    /// End the commands without waiting or waking the root with their results.
+    pub fn end_commands_with_work(&self) {
+        let session = self.root.session();
+        session.end_with_work(self.live.running().chain(session.pending_commands()).collect());
+        self.root.end_commands();
+    }
+
+    pub(super) async fn stopping_subtrees(&self) -> HashSet<NodeId> {
+        match self.store.running_nodes().await {
+            Ok(running) => running.into_iter().collect(),
+            Err(error) => {
+                self.report(format!("the commands of closed nodes were not read: {error}"));
+                HashSet::new()
+            }
+        }
+    }
+
+    /// Adopts shells of a closed side question whose commands are still stopping.
+    pub(super) async fn take_up_stopping(
+        self: &Rc<Self>,
+        record: &NodeRecord,
+        stopping: &HashSet<NodeId>,
+    ) {
+        if !stopping.contains(&record.id) {
+            return;
+        }
+        let feed = self.live.feed(Some(record.id.clone()));
+        let shells = self
+            .root
+            .take_up_closed(record, feed, |command| self.environment_of(command).is_some())
+            .await;
+        self.keep_stopping(record, shells);
+    }
+
+    /// Delivers `wake` to this tree's root session.
+    pub(crate) async fn wake(&self, wake: Wake<'_>) -> Result<WakeReceipt, String> {
+        let root_id = self.root.id().clone();
+        let session = self.root.session();
+        let held = match wake {
+            Wake::Queue(message) => {
+                drop(session.send_message(message).map_err(|error| error.to_string())?);
+                false
+            }
+            Wake::Now(message) => {
+                let id = message.id.clone();
+                drop(session.send_message(message).map_err(|error| error.to_string())?);
+                session.send_queued_message(&id);
+                false
+            }
+            Wake::Steer { message, order_by } => {
+                session.steer_ordered(message, order_by.as_deref()).map_err(|error| match error {
+                    SteerError::Closed => OWNER_CLOSING.to_owned(),
+                    SteerError::Conflict => error.to_string(),
+                })?;
+                false
+            }
+            Wake::Notice(notice, message) => match session.accept_agent_message(notice, message).await {
+                Ok(AgentMessageDelivery::Woke) => false,
+                Ok(AgentMessageDelivery::HeldByFailure) => true,
+                Err(AgentMessageError::Closed) => return Err(OWNER_CLOSING.to_owned()),
+                Err(error) => return Err(error.to_string()),
+            },
+        };
+        Ok(WakeReceipt { node: root_id, held })
+    }
+
     /// The provider entries the tree's live nodes infer with, the root's
-    /// first: a child's profile may name another entry than its parent's
-    /// (`crates/agent-server/src/node/mod.rs`).
+    /// first.
     pub fn providers(&self) -> Vec<String> {
         let mut providers: Vec<String> = Vec::new();
         for node in self.nodes() {
@@ -796,7 +976,7 @@ impl<H: DeviceResolver> Tree<H> {
     ///
     /// - Its admission is reserved, so no action starts.
     /// - The root's running action is stopped as the user's Stop would stop it.
-    /// - Every live child is aborted.
+    /// - Every live side question stops.
     /// - The root's shells end.
     ///
     /// The reservation is answered once every action has let go of the
@@ -804,12 +984,11 @@ impl<H: DeviceResolver> Tree<H> {
     /// `hold` names the transition, as the stopped calls' results say it
     /// (`crates/agent-session/src/core.rs`), such as "the Cloud is being
     /// reset".
-    pub async fn interrupt(self: &Rc<Self>, hold: &str) -> Reservation {
+    pub async fn interrupt(self: &Rc<Self>, hold: &str, until: jush_device_interface::CommandWait) -> Reservation {
         let stop = async {
             self.root.session().stop_running(hold).await;
-            self.abort_children_of(self.root.id(), Stop::User).await;
-            self.interrupt_sides(hold).await;
-            self.root.end_shells().await;
+            self.interrupt_sides(hold, until).await;
+            self.root.end_shells(until).await;
         };
         // The reservation is polled first: it takes the free permits before
         // the stopped action gives its lease back, so no waiting action
@@ -837,8 +1016,7 @@ impl<H: DeviceResolver> Tree<H> {
 
     /// Stops the conversation's command `command` as a page's stop does,
     /// through the shells of the live node that holds it, or of the closed
-    /// child it stays with while it stops
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`). The root's
+    /// node it stays with while it stops. The root's
     /// shells refuse a command nothing holds.
     pub(crate) async fn shell_abort(&self, command: &CommandId) -> Result<(), String> {
         match (self.holder(command), self.stopping_shell(command)) {
@@ -854,21 +1032,21 @@ impl<H: DeviceResolver> Tree<H> {
         }
     }
 
-    /// The node whose shells hold `command`, the root, a live child or a
+    /// The node whose shells hold `command`, the root, a live side question or a
     /// live side question.
     pub(crate) fn holder(&self, command: &CommandId) -> Option<Rc<Node<H>>> {
         self.nodes().into_iter().find(|node| node.holds(command))
     }
 
     /// The shells that hold the conversation's command `command`: a live
-    /// node's, or a closed child's while the command stops.
+    /// node's, or a closed side question's while the command stops.
     pub(crate) fn environment_of(&self, command: &CommandId) -> Option<Rc<dyn ShellEnvironment>> {
         self.holder(command)
             .and_then(|node| node.environment_of(command))
             .or_else(|| self.stopping_shell(command))
     }
 
-    /// The shells of a closed child that hold `command` while it stops.
+    /// The shells of a closed side question that hold `command` while it stops.
     fn stopping_shell(&self, command: &CommandId) -> Option<Rc<dyn ShellEnvironment>> {
         self.stopping
             .borrow()
@@ -881,7 +1059,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// Where the conversation's command `command` is, whichever agent ran it.
     ///
     /// It is held by a node's shells while it runs and until its end is given,
-    /// then by a closed child's while it stops, then known to the store, which
+    /// then by a closed side question's while it stops, then known to the store, which
     /// keeps its output.
     pub(crate) async fn command_place(&self, command: &CommandId) -> Result<CommandPlace<H>, String> {
         if let Some(node) = self.holder(command) {
@@ -906,75 +1084,41 @@ impl<H: DeviceResolver> Tree<H> {
         &self.sink
     }
 
-    /// Whether the tree will go on working by itself: a child is live, or the
-    /// root runs or waits to run.
+    /// Whether the tree will go on working by itself: the root runs or waits to run.
     pub fn works(&self) -> bool {
-        self.children_work() || !quiescent(&self.root.session().status())
+        !quiescent(&self.root.session().status())
     }
 
-    /// Whether a child is live, starting, or closed with its completion on
-    /// its way to its parent.
-    fn children_work(&self) -> bool {
-        !self.children.borrow().is_empty() || !self.starting.borrow().is_empty() || !self.delivering.borrow().is_empty()
-    }
-
-    /// Whether the conversation is running: the tree works, or a command that
-    /// is not a service still runs, since its end wakes the agent, as a
-    /// child's does, or the root has the report of one that ended still to
-    /// take in, or holds a report it has not taken in yet; so a command's end
-    /// leaves no moment of rest before its report wakes the root. A service
-    /// does not count, for it runs until stopped, nor does the root's
-    /// compaction while idle, which nobody asked for.
+    /// Whether the conversation's own tree is running: the root works, or a
+    /// command whose end it waits for still runs or has an unhandled end
+    /// report.
     pub fn is_running(&self) -> bool {
         let session = self.root.session();
         let status = session.status();
-        self.children_work()
-            || (session.phase() != SessionPhase::CompactingIdle && !quiescent(&status))
-            || self.live.awaits_commands()
+        (session.phase() != SessionPhase::CompactingIdle && !quiescent(&status))
+            || self.live.awaits_commands(&session.ending_commands())
             || status.input
             || session.awaited_commands().iter().any(|command| self.live.has_ended(command))
     }
 
-    /// Whether the conversation is known not to run. A tree that a restore
-    /// opened tells so only once its commands and children are back, since one
-    /// of them may still run.
+    /// Rest is known only after restoration. The host may still need to
+    /// wait for work outside this conversation.
     pub fn rests(&self) -> bool {
         *self.restored.borrow() && !self.is_running()
     }
 
-    /// Whether a model works in the running conversation: the root's session
-    /// runs (but for its compaction while idle) or input waits for it, the
-    /// report of a command that ended waits to be taken in, or a child
-    /// starts, delivers its completion, or has a session that runs. A
-    /// conversation that runs while none does only awaits its commands.
+    /// A conversation can still be running while only its commands work.
     pub fn agents_work(&self) -> bool {
         let session = self.root.session();
         let status = session.status();
         (session.phase() != SessionPhase::CompactingIdle && !quiescent(&status))
             || status.input
             || session.awaited_commands().iter().any(|command| self.live.has_ended(command))
-            || !self.starting.borrow().is_empty()
-            || !self.delivering.borrow().is_empty()
-            || self
-                .children
-                .borrow()
-                .values()
-                .any(|child| !quiescent(&child.node().session().status()))
     }
 
-    /// Ends every command of the tree's nodes whose start still waits for
-    /// its device, as the user's Stop does.
+    /// Ends every command of the root whose start still waits for its device.
     pub async fn stop_waiting(&self) {
-        let children: Vec<Rc<Node<H>>> = self
-            .children
-            .borrow()
-            .values()
-            .map(|child| child.node().clone())
-            .collect();
         self.root.stop_waiting().await;
-        for child in children {
-            child.stop_waiting().await;
-        }
     }
 
     pub fn runs_commands(&self) -> bool {
@@ -985,7 +1129,8 @@ impl<H: DeviceResolver> Tree<H> {
     /// command of it runs, which is the conversation's work as well
     /// (`crates/core/src/lifecycle/mod.rs`).
     pub fn is_quiescent(&self) -> bool {
-        !self.works() && self.sides_quiescent() && !self.live.runs_commands()
+        let status = self.root.session().status();
+        quiescent(&status) && !status.commands && self.sides_quiescent() && !self.live.runs_commands()
     }
 
     /// Attaches a connection beside the others and sends it `opened`, which
@@ -1000,7 +1145,7 @@ impl<H: DeviceResolver> Tree<H> {
         });
         // A frame the fresh outbox refuses belongs to a socket that is gone;
         // the next emit detaches the connection.
-        outbox.push(ServerFrame::Opened);
+        outbox.push(ServerFrame::Opened { confirms_stops: true });
     }
 
     /// The agents' version now.
@@ -1010,7 +1155,7 @@ impl<H: DeviceResolver> Tree<H> {
 
     /// The latest `count` blocks, a page at most, of the live node `id`'s
     /// transcript, read from its window now, with the version the window is at, the view of each of its
-    /// live commands, with those a closed child's shells hold while they stop,
+    /// live commands, with those a closed side question's shells hold while they stop,
     /// and the output of the request its agent runs; none for a node that is
     /// not live.
     ///
@@ -1044,83 +1189,47 @@ impl<H: DeviceResolver> Tree<H> {
         statuses
     }
 
-    /// The view of each command that a closed child `id`'s shells hold while
+    /// The view of each command that a closed side question `id`'s shells hold while
     /// they stop, which its stored page cannot tell.
     pub fn stopping_commands(&self, id: &NodeId) -> Vec<ShellStatus> {
         self.stopping
             .borrow()
             .values()
-            .filter(|shells| &shells.subagent == id)
+            .filter(|shells| &shells.node == id)
             .flat_map(|shells| shells.environments.iter())
             .flat_map(|environment| unended_views(environment.as_ref()))
             .map(shell_status)
             .collect()
     }
 
-    /// What a restored tree does next
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
-    ///
-    /// The root continues under its policy, then its children come back from
-    /// the store, each restoring its own.
+    /// Continues a restored tree's root and side questions.
     pub(crate) async fn continue_restored(
         self: &Rc<Self>,
         continuation: Continuation,
     ) -> Result<(), StoreError> {
         let continued = self.root.continue_from(continuation).await;
-        let restoring = std::time::Instant::now();
-        tracing::info!(
-            event = "tree.restore_started",
-            conversation = %self.root.id(),
-            "a restored tree's subagents are being restored"
-        );
-        self.restore_children(&self.root).await;
-        tracing::info!(
-            event = "tree.restored",
-            conversation = %self.root.id(),
-            children = self.children.borrow().len(),
-            restore_ms = crate::millis(restoring.elapsed()),
-            "a restored tree's subagents were restored"
-        );
         self.restore_sides().await;
         self.restored.send_replace(true);
         continued
     }
 
-    /// Stops every session of the tree at once, the root, each child and each
-    /// side question, without waiting: what they run is cancelled as by a
-    /// shutdown, and nothing new starts.
+    /// Stops the root and every side question without waiting.
     pub(crate) fn stop(&self) {
         self.disposing.set(true);
         self.root.session().stop();
-        for child in self.children.borrow().values() {
-            child.node().session().stop();
-        }
         for side in self.sides.borrow().values() {
             side.node().session().stop();
         }
     }
 
-    /// Disposes the tree: every session stops, the starts and closes under
-    /// way finish, then every session saves its final checkpoint and the
-    /// subtree stays live in the store for the next open.
-    ///
-    /// Every attached connection receives what the disposal changed, then
-    /// `closed`, and is detached.
+    /// Disposes the tree, saving checkpoints and detaching connections.
     pub(crate) async fn dispose(&self) {
         self.stop();
-        for child in self.children.borrow().values() {
-            child.stop_supervision();
-        }
         for side in self.sides.borrow().values() {
             side.stop_supervision();
         }
-        // Every session stopped above, so this waits on no work that only
-        // their stop would end, such as a spawn that waits for the root's
-        // runtime.
         self.lifecycle.close();
         self.lifecycle.wait().await;
-        // The commands of closed children still stopping run on, as a
-        // disposed node's do; their shells let them go.
         let stopping: Vec<StoppingShells> = self
             .stopping
             .borrow_mut()
@@ -1134,25 +1243,6 @@ impl<H: DeviceResolver> Tree<H> {
                 .map(|environment| environment.detach_all()),
         )
         .await;
-        let children: Vec<Rc<Child<H>>> = self
-            .children
-            .borrow_mut()
-            .drain()
-            .map(|(_, child)| child)
-            .collect();
-        let disposals = children.iter().map(|child| async move {
-            if let Err(error) = child.node().session().dispose().await {
-                tracing::error!(
-                    event = "checkpoint.save_failed",
-                    conversation = %self.root.id(),
-                    node = %child.node().id(),
-                    stage = "final",
-                    %error,
-                    "the final checkpoint was not saved"
-                );
-            }
-        });
-        join_all(disposals).await;
         self.dispose_sides().await;
         if let Err(error) = self.root.session().dispose().await {
             tracing::error!(
@@ -1181,10 +1271,10 @@ impl<H: DeviceResolver> Tree<H> {
     /// Reports a failure of the tree's own work, which no action answers.
     fn report(&self, message: String) {
         tracing::error!(
-            event = "subagent.lifecycle_failed",
+            event = "conversation.lifecycle_failed",
             conversation = %self.root.id(),
             reason = %message,
-            "a subagent's lifecycle failed"
+            "a conversation lifecycle operation failed"
         );
         self.sink.emit(ServerFrame::Error {
             message,
@@ -1244,7 +1334,7 @@ pub(super) fn note_agent(agents: &Agents, id: &NodeId, event: &SessionEvent) {
     }
 }
 
-/// Follows whether the subagent or side question `node` runs by its phase
+/// Follows whether the side question `node` runs by its phase
 /// events: one that stops running frees its recent patches
 /// (`following::RecentPatches`).
 pub(super) fn note_running(sink: &FrameSink, node: &NodeId, running: &Cell<bool>, event: &SessionEvent) {
@@ -1271,20 +1361,25 @@ pub(super) fn cut_path(paths: &watch::Sender<u64>, event: &SessionEvent) {
     }
 }
 
-/// Tells the pages, after each cut of a path, which children it moved on
-/// or off the current path.
-async fn follow_paths<H: DeviceResolver>(tree: Weak<Tree<H>>, mut paths: watch::Receiver<u64>) {
+/// Tells the product after each cut of the root's path so `onPath` on
+/// work started from this path can be checked again.
+async fn follow_paths<H: DeviceResolver>(
+    tree: Weak<Tree<H>>,
+    mut paths: watch::Receiver<u64>,
+    path_changed: Rc<dyn Fn(&NodeId)>,
+) {
     while paths.changed().await.is_ok() {
         let Some(live) = tree.upgrade() else {
             return;
         };
-        live.paths_changed().await;
+        path_changed(live.root.id());
     }
 }
 
-/// Tells the product, through `status_changed`, that the tree opened, that a
-/// restored one has back what it had, and each time its conversation starts or
-/// stops running.
+/// Tells the product, through `status_changed`, that the tree opened, each
+/// time its conversation starts or stops running, and each time a turn begins
+/// while it runs already, such as one whose message came while the turn before
+/// it saved its end.
 async fn report_working<H: DeviceResolver>(
     tree: Weak<Tree<H>>,
     mut status: watch::Receiver<Status>,
@@ -1302,9 +1397,11 @@ async fn report_working<H: DeviceResolver>(
         let Some(live) = tree.upgrade() else {
             return;
         };
-        let state = (live.is_running(), live.rests());
-        if reported != Some(state) {
-            reported = Some(state);
+        let (runs, rests) = (live.is_running(), live.rests());
+        let turn = live.root.session().status().turn_goes_on;
+        if reported.replace((runs, rests, turn)).is_none_or(|(ran, rested, had_turn)| {
+            ran != runs || rested != rests || (turn && !had_turn)
+        }) {
             status_changed(live.root.id());
         }
         drop(live);
@@ -1318,8 +1415,8 @@ async fn report_working<H: DeviceResolver>(
     }
 }
 
-/// Waits until the tree has been detached and quiescent for `idle` without
-/// a break, then hands the tree to the server for disposal.
+/// The watch belongs to this tree, not to its ID. Losing the opening
+/// turn or finding work at the deadline must not end the watch.
 async fn evict_when_idle<H: DeviceResolver>(
     tree: Weak<Tree<H>>,
     idle: Duration,
@@ -1336,39 +1433,45 @@ async fn evict_when_idle<H: DeviceResolver>(
         let Some(live) = tree.upgrade() else {
             return;
         };
+        if live.disposing.get() { return }
         let idle_now = !live.is_attached() && live.is_quiescent();
         drop(live);
-        let timeout = async {
-            if idle_now {
-                tokio::time::sleep(idle).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
+        let since = tokio::time::Instant::now();
         tokio::select! {
-            () = timeout => break,
+            // Even a page that came and went in one step breaks the window.
+            biased;
             changed = attachments.changed() => if changed.is_err() { return },
             changed = status.changed() => if changed.is_err() { return },
             changed = changes.changed() => if changed.is_err() { return },
             changed = running.changed() => if changed.is_err() { return },
+            () = tokio::time::sleep(idle), if idle_now => {
+                let Some(live) = tree.upgrade() else { return };
+                let Some(server) = live.server.upgrade() else { return };
+                let root = live.root.id();
+                let Some(_turn) = server.opening.try_acquire(root.clone()) else { continue };
+                if !server.tree(root).is_some_and(|current| Rc::ptr_eq(&current, &live)) { return }
+                let Some(_alone) = live.admission.try_reserve() else { continue };
+                if live.admission.state().last_demand_end.is_some_and(|end| end > since)
+                    || live.is_attached() || !live.is_quiescent() || !live.lifecycle.is_empty()
+                    || server.control().retain(root) || !live.root.session().prepare_unload()
+                {
+                    continue;
+                }
+                // Disposal stops admission before its first await.
+                server.dispose_tree(root, &live).await;
+                return;
+            }
         }
-    }
-    let Some(live) = tree.upgrade() else {
-        return;
-    };
-    if let Some(server) = live.server.upgrade() {
-        server.evict(live.root.id().clone());
     }
 }
 
 /// The agents of a conversation whose tree is not live, as its store keeps
-/// them: its `subagents` with what each runs on, its `sides`, and what the
+/// them: its `sides`, what the
 /// product `kept`, and whether it is `resuming` the root's turn, while the
 /// conversation works at `placement`, at the stored version, which a
 /// collection no live session runs keeps.
 pub(super) fn stored_agents(
     root: &NodeId,
-    subagents: Vec<(jush_agent_store::StoredSubagent, jush_conversation_lane_protocol::JobModel)>,
     sides: Vec<NodeRecord>,
     placement: Option<jush_agent_store::Placement>,
     kept: KeptAgents,
@@ -1380,10 +1483,6 @@ pub(super) fn stored_agents(
     agents.set_placement(placement.clone());
     agents.set_resuming(resuming);
     agents.put(agents::resting(root.clone(), AgentRole::Root));
-    for (stored, runs_on) in subagents {
-        let role = agents::subagent_role(&stored.record, runs_on, placement.as_ref(), stored.started_on_path, false);
-        agents.put(agents::resting(stored.record.id.clone(), role));
-    }
     for record in sides {
         if let Some(of) = record.side {
             agents.put(agents::resting(record.id, agents::side_role(of)));

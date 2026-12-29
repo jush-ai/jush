@@ -31,7 +31,9 @@
     "offline": "{name} est hors ligne.",
     "removed": "Appareil supprimé",
     "removedLabel": "Appareil supprimé",
-    "removedDetail": "L’appareil qui l’a récupérée n’est plus jumelé. Choisissez-en un autre pour la récupérer."
+    "removedDetail": "L’appareil qui l’a récupérée n’est plus jumelé. Choisissez-en un autre pour la récupérer.",
+    "restrictedLabel": "Appareil restreint",
+    "restrictedDetail": "{name} est restreint et ne peut pas récupérer de mises à jour. Choisissez un autre appareil ou le serveur."
   },
   "skill": {
     "warning": "Avertissement",
@@ -84,6 +86,7 @@
     "workspace_not_found": "Cet espace de travail n’existe plus.",
     "ssh_needs_device": "Une adresse SSH nécessite l’un de vos appareils pour la récupérer.",
     "fetcher_offline": "{name} est hors ligne.",
-    "fetcher_not_found": "Cet appareil n’est plus jumelé."
+    "fetcher_not_found": "Cet appareil n’est plus jumelé.",
+    "restricted_device": "{name} est restreint et ne peut pas récupérer de compétences."
   }
 }

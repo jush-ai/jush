@@ -21,7 +21,7 @@ use crate::driver::{
         DialogInspectResult, DialogOutcome, DialogResult, DownloadResult, DrawResult, EvalResult, FindResult,
         HistoryResult, InfoResult, InspectResult, InstallResult, LogsResult, MouseButton, NavigationResult,
         NodeValue, ProbeResult, ReadResult, ResolvedElement, ScreenshotResult,
-        SelectedOption, ShowResult, TabCloseResult, TabListResult, TabNewResult, UploadResult, ViewportResult, WaitResult, WebmcpCallResult,
+        SelectedOption, ShowResult, SurfaceResult, TabCloseResult, TabListResult, TabNewResult, UploadResult, ViewportResult, WaitResult, WebmcpCallResult,
         WebmcpListResult,
     },
 };
@@ -66,6 +66,12 @@ pub(crate) fn render(operation: &BrowserOperation, value: Value) -> Result<Strin
         BrowserOperation::Find(_) => find(&typed(value)?),
         BrowserOperation::Read(_) => read(&typed(value)?),
         BrowserOperation::Screenshot(_) => screenshot(&typed(value)?),
+        BrowserOperation::Surface(_) => {
+            // The address alone, so a command takes it as
+            // --surface "$(jush browser surface t1)".
+            let result: SurfaceResult = typed(value)?;
+            format!("{}\n", result.address)
+        }
         BrowserOperation::Record(input) => {
             jush_shared_recording_protocol::text::record(input.action, "jush browser record", &typed(value)?)
         }

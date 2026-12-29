@@ -368,6 +368,14 @@ pub enum ErrorCode {
     /// The conversation named to take a project's saved messages is not one
     /// of the project's that is not archived.
     SavedDestinationInvalid,
+    /// Enabling, switching, or leaving a project-wide worker pool requires
+    /// user confirmation via `PUT /projects/:id/pool`.
+    PoolConfirmationRequired,
+    /// The requested workflow cannot be used for a project worker pool.
+    PoolWorkflowInvalid,
+    /// The requested conversation change (such as renaming, pinning, archiving,
+    /// or changing the workflow) is not allowed on a pool worker conversation.
+    PoolWorkerUnsupported,
     /// A move names a directory on a device whose runner never reported its
     /// home, so whether the directory is a project's is unknown
     /// (`crates/core-store/src/selection.rs`).
@@ -456,6 +464,11 @@ pub enum ErrorCode {
     CoreOpen,
     /// The directory holds something other than a core a program created.
     NotACoreDirectory,
+    /// The device is restricted and cannot be used for this operation, such as
+    /// serving as a conversation's primary device, holding a project,
+    /// listening on a port forward, fetching skills, or routing provider
+    /// requests.
+    RestrictedDevice,
 }
 
 serde_plain::derive_display_from_serialize!(ErrorCode);

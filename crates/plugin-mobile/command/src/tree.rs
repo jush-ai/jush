@@ -25,12 +25,7 @@ pub fn elements(raw: &[RawElement], keyboard: bool, scale: &Scale, refs: &mut Re
 }
 
 fn convert(raw: &RawElement, scale: &Scale, refs: &mut Refs) -> Element {
-    let reference = refs.add(Listed {
-        role: raw.role.clone(),
-        label: raw.label.clone(),
-        identifier: raw.identifier.clone(),
-        frame: raw.frame,
-    });
+    let reference = refs.add(Listed::of(raw));
     Element {
         r#ref: reference,
         role: raw.role.clone(),

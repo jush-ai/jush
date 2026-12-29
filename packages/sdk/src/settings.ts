@@ -25,7 +25,7 @@ export interface Subagents {
   }
 }
 
-export function subagents(routes: CoreRoutes): Subagents {
+export function subagentSettings(routes: CoreRoutes): Subagents {
   const one = (id: string) => `/subagents/profiles/${segment(id)}`
   return {
     get: () => routes.json('GET', '/settings/subagents', subagentSettingsSchema),

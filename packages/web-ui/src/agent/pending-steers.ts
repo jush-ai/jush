@@ -1,6 +1,6 @@
 import type { WorkGroupBlock } from './work-groups'
 import type { HeldBlock } from '@jush-agent/conversation-client'
-import type { MessageComment, PendingCall, QueuedMessage, UserContentBlock } from '@jush-agent/protocol'
+import type { MessageComment, PendingCall, QueuedMessage, SentBy, UserContentBlock } from '@jush-agent/protocol'
 import type { CompactionProgressBlock } from './list-tail'
 import type { QueueDividerBlock, QueuedRenderBlock } from './queued-messages'
 import type { PendingSteerMessage, PendingSubmissionState } from './types'
@@ -59,6 +59,8 @@ export interface PendingSteerRenderBlock {
   content: UserContentBlock[]
   /** The comments it carries; absent with none. */
   comments?: MessageComment[]
+  /** The plugin that sent it; none for the user's own. */
+  sentBy?: SentBy
 }
 
 /**
@@ -132,6 +134,7 @@ export function pendingSteersToRenderBlocks(
     pendingSteerId: pending.id,
     content: pending.content,
     comments: pending.comments,
+    sentBy: pending.sentBy,
   }))
 }
 

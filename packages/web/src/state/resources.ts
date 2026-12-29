@@ -7,16 +7,22 @@ import { reportError } from '@jush-agent/web-ui/infra/errors'
 import type { RememberedChoices } from '@jush-agent/web-ui/agent/starting-choices'
 import { t } from './locales/text'
 import {
+  poolHistorySchema,
+  poolStopAllAnswerSchema,
   projectAnswerSchema,
   known,
   type ChangeProject,
   type ListedTarget,
   type CreateProject,
   type ListedDevice,
+  type InitiatingWorkflowChoice,
+  type PoolHistoryEntry,
   type SavedScopeSwitch,
+  type SetProjectPool,
   type SidebarReorder,
   type SavedScope,
 } from '@jush-agent/protocol'
+import { t as sidebarText } from '@jush-agent/web-ui/sidebar/locales/text'
 import { useSession } from '../auth/session'
 import { alongside, useProduct, withStartingChoice } from './product'
 import { usePreferences } from './preferences'
@@ -59,6 +65,7 @@ function productDevice(device: ListedDevice, devices: readonly ListedDevice[]): 
     os: device.os,
     runnerVersion: device.runnerVersion,
     ephemeral: device.ephemeral ?? false,
+    restricted: device.restricted ?? false,
     mark: deviceMarkOf(device, devices),
   }
 }
@@ -89,9 +96,13 @@ export const useResources = defineStore('resources', () => {
    */
   const pairingRequest = shallowRef<{
     onPaired?: (device: PairingDevice) => void
+    allowRestricted?: boolean
   } | null>(null)
-  function openPairing(onPaired?: (device: PairingDevice) => void) {
-    pairingRequest.value = { onPaired }
+  function openPairing(
+    onPaired?: (device: PairingDevice) => void,
+    options?: { allowRestricted?: boolean },
+  ) {
+    pairingRequest.value = { onPaired, allowRestricted: options?.allowRestricted }
   }
   const sidebarOpen = ref(false)
 
@@ -173,6 +184,8 @@ export const useResources = defineStore('resources', () => {
         path: project.path,
         savedScope: project.savedScope,
         savedCount: project.savedCount,
+        ...(project.pool ? { pool: project.pool } : {}),
+        ...(project.runningSubagents?.length ? { runningSubagents: project.runningSubagents } : {}),
       }
       if (targetKindOf(device) === 'cloud') {
         return { ...checkout, targetKind: 'cloud' }
@@ -386,6 +399,81 @@ export const useResources = defineStore('resources', () => {
     })
   }
 
+  /**
+   * Confirmed project-wide Worker Pool transition (`PUT /projects/:id/pool`):
+   * enables, switches, or leaves pool mode and waits until the sync channel
+   * delivers the updated project state.
+   */
+  async function setProjectPool(
+    id: string,
+    workflowId: string | null,
+    initiating: InitiatingWorkflowChoice | null = null,
+  ): Promise<void> {
+    const current = controller
+    const body: SetProjectPool = {
+      workflowId,
+      ...(initiating ? { initiating } : {}),
+    }
+    const response = await apiRequest(`/projects/${encodeURIComponent(id)}/pool`, {
+      method: 'PUT',
+      signal: current.signal,
+      ...jsonBody(body),
+    })
+    const { project } = await readResponse(response, projectAnswerSchema)
+    // Apply the returned project directly rather than waiting indefinitely for
+    // an exact workflowId on the sync stream, which another client could
+    // supersede before the stream delivers our transition.
+    const change = product.change('projects', (state) => ({
+      ...state,
+      projects: known(state.projects, 'projects').map((item) =>
+        item.id === project.id ? project : item,
+      ),
+    }))
+    change.send()
+    change.land()
+  }
+
+  /** Loads finished workers for a project's Worker Pool History popover. */
+  async function loadPoolHistory(id: string): Promise<PoolHistoryEntry[]> {
+    const response = await apiRequest(`/projects/${encodeURIComponent(id)}/pool/history`, {
+      signal: controller.signal,
+    })
+    const { entries } = await readResponse(response, poolHistorySchema)
+    return entries
+  }
+
+  /** Aborts all running workers in a project's Worker Pool. */
+  async function stopAllPoolWorkers(id: string): Promise<void> {
+    try {
+      const response = await apiRequest(`/projects/${encodeURIComponent(id)}/pool/stop-all`, {
+        method: 'POST',
+        signal: controller.signal,
+      })
+      await readResponse(response, poolStopAllAnswerSchema)
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        reportError(sidebarText('refused.poolStop'), error, { site: 'refused.poolStop', userVisible: true })
+      }
+    }
+  }
+
+  /** Aborts a single running worker in a project's Worker Pool. */
+  async function stopPoolWorker(projectId: string, conversationId: string, round: number): Promise<void> {
+    try {
+      await apiRequest(
+        `/projects/${encodeURIComponent(projectId)}/pool/${encodeURIComponent(conversationId)}/stop?round=${round}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+        },
+      )
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        reportError(sidebarText('refused.poolStop'), error, { site: 'refused.poolStop', userVisible: true })
+      }
+    }
+  }
+
   return {
     signedIn,
     userId,
@@ -419,5 +507,9 @@ export const useResources = defineStore('resources', () => {
     removeProject,
     switchSavedScope,
     rememberInProject,
+    setProjectPool,
+    loadPoolHistory,
+    stopAllPoolWorkers,
+    stopPoolWorker,
   }
 })

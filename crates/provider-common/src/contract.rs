@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ErrorCode, ProviderFailure, audio::AudioMaker, credentials::SubscriptionAccounts, images::ImageMaker,
-    quota::ProviderQuota, videos::VideoMaker,
+    quota::ProviderQuota, realtime::RealtimeMaker, videos::VideoMaker,
 };
 
 /// One provider entry and account, shared by every user and request of the
@@ -110,6 +110,11 @@ pub trait Provider: std::any::Any + Send + Sync {
 
     /// The audio role of a provider that makes audio.
     fn audio(&self) -> Option<&dyn AudioMaker> {
+        None
+    }
+
+    /// The realtime role of a provider that opens live sessions.
+    fn realtime(&self) -> Option<&dyn RealtimeMaker> {
         None
     }
 
@@ -247,6 +252,11 @@ pub trait ProviderRuntime {
     /// it holds.
     fn request_limits(&self, model: &Model) -> RequestLimits;
 
+    /// Who keeps what the model reads within its window.
+    fn context_keeper(&self) -> ContextKeeper {
+        ContextKeeper::Jush
+    }
+
     /// Which recorded reasoning signatures or entries this runtime actually
     /// replays on its wire, shared with transcript estimation and compaction
     /// recovery so both use the runtime's exact replay rule.
@@ -358,6 +368,12 @@ pub struct RequestLimits {
     pub messages: MediaKinds,
     /// The kinds of media the vendor's wire carries in a tool result.
     pub tool_results: MediaKinds,
+    /// Whether the endpoint is known to read WebP, so that a picture enters the
+    /// transcript as one (`crates/agent-store/src/images.rs`). It never changes
+    /// its form afterwards: a vendor's prompt cache, and Anthropic's signatures
+    /// of thinking, hold only while it stays the same.
+    #[serde(default)]
+    pub webp: bool,
     /// The most bytes of text a tool result reaches the model with whole;
     /// the vendor shows only the start and the end of a longer one.
     pub tool_result_bytes: Option<usize>,
@@ -481,20 +497,21 @@ impl MediaKinds {
 
 impl RequestLimits {
     /// The OpenAI API's, which Codex's backend shares: a message carries
-    /// images and PDFs (`input_file`).
+    /// images and PDFs (`input_file`). A compatible endpoint may read no WebP.
     pub const OPENAI: Self = Self {
         body_bytes: Some(512_000_000),
         images: Some(1_500),
         audio: None,
         messages: MediaKinds::IMAGES_AND_DOCUMENTS,
         tool_results: MediaKinds::NONE,
+        webp: false,
         tool_result_bytes: None,
     };
 
     /// The Anthropic Messages API's for `model`, which Claude Code's CLI
     /// sends its history to: 32 MB, and 100 images when the model's context
     /// window is at most 200,000 tokens or unknown, 600 otherwise. A message
-    /// carries images and PDFs.
+    /// carries images and PDFs. A compatible endpoint may read no WebP.
     pub fn anthropic_messages(model: &Model) -> Self {
         let images = if model.context_window <= 200_000 {
             100
@@ -507,8 +524,15 @@ impl RequestLimits {
             audio: None,
             messages: MediaKinds::IMAGES_AND_DOCUMENTS,
             tool_results: MediaKinds::NONE,
+            webp: false,
             tool_result_bytes: None,
         }
+    }
+
+    /// Whether a picture may enter the transcript of `model` as WebP: its
+    /// endpoint and the model read it.
+    pub fn reads_webp(&self, model: &Model) -> bool {
+        self.webp && model_accepts_media_type(model, "image/webp")
     }
 }
 
@@ -843,6 +867,40 @@ pub enum UserPart {
     },
 }
 
+impl InferenceItem {
+    /// The media the item holds the bytes of.
+    pub fn media(&self) -> Vec<&MediaBytes> {
+        match self {
+            Self::UserMessage { content } | Self::UserSteer { content } => {
+                content.iter().filter_map(UserPart::bytes).collect()
+            }
+            Self::ToolResult { output, .. } => output.iter().filter_map(ResultPart::bytes).collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl UserPart {
+    fn bytes(&self) -> Option<&MediaBytes> {
+        match self {
+            Self::Image(Medium::Bytes(bytes))
+            | Self::Video(Medium::Bytes(bytes))
+            | Self::Audio(bytes)
+            | Self::Document { bytes, .. } => Some(bytes),
+            Self::Text(_) | Self::Image(Medium::Url(_)) | Self::Video(Medium::Url(_)) => None,
+        }
+    }
+}
+
+impl ResultPart {
+    fn bytes(&self) -> Option<&MediaBytes> {
+        match self {
+            Self::Image(bytes) | Self::Video(bytes) | Self::Audio(bytes) | Self::Document { bytes, .. } => Some(bytes),
+            Self::Text(_) => None,
+        }
+    }
+}
+
 /// A message's image or video as a request carries it.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 pub enum Medium {
@@ -1004,6 +1062,11 @@ pub enum CallEvent {
     Started,
     /// The call that started last ended.
     Ended(VendorCall),
+    /// How many bytes of a request's body left for the vendor, for the call
+    /// open now: its whole context, or only what is new. A provider whose
+    /// requests a CLI makes does not know. It never crosses a relay.
+    #[serde(skip)]
+    Sent(u64),
     /// The windows of the account's quota the vendor reported with the call
     /// open now.
     ///
@@ -1136,6 +1199,20 @@ pub struct AccountSwitch {
     pub to: String,
     pub window: Option<QuotaWindowName>,
     pub resets_at: Option<Timestamp>,
+}
+
+/// Who keeps what the model reads within the model's window.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextKeeper {
+    /// Jush sends the history, and compacts it.
+    #[default]
+    Jush,
+    /// The vendor's harness holds the history, and compacts it: Jush never
+    /// does, but to leave for a model of a smaller window.
+    Vendor,
 }
 
 /// The block entries belong to.

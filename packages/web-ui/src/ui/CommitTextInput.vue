@@ -63,6 +63,7 @@ const shown = computed({
 })
 
 function focus(event: FocusEvent): void {
+  if (focused.value) return
   focused.value = true
   edited.value = false
   if (props.stored && !draft.value && event.target instanceof HTMLInputElement) {
@@ -95,7 +96,9 @@ function commit(): void {
 /** The value stays in the field while it saves, and after, when refused, until edited again. */
 async function saved(save: (value: string) => Promise<SentenceText | null>, value: string): Promise<void> {
   const refusal = await save(value)
-  if (focused.value || draft.value !== value) {
+  // Returning to the field alone must not keep a saved secret in it. A
+  // newer edit, even one with the same text, still belongs to the user.
+  if ((focused.value && edited.value) || draft.value !== value) {
     return
   }
   emit('problem', refusal)
@@ -120,9 +123,10 @@ function finish(event: KeyboardEvent): void {
   <TextInput
     v-bind="$attrs"
     v-model="shown"
+    :revealable="edited && !!draft"
     @focus="focus"
-    @blur="commit"
+    @leave="commit"
     @keydown.enter="finish"
-    @keydown.escape="finish"
+    @escape="finish"
   />
 </template>

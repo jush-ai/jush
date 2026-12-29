@@ -12,14 +12,16 @@ use std::{
     time::Duration,
 };
 
+use jush_agent_store::InputGuard;
 use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    CapabilityRecord, CommandId, CommandReport, ContextBlockKind, Labels, ModelSelection, NodeId,
+    BlockId, CapabilityRecord, CommandId, CommandReport, ContextBlockKind, Labels, ModelSelection, NodeId,
     ShellToolView, ToolView, TurnId,
 };
-use futures_util::{future::LocalBoxFuture, stream::LocalBoxStream};
+use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
+use jush_device_interface::ShellError;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -63,7 +65,70 @@ impl SystemPrompt {
     }
 }
 
+/// What opens a turn, independent of the work its tokens are charged to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnSource {
+    /// A message committed by its owner, never a new user request.
+    Committed,
+    User,
+    Wake,
+    Reply(InputGuard),
+    /// An automatic retry can name only the failure it actually saw.
+    AfterFailure(Option<InputGuard>),
+    Continuation,
+}
+
+/// A snapshot from the owner. Which messages can be consumed, whether
+/// a timer continued the same work and which output to include are three
+/// distinct decisions. None can be inferred from billing labels.
+pub trait InputOwner {
+    fn guard(&self) -> InputGuard;
+    fn decide(&self, guard: Option<&InputGuard>) -> InputDecision;
+    fn resumes(&self, failed: &InputGuard) -> bool;
+    fn same_work(&self, previous: &InputGuard) -> bool;
+}
+
+pub enum TurnAdmission {
+    Local,
+    Owned(Box<dyn InputOwner>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDecision { Write, Discard, Defer }
+
+/// The host reads one consistent snapshot while the turn is held. The
+/// session applies its decisions without yielding. An absent owner or a
+/// failed read never proves a revocation.
+pub enum InputPolicy {
+    Local,
+    Revoked,
+    Check(Box<dyn InputOwner>),
+}
+
+impl InputPolicy {
+    pub(crate) fn decide(&self, guard: Option<&InputGuard>) -> InputDecision {
+        match self {
+            Self::Local if guard.is_none() => InputDecision::Write,
+            Self::Local => InputDecision::Defer,
+            Self::Revoked => InputDecision::Discard,
+            Self::Check(owner) => owner.decide(guard),
+        }
+    }
+}
+
 pub trait SessionRuntime {
+    /// A controlled input requires the actual recipient's permit, and a
+    /// report also requires a lease of the dispatch path.
+    fn holds_input(&self, _turn: &super::InputPermit, _path: Option<&GateLease>) -> bool { false }
+
+    fn input_policy(&self) -> LocalBoxFuture<'_, Result<InputPolicy, String>> {
+        Box::pin(async { Ok(InputPolicy::Local) })
+    }
+
+    fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
+        Box::pin(async { Ok(TurnAdmission::Local) })
+    }
+
     /// Waits for the tree's admission and holds it while one action runs.
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease>;
 
@@ -170,7 +235,7 @@ pub trait SessionRuntime {
     }
 
     /// What the node has running now, which a compaction pass names after
-    /// its marker: its commands that run and its live subagents. Nothing by
+    /// its marker: its commands and the host's notes. Nothing by
     /// default.
     fn running_work(&self) -> LocalBoxFuture<'_, RunningWork> {
         Box::pin(async { RunningWork::default() })
@@ -298,9 +363,8 @@ pub struct RunningWork {
     /// Each command of the node that runs, by its number, with the title of
     /// the call that started it, in the order the commands started.
     pub commands: Vec<(CommandId, String)>,
-    /// Each live subagent the node spawned, by its agent number, with its
-    /// description, in spawn order.
-    pub subagents: Vec<(u64, String)>,
+    /// Additional work the host wants the next request to remember.
+    pub notes: Vec<String>,
 }
 
 /// Turn-level facts passed to context sources before each request.
@@ -347,6 +411,8 @@ pub struct NewContext {
 /// One call of a tool.
 #[derive(Debug, Clone)]
 pub struct ToolInvocation {
+    /// The executing block saved before dispatch, unique across requests.
+    pub block: BlockId,
     /// The provider's id of the call, which the pages' view of a command
     /// the call starts names.
     pub tool_use_id: String,
@@ -384,9 +450,11 @@ pub struct ToolInvocation {
 #[derive(Debug, Clone, Default)]
 pub struct CallCommand(Rc<CallCommandState>);
 
+type Registration = Shared<LocalBoxFuture<'static, Result<StartedCommand, ShellError>>>;
+
 #[derive(Debug, Default)]
 struct CallCommandState {
-    started: RefCell<Option<StartedCommand>>,
+    registration: RefCell<Option<Registration>>,
     keep: Cell<bool>,
 }
 
@@ -409,14 +477,19 @@ pub struct CommandLook {
 }
 
 impl CallCommand {
-    /// The call started `started`.
-    pub fn started(&self, started: StartedCommand) {
-        self.0.started.replace(Some(started));
+    /// A stop or shutdown can interrupt the call before it hears its
+    /// command number. Share the registration, never the execution.
+    pub async fn register(
+        &self, start: impl Future<Output = Result<StartedCommand, ShellError>> + 'static,
+    ) -> Result<CommandId, ShellError> {
+        let registration = start.boxed_local().shared();
+        self.0.registration.replace(Some(registration.clone()));
+        Ok(registration.await?.command)
     }
 
     /// The command the call started, once it did.
     pub fn command(&self) -> Option<StartedCommand> {
-        self.0.started.borrow().clone()
+        self.0.registration.borrow().as_ref()?.peek()?.as_ref().ok().cloned()
     }
 
     /// Whether the call ends with the backend's shutdown, which leaves its
@@ -427,6 +500,13 @@ impl CallCommand {
 
     pub(crate) fn keep_running(&self) {
         self.0.keep.set(true);
+    }
+
+    pub(crate) async fn registered(&self) {
+        let registration = self.0.registration.borrow().clone();
+        if let Some(registration) = registration {
+            let _ = registration.await;
+        }
     }
 }
 

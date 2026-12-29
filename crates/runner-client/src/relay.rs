@@ -257,16 +257,23 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
         let call_id = call.call_id.clone();
         let job_id = call.job_id.clone();
         let began = tokio::time::Instant::now();
-        let origin = tokio::select! {
-            origin = origin_of(&relaying, &call.job_id) => origin,
-            () = entry.stopped.cancelled() => Err(entry
-                .cause()
-                .map_or_else(|| "rpc call ended".to_owned(), |cause| cause.text().to_owned())),
-        };
-        let no_origin = origin.is_err();
-        let ran = match origin {
-            Ok(origin) => run(&relaying, call, origin, &entry).await,
-            Err(error) => Err(Ended::Failed(error)),
+        let restricted = relaying.jobs.is_restricted();
+        let (no_origin, ran) = if restricted {
+            (false, Err(Ended::Failed(crate::RESTRICTED_RPC_REFUSAL.to_owned())))
+        } else {
+            let origin = tokio::select! {
+                biased;
+                () = entry.stopped.cancelled() => Err(entry
+                    .cause()
+                    .map_or_else(|| "rpc call ended".to_owned(), |cause| cause.text().to_owned())),
+                origin = origin_of(&relaying, &call.job_id) => origin,
+            };
+            let no_origin = origin.is_err();
+            let ran = match origin {
+                Ok(origin) => run(&relaying, call, origin, &entry).await,
+                Err(error) => Err(Ended::Failed(error)),
+            };
+            (no_origin, ran)
         };
         let (outcome, reason, exit) = match (&ran, entry.cause()) {
             (Ok(code), _) => ("ok", None, Some(*code)),
@@ -277,6 +284,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
                 Some(if text.contains("disconnected") { "runner_disconnected" } else { "ended" }),
                 None,
             ),
+            (Err(Ended::Failed(_)), None) if restricted => ("refused", Some("restricted"), None),
             (Err(Ended::Failed(_)), None) if no_origin => ("refused", Some("no_origin"), None),
             (Err(Ended::Failed(_)), None) => ("failed", Some("handler_failed"), None),
         };
@@ -295,7 +303,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
             "a runner's call of a jush command ended"
         );
         if entry.comes_back() {
-            relaying.session.remove_call(&call_id);
+            relaying.session.remove_call(&call_id, &entry);
             entry.stop(Stop::Ended("rpc call ended".into()));
             return;
         }
@@ -320,7 +328,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
                 code
             }
         };
-        relaying.session.remove_call(&call_id);
+        relaying.session.remove_call(&call_id, &entry);
         entry.finish_input();
         entry.stop(Stop::Ended("rpc call ended".into()));
         let exit = Inbound::RpcExit {
@@ -337,7 +345,7 @@ pub(crate) fn start(link: &Link, call: RpcCall) {
         let (relaying, entry, call_id) = (link.call_env(), entry_for_abort, call_id_for_abort);
         let command = command_for_abort;
         move || {
-            if relaying.session.remove_call(&call_id).is_none() || entry.comes_back() {
+            if !relaying.session.remove_call(&call_id, &entry) || entry.comes_back() {
                 return;
             }
             entry.finish_input();
@@ -430,6 +438,7 @@ async fn run(
     };
     link.send(&pipes).map_err(|error| error.to_string())?;
     let invocation = RpcInvocation {
+        job_id: origin.invoking_job.clone(),
         call_id: call.call_id.clone(),
         resumed: call.resumed,
         path: call.path,

@@ -1,6 +1,38 @@
 {
   "window": { "name": "模擬器" },
-  "open": { "listFailed": "無法載入模擬器", "loading": "正在載入模擬器…", "none": "沒有模擬器", "here": "已開啟", "running": "正在執行", "elsewhere": "另一個對話已開啟它。", "unavailable": "無法使用", "opening": "正在開啟「{name}」…", "booting": "正在啟動「{name}」…" },
+  "open": { "listFailed": "無法載入模擬器", "loading": "正在載入模擬器…", "none": "沒有模擬器", "here": "已開啟", "running": "正在執行", "elsewhere": "另一個對話已開啟它。", "unavailable": "無法使用", "opening": "正在開啟「{name}」…", "booting": "正在啟動「{name}」…", "phoneScreen": "手機螢幕", "newVirtualDisplay": "新增虛擬螢幕" },
+  "virtualDisplay": { "name": "{phone} · 虛擬螢幕 {number}", "new": "{phone} · 虛擬螢幕" },
+  "settings": {
+    "keywords": "模擬器, 手機, 安卓, Android, iPhone, 擬人輸入, 點按, 滑動, 打字",
+    "humanInput": "擬人輸入",
+    "humanInputDescription": "智慧代理和 Skydive 點按、滑動和打字時，採用真人的節奏和軌跡。對新開啟的裝置生效。",
+    "connectPhone": "連接手機…",
+    "phonesOn": "{device} 上的手機",
+    "loadingPhones": "正在載入手機…",
+    "phonesFailed": "無法載入手機",
+    "noPhones": "沒有手機",
+    "disconnect": "中斷連線",
+    "trouble": { "unauthorized": "請在手機上允許偵錯", "offline": "離線", "not-answering": "沒有回應" }
+  },
+  "connect": {
+    "title": "連接手機到 {device}",
+    "way": "連接方式",
+    "qrCode": "QR 碼",
+    "pairingCode": "配對碼",
+    "address": "位址",
+    "qrCodeHint": "在手機上打開「開發人員選項 › 無線偵錯 › 使用 QR code 配對裝置」。手機和 {device} 需要在同一個網路。",
+    "waiting": "正在等待手機…",
+    "scanFailed": "手機未能配對。請重試，然後掃描新的 QR 碼。",
+    "pairingCodeHint": "在手機上打開「開發人員選項 › 無線偵錯 › 使用配對碼配對裝置」，輸入手機上顯示的內容。",
+    "addressHint": "適用於配對過的手機。輸入手機「無線偵錯」頁面上的 IP 位址和通訊埠。",
+    "pairedHint": "手機已配對，但 {device} 沒有在網路中找到它。輸入手機「無線偵錯」頁面上的 IP 位址和通訊埠。",
+    "addressField": "IP 位址和通訊埠",
+    "badAddress": "請依手機上顯示的樣子輸入 IP 位址和通訊埠。",
+    "badCode": "請輸入手機上顯示的 6 位數字。",
+    "cancel": "取消",
+    "retry": "重試",
+    "connect": "連接"
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "向左旋轉",
@@ -45,7 +77,9 @@
     "control": "模擬器無法執行此操作",
     "open": "無法開啟模擬器",
     "save": "無法儲存檔案",
-    "deviceFilesUnreachable": "目前無法取用裝置上的檔案。"
+    "deviceFilesUnreachable": "目前無法取用裝置上的檔案。",
+    "setHumanInput": "無法更改擬人輸入",
+    "disconnectPhone": "無法中斷手機連線"
   },
   "reasons": {
     "invalid_input": "模擬器無法接受此操作。",
@@ -62,6 +96,9 @@
     "io_error": "無法在裝置上寫入檔案。",
     "driver_error": "模擬器無法執行此操作。",
     "device_lost": "模擬器已停止。",
+    "adb_missing": "此裝置上沒有 adb。",
+    "pairing_failed": "手機未接受配對碼。請在手機上取得新的配對碼後再試一次。",
+    "phone_unreachable": "裝置無法連接該手機。請確認兩者在同一個網路，並且手機允許偵錯。",
     "cancelled": "要求已取消。",
     "mobile_unavailable": "無法在這部裝置上啟動模擬器。",
     "capture_failed": "無法顯示模擬器畫面。",

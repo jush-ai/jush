@@ -25,6 +25,15 @@ pub enum Delivery {
     /// It ends the running turn at its next boundary and opens the next one,
     /// as a waiting message the user sends now does.
     Now,
+    /// It joins the next request without interrupting the running turn.
+    Steer {
+        /// Notify the user when this work ends.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread: bool,
+        /// Preserve the order of inputs with the same value of this fact.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order_by: Option<String>,
+    },
     /// It joins the running turn at its next boundary, as another agent's
     /// message does, and cuts nothing short.
     Join {
@@ -39,6 +48,12 @@ pub enum Delivery {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         continues: bool,
     },
+}
+
+impl Delivery {
+    pub fn unread(&self) -> bool {
+        matches!(self, Self::Steer { unread: true, .. })
+    }
 }
 
 /// Where a turn stands, by the id of the message that started it, or that
@@ -87,9 +102,29 @@ pub struct EndedTurn {
     pub error: Option<TurnError>,
 }
 
+/// An execution reached rest and its exact end is on the saved path.
+/// `at` is when the work came to rest, not when a save finally succeeded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavedRest {
+    pub end: EndedTurn,
+    pub at: Timestamp,
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub revision: u64,
+}
+
 /// The most of an answer a message to an agent carries, for the agent's
 /// context window, which the vendor limits.
 pub const ANSWER_BYTES: usize = 16 * 1024;
+
+/// What the sender reads of a message that `shown` holds until its vendor
+/// takes requests again.
+pub fn delivered(shown: &str, until: Timestamp) -> String {
+    format!(
+        "Delivered to {shown}. Its provider refuses requests until {}; it goes on with the message then.",
+        jush_shared_types::output::instant(until)
+    )
+}
 
 /// `conversation`, titled `title`, as a message to an agent names it: its
 /// title in quotes and its id, or its id alone while it has no title.

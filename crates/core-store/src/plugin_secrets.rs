@@ -57,25 +57,9 @@ impl CoreStore {
     ) -> Result<Written, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            if stored_revision(&transaction, &row)? != revision {
-                return Ok(Written::Conflict);
-            }
-            let next = revision.map_or(1, |revision| revision + 1);
-            transaction.execute(
-                "INSERT INTO plugin_secrets (plugin, name, sealed, revision)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (plugin, name) DO UPDATE SET
-                   sealed = excluded.sealed,
-                   revision = excluded.revision",
-                params![
-                    row.plugin,
-                    row.name,
-                    sealed,
-                    i64::try_from(next).unwrap_or(i64::MAX),
-                ],
-            )?;
+            let result = change_in(&transaction, row, Some(sealed), revision)?;
             transaction.commit()?;
-            Ok(Written::Revision(next))
+            Ok(result)
         })
         .await
     }
@@ -89,15 +73,9 @@ impl CoreStore {
     ) -> Result<Written, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            if stored_revision(&transaction, &row)? != Some(revision) {
-                return Ok(Written::Conflict);
-            }
-            transaction.execute(
-                "DELETE FROM plugin_secrets WHERE plugin = ?1 AND name = ?2",
-                params![row.plugin, row.name],
-            )?;
+            let result = change_in(&transaction, row, None, Some(revision))?;
             transaction.commit()?;
-            Ok(Written::Revision(revision))
+            Ok(result)
         })
         .await
     }
@@ -165,6 +143,29 @@ impl CoreStore {
         })
         .await
     }
+}
+
+/// The same conditional secret write can participate in a trusted
+/// extension's transaction. Only sealed bytes cross this boundary.
+pub fn change_in(
+    tx: &rusqlite::Transaction<'_>, row: SecretRow, sealed: Option<Vec<u8>>, revision: Option<u64>,
+) -> Result<Written, StorageError> {
+    if stored_revision(tx, &row)? != revision { return Ok(Written::Conflict) }
+    let (rows, next) = if let Some(sealed) = sealed {
+        let next = revision.unwrap_or(0) + 1;
+        let rows = tx.execute(
+            "INSERT INTO plugin_secrets (plugin, name, sealed, revision) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (plugin, name) DO UPDATE SET sealed = excluded.sealed, revision = excluded.revision",
+            params![row.plugin, row.name, sealed, i64::try_from(next).unwrap_or(i64::MAX)],
+        )?;
+        (rows, next)
+    } else {
+        let Some(revision) = revision else { return Ok(Written::Conflict) };
+        let rows = tx.execute("DELETE FROM plugin_secrets WHERE plugin = ?1 AND name = ?2", params![row.plugin, row.name])?;
+        (rows, revision)
+    };
+    if rows != 1 { return Err(rusqlite::Error::StatementChangedRows(rows).into()) }
+    Ok(Written::Revision(next))
 }
 
 fn stored_revision(

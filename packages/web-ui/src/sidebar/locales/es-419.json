@@ -146,7 +146,41 @@
     "move": {
       "one": "No se pudo mover {name}",
       "many": "No se pudieron mover {count} chats"
-    }
+    },
+    "poolSwitch": "No se pudo cambiar el grupo de workers",
+    "poolStop": "No se pudieron detener los workers"
+  },
+  "pool": {
+    "title": "Grupo de workers",
+    "history": "Historial del grupo",
+    "searchHistory": "Buscar en el historial del grupo",
+    "noHistory": "Aún no hay workers finalizados",
+    "loadingHistory": "Cargando historial del grupo…",
+    "failedHistory": "No se pudo cargar el historial del grupo",
+    "retryHistory": "Reintentar",
+    "expand": "Expandir",
+    "collapse": "Contraer",
+    "stop": "Detener",
+    "stopAll": "Detener todos en ejecución",
+    "leave": "Salir del modo grupo…",
+    "running": "{count} en ejecución",
+    "outcomeError": "Con error",
+    "outcomeAborted": "Detenido"
+  },
+  "poolSwitch": {
+    "enableTitle": "¿Activar el grupo de workers para «{project}»?",
+    "enableBody": "Todos los chats de «{project}» cambiarán a «{workflow}» y compartirán un grupo de workers y un tablero de tareas. Si sales del modo grupo, se restaurarán las opciones anteriores.",
+    "enableSubagentsWarning": "Se detendrá 1 subagente en ejecución en este proyecto. | Se detendrán {count} subagentes en ejecución en este proyecto.",
+    "enableAction": "Activar grupo",
+    "switchTitle": "¿Cambiar «{project}» a «{workflow}»?",
+    "switchBody": "Todos los chats de «{project}» cambiarán de «{current}» a «{workflow}».",
+    "switchRunningWarning": "Se detendrá 1 worker en ejecución. | Se detendrán {count} workers en ejecución.",
+    "switchAction": "Cambiar flujo de trabajo",
+    "leaveTitle": "¿Salir del grupo de workers de «{project}»?",
+    "leaveBodyWithInitiating": "Este chat cambiará a «{choice}». Todos los demás chats de «{project}» volverán a su flujo de trabajo anterior.",
+    "leaveBodyAll": "Todos los chats de «{project}» volverán a su flujo de trabajo anterior.",
+    "leaveRunningWarning": "Se detendrá 1 worker en ejecución. | Se detendrán {count} workers en ejecución.",
+    "leaveAction": "Salir del modo grupo"
   },
   "layout": {
     "sidebarWidth": "Ancho de la barra lateral",

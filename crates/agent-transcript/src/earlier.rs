@@ -7,10 +7,10 @@
 
 use std::collections::HashSet;
 
-use jush_agent_store::{EarlierRows, Kind, SessionStore, StoreError};
+use jush_agent_store::{EarlierRows, Kind, SessionStore, StoreError, Work, turn_of, work_of};
 use jush_shared_types::{AgentMessageEvent, SentBy, Block, BlockId, ErrorBlock, Labels, TurnId};
 
-use super::cut::{turn_of, turn_record};
+use super::cut::turn_record;
 
 /// The latest message the user or a plugin wrote, as
 /// [`Earlier::user_input`] tells it: the plugin that sent it for a plugin's
@@ -27,6 +27,8 @@ pub struct Earlier {
     /// left it unfinished, or none for any other record.
     record: Option<Option<ErrorBlock>>,
     user_input: Option<UserInput>,
+    /// Whether the last turn there is the user's to hear of ([`asked`]).
+    asked: bool,
     /// The turn of the last `user` block there.
     last_request: Option<TurnId>,
     /// The labels of the agent's work there, as [`Block::labels`] tells them.
@@ -39,6 +41,10 @@ impl Earlier {
     /// Adds what `blocks`, which follow the blocks it kept, tell.
     pub fn fold(&mut self, blocks: &[Block]) {
         for block in blocks {
+            if let Some(turn) = turn_of(block) {
+                self.asked = asked(block, self.last_turn.as_ref() == Some(turn), self.asked);
+                self.last_turn = Some(turn.clone());
+            }
             match block {
                 Block::User(user) => {
                     self.user_turns.insert(user.turn_id.clone());
@@ -51,9 +57,6 @@ impl Earlier {
                 }
                 _ => {}
             }
-        }
-        if let Some(turn) = blocks.iter().rev().find_map(turn_of) {
-            self.last_turn = Some(turn.clone());
         }
         if let Some(record) = turn_record(blocks) {
             self.record = Some(failure(record));
@@ -89,6 +92,7 @@ impl Earlier {
             user_input: rows.last_user_input.as_ref().and_then(user_input),
             labels: rows.last_work.as_ref().and_then(Block::labels).cloned().unwrap_or_default(),
             assignment_id: rows.last_work.as_ref().and_then(Block::assignment_id).flatten().cloned(),
+            asked: rows.asked,
         }
     }
 
@@ -128,6 +132,11 @@ impl Earlier {
         self.user_input.as_ref()
     }
 
+    /// Whether the last turn is the user's to hear of.
+    pub fn asked(&self) -> bool {
+        self.asked
+    }
+
     /// The turn of the last `user` block.
     pub fn last_request(&self) -> Option<&TurnId> {
         self.last_request.as_ref()
@@ -158,6 +167,18 @@ fn failure(record: &Block) -> Option<ErrorBlock> {
     }
 }
 
+/// Whether the turn `block`, a block of its input, opens or joins is the
+/// user's to hear of: as the block says ([`work_of`]), or else as `before`,
+/// which the turn so far, or the turn before for one it opens, was. `joins`
+/// tells whether the turn has input already.
+pub(crate) fn asked(block: &Block, joins: bool, before: bool) -> bool {
+    match work_of(block) {
+        Some(Work::Is(asked)) => asked,
+        Some(Work::OthersIfOpening) if !joins => false,
+        _ => before,
+    }
+}
+
 /// What a block of [`Kind::UserInput`] tells of who sent it; none for any
 /// other.
 pub fn user_input(block: &Block) -> Option<UserInput> {
@@ -170,6 +191,7 @@ pub fn user_input(block: &Block) -> Option<UserInput> {
             AgentMessageEvent::Plugin { sent_by, .. } => Some(Some(sent_by.clone())),
             _ => None,
         },
-        _ => Some(None),
+        Block::Steer(steer) => Some(steer.sent_by.clone()),
+        _ => None,
     }
 }

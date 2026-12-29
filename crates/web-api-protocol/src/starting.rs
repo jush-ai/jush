@@ -1,5 +1,5 @@
 //! What a new conversation starts with, which the backend decides and the page
-//! reads (`crates/backend-user-shard/src/conversation/starting.rs`).
+//! reads (`crates/backend-user-shard/src/list/starting.rs`).
 
 use std::collections::BTreeMap;
 

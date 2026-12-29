@@ -35,9 +35,9 @@ use std::{
     rc::Rc,
 };
 
-use jush_agent_store::{NodeRecord, Placement, SideOf};
+use jush_agent_store::{Placement, SideOf};
 use jush_conversation_lane_protocol::{
-    AgentCost, AgentEntry, AgentRole, CacheChart, JobModel, ServerFrame, SideQuestion, Version,
+    AgentCost, AgentEntry, AgentRole, CacheChart, ServerFrame, SideQuestion, Version,
 };
 use jush_shared_types::{NodeId, SessionPhase};
 
@@ -335,10 +335,6 @@ impl Agents {
         }
     }
 
-    pub(crate) fn placement(&self) -> Option<Placement> {
-        self.placement.borrow().clone()
-    }
-
     /// Where the conversation works now; answers whether it moved.
     pub(crate) fn set_placement(&self, placement: Option<Placement>) -> bool {
         let moved = *self.placement.borrow() != placement;
@@ -430,21 +426,6 @@ pub(crate) fn resting(id: NodeId, role: AgentRole) -> AgentEntry {
         deleted: false,
         resuming: false,
     }
-}
-
-/// The role of the child `record`, whose round runs on `runs_on`, while the
-/// conversation works at `placement`; `profile_unavailable` when it cannot
-/// follow its profile now.
-pub(crate) fn subagent_role(
-    record: &NodeRecord,
-    runs_on: JobModel,
-    placement: Option<&Placement>,
-    on_path: bool,
-    profile_unavailable: bool,
-) -> AgentRole {
-    let mut child = record.child(runs_on, placement, on_path).expect("a subagent's record names its parent");
-    child.profile_unavailable = profile_unavailable;
-    AgentRole::Subagent(child)
 }
 
 /// The role of the side question that asked `of`; its card is the product's.

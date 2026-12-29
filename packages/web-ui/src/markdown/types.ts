@@ -16,6 +16,8 @@ export interface MessageAttachment {
   mediaType: string
   /** Where its bytes load from, shown as its media type. */
   url: string
+  /** Where its WebP thumbnail loads from for message tiles, when it is a raster image. */
+  thumbnailUrl?: string
   /** Its size in bytes. */
   size: number
   /**
@@ -160,6 +162,20 @@ export interface ConversationFiles {
    */
   attachmentOrigin?(id: string, attachment: MessageAttachment): Promise<string | null>
   /**
+   * Scoped attachment lookup for an independent subagent conversation shown in
+   * the Agents window, preventing bare attachment ID collisions with the parent.
+   */
+  attachmentForAgent?(agentId: string, id: string): AttachmentLookup
+  /**
+   * Scoped reply-block lookup for an independent subagent conversation shown in
+   * the Agents window.
+   */
+  replyBlockForAgent?(agentId: string, tag: string, id: string): ReplyBlockLookup
+  /**
+   * Scoped attachment origin lookup for an independent subagent conversation.
+   */
+  attachmentOriginForAgent?(agentId: string, id: string, attachment: MessageAttachment): Promise<string | null>
+  /**
    * Shows a commit a message links as `commit:3f2a9c1`, or as
    * `commit:src/v8@86229da` in the repository of that folder, in the Change
    * view's Commits mode, through the `commit` intent; absent while no plugin
@@ -257,6 +273,8 @@ export interface MessageCredentials {
  */
 export interface MessageFiles extends ConversationFiles {
   cwd: string
+  /** Subagent conversation ID when scoped to an independent child pane. */
+  agentScope?: string
 }
 
 /**

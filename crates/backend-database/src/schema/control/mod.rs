@@ -5,6 +5,8 @@
 //! limits and of the plugins' secrets and their read states no server keeps,
 //! but development databases do, and a server's migrate through them.
 
+use jush_core_store::schema::Alternative;
+
 use super::Shipped;
 
 mod ledger;
@@ -111,6 +113,19 @@ mod from_0_1_5979_suggested_reply_words;
 mod from_0_1_5979_conversation_work;
 mod from_0_3_6493;
 mod from_0_3_6495;
+mod from_0_3_6498;
+mod from_0_3_6503;
+mod from_0_3_6503_dev_subagent_conversations;
+mod from_0_3_6520;
+mod from_0_3_6556;
+mod from_0_3_6580;
+mod from_0_3_6581;
+mod from_0_3_6590;
+mod from_0_3_6559_dev_delegation;
+mod from_0_3_6559_dev_saved_turn;
+mod from_0_3_6564_dev_jobs;
+mod from_0_3_6564_dev_finishes;
+mod from_0_3_6564_dev_lookups;
 mod from_0_1_65_one_core_per_user;
 
 pub(super) const HISTORY: &[Shipped] = &[
@@ -522,7 +537,78 @@ pub(super) const HISTORY: &[Shipped] = &[
         migration: from_0_3_6495::MIGRATION,
     },
     Shipped {
+        sql: include_str!("from_0_3_6498.sql"),
+        migration: from_0_3_6498::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6503.sql"),
+        migration: from_0_3_6503::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6503_dev_subagent_conversations.sql"),
+        migration: from_0_3_6503_dev_subagent_conversations::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6520.sql"),
+        migration: from_0_3_6520::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6556.sql"),
+        migration: from_0_3_6556::MIGRATION,
+    },
+    SORT_BOARDS,
+    WAIT_FOR_FAILURE,
+    Shipped {
+        sql: include_str!("from_0_3_6590.sql"),
+        migration: from_0_3_6590::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6559_dev_delegation.sql"),
+        migration: from_0_3_6559_dev_delegation::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6559_dev_saved_turn.sql"),
+        migration: from_0_3_6559_dev_saved_turn::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564_dev_jobs.sql"),
+        migration: from_0_3_6564_dev_jobs::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564_dev_finishes.sql"),
+        migration: from_0_3_6564_dev_finishes::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564_dev_lookups.sql"),
+        migration: from_0_3_6564_dev_lookups::MIGRATION,
+    },
+    Shipped {
         sql: include_str!("from_0_1_65_one_core_per_user.sql"),
         migration: from_0_1_65_one_core_per_user::MIGRATION,
     },
 ];
+
+const SORT_BOARDS: Shipped = Shipped {
+    sql: include_str!("from_0_3_6580.sql"),
+    migration: from_0_3_6580::MIGRATION,
+};
+const WAIT_FOR_FAILURE: Shipped = Shipped {
+    sql: include_str!("from_0_3_6581.sql"),
+    migration: from_0_3_6581::MIGRATION,
+};
+
+// The delegation snapshots were built without board sorts or failure waits.
+// Only databases opened *at* those snapshots need the two extra steps. A
+// database migrating through them from main has already taken both.
+pub(super) const ALTERNATIVES: &[Alternative<dyn super::ControlSteps>] = &[Alternative::Branch {
+    missing: &[SORT_BOARDS, WAIT_FOR_FAILURE],
+    after: include_str!("from_0_3_6590.sql"),
+    snapshots: &[
+        include_str!("from_0_3_6559_dev_delegation.sql"),
+        include_str!("from_0_3_6559_dev_saved_turn.sql"),
+        include_str!("from_0_3_6564_dev_jobs.sql"),
+        include_str!("from_0_3_6564_dev_finishes.sql"),
+        include_str!("from_0_3_6564_dev_lookups.sql"),
+        include_str!("from_0_3_6564_dev_assignments.sql"),
+    ],
+}];

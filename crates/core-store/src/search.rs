@@ -66,14 +66,14 @@ CREATE TABLE agents (
   PRIMARY KEY (conversation, agent)
 ) STRICT;
 
--- One row per searchable text: the text of an agent's message, answer or
--- command's title, at the block's index, with the block's time in
+-- A user or agent message, answer or command title, at the block's
+-- index with its time in
 -- milliseconds since the Unix epoch.
 CREATE TABLE texts (
   id           INTEGER PRIMARY KEY,
   conversation TEXT NOT NULL COLLATE NOCASE,
   agent        INTEGER NOT NULL CHECK (agent >= 0),
-  kind         TEXT NOT NULL CHECK (kind IN ('message', 'answer', 'command')),
+  kind         TEXT NOT NULL CHECK (kind IN ('message', 'agent_message', 'answer', 'command')),
   block        TEXT NOT NULL,
   position     INTEGER NOT NULL CHECK (position >= 0),
   time         INTEGER NOT NULL,
@@ -888,15 +888,19 @@ fn open_current(path: &Path) -> Result<Option<Connection>, StorageError> {
     Ok(Some(connection))
 }
 
-/// The text a search finds of a block: a user's message's or steer's, an answer's,
-/// or the title of the command a `shell` call ran.
+/// The text a search finds of a block: a user's message's or steer's, an
+/// incoming agent message's, completion report's or notice's, an answer's, or
+/// the title of the command a `shell` call ran.
 ///
 /// Thinking, other tools' calls and every call's result, commands' scripts and
-/// output, files and the blocks the runtime writes have none, and neither does a
-/// message without text.
+/// output, files and internal runtime blocks (context, wakeups, compaction,
+/// resumes, errors, aborts) have none, and neither does a block without text.
 pub fn searchable_text(block: &Block) -> Option<Searchable> {
     let (kind, text) = match block {
         Block::User(_) | Block::Steer(_) => (SearchKind::Message, message_text(block)?),
+        Block::AgentMessage(message) if !message.message.content.trim().is_empty() => {
+            (SearchKind::AgentMessage, message.message.content.clone())
+        }
         Block::Text(answer) if !answer.text.trim().is_empty() => (SearchKind::Answer, answer.text.clone()),
         Block::ToolCall(call) => (SearchKind::Command, call.shell_command()?.title),
         _ => return None,

@@ -8,8 +8,9 @@
 //!   not through the plugin.
 //! - `install-command` prints the command that installs the runner on a
 //!   computer, and `pair` pairs the computer whose installer shows a code and
-//!   attaches it, optionally in the place of a paired device (`--replace`)
-//!   or revoked once it is offline (`--ephemeral`).
+//!   attaches it, optionally in the place of a paired device (`--replace`),
+//!   revoked once it is offline (`--ephemeral`) or restricted
+//!   (`--restricted`), which no command takes back.
 //! - `revoke` revokes a paired device (main agent only).
 //! - `attach` and `detach` attach and detach a device at once; a detach
 //!   stops the conversation's commands there, except those of a subagent that
@@ -60,7 +61,7 @@ const ATTACH_SUMMARY: &str = "Attach one of the user's devices or the Cloud to t
 
 const INSTALL_COMMAND_SUMMARY: &str = "The command that installs the runner on a computer, as Add Device shows it; run it there and pass the pairing code it shows to `jush device pair`.";
 
-const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` with the user's account and attach it to this conversation, so a `shell` call's `device` reaches it. With `--replace <device>` (main agent only), bind the waiting runner into an existing paired device's slot so it keeps its id, name, projects, conversations and port forwards while rotating its token. With `--ephemeral`, revoke the device automatically after staying offline for 10 minutes.";
+const PAIR_SUMMARY: &str = "Pair the computer whose installer shows `<code>` with the user's account and attach it to this conversation, so a `shell` call's `device` reaches it. With `--replace <device>` (main agent only), bind the waiting runner into an existing paired device's slot so it keeps its id, name, projects, conversations and port forwards while rotating its token. With `--ephemeral`, revoke the device automatically after staying offline for 10 minutes. With `--restricted`, block the device from calling account commands (credentials, other devices, conversations, agents, schedules, providers, attachments), starting outbound port forwards, receiving synced skills, fetching skills, routing provider requests, or serving as a conversation's primary device.";
 
 const REVOKE_SUMMARY: &str = "Revoke a paired device, by name or id from `jush device list`, whether online or offline (main agent only). Its projects go with it while their files and conversations stay; if its runner is connected, the runner removes itself. Refused for the Cloud and for this conversation's primary device (move first).";
 
@@ -127,6 +128,8 @@ struct PairArgs {
     replace: Option<String>,
     /// Revoke the paired device automatically after staying offline for 10 minutes
     ephemeral: Option<bool>,
+    /// Restrict this paired device to attach-only execution with no account RPC commands, outbound port forwards, synced skills, skill fetching, or provider routing
+    restricted: Option<bool>,
 }
 
 /// The input of `jush device move`.
@@ -203,6 +206,8 @@ struct ListedDevice {
     /// Whether this paired device is revoked automatically after staying
     /// offline for 10 minutes.
     ephemeral: bool,
+    /// Whether this paired device is restricted.
+    restricted: bool,
 }
 
 /// `jush device current`: the primary device.
@@ -483,6 +488,7 @@ impl View {
                     runner: device.runner.clone(),
                     last_seen: device.last_seen_at,
                     ephemeral: self.facts.ephemeral.contains(&device.id),
+                    restricted: device.restricted,
                 }
             })
             .collect()
@@ -572,13 +578,15 @@ impl Call<'_> {
         if self.invocation.json {
             return self.print_json(&listed).await;
         }
-        let mut table = Table::new(["name", "id", "status", "role", "ephemeral", "system", "cpu", "memory", "disk", "directory"]);
+        let mut table =
+            Table::new(["name", "id", "status", "role", "restricted", "ephemeral", "system", "cpu", "memory", "disk", "directory"]);
         for device in &listed {
             table.row::<Cell>([
                 device.name.as_str().into(),
                 device.id.as_str().into(),
                 device.status.into(),
                 device.role.into(),
+                device.restricted.then_some("yes").into(),
                 device.ephemeral.then_some("yes").into(),
                 machine::system_cell(&device.machine).into(),
                 machine::cpu_cell(&device.machine).into(),
@@ -624,7 +632,14 @@ impl Call<'_> {
             .field("Memory", machine::memory_line(machine))
             .field("Disk", machine::disk_line(machine))
             .field("Up", machine::up_line(machine))
-            .field("Runner", device.runner.as_deref());
+            .field("Runner", device.runner.as_deref())
+            .field(
+                "Access",
+                match device.restricted {
+                    true => "restricted (no account commands, credentials, outbound forwards, or synced skills)",
+                    false => "full",
+                },
+            );
         if device.ephemeral {
             fields.field("Lifecycle", "ephemeral (revoked after 10 min offline)");
         }
@@ -708,7 +723,7 @@ impl Call<'_> {
     }
 
     async fn pair(&self) -> Result<u8, PluginError> {
-        let PairArgs { code, replace, ephemeral } = decode_args(self.invocation)?;
+        let PairArgs { code, replace, ephemeral, restricted } = decode_args(self.invocation)?;
         let view = self.view().await?;
         let replace = match replace {
             Some(wanted) => {
@@ -734,9 +749,14 @@ impl Call<'_> {
         };
         let ephemeral = ephemeral.unwrap_or(false);
         let replacing = replace.is_some();
-        let device: PairedDevice = ask(self.port, ToServer::Pair { code, replace, ephemeral }).await?;
-        let note = if ephemeral { " (ephemeral; revoked after 10 min offline)" } else { "" };
-        let PairedDevice { id, name } = device;
+        let pair = ToServer::Pair { code, replace, ephemeral, restricted: restricted.unwrap_or(false) };
+        let PairedDevice { id, name, restricted } = ask(self.port, pair).await?;
+        let note = match (restricted, ephemeral) {
+            (true, true) => " (restricted; ephemeral; revoked after 10 min offline)",
+            (true, false) => " (restricted)",
+            (false, true) => " (ephemeral; revoked after 10 min offline)",
+            (false, false) => "",
+        };
         if replacing {
             return match view.role(&id) {
                 Some((Role::Primary, _)) => {
@@ -828,6 +848,11 @@ impl Call<'_> {
         let mut view = self.view().await?;
         let id = self.resolve(&mut view, &device).await?;
         let name = if view.is_cloud(&id) { "the Cloud".to_owned() } else { view.name(&id) };
+        if view.device(&id).is_some_and(|device| device.restricted) {
+            return Err(refused(format!(
+                "{name} is restricted and cannot be a conversation's primary device; attach it and run commands there with shell(device: \"{name}\")"
+            )));
+        }
         let target = ConversationTarget { device: id, path: Some(directory) };
         if self.by_main_agent() || self.invocation.caller.is_none() {
             return match self.port.move_to(target, None).await? {
@@ -917,6 +942,9 @@ impl Call<'_> {
         let listen = self.resolve(&mut view, listen_name).await?;
         let connect = self.resolve(&mut view, connect_name).await?;
         self.ends_reached(&view, [&listen, &connect])?;
+        if view.device(&listen).is_some_and(|device| device.restricted) {
+            return Err(refused(format!("{} is restricted and cannot listen on port forwards", view.name(&listen))));
+        }
         let patch = PortForwardPatch {
             listen_device: Some(listen),
             listen_port: Some(listen_port),

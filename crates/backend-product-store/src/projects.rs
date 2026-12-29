@@ -76,6 +76,8 @@ impl ProjectRecord {
             last_model: self.last_model,
             saved_scope: self.saved_scope,
             saved_count: self.saved_count,
+            pool: None,
+            running_subagents: Vec::new(),
         }
     }
 }
@@ -215,7 +217,7 @@ impl ProductStore {
         device: DeviceId,
         path: String,
     ) -> Result<ProjectCreation, StorageError> {
-        self.call(move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             if !crate::workspaces::owns(&transaction, &workspace)? {
                 return Ok(ProjectCreation::WorkspaceNotFound);
@@ -270,8 +272,9 @@ impl ProductStore {
         &self,
         id: ProjectId,
         mut conversations: Vec<ConversationId>,
+        held: Vec<ConversationId>,
     ) -> Result<ProjectDeletion, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             if project_by_id(&transaction, &id)?.is_none_or(|project| project.deleted) {
                 return Ok(ProjectDeletion::Missing);
@@ -279,7 +282,7 @@ impl ProductStore {
             let mut inside = shown_in(&transaction, &id)?;
             inside.sort();
             conversations.sort();
-            if inside != conversations {
+            if inside != conversations || crate::conversations::archive_group(&transaction, inside)? != held {
                 return Ok(ProjectDeletion::Changed);
             }
             archive(&transaction, conversations, now)?;
@@ -299,7 +302,7 @@ impl ProductStore {
     /// project. Called before the core spells its conversations' directory
     /// so.
     pub async fn rename_directory(&self, device: DeviceId, from: String, to: String) -> Result<ProjectsChanged, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let changed = respell(&transaction, &device, &from, Some(&to), now)?;
             transaction.commit()?;
@@ -319,7 +322,7 @@ impl ProductStore {
         home: String,
         resolved: HashMap<String, String>,
     ) -> Result<ProjectsChanged, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let trimmed = |path: &str| paths_of(path).trimmed(path).to_owned();
             let named = |path: &str| resolved.get(path).map_or_else(|| trimmed(path), |path| trimmed(path));
@@ -370,7 +373,7 @@ impl ProductStore {
         directory: String,
         worktrees: Vec<(String, String)>,
     ) -> Result<ProjectsChanged, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let mut changed = ProjectsChanged::default();
             let projects = projects_at(&transaction, &device, &directory)?;
@@ -405,7 +408,7 @@ impl ProductStore {
     /// with what it reported of their worktrees. Called before the core lets the device go, after
     /// which its conversations are in no project.
     pub async fn remove_device(&self, device: DeviceId) -> Result<ProjectsChanged, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let changed = remove_device(&transaction, &device, now)?;
             crate::port_forwards::remove_device(&transaction, device.as_str())?;
@@ -420,7 +423,7 @@ impl ProductStore {
     /// before it reported go, but those a conversation works in, until it
     /// reports its own.
     pub async fn forget_worktrees(&self, device: DeviceId) -> Result<(), StorageError> {
-        self.placed(None, move |connection, _| forget_unused_worktrees(connection, &device, None)).await
+        self.changing(move |connection, _| forget_unused_worktrees(connection, &device, None)).await
     }
 }
 
@@ -507,6 +510,10 @@ pub(crate) fn merge(
     now: Timestamp,
 ) -> Result<BTreeSet<ConversationId>, StorageError> {
     let changed = crate::saved::project_ends(connection, &from.id, Some(&into.id), now)?;
+    connection.execute("INSERT INTO project_merges (source, destination) VALUES (?1, ?2)",
+        params![from.id.as_str(), into.id.as_str()])?;
+    connection.execute("UPDATE guests SET project_id = ?2 WHERE project_id = ?1",
+        params![from.id.as_str(), into.id.as_str()])?;
     remove(connection, &from.id)?;
     Ok(changed)
 }
@@ -566,7 +573,7 @@ fn directories(connection: &Connection, device: &DeviceId) -> Result<Vec<String>
 }
 
 /// The conversations in the project `id` that the sidebar shows.
-fn shown_in(connection: &Connection, id: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
+pub(crate) fn shown_in(connection: &Connection, id: &ProjectId) -> Result<Vec<ConversationId>, StorageError> {
     connection
         .prepare_cached(
             "SELECT conversation.id FROM members member JOIN conversations conversation ON conversation.id = member.conversation_id

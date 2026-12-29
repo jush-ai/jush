@@ -18,7 +18,7 @@ use crate::variables::{
 };
 use crate::{
     ShellFd, builtins, error, expansion, extendedtests, extensions, ioutils, jobs, openfiles, sys,
-    tasks, timing,
+    timing,
 };
 
 /// Encapsulates the context of execution in a command pipeline.
@@ -158,6 +158,11 @@ impl ExecutionParameters {
         self.open_files.set_fd(fd, file);
     }
 
+    /// Takes the files this context has in front of its shell's.
+    pub(crate) fn take_open_files(&mut self) -> openfiles::OpenFiles {
+        std::mem::take(&mut self.open_files)
+    }
+
     /// Moves every controlled file of this context to `control`.
     pub(crate) fn rebind(&mut self, control: &std::sync::Arc<dyn crate::execution_host::FileControl>) {
         self.open_files.rebind(control);
@@ -291,24 +296,6 @@ impl Execute for ast::CompoundList {
     }
 }
 
-/// Starts running a compound command in a subshell of its own.
-///
-/// Borrowing `shell` for its task spawner inside an `async fn` makes the
-/// compiler keep the whole `Shell` in that function's future across the next
-/// `.await`, even after the task has taken it. Doing it here, in a function
-/// that isn't `async`, keeps `Command::execute_in_pipeline`'s future small.
-fn spawn_compound_in_subshell<SE: extensions::ShellExtensions>(
-    mut shell: Shell<SE>,
-    compound: ast::CompoundCommand,
-    params: ExecutionParameters,
-) -> impl Future<Output = tasks::TaskHandle<Result<ExecutionResult, error::Error>>> + use<SE> {
-    let spawner = shell.task_starter();
-    spawner.spawn_blocking(async move {
-        let result = compound.execute(&mut shell, &params).await;
-        Ok(shell.end_subshell(result, || params.try_stderr(&shell)))
-    })
-}
-
 fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
     ao_list: &ast::AndOrList,
     shell: &'a mut Shell<SE>,
@@ -345,10 +332,12 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
         // a FIFO's open that waits for its other end holds up the task, not
         // the shell that started it.
         apply_own_redirects(&mut cloned_ao_list, &mut cloned_shell, &mut cloned_params).await;
-        let result = cloned_ao_list
-            .execute(&mut cloned_shell, &cloned_params)
-            .await;
-        Ok(cloned_shell.end_subshell(result, || cloned_params.try_stderr(&cloned_shell)))
+        cloned_shell.adopt_files(&mut cloned_params);
+        let result = match own_subshell(&cloned_ao_list) {
+            Some(list) => list.execute(&mut cloned_shell, &cloned_params).await,
+            None => cloned_ao_list.execute(&mut cloned_shell, &cloned_params).await,
+        };
+        Ok(cloned_shell.exit_subshell(result, &cloned_params).await)
     });
 
     Ok(shell.jobs_mut().add_as_current(
@@ -359,6 +348,31 @@ fn spawn_async_ao_list_in_task<'a, SE: extensions::ShellExtensions>(
         )
         .with_task_id(task_id),
     ))
+}
+
+/// The commands of a `( … )` that is a shell's whole work, as a pipeline's stage or a background
+/// list can be: that shell is its subshell already, as in bash, and one more would keep open the
+/// files an `exec` in it replaces.
+fn subshell_list(command: &ast::Command) -> Option<&ast::CompoundList> {
+    match command {
+        ast::Command::Compound(ast::CompoundCommand::Subshell(subshell), _) => Some(&subshell.list),
+        _ => None,
+    }
+}
+
+/// The commands of a background list that is a `( … )` alone, whose own redirections, if it had
+/// any, are applied (`apply_own_redirects`).
+fn own_subshell(list: &ast::AndOrList) -> Option<&ast::CompoundList> {
+    let pipeline = &list.first;
+    let ([command @ ast::Command::Compound(_, None)], true, false, None) = (
+        pipeline.seq.as_slice(),
+        list.additional.is_empty(),
+        pipeline.bang,
+        &pipeline.timed,
+    ) else {
+        return None;
+    };
+    subshell_list(command)
 }
 
 /// The redirections of a background list's only command, taken off it, when they all name a file
@@ -495,18 +509,6 @@ async fn apply_own_redirects<SE: extensions::ShellExtensions>(
         if setup_redirect(shell, &mut applied, redirect).await.is_err() {
             *list = original;
             return;
-        }
-    }
-    for fd in 0..=9 {
-        match applied.open_files.fd_entry(fd) {
-            openfiles::OpenFileEntry::Open(file) => {
-                let file = file.clone();
-                shell.open_files_mut().set_fd(fd, file);
-            }
-            openfiles::OpenFileEntry::NotPresent => {
-                shell.open_files_mut().remove_fd(fd);
-            }
-            openfiles::OpenFileEntry::NotSpecified => {}
         }
     }
     *params = applied;
@@ -737,9 +739,13 @@ async fn spawn_pipeline_processes(
                 cmd_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
             }
 
+            let mut target = Box::new(shell.clone());
+            if matches!(command, ast::Command::Simple(_)) {
+                target.jobs_mut().list_jobs_of(shell.jobs_mut());
+            }
             PipelineExecutionContext {
                 shell: commands::ShellForCommand::OwnedShell {
-                    target: Box::new(shell.clone()),
+                    target,
                     parent: shell,
                 },
                 process_group_id,
@@ -877,20 +883,16 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
             let starter = target.task_starter();
             let task = starter
                 .spawn_blocking(async move {
-                    let stderr = params.try_stderr(&target);
-                    let context = PipelineExecutionContext {
-                        shell: commands::ShellForCommand::ParentShell(&mut target),
-                        process_group_id: pipeline_context.process_group_id,
-                    };
                     let result = async {
-                        let result = command.execute_in_pipeline(context, params).await?;
-                        match result.wait().await? {
-                            ExecutionWaitResult::Completed(result) => Ok(result),
-                            ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
+                        command.redirect(&mut target, &mut params).await?;
+                        target.adopt_files(&mut params);
+                        match subshell_list(&command) {
+                            Some(list) => list.execute(&mut target, &params).await,
+                            None => command.execute_body(&mut target, &params).await,
                         }
                     }
                     .await;
-                    Ok(target.end_subshell(result, || stderr))
+                    Ok(target.exit_subshell(result, &params).await)
                 })
                 .await;
             return Ok(ExecutionSpawnResult::StartedTask(task));
@@ -898,30 +900,61 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 
         match self {
             Self::Simple(simple) => simple.execute_in_pipeline(pipeline_context, params).await,
-            Self::Compound(compound, redirects) => {
-                // Set up any additional redirects.
-                if let Some(redirects) = redirects {
-                    for redirect in &redirects.0 {
-                        setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await?;
-                    }
-                }
-
-                match pipeline_context.shell {
-                    // An owned shell is a discarded clone, so this stage can run asynchronously.
-                    // That lets the pipeline start readers before writers fill the pipe.
-                    commands::ShellForCommand::OwnedShell { target, .. } => {
-                        let task = spawn_compound_in_subshell(*target, compound.clone(), params);
-                        Ok(ExecutionSpawnResult::StartedTask(task.await))
-                    }
-                    commands::ShellForCommand::ParentShell(shell) => {
-                        Ok(compound.execute(shell, &params).await?.into())
-                    }
-                }
+            Self::Compound(..) | Self::Function(_) => {
+                self.redirect(&mut pipeline_context.shell, &mut params)
+                    .await?;
+                Ok(self
+                    .execute_body(&mut pipeline_context.shell, &params)
+                    .await?
+                    .into())
             }
-            Self::Function(func) => Ok(func
-                .execute(&mut pipeline_context.shell, &params)
-                .await?
-                .into()),
+        }
+    }
+}
+
+/// The two steps a command that isn't a simple one runs in.
+#[async_trait::async_trait]
+trait ExecuteCompound {
+    /// Applies the command's own redirections to `params`, whose files they replace, so that
+    /// nothing keeps open what they replaced.
+    async fn redirect(
+        &self,
+        shell: &mut Shell<impl extensions::ShellExtensions>,
+        params: &mut ExecutionParameters,
+    ) -> Result<(), error::Error>;
+
+    /// Runs the command without its redirections.
+    async fn execute_body(
+        &self,
+        shell: &mut Shell<impl extensions::ShellExtensions>,
+        params: &ExecutionParameters,
+    ) -> Result<ExecutionResult, error::Error>;
+}
+
+#[async_trait::async_trait]
+impl ExecuteCompound for ast::Command {
+    async fn redirect(
+        &self,
+        shell: &mut Shell<impl extensions::ShellExtensions>,
+        params: &mut ExecutionParameters,
+    ) -> Result<(), error::Error> {
+        if let Self::Compound(_, Some(redirects)) = self {
+            for redirect in &redirects.0 {
+                setup_redirect(shell, params, redirect).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn execute_body(
+        &self,
+        shell: &mut Shell<impl extensions::ShellExtensions>,
+        params: &ExecutionParameters,
+    ) -> Result<ExecutionResult, error::Error> {
+        match self {
+            Self::Simple(_) => error::unimp("a simple command run as a compound one"),
+            Self::Compound(compound, _) => compound.execute(shell, params).await,
+            Self::Function(func) => func.execute(shell, params).await,
         }
     }
 }
@@ -947,11 +980,13 @@ impl Execute for ast::CompoundCommand {
                 // Clone off a new subshell, and run the body of the subshell there.
                 // TODO(source-info): Do we need to reset the line number?
                 let mut subshell = shell.clone();
+                let mut params = params.clone();
+                subshell.adopt_files(&mut params);
 
                 // Handle errors within the subshell context to prevent fatal errors
                 // from propagating to the parent shell.
-                let result = list.execute(&mut subshell, params).await;
-                Ok(shell.end_subshell(result, || Some(params.stderr(shell))))
+                let result = list.execute(&mut subshell, &params).await;
+                Ok(subshell.exit_subshell(result, &params).await)
             }
             Self::ForClause(f) => {
                 shell.enter_loop();
@@ -1053,17 +1088,23 @@ impl Execute for ast::CoprocessCommand {
         let starter = child_shell.task_starter();
         let join_handle = starter.spawn(async move {
             let _task_guard = task_guard;
+            child_shell.adopt_files(&mut child_params);
+            let own_params = child_params.clone();
             let pipeline_context = PipelineExecutionContext {
                 shell: commands::ShellForCommand::ParentShell(&mut child_shell),
                 process_group_id: None,
             };
-            let spawn_result = body
-                .execute_in_pipeline(pipeline_context, child_params)
-                .await?;
-            match spawn_result.wait().await? {
-                ExecutionWaitResult::Completed(result) => Ok(result),
-                ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
+            let result = async {
+                let spawn_result = body
+                    .execute_in_pipeline(pipeline_context, child_params)
+                    .await?;
+                match spawn_result.wait().await? {
+                    ExecutionWaitResult::Completed(result) => Ok(result),
+                    ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
+                }
             }
+            .await;
+            Ok(child_shell.exit_subshell(result, &own_params).await)
         });
 
         let job = shell.jobs_mut().add_as_current(
@@ -1484,7 +1525,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
                 }
                 CommandPrefixOrSuffixItem::ProcessSubstitution(kind, subshell_command) => {
                     let (installed_fd_num, substitution_file) = setup_process_substitution(
-                        &context.shell,
+                        &mut context.shell,
                         &params,
                         kind,
                         subshell_command,
@@ -2297,7 +2338,7 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
 }
 
 fn setup_process_substitution(
-    shell: &Shell<impl extensions::ShellExtensions>,
+    shell: &mut Shell<impl extensions::ShellExtensions>,
     params: &ExecutionParameters,
     kind: &ast::ProcessSubstitutionKind,
     subshell_cmd: &ast::SubshellCommand,
@@ -2305,6 +2346,7 @@ fn setup_process_substitution(
     // TODO(execute): Don't execute synchronously!
     // Execute in a subshell.
     let mut subshell = shell.clone();
+    subshell.jobs_mut().list_jobs_of(shell.jobs_mut());
 
     // Set up execution parameters for the child execution.
     let mut child_params = params.clone();
@@ -2331,16 +2373,20 @@ fn setup_process_substitution(
     let starter = subshell.task_starter();
     starter.spawn(async move {
         // Intentionally ignore the result of the subshell command.
-        let _ = subshell_cmd
+        subshell.adopt_files(&mut child_params);
+        let result = subshell_cmd
             .list
             .execute(&mut subshell, &child_params)
             .await;
+        let _ = subshell.exit_subshell(result, &child_params).await;
     });
 
     // Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
     // available fd.
     let mut candidate_fd_num = 63;
-    while params.open_files.contains_fd(candidate_fd_num) {
+    while params.open_files.contains_fd(candidate_fd_num)
+        || shell.open_files().contains_fd(candidate_fd_num)
+    {
         candidate_fd_num -= 1;
         if candidate_fd_num == 0 {
             return error::unimp("no available file descriptors");

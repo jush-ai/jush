@@ -520,9 +520,27 @@ async fn owner_box(page: &Page, frame: &FrameId) -> Option<(f64, f64)> {
     Some((*content.first()?, *content.get(1)?))
 }
 
+/// Resolves once the tab's page drew what has changed in it by now: its first
+/// frame draws the change, and its second starts after that.
+pub(crate) async fn drawn(tab: &BrowserTab) -> Result<()> {
+    evaluate(
+        tab,
+        "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))".into(),
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
 /// Runs `expression` in the observer's world of the tab's main document, and
 /// waits for the promise it returns, if any.
 async fn call(tab: &BrowserTab, expression: &str, by_value: bool) -> Result<RemoteObject> {
+    // The source starts the observer if this document's world lacks it.
+    evaluate(tab, format!("{SOURCE}\n{expression}"), by_value).await
+}
+
+/// Runs `script` as [`call`] does, whether the observer runs there or not.
+async fn evaluate(tab: &BrowserTab, script: String, by_value: bool) -> Result<RemoteObject> {
     let frame = tab
         .page()
         .mainframe()
@@ -540,12 +558,11 @@ async fn call(tab: &BrowserTab, expression: &str, by_value: bool) -> Result<Remo
         .await?
         .result
         .execution_context_id;
-    // The source starts the observer if this document's world lacks it.
     let evaluated = tab
         .page()
         .execute(
             EvaluateParams::builder()
-                .expression(format!("{SOURCE}\n{expression}"))
+                .expression(script)
                 .context_id(world)
                 .await_promise(true)
                 .return_by_value(by_value)

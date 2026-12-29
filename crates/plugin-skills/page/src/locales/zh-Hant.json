@@ -31,7 +31,9 @@
     "offline": "{name} 已離線。",
     "removed": "已移除的裝置",
     "removedLabel": "裝置已移除",
-    "removedDetail": "擷取它的裝置已不再配對。請選擇另一台裝置來擷取。"
+    "removedDetail": "擷取它的裝置已不再配對。請選擇另一台裝置來擷取。",
+    "restrictedLabel": "裝置已受限",
+    "restrictedDetail": "{name} 處於受限模式，無法擷取更新。請選擇其他裝置或伺服器。"
   },
   "skill": {
     "warning": "警告",
@@ -84,6 +86,7 @@
     "workspace_not_found": "此工作區已不存在。",
     "ssh_needs_device": "SSH 位址需要由你的裝置擷取。",
     "fetcher_offline": "{name} 已離線。",
-    "fetcher_not_found": "這台裝置已不再配對。"
+    "fetcher_not_found": "這台裝置已不再配對。",
+    "restricted_device": "{name} 處於受限模式，無法擷取技能。"
   }
 }

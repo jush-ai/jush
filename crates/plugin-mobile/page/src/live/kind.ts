@@ -5,8 +5,9 @@ import { ICON_PX, SystemLogo, usePage, type KindTab, type TabKind, type WindowKi
 import MobileTabContent from './MobileTabContent.vue'
 import OpenMenu from './OpenMenu.vue'
 import OpeningStatus from './OpeningStatus.vue'
+import { shownName } from './name'
 import { devicesKey, type MobileStore } from './store'
-import { mobilePlatformSchema, type MobilePlatform } from '../generated/plugin'
+import { defaultNameSchema, deviceKindSchema, mobilePlatformSchema, type MobilePlatform } from '../generated/plugin'
 import { t } from '../locales/text'
 
 /** The kind's id, which the plugin's tabs name. */
@@ -14,14 +15,19 @@ export const KIND = 'mobile'
 
 /**
  * What a `mobile` tab keeps: the device the conversation opened, its native id,
- * its name, its system and, when its driver knows it, its model, which the
- * plugin writes as it opens the tab (`crates/plugin-mobile/page/src/index.ts`).
+ * its name, with what the name is made of for a virtual display opened
+ * without one, its system, what it is and, when its driver knows it, its
+ * model, which the plugin writes as it opens the tab
+ * (`crates/plugin-mobile/page/src/index.ts`). A tab from before the plugin
+ * wrote what it is has none.
  */
 export const mobileTabDataSchema = z.looseObject({
   device: z.string(),
   nativeId: z.string().optional(),
   name: z.string(),
+  defaultName: defaultNameSchema.optional(),
   platform: mobilePlatformSchema,
+  kind: deviceKindSchema.optional(),
   model: z.string().optional(),
 })
 export type MobileTabData = z.infer<typeof mobileTabDataSchema>
@@ -109,7 +115,7 @@ export function mobileDeviceKind(store: MobileStore): TabKind<MobileTabData> {
     kind: KIND,
     schema: mobileTabDataSchema,
     window: simulatorsWindow,
-    title: (data) => data.name,
+    title: (data) => shownName(data),
     mark: MobileTabMark,
     content,
     openMenu,

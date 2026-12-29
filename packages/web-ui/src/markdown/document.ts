@@ -8,9 +8,9 @@ import { gfmHeadingId } from 'marked-gfm-heading-id'
 import { z } from 'zod'
 import { utf8Bytes } from '@jush-agent/utils'
 import { t } from '../files/locales/text'
-import { joinPath, parentPath } from '../files/paths'
+import { isAbsoluteDevicePath, isWindowsPath, joinPath, normalizePath, parentPath } from '../files/paths'
 import type { ThemeMode } from '../theme/appTheme'
-import { WEB_LINK_REL, decodedTarget } from './filePath'
+import { KEPT_ADDRESS_RE, WEB_LINK_REL, decodedTarget } from './filePath'
 import { codeBlockHtml } from './highlight'
 import { escapeHtml } from './html'
 import { loadedKatex, mathExtensions, mathForm, mathSourceHtml } from './math'
@@ -247,6 +247,7 @@ export function renderMarkdownDocument(text: string, place: DocumentPlace, theme
     fragment = documentPurifier().sanitize(html, {
       ALLOWED_TAGS,
       ALLOWED_ATTR,
+      ALLOWED_URI_REGEXP: KEPT_ADDRESS_RE,
       SANITIZE_NAMED_PROPS: true,
       RETURN_DOM_FRAGMENT: true,
     })
@@ -354,7 +355,7 @@ function documentPurifier(): Purifier {
       if (isExternal(href)) {
         node.setAttribute('target', '_blank')
         node.setAttribute('rel', WEB_LINK_REL)
-      } else if (href.startsWith('/')) {
+      } else if (isAbsoluteDevicePath(href)) {
         node.setAttribute('data-file-link', '')
       }
     }
@@ -518,6 +519,16 @@ function hasScheme(target: string): boolean {
 }
 
 /**
+ * Whether a document of a Windows device names a full path from a drive, such
+ * as `C:\Users\alex\chart.png`. A share's (`\\server\share\chart.png`) is
+ * none: its image would have the device connect to a server the document
+ * names as soon as the document shows.
+ */
+function namesDrive(target: string, place: DocumentPlace): boolean {
+  return isWindowsPath(place.path) && /^[a-z]:[\\/]/i.test(decodedTarget(target))
+}
+
+/**
  * What a link leads to: a heading of this document, a web page, or a device path;
  * null for anything else, whose text stays without the link.
  */
@@ -527,7 +538,7 @@ export function linkTarget(target: string, place: DocumentPlace): string | null 
     return trimmed === '#' ? null : `#${ID_PREFIX}${decodedTarget(trimmed.slice(1))}`
   if (isExternal(trimmed))
     return trimmed
-  if (hasScheme(trimmed))
+  if (hasScheme(trimmed) && !namesDrive(trimmed, place))
     return null
   return devicePath(trimmed, place)
 }
@@ -540,20 +551,22 @@ export function imageTarget(target: string, place: DocumentPlace): { url: string
   const trimmed = target.trim()
   if (isExternal(trimmed))
     return { url: trimmed }
-  if (hasScheme(trimmed) || trimmed.startsWith('#'))
+  if ((hasScheme(trimmed) && !namesDrive(trimmed, place)) || trimmed.startsWith('#'))
     return null
   const path = devicePath(trimmed, place)
   return path === null ? null : { path }
 }
 
 /**
- * The Device path a relative or `/`-rooted target names, its query and fragment
- * dropped.
+ * The Device path a relative or `/`-rooted target names, or one from a drive
+ * (`namesDrive`), its query and fragment dropped.
  */
 function devicePath(target: string, place: DocumentPlace): string | null {
   const file = decodedTarget(target.split(/[?#]/)[0] ?? '')
   if (file === '')
     return null
+  if (namesDrive(target, place))
+    return normalizePath(file)
   return file.startsWith('/') ? joinPath(place.root, file) : joinPath(parentPath(place.path), file)
 }
 

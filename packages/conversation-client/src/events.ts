@@ -9,11 +9,32 @@ import type {
   ReplyBlockFacts,
   RequestOutput,
   ServerFrame,
+  SubagentConversationSummary,
   TranscriptPage,
   TranscriptPatch,
   Version,
 } from '@jush-agent/protocol'
 import type { TranscriptRead } from './transcript'
+
+/** What a message link shows, without the member's directory, model or usage. */
+export type SubagentLink = Pick<SubagentConversationSummary, 'id' | 'number' | 'round' | 'sessionPhase' | 'startedAt'> & {
+  name: string
+  phase: SubagentConversationSummary['state']
+  endedAt?: string
+}
+
+export function subagentLink(summary: SubagentConversationSummary): SubagentLink {
+  return {
+    id: summary.id,
+    number: summary.number,
+    name: summary.description,
+    round: summary.round,
+    phase: summary.state,
+    sessionPhase: summary.sessionPhase,
+    startedAt: summary.startedAt,
+    endedAt: summary.endedAt ?? undefined,
+  }
+}
 
 export type ServerFrameOf<Type extends ServerFrame['type']> = Extract<ServerFrame, { type: Type }>
 

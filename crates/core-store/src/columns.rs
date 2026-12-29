@@ -73,3 +73,9 @@ pub fn labels(table: &'static str, column: &'static str, text: Option<&str>) -> 
 pub fn count(value: usize) -> i64 {
     i64::try_from(value).expect("a count fits the column")
 }
+
+/// A count as the INTEGER column holds it: an agent's number counts spawns,
+/// a round reopens and a revision saves, so none comes near `i64::MAX`.
+pub fn integer(value: u64) -> i64 {
+    i64::try_from(value).expect("a count fits the column")
+}

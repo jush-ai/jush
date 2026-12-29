@@ -1,36 +1,125 @@
-# Restores the job's compiled Rust dependencies and saves them when the job
-# ends, only if the dependencies changed.
+# Restores what the job compiled of Rust before, and saves it when the job ends:
+# its dependencies in one entry, only if they changed, and the workspace's own
+# crates in another at every build. A build then compiles only the crates that
+# changed and those that depend on them.
+#
+# **The dependencies.**
 #
 # - Each job keeps its own entry, since each builds other targets or programs.
 #   The job restores the newest entry of its own, so only what changed compiles
 #   again.
-# - The workspace's own crates are not kept. The vendored crates, which are path
-#   dependencies, are kept.
+# - Another pin of the native tools starts a new entry: Cargo does not see that
+#   the compiler of the dependencies' C code changed, and would keep the objects
+#   the old one made.
+# - The vendored crates, which are path dependencies, are kept with them.
 # - Only a job that succeeds saves: one that fails or is cancelled holds an
 #   incomplete entry, which a later job with the same fingerprint would restore
 #   and never replace.
 # - The repository's cache holds up to 50 GB, paid beyond the free 10 GB, so an
 #   entry of about 1 GB per job is saved only when the dependencies changed:
-#   Cargo.lock's packages from a registry or git, the vendored crates, the root
-#   Cargo.toml's profiles, patches and workspace dependencies, the toolchain and
-#   Cargo's configuration. rust-cache's own key covers every workspace crate's
-#   manifest, so an entry it considers new, after a crate gains a dependency
-#   that Cargo.lock already holds, is the same dependencies again. The entry
-#   holds the fingerprint of the dependencies it was saved for, and a job that
-#   restores an entry with its own fingerprint saves nothing.
+#   Cargo.lock's packages from a registry or git, the vendored crates, which of
+#   both each crate of the workspace asks for and with which features, the root
+#   Cargo.toml's profiles and patches, the toolchain, Cargo's configuration and
+#   how the native builds compile and link (`crates/xtask/src/native/build.rs`).
+#   rust-cache's own key covers every workspace crate's whole manifest, so an
+#   entry it considers new can be the same dependencies again. The entry holds
+#   the fingerprint of the dependencies it was saved for, and a job that restores
+#   an entry with its own fingerprint saves nothing.
+#
+# **The workspace's crates.**
+#
+# - An entry goes with the one dependencies entry its crates were compiled
+#   against, whose name the key holds: a crate links only the very files it was
+#   compiled with. New dependencies so start without the workspace's crates,
+#   which also leaves out the products of units no build makes any more. A new
+#   stub of a macOS library starts without them too, since Cargo does not see
+#   that a program links with it.
+# - Each build saves an entry, and GitHub drops those not used for longest once
+#   the cache is full.
+#
+# **What changed.** For the rest of the job, Cargo judges a source file by its
+# checksum rather than its mtime, which a fresh checkout sets to the checkout's
+# time: by mtime, every crate restored from the cache compiled again. A
+# developer's builds keep mtimes, so .cargo/config.toml does not say this.
+#
+# A build script's `rerun-if-changed` files are still compared by time. So each
+# file and directory that is the same as in the build the workspace's entry comes
+# from, by Git's hash, gets a time long past, and every other the present, newer
+# than anything restored: another job can save an entry after this one's
+# checkout. Restoring times from commits was rejected, since a change committed
+# before the cached build would be missed. The dependencies have no such list,
+# so a vendored crate's build script watches no file of the repository: it names
+# its inputs as compiled sources (`include_str!`, `include!`), or watches
+# environment variables, as uucore and sed do.
 name: Rust cache
-description: Restores and saves the job's compiled Rust dependencies.
+description: Restores and saves the job's compiled Rust crates.
 inputs:
   key:
     description: What tells this job's entry from the other jobs of its matrix.
     required: false
     default: ""
+  products:
+    description: >-
+      Paths of what the job makes from the workspace's crates, which are kept
+      with them.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
+    # Before the restore, whose key holds the CARGO variables. The unstable flag
+    # only lets Cargo accept the setting, so both are needed.
+    - name: Judge sources by their checksums
+      shell: bash
+      run: |
+        {
+          echo CARGO_UNSTABLE_CHECKSUM_FRESHNESS=true
+          echo CARGO_BUILD_FINGERPRINT=content
+        } >> "$GITHUB_ENV"
+    - id: fingerprint
+      shell: bash
+      run: |
+        # The lock's packages with a source: the workspace's own crates and the
+        # vendored ones have none, and a change to a crate of the workspace is no
+        # change to the dependencies. The vendored crates are path dependencies
+        # that compile with them, so their sources count; so do the root
+        # manifest's tables that change how a dependency compiles, and what sets
+        # the native builds' flags.
+        #
+        # What each crate asks for counts by crate: when one starts to use a
+        # dependency another has long used, the lock's packages stay the same,
+        # but the jobs that build it compile that dependency, and those whose
+        # features it turns on, at every build until an entry holds them.
+        fingerprint=$(
+          {
+            awk '
+              function flush() { if (has_source) printf "%s", block; block = ""; has_source = 0 }
+              /^\[\[package\]\]/ { flush() }
+              { block = block $0 "\n" }
+              /^source = / { has_source = 1 }
+              END { flush() }' Cargo.lock
+            cargo metadata --locked --no-deps --format-version 1 | jq --compact-output '
+              .workspace_root as $root | .packages[] | [.name, .features, [
+                .dependencies[]
+                | select(.path == null or (.path | startswith($root + "/vendor/")))
+                | del(.path)
+              ]]'
+            awk '/^\[/ { in_table = ($0 ~ /^\[(profile|patch)[].]/) } in_table' Cargo.toml
+            git ls-files -s vendor scripts/native crates/xtask/src/native/build.rs
+            cat rust-toolchain.toml
+            [ ! -f .cargo/config.toml ] || cat .cargo/config.toml
+          } | git hash-object --stdin
+        )
+        echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+        # rust-cache's own key covers the manifests and the Cargo configurations
+        # below crates/, but neither Cargo.lock nor vendor/, and it never saves
+        # under a key it restored: this file, a comment alone, brings the
+        # fingerprint into the key.
+        mkdir -p crates/.cargo
+        echo "# $fingerprint" > crates/.cargo/config.toml
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ inputs.key }}
+        key: ${{ inputs.key }}-${{ hashFiles('.github/actions/native-tools/action.yml') }}
         # The workspace is named by crates/, where its members lie, rather
         # than the repository root: rust-cache keeps only the packages whose
         # manifest lies outside the workspace directory, and the vendored
@@ -47,31 +136,42 @@ runs:
         save-if: ${{ steps.dependencies.outputs.save }}
     - id: dependencies
       shell: bash
+      env:
+        FINGERPRINT: ${{ steps.fingerprint.outputs.fingerprint }}
       run: |
         directory=.cache/rust-dependencies
-        # The lock's packages with a source: the workspace's own crates and the
-        # vendored ones have none, and a change to a crate of the workspace is no
-        # change to the dependencies. The vendored crates are path dependencies
-        # that compile with them, so their sources count; so do the root
-        # manifest's tables that change how a dependency compiles.
-        fingerprint=$(
-          {
-            awk '
-              function flush() { if (has_source) printf "%s", block; block = ""; has_source = 0 }
-              /^\[\[package\]\]/ { flush() }
-              { block = block $0 "\n" }
-              /^source = / { has_source = 1 }
-              END { flush() }' Cargo.lock
-            awk '/^\[/ { in_table = ($0 ~ /^\[(profile|patch|workspace\.dependencies)[].]/) } in_table' Cargo.toml
-            git ls-files -s vendor
-            cat rust-toolchain.toml
-            [ ! -f .cargo/config.toml ] || cat .cargo/config.toml
-          } | git hash-object --stdin
-        )
-        if [ "$(cat "$directory/fingerprint" 2>/dev/null)" = "$fingerprint" ]; then
+        if [ "$(cat "$directory/fingerprint" 2>/dev/null)" = "$FINGERPRINT" ] && [ -f "$directory/entry" ]; then
           echo save=false >> "$GITHUB_OUTPUT"
         else
           mkdir -p "$directory"
-          echo "$fingerprint" > "$directory/fingerprint"
+          echo "$FINGERPRINT" > "$directory/fingerprint"
+          echo "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" > "$directory/entry"
           echo save=true >> "$GITHUB_OUTPUT"
         fi
+        echo "entry=$(cat "$directory/entry")" >> "$GITHUB_OUTPUT"
+    # Cargo keeps each package's products in a directory of its own. Saved
+    # before rust-cache's own last step, which removes these.
+    - uses: actions/cache@v6
+      with:
+        path: |
+          .cache/rust-workspace
+          target/*/build/jush-*
+          target/*/build/xtask
+          .cache/native-target/release/build/jush-*
+          .cache/native-target/*/release/build/jush-*
+          ${{ inputs.products }}
+        key: workspace-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key }}-${{ steps.dependencies.outputs.entry }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: workspace-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.key }}-${{ steps.dependencies.outputs.entry }}-
+    - name: Mark what changed since the restored build
+      shell: bash
+      run: |
+        directory=.cache/rust-workspace
+        mkdir -p "$directory"
+        # Mode, type, hash and path of each file and directory.
+        git ls-tree -r -t -z HEAD | LC_ALL=C sort -z > "$directory/files.new"
+        cut -z -f 2- "$directory/files.new" | xargs -0 touch --no-dereference
+        if [ -f "$directory/files" ]; then
+          LC_ALL=C comm -z -12 "$directory/files" "$directory/files.new" | cut -z -f 2- \
+            | xargs -0 -r touch --no-dereference --date=2000-01-01T00:00:00Z
+        fi
+        mv "$directory/files.new" "$directory/files"

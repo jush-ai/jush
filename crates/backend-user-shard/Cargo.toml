@@ -12,6 +12,8 @@ doctest = false
 bench = false
 
 [dependencies]
+jush-plugin-workflows = { path = "../plugin-workflows/plugin", features = ["server"] }
+jush-plugin-subagents = { path = "../plugin-subagents/plugin" }
 jush-agent-server = { path = "../agent-server" }
 jush-agent-session = { path = "../agent-session" }
 jush-agent-tools = { path = "../agent-tools" }
@@ -61,6 +63,7 @@ http.workspace = true
 object_store.workspace = true
 sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
 rand = "0.9"
+rusqlite = { version = "0.40", default-features = false, features = ["bundled"] }
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 thiserror.workspace = true
 semver.workspace = true

@@ -1,5 +1,5 @@
 ---
-status: proposed, superseded in part by 0310
+status: proposed, superseded in part by 0310 and 0476
 ---
 
 # Only what the user asked for notifies when it ends

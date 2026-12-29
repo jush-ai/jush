@@ -29,7 +29,7 @@
 //! - Machine access, under the admission of whoever starts and stops it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -84,24 +84,30 @@ pub const RETURN_GRACE: Duration = Duration::from_secs(30);
 /// is back.
 #[derive(Debug, Default)]
 pub struct Returning {
-    /// A `std` mutex, never held across a wait: a device that turns out not
-    /// to run is forgotten once the start learns it.
-    /// By its core's user too: two cores may each have a device of one id.
-    devices: std::sync::Mutex<HashMap<(UserId, DeviceId), Instant>>,
+    /// Different cores can start at different times and reuse device IDs.
+    starts: std::sync::Mutex<HashMap<UserId, Start>>,
+}
+
+#[derive(Debug)]
+struct Start {
+    until: Instant,
+    ended: HashSet<DeviceId>,
 }
 
 impl Returning {
+    fn starts(&self) -> std::sync::MutexGuard<'_, HashMap<UserId, Start>> {
+        self.starts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Takes what the last close of the cores of `stores`, each with its user,
     /// recorded, as they start now: their devices are returning for the grace
     /// after it.
     pub async fn take(&self, stores: &[(UserId, CoreStore)]) -> Result<(), StorageError> {
         let until = Instant::now() + RETURN_GRACE;
+        self.starts().retain(|_, start| start.until > Instant::now());
         for (user, store) in stores {
             let ended = store.take_devices_ended_by_shutdown().await?;
-            self.devices
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .extend(ended.into_iter().map(|device| ((user.clone(), device), until)));
+            self.starts().insert(user.clone(), Start { until, ended: ended.into_iter().collect() });
         }
         Ok(())
     }
@@ -109,11 +115,9 @@ impl Returning {
     /// The devices whose runners the start waits for, each with its core's
     /// user.
     pub fn devices(&self) -> Vec<(UserId, DeviceId)> {
-        self.devices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .keys()
-            .cloned()
+        self.starts()
+            .iter()
+            .flat_map(|(user, start)| start.ended.iter().map(move |device| (user.clone(), device.clone())))
             .collect()
     }
 
@@ -121,20 +125,17 @@ impl Returning {
     /// itself, as a kept device that does not run after an upgrade stopped it,
     /// or is back.
     pub fn forget(&self, user: &UserId, device: &DeviceId) {
-        self.devices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(user.clone(), device.clone()));
+        if let Some(start) = self.starts().get_mut(user) {
+            start.ended.remove(device);
+        }
     }
 
     /// Until when the `device` of `user` is returning, when the last shutdown
     /// ended its connection and its runner is not back yet.
     fn until(&self, user: &UserId, device: &DeviceId) -> Option<Instant> {
-        self.devices
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&(user.clone(), device.clone()))
-            .copied()
+        let starts = self.starts();
+        let start = starts.get(user)?;
+        start.ended.contains(device).then_some(start.until)
     }
 }
 
@@ -426,6 +427,18 @@ impl Devices {
     /// the rest of its wait while it is returning; none otherwise.
     pub fn returning(&self, device: &DeviceId) -> Option<Duration> {
         self.slot(device).rest()
+    }
+
+    /// Work due at startup can precede the first hello after a crash,
+    /// when no clean shutdown recorded the device. Do not extend a later
+    /// disconnection or count an unseen device as online on the page.
+    pub fn reconnect_wait(&self, device: &DeviceId) -> Option<Duration> {
+        let slot = self.slot(device);
+        if slot.identity().is_none() {
+            self.returning.starts().get(&self.user)?.until.checked_duration_since(Instant::now())
+        } else {
+            slot.rest()
+        }
     }
 
     /// Resolves once `device`'s runner is connected, after `rest`, the rest

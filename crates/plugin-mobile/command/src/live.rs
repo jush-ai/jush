@@ -33,6 +33,10 @@
 //! - The viewer's input reaches it as touches and keys in the order it arrives,
 //!   beside the agent's, whose activity the view shows. A move of the hinge
 //!   goes at once, outside that order, so it turns a fold under way.
+//! - A program that operates the device for the agent is a viewer too
+//!   ([`surface`]).
+
+mod surface;
 
 use std::{
     collections::HashMap,
@@ -43,7 +47,10 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    sync::{OnceCell, watch},
+    time::Instant,
+};
 use tokio_util::{
     sync::CancellationToken,
     task::{AbortOnDropHandle, TaskTracker},
@@ -51,27 +58,31 @@ use tokio_util::{
 
 use jush_command_package_mobile_protocol::{
     live::{INPUT_FAILED, LiveCorners, LiveDevice, LiveFold, LivePoints, NO_FOCUSED_FIELD, LiveModuleMessage, LiveViewerMessage},
-    mobile::{FoldDisplay, Orientation},
+    mobile::{FoldDisplay, MobilePlatform, Orientation},
 };
 use jush_command_protocol::{CommandError, Completion};
 use jush_command_sdk::{InvocationContext, ResidentError};
 use jush_shared_recording_protocol::{Input as RecordedInput, InputBy, InputPhase};
 use jush_live_view::{
     delivery::Delivery,
-    frames::Reader,
     input::{self, Deliver, Input, Item},
     stream::{Capture, CaptureEvent, Change, Event, Source, StartError, StreamHandle, StreamView},
+    viewer::{FromPage, Shares, even, read, share},
     writer::Writer,
 };
 use jush_live_view_protocol::{
-    ACK_FRAME, CONTROL_FRAME, ChunkAck, KeyAction, LiveInputs, LiveKeyframe, LiveRelease, PointerAction,
+    KeyAction, LiveInputs, LiveKeyframe, LiveRelease, Platform, PointerAction,
     PointerKind, SourceId, TouchAction, ViewerInput,
 };
 
 use crate::{
     error::MobileError,
     devices::{Devices, OpenDevice},
-    driver::{DeviceCapture, Folded, FrameArea, Framed, KeyPress, Points, Screen, TouchPhase},
+    human::TYPING,
+    driver::{
+        Device, DeviceCapture, DriverError, Folded, FrameArea, Framed, KeyPress, Lifts, Points, SWIPE_STEP, Screen,
+        TouchPhase, swiped,
+    },
     keys,
 };
 
@@ -92,24 +103,16 @@ pub struct Layout {
 /// faces.
 #[derive(Default)]
 pub struct Hub {
-    streams: Mutex<HashMap<(String, Option<FoldDisplay>), (Arc<StreamHandle<Layout>>, Fit)>>,
+    streams: Mutex<HashMap<(String, Option<FoldDisplay>), (Arc<StreamHandle<Layout>>, Shares)>>,
+    /// Where each device is offered as a surface, by its native id, with
+    /// what ends the offer.
+    surfaces: Mutex<HashMap<String, (CancellationToken, Address)>>,
     viewers: AtomicU64,
     tasks: TaskTracker,
 }
 
-/// The share of a device's screen pixels each of its viewers shows it at, at
-/// most all of them. Its pictures take the largest, so each viewer's panel
-/// shows them at its own pixels or scaled down from a larger panel's; none
-/// until a viewer says. A view says its size once it settled, so a drag of
-/// the panel's edge restarts no capture at every step.
-type Fit = Arc<watch::Sender<HashMap<u64, f64>>>;
-
-/// The share of a screen of `pixels` that a view showing it at `shown`
-/// device pixels needs, by the long sides, so a turn changes nothing.
-fn fit(shown: (u32, u32), pixels: (u32, u32)) -> f64 {
-    let long = |(width, height): (u32, u32)| f64::from(width.max(height).max(1));
-    (long(shown) / long(pixels)).min(1.0)
-}
+/// Where a device is offered as a surface, once a command asked for it.
+type Address = Arc<OnceCell<String>>;
 
 /// The most of a screen of `pixels` a view laying the device out in `area`
 /// can show: the screen fitted into the area, turned either way, as a
@@ -122,30 +125,44 @@ fn bound(area: FrameArea, pixels: (u32, u32)) -> f64 {
     upright.max(turned).min(1.0)
 }
 
-/// Viewer `viewer` shows the screen at `share` of its pixels.
-fn show(fit: &Fit, viewer: u64, share: f64) {
-    fit.send_if_modified(|shares| {
-        shares.insert(viewer, share) != Some(share)
-    });
-}
-
 impl Hub {
+    /// The number of a new viewer.
+    fn viewer(&self) -> u64 {
+        self.viewers.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The address that offers `open` as a surface, the same one until its
+    /// connection ends.
+    pub async fn surface(self: &Arc<Self>, open: &Arc<OpenDevice>) -> Result<String, MobileError> {
+        let address = {
+            let mut surfaces = self.surfaces.lock().expect("the surfaces are intact");
+            surfaces.retain(|_, (ended, _)| !ended.is_cancelled());
+            surfaces
+                .entry(open.native_id.clone())
+                .or_insert_with(|| (open.closed.clone(), Address::default()))
+                .1
+                .clone()
+        };
+        address.get_or_try_init(|| surface::offer(self, open)).await.cloned()
+    }
+
     /// Viewer `viewer`'s view of the pictures `shows` of `open`.
     fn join(
         &self,
         open: &Arc<OpenDevice>,
         shows: &Shows,
         viewer: u64,
-    ) -> (Arc<StreamHandle<Layout>>, Fit, StreamView<Layout>) {
+    ) -> (Arc<StreamHandle<Layout>>, Shares, StreamView<Layout>) {
         let mut streams = self.streams.lock().expect("the streams are intact");
         let (handle, fit) = streams
             .entry((open.native_id.clone(), shows.display))
             .or_insert_with(|| {
-                let fit = Arc::new(watch::Sender::new(HashMap::new()));
+                let fit = Shares::default();
                 let handle = StreamHandle::start(
                     DeviceSource {
                         open: open.clone(),
                         shows: shows.clone(),
+                        fits: fit.subscribe(),
                         fit: fit.clone(),
                     },
                     &self.tasks,
@@ -210,7 +227,10 @@ impl Shows {
 struct DeviceSource {
     open: Arc<OpenDevice>,
     shows: Shows,
-    fit: Fit,
+    fit: Shares,
+    /// Its changes, which `layout` marks as seen with the screen's: one while
+    /// a capture starts is told once it did.
+    fits: watch::Receiver<HashMap<u64, f64>>,
 }
 
 struct DeviceCaptureOf(Box<dyn DeviceCapture>);
@@ -235,12 +255,10 @@ impl Capture for DeviceCaptureOf {
     fn repeat(&self) {
         self.0.repeat();
     }
-}
 
-/// `side` scaled, made even, which H.264's chroma needs.
-fn even(side: u32, scale: f64) -> u32 {
-    let scaled = (f64::from(side) * scale).round() as u32;
-    (scaled & !1).max(2)
+    fn mark(&self, mark: u32) {
+        self.0.mark(mark);
+    }
 }
 
 impl Source for DeviceSource {
@@ -256,11 +274,11 @@ impl Source for DeviceSource {
     }
 
     fn layout(&mut self, scale: f64) -> (Layout, (u32, u32)) {
-        let screen = self.shows.screen.borrow().as_held();
+        let screen = self.shows.screen.borrow_and_update().as_held();
+        self.fits.mark_unchanged();
         let (width, height) = screen.pixels;
         // Scaled to the largest panel's size before it is encoded.
-        let share = self.fit.borrow().values().copied().reduce(f64::max).unwrap_or(1.0);
-        let scale = scale * share;
+        let scale = scale * self.fit.largest().unwrap_or(1.0);
         (
             Layout {
                 orientation: screen.orientation,
@@ -273,25 +291,18 @@ impl Source for DeviceSource {
     /// Not before a viewer said the size it shows the screen at, so no
     /// capture starts at a size it is about to replace.
     fn capturable(&mut self) -> bool {
-        !self.fit.borrow().is_empty()
+        self.fit.largest().is_some()
     }
 
-    fn changed(&mut self, _stopped: bool) -> impl std::future::Future<Output = Change> + Send {
-        let mut screen = self.shows.screen.clone();
-        let mut fit = self.fit.subscribe();
-        let closed = self.open.closed.clone();
-        async move {
-            screen.borrow_and_update();
-            fit.borrow_and_update();
-            tokio::select! {
-                _ = closed.cancelled() => Change::Gone,
-                changed = screen.changed() => match changed {
-                    Ok(()) => Change::Layout,
-                    Err(_) => Change::Gone,
-                },
-                // The sender lives as long as the source.
-                _ = fit.changed() => Change::Layout,
-            }
+    async fn changed(&mut self, _stopped: bool) -> Change {
+        tokio::select! {
+            _ = self.open.closed.cancelled() => Change::Gone,
+            changed = self.shows.screen.changed() => match changed {
+                Ok(()) => Change::Layout,
+                Err(_) => Change::Gone,
+            },
+            // The sender lives as long as the source.
+            _ = self.fits.changed() => Change::Layout,
         }
     }
 
@@ -329,27 +340,102 @@ struct Held {
     /// The keys down whose character went in as text, by their code: their
     /// release has nothing to release.
     typed: Vec<String>,
+    /// What a program gave last, and how many since it gave another kind.
+    given: Option<(Kind, usize)>,
+}
+
+/// A kind of input, which a device may take apart from the others.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Touch,
+    Key,
+    Text,
+}
+
+/// A modifier that shortcuts are pressed with: its bit among an input's
+/// modifiers, and its key's name, which its code starts with.
+type Shortcut = (u8, &'static str);
+const CONTROL: Shortcut = (2, "Control");
+const COMMAND: Shortcut = (4, "Meta");
+
+/// Who gives input.
+enum Giver {
+    /// The user, whose view hears here that input did not arrive.
+    User(Writer<LiveModuleMessage>),
+    /// A program that operates the device for the agent, whose surface follows
+    /// here what the device took.
+    Program(Arc<Mutex<Option<surface::Took>>>),
 }
 
 /// Delivers one viewer's input to the device it watches.
 struct DeviceInput {
-    notices: Writer<LiveModuleMessage>,
+    giver: Giver,
+    /// Whether its keyboard is a Mac's.
+    mac: bool,
 }
 
 impl DeviceInput {
+    fn by(&self) -> InputBy {
+        match self.giver {
+            Giver::User(_) => InputBy::User,
+            Giver::Program(_) => InputBy::Agent,
+        }
+    }
+
+    /// The device took input that began once it had drawn `drawn` pictures;
+    /// none for one that ends the input before, as a key goes up, whose press
+    /// may have drawn all there is.
+    fn took(&self, drawn: Option<u64>) {
+        if let Giver::Program(took) = &self.giver {
+            let mut last = took.lock().expect("the last input is intact");
+            let drawn = drawn.or(last.map(|last| last.drawn)).unwrap_or_default();
+            *last = Some(surface::Took { at: Instant::now(), drawn });
+        }
+    }
+
     /// Tells the viewer that its input did not arrive: text that found no
     /// field to go into quoting the viewer's own `text` whole, which the
     /// page shows in words of its own.
-    async fn failed(&self, error: crate::driver::DriverError, text: Option<&str>) {
-        match (error, text) {
-            (crate::driver::DriverError::NoFocusedField(_), Some(text)) => {
-                self.notices.notice(NO_FOCUSED_FIELD, text).await
+    async fn failed(&self, error: DriverError, text: Option<&str>) {
+        match (&self.giver, error, text) {
+            (Giver::User(notices), DriverError::NoFocusedField(_), Some(text)) => {
+                notices.notice(NO_FOCUSED_FIELD, text).await
             }
-            (error, _) => {
+            (Giver::User(notices), error, _) => {
                 tracing::warn!(event = "live_input.failed", %error, "a viewer's input did not reach the device");
-                self.notices.notice(INPUT_FAILED, &error.to_string()).await
+                notices.notice(INPUT_FAILED, &error.to_string()).await
+            }
+            // The error quotes the text, which stays out of the log.
+            (Giver::Program(_), DriverError::NoFocusedField(_), _) => {
+                tracing::warn!(event = "surface.text_unfocused", "an operator's text found no focused field to go into");
+            }
+            (Giver::Program(_), error, _) => {
+                tracing::warn!(event = "surface.input_failed", %error, "an operator's input did not reach its device");
             }
         }
+    }
+
+    /// `message` with its keyboard's shortcuts as `platform` has them: a
+    /// Mac's Command is Control on Android, and another keyboard's Control
+    /// is Command on an iPhone.
+    fn for_platform(&self, mut message: ViewerInput, platform: MobilePlatform) -> ViewerInput {
+        let (theirs, own) = match (self.mac, platform) {
+            (true, MobilePlatform::Android) => (COMMAND, CONTROL),
+            (false, MobilePlatform::Ios) => (CONTROL, COMMAND),
+            _ => return message,
+        };
+        if let ViewerInput::Key { key, code, modifiers, .. } = &mut message {
+            if key == theirs.1 {
+                *key = own.1.to_owned();
+            }
+            if let Some(side) = code.strip_prefix(theirs.1) {
+                *code = format!("{}{side}", own.1);
+            }
+            if *modifiers & theirs.0 != 0 {
+                *modifiers = *modifiers & !theirs.0 | own.0;
+            }
+        }
+        message
     }
 }
 
@@ -383,8 +469,11 @@ impl Deliver for DeviceInput {
         message: ViewerInput,
     ) -> impl std::future::Future<Output = ()> + Send {
         let device = target.device.clone();
+        let by = self.by();
+        let message = self.for_platform(message, target.platform);
         // The viewer's points are the screen's as the device is held.
         let screen = *device.screen().borrow();
+        let from = held.finger;
         let step = finger(held, &message, &screen);
         // A key that types a character, in whatever layout the viewer's
         // keyboard has, enters that character, as the viewer's text does;
@@ -466,36 +555,98 @@ impl Deliver for DeviceInput {
                 TouchPhase::Up => InputPhase::Up,
                 _ => InputPhase::Move,
             };
-            target.report_touch(at, phase, InputBy::User);
+            target.report_touch(at, phase, by);
+            if by == InputBy::Agent && phase == InputPhase::Down {
+                target.agent_tapped(at);
+            }
         } else if let Some((x, y, dx, dy)) = wheel {
-            target.report(InputBy::User, |scale| RecordedInput::Wheel {
+            target.report(by, |scale| RecordedInput::Wheel {
                 x: x * scale,
                 y: y * scale,
                 scale,
                 dx,
                 dy,
-                by: InputBy::User,
+                by,
             });
         } else if let Some(keys) = named {
-            target.report(InputBy::User, |scale| RecordedInput::Keys { keys, scale, by: InputBy::User });
+            target.report(by, |scale| RecordedInput::Keys { keys, scale, by });
         } else if let Some(text) = &text {
-            target.report_typed(text, InputBy::User);
+            target.report_typed(text, by);
         }
+        let kind = if step.is_some() || scroll.is_some() {
+            Some(Kind::Touch)
+        } else if key.is_some() {
+            Some(Kind::Key)
+        } else {
+            text.is_some().then_some(Kind::Text)
+        };
+        // A program gives its input as fast as the device takes it, where a
+        // person's moments between two kinds are longer than an app takes.
+        let program = matches!(self.giver, Giver::Program(_));
+        let before = match (kind, held.given) {
+            (Some(kind), Some((last, given))) if program && kind != last => Some(given),
+            _ => None,
+        };
+        match (kind, &mut held.given) {
+            // The app takes a text before what follows it, below.
+            (Some(Kind::Text), last) => *last = None,
+            (Some(kind), Some((last, given))) if *last == kind => *given += 1,
+            (Some(kind), last) => *last = Some((kind, 1)),
+            (None, _) => {}
+        }
+        // The user's own hand needs no other.
+        let human = target.human().filter(|_| program);
+        let closed = target.closed.clone();
         futures_util::future::Either::Right(async move {
-            let delivered = if let Some((phase, at)) = step {
-                device.touch(phase, at).await
-            } else if let Some((from, to)) = scroll {
-                device.swipe(from, to).await
-            } else if let Some(press) = key {
-                device.key(press).await
-            } else if let Some(text) = &text {
-                keys::enter(&device, text).await
-            } else {
-                Ok(())
+            let giving = async {
+                if let Some(given) = before {
+                    device.settled(given).await;
+                }
+                let drawn = key.is_none_or(|press| press.down).then(|| *device.drawn().borrow());
+                let delivered = if let Some((phase, at)) = step {
+                    match (&human, phase, from) {
+                        // A program says only where its finger goes.
+                        (Some(human), TouchPhase::Move, Some(from)) => human.drag(&device, from, at).await,
+                        (Some(human), TouchPhase::Down, _) => human.down(&device, at).await.map(drop),
+                        (Some(human), TouchPhase::Up, _) => human.up(&device, at).await,
+                        (_, TouchPhase::Move, Some(from)) if program => drag(&device, from, at).await,
+                        _ => device.touch(phase, at).await,
+                    }
+                } else if let Some((from, to)) = scroll {
+                    // A program scrolls by a distance and looks where it ended; a
+                    // person's wheel turn is a flick.
+                    let lifts = if by == InputBy::Agent { Lifts::Rested } else { Lifts::Moving };
+                    match &human {
+                        Some(human) => human.swipe(&device, from, to, lifts).await,
+                        None => device.swipe(from, to, lifts).await,
+                    }
+                } else if let Some(press) = key {
+                    let pressed = device.key(press).await;
+                    if let Some(human) = human.as_ref().filter(|_| press.down) {
+                        human.hold_key().await;
+                    }
+                    pressed
+                } else if let Some(text) = &text {
+                    match TYPING.scope(human.clone(), keys::enter(&device, text)).await {
+                        Ok(given) if program => {
+                            device.settled(given).await;
+                            Ok(())
+                        }
+                        entered => entered.map(drop),
+                    }
+                } else {
+                    Ok(())
+                };
+                if kind.is_some() {
+                    self.took(drawn);
+                }
+                if let Err(error) = delivered {
+                    self.failed(error, text.as_deref()).await;
+                }
             };
-            if let Err(error) = delivered {
-                self.failed(error, text.as_deref()).await;
-            }
+            // A long text would go on into a device that closed, and into the
+            // app in front once it is open again.
+            closed.run_until_cancelled(giving).await;
         })
     }
 
@@ -508,10 +659,13 @@ impl Deliver for DeviceInput {
         // A recording draws the finger lifting here, the moment this viewer
         // let go.
         if let (Some(open), Some(at)) = (target, held.finger) {
-            open.report_touch(at, InputPhase::Up, InputBy::User);
+            open.report_touch(at, InputPhase::Up, self.by());
         }
         async move {
             let Some(device) = device else { return };
+            if held.finger.is_none() && held.keys.is_empty() {
+                return;
+            }
             if let Some(at) = held.finger {
                 // A finger lifted from a device that ended is lifted anyway.
                 let _lifted = device.touch(TouchPhase::Up, at).await;
@@ -519,16 +673,21 @@ impl Deliver for DeviceInput {
             for usage in held.keys {
                 let _up = device.key(KeyPress { usage, down: false }).await;
             }
+            self.took(None);
         }
     }
 }
 
-/// The finger's step a touch or a mouse's press, drag and release makes, in
-/// the points of `screen`, which the viewer gives as the device is held, noting
-/// where it is in `held`: the first contact is the finger, as a simulator takes
-/// one.
-///
-/// A wheel turn at `at` is the swipe that scrolls the screen as far: the finger
+/// Moves the finger that is on `device` at `from` to `to`.
+async fn drag(device: &Arc<dyn Device>, from: Points, to: Points) -> Result<(), DriverError> {
+    for at in swiped(from, to) {
+        tokio::time::sleep(SWIPE_STEP).await;
+        device.touch(TouchPhase::Move, at).await?;
+    }
+    Ok(())
+}
+
+/// A wheel turn at `at` is the swipe that moves the screen as far: the finger
 /// moves against the turn, as a page follows a wheel, and stops at the screen's
 /// edge. A touch screen has no wheel of its own.
 fn scroll(screen: Screen, at: Points, delta_x: f64, delta_y: f64) -> Option<(Points, Points)> {
@@ -539,6 +698,10 @@ fn scroll(screen: Screen, at: Points, delta_x: f64, delta_y: f64) -> Option<(Poi
     (to != at).then_some((at, to))
 }
 
+/// The finger's step a touch or a mouse's press, drag and release makes, in
+/// the points of `screen`, which the viewer gives as the device is held, noting
+/// where it is in `held`: the first contact is the finger, as a simulator takes
+/// one.
 fn finger(held: &mut Held, message: &ViewerInput, screen: &Screen) -> Option<(TouchPhase, Points)> {
     let (phase, at) = match message {
         ViewerInput::Touch { action, contacts } => {
@@ -593,7 +756,7 @@ struct Watched {
 /// of.
 struct Joined {
     handle: Arc<StreamHandle<Layout>>,
-    fit: Fit,
+    fit: Shares,
     stream: StreamView<Layout>,
 }
 
@@ -614,8 +777,8 @@ impl Joined {
         let (handle, fit, stream) = hub.join(open, shows, viewer);
         let pixels = shows.screen.borrow().pixels;
         match (shown, area) {
-            (Some(shown), _) => show(&fit, viewer, self::fit(shown, pixels)),
-            (None, Some(area)) => show(&fit, viewer, bound(area, pixels)),
+            (Some(shown), _) => fit.show(viewer, share(shown, pixels)),
+            (None, Some(area)) => fit.show(viewer, bound(area, pixels)),
             (None, None) => {}
         }
         if let Some((bitrate, fps, scale)) = delivery.applied() {
@@ -627,9 +790,7 @@ impl Joined {
     /// Viewer `viewer` leaves the capture: a device nobody watches is no
     /// longer captured.
     fn leave(self, hub: &Hub, open: &OpenDevice, shows: &Shows, viewer: u64, delivery: &mut Delivery) {
-        self.fit.send_modify(|shares| {
-            shares.remove(&viewer);
-        });
+        self.fit.leave(viewer);
         hub.leave(open, shows, &self.handle, viewer);
         delivery.rewatch();
     }
@@ -663,7 +824,7 @@ pub async fn serve(
     let (writer, writing) = Writer::<LiveModuleMessage>::start(context.output.clone());
     // Nothing is sent before the stream is looked at.
     writer.silent(true);
-    let viewer = hub.viewers.fetch_add(1, Ordering::Relaxed);
+    let viewer = hub.viewer();
     let result = view(&devices, &hub, &conversation, viewer, &writer, context).await;
     drop(writer);
     let _flushed = tokio::time::timeout(FLUSH, writing).await;
@@ -683,56 +844,6 @@ pub async fn serve(
     }
 }
 
-/// The page's messages, read by one task: a read the loop's other events
-/// interrupted would leave its demand for input open, and the next read
-/// would make a second one, which the runner refuses. The channel ends with
-/// the page's side, after a refusal of a frame the protocol refuses.
-fn read(mut reader: Reader) -> (mpsc::Receiver<Result<FromPage, String>>, AbortOnDropHandle<()>) {
-    // Bounded: a loop that stops reading holds back the page, not memory.
-    let (messages, inbound) = mpsc::channel(64);
-    let task = tokio::spawn(async move {
-        loop {
-            let delivered = match next(&mut reader).await {
-                Ok(None) => break,
-                Err(error) => {
-                    // A view that ended meanwhile hears of nothing more.
-                    let _ended = messages.send(Err(error)).await;
-                    break;
-                }
-                Ok(Some(message)) => messages.send(Ok(message)).await.is_ok(),
-            };
-            if !delivered {
-                break;
-            }
-        }
-    });
-    (inbound, AbortOnDropHandle::new(task))
-}
-
-/// What the page sends: control messages, and acknowledgements of the video
-/// chunks.
-enum FromPage {
-    Message(LiveViewerMessage),
-    Acks(Vec<ChunkAck>),
-}
-
-/// The page's next message; none once it ended its side, a refusal for a
-/// frame the protocol refuses.
-async fn next(reader: &mut Reader) -> Result<Option<FromPage>, String> {
-    let Some(frame) = reader.next().await.map_err(|error| error.to_string())? else {
-        return Ok(None);
-    };
-    match frame.kind {
-        CONTROL_FRAME => jush_shared_types::decode_slice(&frame.payload)
-            .map(|message| Some(FromPage::Message(message)))
-            .map_err(|error| error.to_string()),
-        ACK_FRAME => ChunkAck::split(&frame.payload)
-            .map(|acks| Some(FromPage::Acks(acks)))
-            .map_err(|error| error.to_string()),
-        kind => Err(format!("the page sent a frame of kind {kind}, which it does not send")),
-    }
-}
-
 /// The view itself; `Err(None)` when it was cancelled, `Err(Some(_))` when
 /// the page broke the protocol.
 async fn view(
@@ -748,11 +859,13 @@ async fn view(
         cancellation,
         ..
     } = context;
-    let (mut inbound, _reading) = read(Reader::new(page));
-    let (device, display) = tokio::select! {
+    let (mut inbound, _reading) = read::<LiveViewerMessage>(page);
+    let (platform, device, display) = tokio::select! {
         _ = cancellation.cancelled() => return Err(None),
         first = inbound.recv() => match first.transpose().map_err(Some)? {
-            Some(FromPage::Message(LiveViewerMessage::Hello { device, display, .. })) => (device, display),
+            Some(FromPage::Message(LiveViewerMessage::Hello { platform, device, display })) => {
+                (platform, device, display)
+            }
             Some(_) => return Err(Some("a view starts with hello".into())),
             None => return Ok(()),
         },
@@ -778,7 +891,8 @@ async fn view(
         &tasks,
         ended.clone(),
         DeviceInput {
-            notices: writer.until(&ended),
+            giver: Giver::User(writer.until(&ended)),
+            mac: platform == Platform::Mac,
         },
     );
     // The view's moves of the hinge, the latest only, one at a time and in
@@ -896,7 +1010,7 @@ async fn view(
                                 // The screen shows no larger than the area, which
                                 // the capture fits until the view says its size.
                                 Some(joined) if shown.is_none() => {
-                                    show(&joined.fit, viewer, bound(laid, shows.screen.borrow().pixels));
+                                    joined.fit.show(viewer, bound(laid, shows.screen.borrow().pixels));
                                 }
                                 Some(_) => {}
                                 None => {
@@ -939,7 +1053,7 @@ async fn view(
                             match watched.joined.as_ref() {
                                 Some(joined) => {
                                     let pixels = shows.screen.borrow().pixels;
-                                    show(&joined.fit, viewer, fit((width, height), pixels));
+                                    joined.fit.show(viewer, share((width, height), pixels));
                                 }
                                 None => {
                                     watched.joined = Some(Joined::new(hub, &open, &shows, viewer, &mut delivery, shown, area));
@@ -1241,7 +1355,7 @@ async fn picture(
             // The share of the screen's pixels the pictures have, the
             // panel's fit and the path's scale together.
             let pixels = watched.shows.borrow().pixels;
-            let share = fit((width, height), pixels);
+            let share = share((width, height), pixels);
             writer
                 .control(&LiveModuleMessage::Stream {
                     generation,

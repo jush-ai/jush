@@ -343,6 +343,25 @@ pub struct BoardRow {
     pub updated_at: Timestamp,
 }
 
+/// Which way a sorted column runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardSortDirection {
+    Asc,
+    Desc,
+}
+
+/// How the user sorted a board: by one column, which the board may have lost
+/// since.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BoardSort {
+    #[garde(length(chars, min = 1, max = 32))]
+    pub column_id: String,
+    #[garde(skip)]
+    pub direction: BoardSortDirection,
+}
+
 /// A conversation's task board as the page shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
@@ -363,6 +382,16 @@ pub struct ConversationBoard {
     pub title: Option<String>,
     #[garde(dive)]
     pub columns: Vec<BoardColumn>,
+    /// In the order they were added, whatever `sort` says.
     #[garde(dive)]
     pub rows: Vec<BoardRow>,
+    /// How the user sorted the board; absent for the order of `rows`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::unwrap_or_skip"
+    )]
+    #[schemars(with = "BoardSort")]
+    #[garde(dive)]
+    pub sort: Option<BoardSort>,
 }

@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     ArtifactResolver, DeviceSubscriber, Link,
-    device_jobs::{Claimed, DeviceJobs, NewJob},
+    device_jobs::{Claimed, DeviceJobs, JobOwner},
     link::{
         Answer, Expected, JobEnd, JobMedium, JobOrigin, JobOutput, ResidentEntry, Shared,
         SpawnEntry,
@@ -160,9 +160,19 @@ impl RemoteDevice {
 
     /// Runs `script` as one shell job. Offline, the job has ended already;
     /// a device that admits no work refuses it.
-    pub async fn start_job(&self, job: JobStart) -> Result<RemoteJob, DeviceError> {
+    pub async fn start_job(&self, mut job: JobStart) -> Result<RemoteJob, DeviceError> {
         let lease = self.admit()?;
         let id = job.id.clone();
+        // A forwarded shell carries the original caller, just like a local
+        // one. The environment is for display; it never identifies a job.
+        if let Some(number) = job.context.caller.agent_number() {
+            job.env.insert(jush_command_protocol::AGENT_ENV.into(), number.to_string());
+        }
+        let commands = if self.0.jobs.is_restricted() {
+            job.commands.as_ref().and_then(CommandSelection::native_only)
+        } else {
+            job.commands
+        };
         tracing::info!(
             event = "command.started",
             job_id = id.as_str(),
@@ -171,39 +181,38 @@ impl RemoteDevice {
             node = job.caller.as_ref().map(|caller| caller.node.to_string()),
             turn = job.caller.as_ref().and_then(|caller| caller.turn.as_ref()).map(ToString::to_string),
             piped = job.stdin.is_some() || job.stdout.is_some(),
-            declared_commands = job.commands.is_some(),
+            declared_commands = commands.is_some(),
             "a command's job started"
         );
         let origin = Rc::new(JobOrigin {
+            invoking_job: job.invoking_job.unwrap_or_else(|| id.clone()),
             device: self.0.key.clone(),
             context: job.context.clone(),
             caller: job.caller.clone(),
         });
-        let entry = NewJob {
-            shared: Shared::new(),
-            media: Rc::default(),
+        let owner = JobOwner {
             origin: Some(origin),
-            commands: job.commands.clone(),
+            commands: commands.clone(),
             lease,
             stop: job.stop.clone(),
         };
         let Ok(link) = self.link() else {
-            entry.shared.finish(JobEnd::lost("runner disconnected"));
+            let shared = Shared::new();
+            shared.finish(JobEnd::lost("runner disconnected"));
             let claimed = Claimed {
-                shared: entry.shared,
-                media: entry.media,
+                shared,
+                media: Rc::default(),
                 attachments: watch::channel(0).1,
             };
             return Ok(self.job(id, claimed));
         };
-        let claimed = self.0.jobs.start(id.clone(), entry, &link);
+        let claimed = self.0.jobs.start(id.clone(), owner, &link);
         // A start that carries pipes never goes again: its pipes end with
         // the call that opened them (`crates/runner-client/src/device_jobs.rs`).
         let piped = job.stdin.is_some() || job.stdout.is_some();
         let start = Inbound::JobStart {
             job_id: id.clone(),
-            manifest_hash: job
-                .commands
+            manifest_hash: commands
                 .as_ref()
                 .map(|commands| commands.hash().to_owned()),
             context: job.context,
@@ -214,7 +223,7 @@ impl RemoteDevice {
             stdin: job.stdin,
             stdout: job.stdout,
         };
-        if let Err(error) = link.send_job_start(job.commands.as_ref(), &start) {
+        if let Err(error) = link.send_job_start(commands.as_ref(), &start) {
             self.0.jobs.forget(&id);
             claimed.shared.finish(JobEnd::lost(&error.message));
             return Err(error);
@@ -241,8 +250,14 @@ impl RemoteDevice {
         commands: Option<CommandSelection>,
         stop: CancellationToken,
     ) -> RemoteJob {
+        let commands = if self.0.jobs.is_restricted() {
+            commands.as_ref().and_then(CommandSelection::native_only)
+        } else {
+            commands
+        };
         let origin = context.map(|context| {
             Rc::new(JobOrigin {
+                invoking_job: id.clone(),
                 device: self.0.key.clone(),
                 context,
                 caller,
@@ -253,14 +268,13 @@ impl RemoteDevice {
         let lease = self.admit().ok().flatten();
         let claimed = self.0.jobs.claim(
             &id,
-            NewJob {
-                shared: Shared::new(),
-                media: Rc::default(),
+            JobOwner {
                 origin,
                 commands,
                 lease,
                 stop,
             },
+            self.link().is_ok(),
         );
         self.job(id, claimed)
     }
@@ -1096,6 +1110,8 @@ pub enum Look {
 
 /// A job to start.
 pub struct JobStart {
+    /// A piped shell continues the invoking command, not a second assignment.
+    pub invoking_job: Option<String>,
     /// Its id, from [`RemoteDevice::job_id`].
     pub id: String,
     pub script: String,
@@ -1167,7 +1183,7 @@ impl RemoteJob {
 
     /// The connection that serves the job while it runs.
     fn live(&self) -> Option<Link> {
-        self.link().filter(|_| self.shared.ended().is_none())
+        self.link().filter(|_| !self.is_ended())
     }
 
     /// Lets go of the job, which runs on: the device keeps its end for the
@@ -1237,6 +1253,10 @@ impl RemoteJob {
         self.shared.outliving()
     }
 
+    pub(crate) fn is_ended(&self) -> bool {
+        self.shared.is_ended()
+    }
+
     pub fn ended(&self) -> Option<JobEnd> {
         self.shared.ended()
     }
@@ -1295,16 +1315,7 @@ impl RemoteJob {
     /// so its directory goes. Without a connection, the runner's next hello
     /// lists the job again, and its exit releases it then.
     pub async fn release(&self) {
-        let Some(link) = self.link() else {
-            return;
-        };
-        if let Err(error) = link
-            .send(&Inbound::JobRelease {
-                job_id: self.id.clone(),
-            })
-        {
-            tracing::warn!(event = "link.send_failed", device_id = link.device(), what = "job_release", job_id = %self.id, %error, "a message to a runner was not sent");
-        }
+        self.jobs.release(&self.id);
     }
 
     /// Stops the job (`crates/runner-shell/src/job.rs` says what each signal

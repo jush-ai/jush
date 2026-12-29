@@ -25,13 +25,14 @@ pub struct InterruptedTurn {
 impl CoreStore {
     /// Marks the conversation as one whose work the shutdown is about to
     /// interrupt: its root's running turn when `root`, else only its
-    /// subagents'. A conversation that is gone is not marked.
+    /// subagents'. A conversation that is gone is not marked, and one still
+    /// marked by an earlier shutdown keeps its root's.
     pub async fn mark_interrupted_turn(&self, conversation: ConversationId, root: bool) -> Result<(), StorageError> {
         self.call(move |connection, _| {
             connection.execute(
                 "INSERT INTO interrupted_turns (conversation_id, root)
                    SELECT id, ?2 FROM conversations WHERE id = ?1
-                   ON CONFLICT (conversation_id) DO NOTHING",
+                   ON CONFLICT (conversation_id) DO UPDATE SET root = MAX(root, excluded.root)",
                 rusqlite::params![conversation.as_str(), root],
             )?;
             Ok(())
@@ -60,6 +61,23 @@ impl CoreStore {
                 });
             }
             Ok(marked)
+        })
+        .await
+    }
+
+    /// Whether `conversation` still has a shutdown mark whose root's turn was
+    /// interrupted (`root = 1`).
+    pub async fn has_interrupted_root_turn(
+        &self,
+        conversation: ConversationId,
+    ) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            let exists: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM interrupted_turns WHERE conversation_id = ?1 AND root = 1)",
+                [conversation.as_str()],
+                |row| row.get(0),
+            )?;
+            Ok(exists)
         })
         .await
     }

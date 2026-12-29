@@ -63,7 +63,7 @@ Die folgende Tabelle vergleicht die Produkte Funktion für Funktion:
 | iOS-Simulator | ✓ | | ◐¹⁸ | ✓ | | | | |
 | iOS-Gerät | | | | | | | | |
 | Android-Emulator | ✓ | | ◐¹⁸ | ✓ | | | | |
-| Android-Gerät | | | ◐¹⁸ | ✓ | | | | |
+| Android-Gerät | ✓ | | ◐¹⁸ | ✓ | | | | |
 | **Mediengenerierung** | | | | | | | | |
 | Bilder erstellen und bearbeiten | ✓ | ◐²¹ | ◐²¹ | ◐²¹ | ◐²¹ | | ◐²² | ◐²¹ |
 | Videos erstellen | ✓ | | | | | | | |

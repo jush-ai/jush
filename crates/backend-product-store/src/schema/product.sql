@@ -109,11 +109,11 @@ CREATE TABLE conversations (
   sort_order         INTEGER NOT NULL,
   -- The output revision the user last acknowledged.
   read_revision      INTEGER NOT NULL DEFAULT 0 CHECK (read_revision >= 0),
-  -- The latest end of a turn the user asked for: the output revision at the
-  -- rest after it, 0 before the first, and whether it ended with an error.
-  -- The conversation is unread while it is above read_revision.
-  asked_end_revision INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_revision >= 0),
-  asked_end_failed   INTEGER NOT NULL DEFAULT 0 CHECK (asked_end_failed IN (0, 1)),
+  -- A turn the user is to hear of or an explicit notification. The
+  -- revision a read acknowledges counts saved output and notifications.
+  unread_revision    INTEGER NOT NULL DEFAULT 0 CHECK (unread_revision >= 0),
+  unread_failed      INTEGER NOT NULL DEFAULT 0 CHECK (unread_failed IN (0, 1)),
+  notified           INTEGER NOT NULL DEFAULT 0 CHECK (notified >= 0),
   -- When the newest wait for the user that the user has read was said; null
   -- before the first.
   waits_read_at      INTEGER,
@@ -176,3 +176,18 @@ CREATE TABLE saved_sends (
 ) STRICT;
 
 CREATE INDEX saved_sends_by_age ON saved_sends (sent_at);
+
+-- A project can disappear into another. Its directory alone no longer
+-- identifies the destination after a rename. Keep the redirect in the
+-- product transaction until the index has followed it.
+CREATE TABLE project_merges (
+  source TEXT PRIMARY KEY,
+  destination TEXT NOT NULL
+) STRICT;
+
+-- Only an explicit workspace move takes private members with a root.
+-- A later directory lookup cannot distinguish that move from a cd.
+CREATE TABLE member_moves (
+  member TEXT PRIMARY KEY COLLATE NOCASE,
+  destination TEXT
+) STRICT;

@@ -18,6 +18,8 @@ export interface ProjectDevice {
   id: string
   name: string
   state: DeviceState
+  /** Restricted devices cannot host projects and are omitted from New Project. */
+  restricted?: boolean
   /** Its mark, with the number it shows (`shownMark`); null draws the plain computer. */
   mark: DeviceMark | null
 }

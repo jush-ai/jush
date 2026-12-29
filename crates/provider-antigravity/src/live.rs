@@ -17,9 +17,14 @@
 //! written rows of `steps` (`ConfigDir::query_sqlite`) and emits them as
 //! `ProviderEvent::Entries` on the transcript blocks that produced them.
 //!
-//! `agy` never answers from a summary of its own: a history at or over the
-//! limit at which it compacts by itself is refused as too long, which the
-//! agent answers by compacting and asking again. The provider refuses a
+//! Where `agy` keeps the sessions ([`Sessions::Kept`]), none of this holds
+//! but the reads: a new process opens the session `kept.rs` names, each run
+//! leaves anchors on the blocks instead of steps, and `agy` compacts by
+//! itself. The rest of this comment holds for both.
+//!
+//! Otherwise `agy` never answers from a summary of its own: a history at or
+//! over the limit at which it compacts by itself is refused as too long, which
+//! the agent answers by compacting and asking again. The provider refuses a
 //! history it estimates over the limit before writing it into a session, and
 //! a run whose `agy` compacted the session: a `usage_update` that comes
 //! before the model said anything of its request, with tokens over the limit
@@ -75,6 +80,12 @@
 //! held call's result in the next turn, which a new process answers, so that
 //! no call the model made before the Stop runs after it. Why a kept process
 //! does not go on is logged as it is replaced.
+//!
+//! A new process can come in the middle of a turn, such as after a changed
+//! system prompt or an exit during a call. The transcript then ends with the
+//! call's result and holds no message to send, and `agy` works only on a
+//! prompt: the process loads the whole history and gets [`GO_ON`], which no
+//! transcript block holds.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -104,9 +115,10 @@ use tokio_util::sync::CancellationToken;
 use crate::acp::{self, Line, Output, Refusal};
 use crate::failure::{self, Reported};
 use crate::history::{self, FillStats};
+use crate::kept::{self, Opening, Reason, Thread};
 use crate::models;
 use crate::record::{self, Recorder};
-use crate::start::{self, CONVERSATIONS};
+use crate::start::{self, BRAIN, CONVERSATIONS, MADE};
 use crate::tools::{self, Channel, ChannelEvent};
 use crate::{CLI, Shared, WEB_SEARCH};
 
@@ -114,6 +126,9 @@ use crate::{CLI, Shared, WEB_SEARCH};
 /// closed: `agy` ends in milliseconds, and one that does not must not hold
 /// the run for good.
 const MAKER_END: Duration = Duration::from_secs(10);
+
+/// What a new process is asked when the transcript ends with no user message.
+const GO_ON: &str = "Go on.";
 
 /// A session's process.
 pub(crate) struct Live {
@@ -168,14 +183,69 @@ pub(crate) struct Live {
     /// The tokens of a `usage_update` that came before the model said
     /// anything, which the run checks for a compaction.
     unanswered_usage: Option<u64>,
-    /// Tracks new rows of `agy`'s `steps` table to keep on Jush's blocks.
-    recorder: Recorder,
+    /// What each run leaves on Jush's blocks for a later process.
+    trail: Trail,
     /// True after opening a session filled with recorded steps until the first
     /// model request produces output or finishes cleanly, so a rejection of
     /// recorded steps can fall back once to synthesized steps.
     unproven_recorded: bool,
     /// How far the session's transcript was read.
     transcript: Transcript,
+    /// Whether the session is deleted with the process: a fork made for one
+    /// question.
+    discard: bool,
+    /// How many texts of the user's side the load of the session replayed.
+    held_texts: usize,
+}
+
+/// What a process's runs leave on the blocks, for a later process to open
+/// the conversation with.
+enum Trail {
+    /// The new rows of `agy`'s `steps` table, written back into a database.
+    Steps(Recorder),
+    /// Where the blocks stand in the session, which `agy` keeps.
+    Anchors(Thread),
+}
+
+/// The session a turn's process opens.
+enum Source {
+    /// The process's own, for a conversation's first turn.
+    New,
+    /// The id, database and step count of a session filled with the history,
+    /// and whether it holds recorded steps.
+    Written(String, Bytes, u64, bool),
+    /// One `agy` keeps, never [`Opening::Refuse`]; `conversation` is whose it
+    /// is, when a later process may open it.
+    Kept {
+        opening: Opening,
+        conversation: Option<String>,
+        agent: String,
+    },
+}
+
+impl Source {
+    fn open(&self) -> acp::Open<'_> {
+        match self {
+            Self::New => acp::Open::New,
+            Self::Written(id, ..) => acp::Open::Load(id),
+            Self::Kept { opening, .. } => match opening {
+                Opening::Continue { session, .. } => acp::Open::Load(session),
+                Opening::Fork { session, at, .. } => acp::Open::Fork {
+                    session,
+                    at: at.as_deref(),
+                },
+                Opening::New | Opening::Refuse(_) => acp::Open::New,
+            },
+        }
+    }
+
+    fn started(&self) -> start::Session<'_> {
+        match self {
+            Self::New => start::Session::New,
+            Self::Written(id, database, ..) => start::Session::Written(id, database.clone()),
+            Self::Kept { conversation, .. } => start::Session::Kept(conversation.as_deref()),
+        }
+    }
 }
 
 /// State kept per in-flight call of `agy`'s own tools across ACP updates.
@@ -303,12 +373,12 @@ impl Live {
         use_recorded: bool,
     ) -> Result<Self, ProviderFailure> {
         let work = shared.auth.work().await.map_err(|failure| failure.failure())?;
-        let input = input_start(&request.items).ok_or_else(no_input)?;
+        let input = input_start(&request.items);
         if input == 0 {
-            let mut live = Self::open_session(shared, placement, request, work, input, None, false)
+            let mut live = Self::open_session(shared, placement, request, work, input, Source::New)
                 .await
                 .map_err(OpenError::into_failure)?;
-            live.prompt(shared, request).await?;
+            live.prompt(shared, request, input).await?;
             return Ok(live);
         }
         let (session, filled, stats) =
@@ -319,8 +389,7 @@ impl Live {
             request,
             work.clone(),
             input,
-            Some((session, filled, stats.total)),
-            stats.recorded > 0,
+            Source::Written(session, filled, stats.total, stats.recorded > 0),
         )
         .await
         {
@@ -341,8 +410,7 @@ impl Live {
                     request,
                     work,
                     input,
-                    Some((session, filled, fallback_stats.total)),
-                    false,
+                    Source::Written(session, filled, fallback_stats.total, false),
                 )
                 .await
                 .map_err(OpenError::into_failure)?;
@@ -360,30 +428,115 @@ impl Live {
                 "a process opened its session's history built from Jush's transcript blocks"
             );
         }
-        live.prompt(shared, request).await?;
+        live.prompt(shared, request, input).await?;
         Ok(live)
     }
 
-    /// Starts the turn's process with `session`, the id, database and step
-    /// count of the session it loads, if any, and waits for its MCP tools to
-    /// be listed.
+    /// Starts a process for `request` on the session `agy` keeps of its
+    /// history (`kept.rs`), and gives it what the session was not given. A
+    /// `copy` asks one question in a fork, which goes with its process.
+    pub(crate) async fn start_kept(
+        shared: &Arc<Shared>,
+        placement: &dyn Placement,
+        request: &InferenceRequest,
+        copy: bool,
+    ) -> Result<Self, ProviderFailure> {
+        let work = shared.auth.work().await.map_err(|failure| failure.failure())?;
+        let web_search = shared.searches.with_web(request.web_search).web;
+        let agent = start::kept_agent_hash(&request.system_prompt, web_search);
+        let conversation = goes_on(request)
+            .then(|| placement.conversation().map(str::to_owned))
+            .flatten();
+        let mut opening = kept::opening(request, &agent, copy, None);
+        let (mut live, way, from) = loop {
+            if let Opening::Refuse(reason) = opening {
+                tracing::warn!(event = "antigravity.history_unheld", node = %request.session_id, ?reason, "no session of agy holds the conversation's history");
+                return Err(reason.failure());
+            }
+            let source = Source::Kept {
+                opening: opening.clone(),
+                conversation: conversation.clone(),
+                agent: agent.clone(),
+            };
+            let live = Self::open_kept(shared, placement, request, work.clone(), source).await?;
+            let Opening::Continue { session, .. } = &opening else {
+                break match opening {
+                    Opening::Fork { from, .. } => (live, "fork", from),
+                    _ => (live, "new", 0),
+                };
+            };
+            match kept::opening(request, &agent, copy, Some(live.held_texts)) {
+                Opening::Continue { session: same, from, .. } if same == *session => {
+                    break (live, "continue", from);
+                }
+                // The session went on without the blocks, or is not to be
+                // written: another process opens what holds them.
+                another => {
+                    live.close().await;
+                    opening = another;
+                }
+            }
+        };
+        live.discard = copy;
+        tracing::info!(
+            event = "antigravity.session_opened",
+            node = %request.session_id,
+            session = %live.session,
+            way,
+            copy,
+            "a process opened the conversation's session, which agy keeps"
+        );
+        live.sent = user_messages(&request.items[..from])
+            .map(|content| content.into_owned())
+            .collect();
+        live.prompt(shared, request, from).await?;
+        Ok(live)
+    }
+
+    /// Opens the session of `source`, one `agy` keeps, and marks it as its
+    /// conversation's.
+    async fn open_kept(
+        shared: &Arc<Shared>,
+        placement: &dyn Placement,
+        request: &InferenceRequest,
+        work: CliWork,
+        source: Source,
+    ) -> Result<Self, ProviderFailure> {
+        let marks = matches!(&source, Source::Kept { conversation: Some(_), .. });
+        let live = Self::open_session(shared, placement, request, work, 0, source)
+            .await
+            .map_err(OpenError::into_failure)?;
+        if marks {
+            let mark = format!("{MADE}/{}", live.session);
+            let marked = own_dir(&live.held)?.output("touch", &[&mark]).await;
+            if let Err(error) = marked {
+                live.close().await;
+                return Err(ProviderFailure::no_answer(format!("Antigravity's session could not be marked: {error}")));
+            }
+        }
+        Ok(live)
+    }
+
+    /// Starts the turn's process with the session `source` names, and waits
+    /// for its MCP tools to be listed.
     async fn open_session(
         shared: &Arc<Shared>,
         placement: &dyn Placement,
         request: &InferenceRequest,
         work: CliWork,
         input: usize,
-        session: Option<(String, Bytes, u64)>,
-        unproven_recorded: bool,
+        source: Source,
     ) -> Result<Self, OpenError> {
-        let loaded = session.as_ref().map(|(id, _, _)| id.clone());
-        let first = session.as_ref().map_or(0, |(_, _, steps)| *steps);
+        let source = Arc::new(source);
+        let (first, unproven_recorded) = match &*source {
+            Source::Written(_, _, steps, recorded) => (*steps, *recorded),
+            Source::New | Source::Kept { .. } => (0, false),
+        };
         let system_prompt = request.system_prompt.clone();
         let web_search = shared.searches.with_web(request.web_search).web;
-        let start: CliStarter = Arc::new(move |site| {
-            let session = session.as_ref().map(|(id, database, _)| (id.as_str(), database.clone()));
-            start::turn(site, &system_prompt, web_search, session)
-        });
+        let started = source.clone();
+        let start: CliStarter =
+            Arc::new(move |site| start::turn(site, &system_prompt, web_search, started.started()));
         let Placed {
             process,
             companion,
@@ -430,31 +583,54 @@ impl Live {
             turn: None,
             answering: false,
             unanswered_usage: None,
-            recorder: Recorder::new(first),
+            trail: Trail::Steps(Recorder::new(first)),
             unproven_recorded,
             transcript: Transcript {
                 first,
                 ..Transcript::default()
             },
+            held_texts: 0,
+            discard: false,
         };
+        let mut held_texts = 0;
+        let open = source.open();
         let opened = acp::open(
             live.held.control(),
             &mut live.output,
             &start::workspace(&site),
-            loaded.as_deref(),
+            open,
+            &mut |update| held_texts += usize::from(kept::is_sent_text(update)),
         )
         .await;
+        if let (Source::Kept { .. }, Ok(Err(refusal))) = (&*source, &opened)
+            && refusal.lacks_session()
+        {
+            return Err(OpenError::Other(Reason::Gone.failure()));
+        }
         let opened = answered(shared, opened).await.map_err(|error| {
-            if loaded.is_some() && error.code != Some(ErrorCode::AuthExpired) {
+            if matches!(open, acp::Open::Load(_)) && error.code != Some(ErrorCode::AuthExpired) {
                 OpenError::LoadRefused(error)
             } else {
                 OpenError::Other(error)
             }
         })?;
-        live.session = match loaded {
-            Some(id) => id,
-            None => session_id(&opened).map_err(OpenError::Other)?,
+        live.held_texts = held_texts;
+        live.session = match open {
+            acp::Open::Load(id) => id.to_owned(),
+            acp::Open::New | acp::Open::Fork { .. } => session_id(&opened).map_err(OpenError::Other)?,
         };
+        if let Source::Kept { opening, agent, .. } = &*source {
+            let texts = match opening {
+                Opening::Fork { texts, .. } => *texts,
+                _ => held_texts,
+            };
+            live.trail = Trail::Anchors(Thread::new(
+                live.session.clone(),
+                live.node.clone(),
+                agent.clone(),
+                texts,
+            ));
+        }
         // What `agy` wrote of the history it loaded is not the run's.
         live.transcript.offset = live.transcript_size().await.unwrap_or(0);
         live.sent = user_messages(&request.items[..input])
@@ -511,7 +687,7 @@ impl Live {
             None => {
                 self.prompting.is_none()
                     && messages.len() > self.sent.len()
-                    && input_start(&request.items).is_some()
+                    && input_start(&request.items) < request.items.len()
             }
         };
         let another_turn = self.held_call.is_some()
@@ -525,7 +701,7 @@ impl Live {
         } else if self.system_prompt != request.system_prompt {
             Err("system_prompt")
         } else if self.web_search != web_search
-            && (self.held_call.is_none() || input_start(&request.items).is_some())
+            && (self.held_call.is_none() || input_start(&request.items) < request.items.len())
         {
             Err("web_search")
         } else if !continues {
@@ -556,12 +732,18 @@ impl Live {
                 let result = tool_result(&output, is_error);
                 let (indices, messages, message_blocks) = self.unsent(request);
                 let had_result_images = !images.is_empty();
-                self.recorder.begin_run(
-                    &request.turn_id,
-                    indices,
-                    Some(call.tool_use_id.clone()),
-                    had_result_images,
-                );
+                match &mut self.trail {
+                    Trail::Steps(recorder) => recorder.begin_run(
+                        &request.turn_id,
+                        indices,
+                        Some(call.tool_use_id.clone()),
+                        had_result_images,
+                    ),
+                    Trail::Anchors(thread) => {
+                        let result = record::tool_block_item(request, &call.tool_use_id);
+                        thread.begin_run(&request.turn_id, result.into_iter().chain(indices).collect());
+                    }
+                }
                 if !had_result_images && messages.is_empty() {
                     self.channel.deliver(vec![(call.tool_use_id, result)]);
                     return Ok(());
@@ -571,7 +753,10 @@ impl Live {
                     .take()
                     .ok_or_else(|| failure("A call's result came with no prompt in flight".to_owned()))?;
                 let id = self.id();
-                let blocks = images.into_iter().chain(message_blocks).collect();
+                let blocks: Vec<Value> = images.into_iter().chain(message_blocks).collect();
+                if let Trail::Anchors(thread) = &mut self.trail {
+                    thread.prompted(&blocks, false);
+                }
                 self.write(acp::prompt(id, &self.session, blocks)).await?;
                 self.sent.extend(messages);
                 self.replaced = Some((prompt.id, call.tool_use_id, result));
@@ -582,16 +767,20 @@ impl Live {
                 });
                 Ok(())
             }
-            None => self.prompt(shared, request).await,
+            None => self.prompt(shared, request, request.items.len()).await,
         }
     }
 
-    /// Sends the new user messages of `request` as a prompt, in the model
-    /// and at the level the request asks for.
+    /// Sends the new user messages of `request` as a prompt, or [`GO_ON`]
+    /// where it has none, in the model and at the level the request asks for.
+    ///
+    /// A session `agy` keeps is first given the results among the items at
+    /// `from` and after, of calls that ended with no process to take them.
     async fn prompt(
         &mut self,
         shared: &Arc<Shared>,
         request: &InferenceRequest,
+        from: usize,
     ) -> Result<(), ProviderFailure> {
         let model = agy_model(request);
         if self.model.as_ref() != Some(&model) {
@@ -599,8 +788,25 @@ impl Live {
             self.ask(shared, id, acp::set_model(id, &self.session, &model)).await?;
             self.model = Some(model);
         }
-        let (indices, messages, blocks) = self.unsent(request);
-        self.recorder.begin_run(&request.turn_id, indices, None, false);
+        let (indices, messages, mut blocks) = self.unsent(request);
+        let mut given = Vec::new();
+        if matches!(self.trail, Trail::Anchors(_)) {
+            let (results, mut late) = late_results(&request.items, from);
+            given = results;
+            late.append(&mut blocks);
+            blocks = late;
+        }
+        if blocks.is_empty() {
+            blocks = prompt_blocks(&[UserPart::Text(GO_ON.to_owned())]);
+        }
+        match &mut self.trail {
+            Trail::Steps(recorder) => recorder.begin_run(&request.turn_id, indices, None, false),
+            Trail::Anchors(thread) => {
+                given.extend(indices);
+                thread.begin_run(&request.turn_id, given);
+                thread.prompted(&blocks, true);
+            }
+        }
         let id = self.id();
         let line = acp::prompt(id, &self.session, blocks);
         self.write(line).await?;
@@ -632,30 +838,48 @@ impl Live {
         (indices, messages, blocks)
     }
 
-    /// Notes an output event the run yields so `record_steps` maps
+    /// Notes an output event the run yields so `record_run` maps
     /// `EntriesOf::Output` positions to the exact blocks the agent writes.
     pub(crate) fn observe(&mut self, event: &ProviderEvent) {
-        self.recorder.observe(event);
+        match &mut self.trail {
+            Trail::Steps(recorder) => recorder.observe(event),
+            Trail::Anchors(thread) => thread.observe(event),
+        }
     }
 
-    /// Queries newly written rows of `agy`'s `steps` table on the
-    /// account's device and turns them into `ProviderEvent::Entries` for
-    /// the blocks that produced them.
-    pub(crate) async fn record_steps(
+    /// The anchors of what the run just gave the session `agy` keeps; none for
+    /// a session written from the blocks.
+    pub(crate) fn given(&mut self, request: &InferenceRequest) -> Vec<ProviderEvent> {
+        match &mut self.trail {
+            Trail::Anchors(thread) if goes_on(request) => thread.given(),
+            Trail::Steps(_) | Trail::Anchors(_) => Vec::new(),
+        }
+    }
+
+    /// What the run that ended leaves on its blocks: its anchor, or the newly
+    /// written rows of `agy`'s `steps` table, queried on the account's
+    /// device, as `ProviderEvent::Entries` for the blocks that produced them.
+    pub(crate) async fn record_run(
         &mut self,
         request: &InferenceRequest,
         called_tool_use_id: Option<&str>,
     ) -> Vec<ProviderEvent> {
-        if !matches!(request.prompt_cache, PromptCache::Session { .. }) || self.recorder.is_broken()
-        {
+        if !goes_on(request) {
+            return Vec::new();
+        }
+        let recorder = match &mut self.trail {
+            Trail::Anchors(thread) => return thread.ended(called_tool_use_id.is_some()).into_iter().collect(),
+            Trail::Steps(recorder) => recorder,
+        };
+        if recorder.is_broken() {
             return Vec::new();
         }
         let Ok(dir) = own_dir(&self.held) else {
-            self.recorder.disable();
+            recorder.disable();
             return Vec::new();
         };
         let name = format!("{CONVERSATIONS}/{}.db", self.session);
-        let from = self.recorder.query_from();
+        let from = recorder.query_from();
         let rows = match dir
             .query_sqlite(
                 &name,
@@ -667,7 +891,7 @@ impl Live {
         {
             Ok(rows) => rows,
             Err(error) => {
-                self.recorder.disable();
+                recorder.disable();
                 tracing::warn!(
                     event = "antigravity.steps_unread",
                     node = %self.node,
@@ -678,7 +902,7 @@ impl Live {
                 return Vec::new();
             }
         };
-        self.recorder.collect(rows, request, called_tool_use_id)
+        recorder.collect(rows, request, called_tool_use_id)
     }
 
     /// What the process does next for the run.
@@ -752,7 +976,8 @@ impl Live {
                         return next;
                     }
                     if let Some(used) = self.unanswered_usage.take() {
-                        if let Some(prompt) = &self.prompting
+                        if matches!(self.trail, Trail::Steps(_))
+                            && let Some(prompt) = &self.prompting
                             && self.compacted(used, &prompt.model_id).await
                         {
                             let limit = models::agy_limit(&prompt.model_id);
@@ -805,6 +1030,9 @@ impl Live {
     /// What an update of the session says to the run, if anything.
     fn update(&mut self, params: &Value) -> Option<Next> {
         let update = params.get("update")?;
+        if let Trail::Anchors(thread) = &mut self.trail {
+            thread.update(update);
+        }
         let text = || {
             update
                 .get("content")
@@ -1045,6 +1273,9 @@ impl Live {
 
     /// Closes the process, SIGTERM first, and waits for its end.
     pub(crate) async fn close(mut self) {
+        if self.discard {
+            self.delete_session().await;
+        }
         self.held.close().await;
     }
 
@@ -1143,6 +1374,29 @@ impl Live {
         failure(stderr)
     }
 
+    /// Deletes the session `agy` keeps, whose turn ended: ACP has no request
+    /// for it. One left behind goes with its conversation, whose mark stays
+    /// until the session went.
+    async fn delete_session(&self) {
+        let Ok(dir) = own_dir(&self.held) else {
+            return;
+        };
+        let session = &self.session;
+        let database = format!("{CONVERSATIONS}/{session}.db");
+        let paths = [
+            database.clone(),
+            format!("{database}-wal"),
+            format!("{database}-shm"),
+            format!("{CONVERSATIONS}/{session}.meta"),
+            format!("{BRAIN}/{session}"),
+            format!("{MADE}/{session}"),
+        ];
+        let args: Vec<&str> = ["-rf", "--"].into_iter().chain(paths.iter().map(String::as_str)).collect();
+        if let Err(error) = dir.output("rm", &args).await {
+            tracing::warn!(event = "antigravity.fork_kept", node = %self.node, %error, "a session forked for one question was not deleted");
+        }
+    }
+
     async fn write(&self, line: Bytes) -> Result<(), ProviderFailure> {
         self.held
             .control()
@@ -1223,7 +1477,14 @@ async fn make_session(
     let mut held = HeldProcess::of(control, exit.clone(), Some(config));
     let mut output = Output::new(output);
     let made = async {
-        let opened = acp::open(held.control(), &mut output, &start::workspace(&site), None).await;
+        let opened = acp::open(
+            held.control(),
+            &mut output,
+            &start::workspace(&site),
+            acp::Open::New,
+            &mut |_| {},
+        )
+        .await;
         let session = session_id(&answered(shared, opened).await?)?;
         held.control().close_stdin().await.map_err(|error| {
             ProviderFailure::no_answer(format!("Antigravity's input could not be written: {error}"))
@@ -1407,11 +1668,10 @@ fn session_id(answered: &Value) -> Result<String, ProviderFailure> {
         .ok_or_else(|| ProviderFailure::protocol("Antigravity's new session has no id", answered.to_string()))
 }
 
-/// Where the input of `items` starts: the user messages they end with. None
-/// when they end with anything else, which `agy` cannot answer: it takes no
-/// prompt without a message.
-fn input_start(items: &[InferenceItem]) -> Option<usize> {
-    let start = items
+/// Where the input of `items` starts: the user messages they end with, and
+/// their end when they end with anything else.
+fn input_start(items: &[InferenceItem]) -> usize {
+    items
         .iter()
         .rposition(|item| {
             !matches!(
@@ -1421,16 +1681,7 @@ fn input_start(items: &[InferenceItem]) -> Option<usize> {
                     | InferenceItem::DeveloperContext { .. }
             )
         })
-        .map_or(0, |last| last + 1);
-    (start < items.len()).then_some(start)
-}
-
-/// The failure of a request that ends without a message for a new process.
-fn no_input() -> ProviderFailure {
-    failure(
-        "Antigravity cannot go on with a turn its process no longer holds; send a message to go on"
-            .to_owned(),
-    )
+        .map_or(0, |last| last + 1)
 }
 
 /// The user messages, steers, and developer context of `items` with their item
@@ -1465,6 +1716,33 @@ fn result_of<'a>(items: &'a [InferenceItem], tool_use_id: &str) -> Option<(&'a [
         } if id == tool_use_id => Some((output.as_slice(), *is_error)),
         _ => None,
     })
+}
+
+/// Whether a later request goes on from `request`, unlike one that asks for
+/// something once, such as a title.
+fn goes_on(request: &InferenceRequest) -> bool {
+    matches!(request.prompt_cache, PromptCache::Session { .. })
+}
+
+/// The results among `items` at `from` and after, by their indices, and the
+/// prompt that gives them to a session that was not waiting for them.
+fn late_results(items: &[InferenceItem], from: usize) -> (Vec<usize>, Vec<Value>) {
+    let mut indices = Vec::new();
+    let mut blocks = Vec::new();
+    for (index, item) in items.iter().enumerate().skip(from) {
+        let InferenceItem::ToolResult { output, is_error, .. } = item else {
+            continue;
+        };
+        indices.push(index);
+        let (text, images) = images_apart(output);
+        let state = if *is_error { "failed" } else { "ended" };
+        blocks.push(json!({
+            "type": "text",
+            "text": format!("[your call that was cut off {state} with this result]\n{}", history::result_text(&text)),
+        }));
+        blocks.extend(images);
+    }
+    (indices, blocks)
 }
 
 /// The model `request` asks for at its level, as `agy` names it, such as

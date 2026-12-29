@@ -65,6 +65,7 @@ use jush_web_api_protocol::state::{PageMessage, SyncEvent, SyncFollow, SyncFollo
 use crate::caller::{Caller, CallerPage};
 use crate::state::read_core_part;
 use jush_core::{Lane, LaneClose, LaneEnd, LaneGone, LaneMessage, LaneReader, Core};
+use jush_core::lane::Series;
 
 /// How a channel ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -397,7 +398,22 @@ impl Channel<'_> {
             }
         }
         let after = self.caller_page.borrow_mut().sent(&event);
-        self.send_text(text).await?;
+        // A tab or a saved layout can hold arbitrary plugin data. Both
+        // kinds of summary follow the same rule for sharing a dictionary.
+        let summary = |id: &ConversationId, work: &jush_web_api_protocol::work::Work| {
+            (work.tabs.is_empty() && work.windows.is_none()).then(|| Series::Summary(id.clone()))
+        };
+        match &event {
+            SyncEvent::Conversation { conversation } => {
+                self.page.send_compressible(text, summary(&conversation.id, &conversation.work)).await
+            }
+            SyncEvent::ListedConversation { conversation } => {
+                self.page.send_compressible(text, summary(&conversation.id, &conversation.work)).await
+            }
+            SyncEvent::ConversationOrder { .. } | SyncEvent::Devices { .. } | SyncEvent::ListedDevices { .. }
+            | SyncEvent::Models { .. } => self.page.send_compressible(text, None).await,
+            _ => self.page.send(text).await,
+        }.map_err(|LaneGone| End::PageGone)?;
         for part in after {
             Box::pin(self.send_part(&part)).await?;
         }
@@ -430,11 +446,7 @@ impl Channel<'_> {
     }
 
     async fn send(&mut self, event: &SyncEvent) -> Result<(), End> {
-        self.send_text(text_of(event)).await
-    }
-
-    async fn send_text(&mut self, text: String) -> Result<(), End> {
-        self.page.send(text).await.map_err(|LaneGone| End::PageGone)
+        self.page.send(text_of(event)).await.map_err(|LaneGone| End::PageGone)
     }
 }
 

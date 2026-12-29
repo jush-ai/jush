@@ -193,7 +193,11 @@ export function providerView(
     baseUrl: entry.baseUrl ?? '',
     throughDevice: entry.throughDevice,
     ...(entry.kind === 'subscription'
-      ? { connectsThrough: entry.connectsThrough, forbidsThirdParty: entry.forbidsThirdParty }
+      ? {
+          connectsThrough: entry.connectsThrough,
+          forbidsThirdParty: entry.forbidsThirdParty,
+          keepsSessions: entry.keepsSessions,
+        }
       : {}),
     // Another Jush's provider, by the host its share key names.
     ...(entry.providerType === RELAY ? { lender: entry.baseUrl ? new URL(entry.baseUrl).host : null } : {}),

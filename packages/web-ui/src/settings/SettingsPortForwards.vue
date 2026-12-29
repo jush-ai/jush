@@ -114,6 +114,8 @@ const asList = computed(() => {
   return pageWidth.value > 0 && pageWidth.value < TABLE_MIN_REM * rem
 })
 const page = computed(() => (props.shown ? props.forwards.find((forward) => forward.id === props.shown) ?? null : null))
+/** Restricted devices cannot initiate outbound connections, so Listen On omits them. */
+const listenDevices = computed(() => props.devices.filter((device) => !device.restricted))
 
 const ids = computed(() => props.forwards.map((forward) => forward.id))
 const selection = useListSelection(ids)
@@ -387,7 +389,7 @@ const CELL = 'flex h-7 min-w-0 cursor-text items-center rounded-md px-2 transiti
                   <template #content="{ close }">
                     <Menu>
                       <MenuItem
-                        v-for="device in devices"
+                        v-for="device in listenDevices"
                         :key="device.id"
                         :icon="targetGlyph(device)"
                         :label="device.name"

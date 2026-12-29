@@ -31,7 +31,9 @@
     "offline": "{name} está offline.",
     "removed": "Dispositivo removido",
     "removedLabel": "Dispositivo removido",
-    "removedDetail": "O dispositivo que a obteve não está mais pareado. Escolha outro para obtê-la."
+    "removedDetail": "O dispositivo que a obteve não está mais pareado. Escolha outro para obtê-la.",
+    "restrictedLabel": "Dispositivo restrito",
+    "restrictedDetail": "{name} é restrito e não pode buscar atualizações. Escolha outro dispositivo ou o servidor."
   },
   "skill": {
     "warning": "Aviso",
@@ -84,6 +86,7 @@
     "workspace_not_found": "Este espaço de trabalho não existe mais.",
     "ssh_needs_device": "Um endereço SSH precisa de um dos seus dispositivos para obtê-la.",
     "fetcher_offline": "{name} está offline.",
-    "fetcher_not_found": "Esse dispositivo não está mais pareado."
+    "fetcher_not_found": "Esse dispositivo não está mais pareado.",
+    "restricted_device": "{name} é restrito e não pode buscar skills."
   }
 }

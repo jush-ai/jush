@@ -50,7 +50,7 @@ pub(crate) async fn call(
         ("update", Some(conversation)) => {
             let UpdateSchedule { id, paused } = plain(params)?;
             let patch = SchedulePatch { paused: Some(paused), ..SchedulePatch::default() };
-            state.edit(port, conversation, &id, patch, false, None).await.map_err(refused)?;
+            state.edit(port, conversation, &id, false, None, |_| Ok(patch.clone())).await.map_err(refused)?;
             Ok(Value::Null)
         }
         ("delete", Some(conversation)) => {

@@ -313,15 +313,37 @@ export type CommandFrame = Extract<ClientSessionEvent, { type: 'shell_output' }>
  * that attached late, after a reload or in a new tab, times it from when it
  * truly started. Its end is that start and how long its last frame says it ran.
  */
+/**
+ * Qualifies an independent subagent conversation's command ID so it never
+ * collides with the parent conversation's or another subagent's numeric command
+ * sequence on the parent's page.
+ */
+export function scopedCommandId(commandId: string, subagentId?: string): string {
+  return subagentId ? `${subagentId}:${commandId}` : commandId
+}
+
+/**
+ * Splits a possibly qualified command ID back into its owning subagent
+ * conversation ID (when present) and raw numeric command ID.
+ */
+export function parseScopedCommandId(id: string): { subagentId?: string; commandId: string } {
+  const sep = id.indexOf(':')
+  if (sep < 0) {
+    return { commandId: id }
+  }
+  return { subagentId: id.slice(0, sep), commandId: id.slice(sep + 1) }
+}
+
 export function followFrame(
   current: TerminalRecord | undefined,
   status: CommandFrame,
   subagentId: string | undefined,
   now: number,
+  recordId: string = status.commandId,
 ): TerminalRecord {
   const startedAt = current?.startedAt ?? new Date(now - status.runningMs).toISOString()
   return {
-    id: status.commandId,
+    id: recordId,
     title: status.title,
     script: status.script,
     phase: status.status,

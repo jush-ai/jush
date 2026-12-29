@@ -26,11 +26,13 @@ import AddSkillSourceDialog from '@jush-agent/plugin-skills/AddSkillSourceDialog
 import { galleryDevices } from '../fixtures/devices'
 import type { AddSourceAnswer, SettingsSkillDevice } from '@jush-agent/plugin-skills/types'
 import type { SettingsModelDraft, SettingsVendor } from '@jush-agent/web-ui/settings/types'
+import DeviceAllowFullAccessDialog from '@jush-agent/web-ui/devices/DeviceAllowFullAccessDialog.vue'
 import DevicePairingDialog from '@jush-agent/web-ui/devices/DevicePairingDialog.vue'
 import DeviceRenameDialog from '@jush-agent/web-ui/devices/DeviceRenameDialog.vue'
 import DeviceRevokeDialog from '@jush-agent/web-ui/devices/DeviceRevokeDialog.vue'
 import ConfirmDialog from '@jush-agent/web-ui/ui/ConfirmDialog.vue'
 import ConversationDeleteDialog from '@jush-agent/web-ui/sidebar/ConversationDeleteDialog.vue'
+import PoolSwitchDialog from '@jush-agent/web-ui/sidebar/PoolSwitchDialog.vue'
 import type { PairingPhase } from '@jush-agent/web-ui/devices/pairing'
 import type { DeviceInstallCommands } from '@jush-agent/web-ui/devices/installation'
 import ProjectDialog from '@jush-agent/web-ui/targets/ProjectDialog.vue'
@@ -393,7 +395,7 @@ const modelSearches: { variant: string; startText?: string; adding?: boolean; er
   { variant: 'adding the model chosen', adding: true },
   { variant: 'refused', error: requestFailure('The provider is busy. Try again in a moment.') },
 ]
-const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string; installCommands?: DeviceInstallCommands }[] = [
+const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string; replacingRestricted?: boolean; installCommands?: DeviceInstallCommands }[] = [
   { variant: 'start the runner', phase: { kind: 'setup' } },
   {
     variant: 'start the runner · development backend over http',
@@ -404,6 +406,7 @@ const pairingPhases: { variant: string; phase: PairingPhase; replacing?: string;
   { variant: 'pairing', phase: { kind: 'pairing' } },
   { variant: 'connected', phase: { kind: 'done', device: { id: 'demo-device', name: 'alex-mbp' } } },
   { variant: 'replace device · start the runner', phase: { kind: 'setup' }, replacing: 'build-01' },
+  { variant: 'replace restricted device · enter the code', phase: { kind: 'code' }, replacing: 'gpu-worker', replacingRestricted: true },
   { variant: 'replace device · connected', phase: { kind: 'done', device: { id: 'build', name: 'build-01' } }, replacing: 'build-01' },
 ]
 /** Each pairing specimen's phase: Next and Back move it, as the product's do; Open puts it back. */
@@ -794,10 +797,11 @@ const resetPhases: {
                 :install-commands="item.installCommands ?? demoInstallCommands"
                 :phase="pairingShown[index]!"
                 :replacing="item.replacing ?? null"
+                :replacing-restricted="Boolean(item.replacingRestricted)"
                 @close="close"
                 @next="pairingShown[index] = { kind: 'code' }"
                 @back="pairingShown[index] = { kind: 'setup' }"
-                @submit="(code) => productWould(item.replacing ? `Replace ${item.replacing} with Code ${code}` : `Pair the device with Code ${code}`)"
+                @submit="(code, restricted) => productWould(item.replacing ? `Replace ${item.replacing} (${restricted ? 'restricted' : 'full'}) with Code ${code}` : `Pair the ${restricted ? 'restricted' : 'full'} device with Code ${code}`)"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>
@@ -806,6 +810,21 @@ const resetPhases: {
     </template>
 
     <template v-if="view === 'devices'">
+      <GallerySection title="Allow Full Access" note="Asked before a restricted paired device is promoted to full access. Switching Full to Restricted applies immediately without confirmation.">
+        <div class="grid items-start gap-6 lg:grid-cols-2">
+          <GallerySpecimen wide variant="restricted device">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <DeviceAllowFullAccessDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                device="gpu-worker"
+                @close="close"
+                @confirm="finishSlowly(close, 'Allow full access for gpu-worker')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+        </div>
+      </GallerySection>
       <GallerySection title="Revoke Device" note="Asked before a device is revoked. The projects on it go with it, each named by its directory with its location beside it, so two of one name differ; their files and conversations stay. A device without projects is asked about plainly.">
         <div class="grid items-start gap-6 lg:grid-cols-2">
           <GallerySpecimen v-for="item in revokeConfirmations" :key="item.variant" wide :variant="item.variant">
@@ -925,6 +944,58 @@ const resetPhases: {
                 :devices="fileDevices"
                 @close="close"
                 @select="(path) => finish(close, `Attach ${path} to the Message`)"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+        </div>
+      </GallerySection>
+
+      <GallerySection
+        title="Worker Pool Switch"
+        note="Entering, switching, or leaving a project-wide Worker Pool workflow always asks a human to confirm. Leaving warns about running workers and moves only the initiating conversation to the newly chosen workflow while restoring every other conversation in the project to its pre-pool choice."
+      >
+        <div class="grid items-start gap-6 lg:grid-cols-3">
+          <GallerySpecimen wide variant="enable · stops running subagents">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="enable"
+                project-name="aurora-engine"
+                target-workflow-name="Build Pool"
+                :running-subagent-count="2"
+                @close="close"
+                @confirm="finishSlowly(close, 'Enable Worker Pool for aurora-engine')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+          <GallerySpecimen wide variant="switch · interrupts running pool workers">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="switch"
+                project-name="aurora-engine"
+                current-workflow-name="Build Pool"
+                target-workflow-name="Release Pool"
+                :running-pool-count="3"
+                @close="close"
+                @confirm="finishSlowly(close, 'Switch aurora-engine to Release Pool')"
+              />
+            </GalleryDialogFrame>
+          </GallerySpecimen>
+          <GallerySpecimen wide variant="leave · switches initiating conversation and restores others">
+            <GalleryDialogFrame v-slot="{ open, close }">
+              <PoolSwitchDialog
+                :is-open="open"
+                :overlay-store="appOverlayStore"
+                mode="leave"
+                project-name="aurora-engine"
+                current-workflow-name="Build Pool"
+                initiating-choice-label="Global Workflow"
+                :running-pool-count="2"
+                @close="close"
+                @confirm="finishSlowly(close, 'Leave Worker Pool Mode for aurora-engine')"
               />
             </GalleryDialogFrame>
           </GallerySpecimen>

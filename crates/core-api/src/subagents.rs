@@ -8,9 +8,9 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use jush_core_store::subagents::ProfileRefusal as Stored;
+use jush_plugin_subagents::index::ProfileRefusal as Stored;
 use jush_core_device_access::transition::ChangeRefusal;
-use jush_core::subagents::ProfileRefusal;
+use jush_plugin_subagents::{ProfileRefusal, Runtime, Settings};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::ProfileId;
 use jush_web_api_protocol::subagents::{NewProfile, ProfileAnswer, ProfilePatch, SubagentSettings, SubagentsPatch};
@@ -20,12 +20,23 @@ use crate::body::JsonBody;
 use crate::error::{ApiError, status_of};
 use crate::caller::Principal;
 
+pub(crate) fn installed(core: &jush_core::Core) -> Result<&Runtime, ApiError> {
+    Runtime::of(core).ok_or_else(|| ApiError::new(StatusCode::CONFLICT, ErrorCode::PluginDisabled, "The subagents plugin is not enabled"))
+}
+
+fn settings(core: &jush_core::Core) -> Result<Settings<'_>, ApiError> {
+    Ok(installed(core)?.settings(core))
+}
+
 /// `GET /settings/subagents`: the switch, the limits and the profiles.
 pub(crate) async fn read(
     State(state): State<Api>,
     Principal(user): Principal,
 ) -> Result<Json<SubagentSettings>, ApiError> {
-    Ok(Json(state.store(&user).await?.subagent_settings().await?))
+    let settings = state.shards.of(&user).call(move |core, _| async move {
+        installed(&core)?.index.subagent_settings().await.map_err(ApiError::from)
+    }).await??;
+    Ok(Json(settings))
 }
 
 /// `PUT /subagents`: any of `{ enabled, maxLive, maxDepth }`; a limit
@@ -38,7 +49,7 @@ pub(crate) async fn switch(
     state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.patch_subagents(patch).await })
+        .call(move |core, _| async move { settings(&core)?.patch_subagents(patch).await.map_err(ApiError::from) })
         .await??;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -52,9 +63,8 @@ pub(crate) async fn create(
     let profile = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.create_profile(profile, true).await })
-        .await?
-        .map_err(refused)?;
+        .call(move |core, _| async move { settings(&core)?.create_profile(profile, true).await.map_err(refused) })
+        .await??;
     Ok((StatusCode::CREATED, Json(ProfileAnswer { profile })))
 }
 
@@ -69,9 +79,8 @@ pub(crate) async fn patch(
     let profile = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.patch_profile(id, patch).await })
-        .await?
-        .map_err(refused)?;
+        .call(move |core, _| async move { settings(&core)?.patch_profile(id, patch).await.map_err(refused) })
+        .await??;
     Ok(Json(ProfileAnswer { profile }))
 }
 
@@ -85,9 +94,8 @@ pub(crate) async fn delete(
     state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.delete_profile(id).await })
-        .await?
-        .map_err(refused)?;
+        .call(move |core, _| async move { settings(&core)?.delete_profile(id).await.map_err(refused) })
+        .await??;
     Ok(StatusCode::NO_CONTENT)
 }
 

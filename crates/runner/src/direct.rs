@@ -360,6 +360,8 @@ impl Operations for DeviceOperations {
                     // A stream names no browser profile: it takes the
                     // browser as the conversation's commands left it.
                     browser_profile: None,
+                    // A view reads none: a device keeps what it was opened with.
+                    settings: Default::default(),
                 },
                 package: request.binding.package,
                 operation: request.binding.operation,

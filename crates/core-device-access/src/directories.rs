@@ -9,7 +9,8 @@
 //! file system keeps it, links followed; the name then replaces what was typed,
 //! for every conversation there.
 
-use jush_core_store::devices::DeviceRecord;
+use jush_core_store::{StorageError, devices::DeviceRecord};
+use jush_web_api_protocol::ids::DeviceId;
 use jush_device_paths::DevicePaths;
 use jush_web_api_protocol::conversations::ConversationTarget;
 
@@ -17,15 +18,19 @@ use crate::DeviceCore;
 use crate::transition::ChangeRefusal;
 
 impl dyn DeviceCore + '_ {
-    /// `to`, whose device the core must have and whose directory must be one
-    /// there: absolute, or named from the device's home.
+    /// Devices reserved for subscriptions are not targets for user commands.
+    pub(crate) async fn command_device(&self, id: &DeviceId) -> Result<Option<DeviceRecord>, StorageError> {
+        Ok(self.store().device(id.clone()).await?.filter(DeviceRecord::is_device))
+    }
+
+    /// `to`, whose device the core must have, unrestricted, and whose
+    /// directory must be one there: absolute, or named from the device's home.
     pub async fn destination(&self, to: ConversationTarget) -> Result<ConversationTarget, ChangeRefusal> {
-        let device = self
-            .store()
-            .device(to.device.clone())
-            .await?
-            .filter(DeviceRecord::is_device)
+        let device = self.command_device(&to.device).await?
             .ok_or(ChangeRefusal::DeviceNotFound)?;
+        if device.restricted {
+            return Err(ChangeRefusal::RestrictedDevice);
+        }
         if let Some(path) = &to.path
             && !names_directory(&device, path)
         {

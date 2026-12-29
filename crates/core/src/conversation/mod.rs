@@ -9,7 +9,7 @@
 //! - the subscriptions' CLIs' work on their accounts' devices, and the
 //!   provider test;
 //! - the conversations' summaries and the failure facts of their history;
-//! - the resume of a failed turn at its retry time;
+//! - when a failed turn can go on;
 //! - their deletion, and the search index that follows them.
 
 mod announcement;
@@ -23,7 +23,9 @@ pub mod earlier_history;
 mod ended_output;
 mod attachment_facts;
 mod failure_facts;
-pub(crate) mod asked_ends;
+pub(crate) mod failure_waits;
+pub use failure_waits::FailureLook;
+pub(crate) mod rest;
 mod history;
 pub(crate) mod idle_compaction;
 mod fork;
@@ -32,19 +34,15 @@ pub(crate) mod project_files;
 pub(crate) mod product;
 pub mod providers;
 pub(crate) mod restart_resume;
-pub(crate) mod retry_resume;
-mod runs_on;
 pub mod side_questions;
 pub mod search;
 pub mod settings;
-pub mod subagent_messages;
 mod lane;
 mod metadata_changes;
 mod summary;
 mod turn_timing;
 mod user_time;
 pub mod small_requests;
-mod subagent_offers;
 pub(crate) mod titles;
 pub mod transition;
 
@@ -75,13 +73,12 @@ pub use jush_core_store::forks::ForkPoint;
 pub use self::announcement::AgentsError;
 pub use self::lane::{ConversationFiles, LaneAnswer, LaneSide, PlainLane, SavedSend, SavedTurn};
 pub use self::live_reads::TranscriptRefusal;
-pub(crate) use self::lane::TreeRefusal;
 pub use self::product::CoreDevices;
-pub(crate) use self::asked_ends::last_ended_turn;
+pub(crate) use self::rest::last_ended_turn;
 pub(crate) use self::summary::outcome;
 pub use self::providers::{lent_limits, lent_runtime};
 use self::product::{
-    ExecutionContext, PluginContext, CoreAgents, CorePrompts, CoreReplyFiles, CoreSubagents, CoreToolsets,
+    ExecutionContext, PluginContext, CoreAgents, CorePrompts, CoreReplyFiles, CoreToolsets,
     UserCapabilities,
 };
 use self::providers::ConversationProviders;
@@ -107,6 +104,7 @@ pub(crate) struct ConversationParts {
 /// devices through the core's device access.
 pub(crate) fn conversation_parts(
     core: Weak<Core>,
+    control: Rc<dyn crate::control::Control>,
     user: UserId,
     store: CoreStore,
     services: Arc<CoreServices>,
@@ -132,8 +130,11 @@ pub(crate) fn conversation_parts(
                 let root = root.clone();
                 let core = core.clone();
                 Rc::new(move |node: &NodeId, change: Option<TranscriptChange>| {
-                    if let (Some(change), Some(core)) = (change, core.upgrade()) {
-                        core.follow_save(conversation.clone(), change);
+                    if let Some(core) = core.upgrade() {
+                        core.conversations().checkpoint_changed(&conversation);
+                        if let Some(change) = change {
+                            core.follow_save(conversation.clone(), change);
+                        }
                     }
                     if *node == root {
                         marks.mark(Part::Conversation(conversation.clone()));
@@ -166,9 +167,7 @@ pub(crate) fn conversation_parts(
         toolsets: Rc::new(CoreToolsets {
             core: core.clone(),
         }),
-        subagents: Rc::new(CoreSubagents {
-            core: core.clone(),
-        }),
+        control,
         prompts: Rc::new(CorePrompts {
             core: core.clone(),
         }),
@@ -182,6 +181,15 @@ pub(crate) fn conversation_parts(
         clock: services.clock.clone(),
         ids: Rc::new(RandomIds),
         config,
+        path_changed: {
+            let marks = marks.clone();
+            let core = core.clone();
+            Rc::new(move |root: &NodeId| {
+                let id = conversation_of(root);
+                if let Some(core) = core.upgrade() { core.control().recheck(&id); }
+                marks.mark(Part::Metadata(id));
+            })
+        },
         status_changed: {
             let core = core.clone();
             Rc::new(move |root: &NodeId| {
@@ -189,13 +197,9 @@ pub(crate) fn conversation_parts(
                 if let Some(core) = core.upgrade() {
                     core.follow_failed_turn(&conversation);
                     let tree = core.agent().tree(root);
-                    // A conversation no longer loaded runs no more. Whether
-                    // one that comes back runs is told once it is known.
-                    let running = tree.as_ref().is_some_and(|tree| tree.is_running());
-                    if running || tree.as_ref().is_none_or(|tree| tree.rests()) {
-                        let asked_turn = core.follow_turn_end(&conversation);
-                        let last_turn = tree.as_ref().and_then(|tree| last_ended_turn(&tree.root().session()));
-                        core.plugins().conversation_running(&conversation, running, last_turn, asked_turn);
+                    core.follow_turn_end(&conversation);
+                    if tree.as_ref().is_some_and(|tree| !tree.is_running()) {
+                        core.control().recheck(&conversation);
                     }
                     // A conversation no longer loaded keeps no project files.
                     if tree.is_none() {

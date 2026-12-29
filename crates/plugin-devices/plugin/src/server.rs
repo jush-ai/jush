@@ -34,6 +34,7 @@ pub enum ToServer {
         code: String,
         replace: Option<DeviceId>,
         ephemeral: bool,
+        restricted: bool,
     },
     /// Revokes `device`: the [`Revoked`] projects.
     Revoke { device: DeviceId },
@@ -65,6 +66,9 @@ pub struct ServerFacts {
 pub struct PairedDevice {
     pub id: DeviceId,
     pub name: String,
+    /// Whether it is restricted, as one that took the place of a restricted
+    /// device is without being asked.
+    pub restricted: bool,
 }
 
 /// What [`ToServer::Revoke`] removed with the device.

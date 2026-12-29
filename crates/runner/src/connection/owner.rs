@@ -221,9 +221,19 @@ struct Owner<'r> {
     device_requests: Option<crate::device_requests::DeviceRequests>,
     /// The manifests installed on this connection, which end with it.
     manifests: Manifests,
-    /// The runner release downloading ahead on this connection, and what
-    /// stops it: one at a time, the newest the backend named.
-    prefetching: Option<(String, tokio_util::sync::CancellationToken)>,
+    /// The `prefetch` this connection started last: one downloads at a time,
+    /// the newest the backend sent.
+    prefetching: Option<Prefetching>,
+}
+
+/// A `prefetch` this connection started.
+#[derive(Clone)]
+struct Prefetching {
+    id: String,
+    /// Stops it.
+    stop: tokio_util::sync::CancellationToken,
+    /// Cancelled once it is over, however it ended.
+    ended: tokio_util::sync::CancellationToken,
 }
 
 /// Serves one connection until it ends, then ends everything it owns; the
@@ -703,22 +713,31 @@ impl Owner<'_> {
     /// bytes the next download resumes from.
     fn prefetch(
         &mut self,
+        id: String,
         release: String,
         expected: jush_shared_artifacts::Digest,
         packages: Vec<jush_command_protocol::PackageDescriptor>,
     ) {
-        // The download that runs answers for the release it downloads; one
-        // of an earlier release stops, since a newer one replaces it.
-        if let Some((ahead, cancel)) = &self.prefetching
-            && !cancel.is_cancelled()
+        // The download that runs answers for the same one asked again; one of
+        // an earlier release stops, since a newer one replaces it, and lets go
+        // of the installation's lock before the newer one takes it.
+        let earlier = self.prefetching.take();
+        if let Some(earlier) = &earlier
+            && !earlier.ended.is_cancelled()
         {
-            if *ahead == release {
+            if earlier.id == id && !earlier.stop.is_cancelled() {
+                self.prefetching = Some(earlier.clone());
                 return;
             }
-            cancel.cancel();
+            earlier.stop.cancel();
         }
         let closed = self.live.closed.child_token();
-        self.prefetching = Some((release.clone(), closed.clone()));
+        let ended = tokio_util::sync::CancellationToken::new();
+        self.prefetching = Some(Prefetching {
+            id: id.clone(),
+            stop: closed.clone(),
+            ended: ended.clone(),
+        });
         let residents = self.registered.residents.clone();
         let programs = Arc::new(ProgramArtifacts::new(self.kept.handle.clone(), true));
         let installed = self.registered.installed.clone();
@@ -727,6 +746,10 @@ impl Owner<'_> {
         let control = self.live.control.clone();
         let connection = self.live.closed.clone();
         self.work.spawn(async move {
+            let _ended = ended.drop_guard();
+            if let Some(earlier) = earlier {
+                earlier.ended.cancelled().await;
+            }
             let began = std::time::Instant::now();
             let size = expected.size;
             let placed = match &installed {
@@ -757,12 +780,12 @@ impl Owner<'_> {
             let reply = match placed {
                 Ok(()) => {
                     tracing::info!(event = "runner_release.prefetched", release = release.as_str(), bytes = size, ms = began.elapsed().as_millis() as u64, "a runner release is downloaded ahead");
-                    wire::Outbound::Prefetched { release }
+                    wire::Outbound::Prefetched { id }
                 }
                 Err(error) => {
                     tracing::warn!(event = "runner_release.prefetch_failed", release = release.as_str(), ms = began.elapsed().as_millis() as u64, %error, "a runner release was not downloaded ahead");
                     wire::Outbound::PrefetchFailed {
-                        release,
+                        id,
                         reason: error.to_string(),
                     }
                 }
@@ -774,8 +797,6 @@ impl Owner<'_> {
                 }
                 Err(error) => tracing::warn!(event = "runner_release.prefetch_answer_invalid", %error, "the answer to a prefetch does not encode"),
             }
-            // Done: the next request starts anew.
-            closed.cancel();
             Work::Done
         });
     }
@@ -889,11 +910,12 @@ impl Owner<'_> {
                 });
             }
             Inbound::Prefetch {
+                id,
                 release,
                 sha256,
                 size,
                 packages,
-            } => self.prefetch(release, jush_shared_artifacts::Digest::sha256(size, sha256), packages),
+            } => self.prefetch(id, release, jush_shared_artifacts::Digest::sha256(size, sha256), packages),
             Inbound::Programs { packages } => self.keep_programs(packages),
             Inbound::StorageRules { rules } => self.registered.storage.set_rules(rules),
             Inbound::CheckCommands { check } => self.kept.handle.set_checks_commands(check),
@@ -1053,9 +1075,9 @@ impl Owner<'_> {
                     let _ = pairing.handle(message);
                 }
             }
-            Inbound::HttpRequest { .. } => {
+            Inbound::HttpRequest { .. } | Inbound::Connect { .. } => {
                 if let Some(requests) = &mut self.device_requests {
-                    // It is a device request.
+                    // Each of these is a device request's message.
                     let _ = requests.handle(message);
                 }
             }

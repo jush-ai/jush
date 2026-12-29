@@ -47,7 +47,7 @@ import { provideOriginRevealer } from './agent-receipts'
 import { provideCommentRevealer, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
 import { provideConversationComments } from './comments/document-comments'
 import { highlightFound } from '../ui/found-highlight'
-import { agentLinkWindow, findAgent, provideMessageAgents } from './agent-links'
+import { agentLinkWindow, findAgent, findPoolAgent, provideMessageAgents, type PoolAgentView } from './agent-links'
 import IconButton from '@jush-agent/web-ui/ui/IconButton.vue'
 import type { ChatSessionState, PendingSubmissionState } from './types'
 import { rootActivity } from './agent-activity'
@@ -70,14 +70,16 @@ import Menu from '../ui/Menu.vue'
 import MenuDivider from '../ui/MenuDivider.vue'
 import MenuItem from '../ui/MenuItem.vue'
 import MenuEntries from '../ui/MenuEntries.vue'
-import { selectionEntries } from '../sidebar/selection-menu'
+import Tag from '../ui/Tag.vue'
+import { poolRowEntries, selectionEntries } from '../sidebar/selection-menu'
+import type { SidebarPoolMember } from '../sidebar/types'
 import ConversationDeleteDialog from '../sidebar/ConversationDeleteDialog.vue'
 import { copyId } from '../infra/copy-id'
 import StatusDot from '../ui/StatusDot.vue'
 import BoardPanel from '../board/BoardPanel.vue'
 import { provideMessageBoard } from '../board/board-context'
 import { useBoardWindow } from '../board/board-window'
-import type { ConversationBoard } from '../board/types'
+import type { BoardSort, ConversationBoard } from '../board/types'
 import SchedulesButton from '../schedules/SchedulesButton.vue'
 import SchedulesMenu from '../schedules/SchedulesMenu.vue'
 import { t as scheduleText } from '../schedules/locales/text'
@@ -165,6 +167,23 @@ const props = withDefaults(defineProps<{
    * workflow or holding historical rows.
    */
   board?: ConversationBoard | null
+  /**
+   * True when this conversation's project runs in project Worker Pool mode:
+   * hides the taskbar Agents window and resolves `agent:<number>` links and
+   * Board subagent cells against `poolAgents`.
+   */
+  poolMode?: boolean
+  /**
+   * Pool membership when this conversation is itself a Worker Pool member;
+   * absent for ordinary conversations.
+   */
+  poolMember?: SidebarPoolMember | null
+  /**
+   * The project's pool workers that Board cells and `agent:` links find in pool
+   * mode. Each link and cell names its worker as it renders
+   * (`findPoolWorker`), so one that is not among them yet can be added.
+   */
+  poolAgents?: readonly PoolAgentView[]
   /**
    * The commands the conversation's calls left running that ended, as the
    * conversation lists them (`endedTerminal`), with their output once read,
@@ -317,6 +336,8 @@ const emit = defineEmits<{
   pauseSchedule: [id: string, paused: boolean]
   /** Delete a schedule that wakes the conversation, from the Schedules menu. */
   deleteSchedule: [id: string]
+  /** The user sorted the task board, in its window or in a reply; null for the order its rows were added. */
+  sortBoard: [sort: BoardSort | null]
   /**
    * A failure's record turned the preference to resume at its time on or off.
    */
@@ -358,7 +379,11 @@ const emit = defineEmits<{
    */
   deleteUnsent: [id: string]
   abortSubagents: []
-  abortSubagent: [id: string]
+  abortSubagent: [id: string, round: number]
+  /** Stop a running pool worker from an `agent:` link or Board cell in pool mode. */
+  abortPoolWorker: [conversationId: string, round: number]
+  /** An `agent:` link or a Board cell names pool worker `number`, as it renders. */
+  findPoolWorker: [number: number]
   abortTerminal: [id: string]
   /** Read the output of the ended command `id`, which a window shows. */
   readOutput: [id: string]
@@ -560,6 +585,19 @@ const deleteAsked = ref(false)
  * since it is the one shown.
  */
 function titleSheetEntries(listed: { pinned: boolean }) {
+  if (props.poolMember) {
+    const { round } = props.poolMember
+    return poolRowEntries(
+      { id: props.conversation.id, round, running: props.conversation.phase === 'running' },
+      {
+        open: () => undefined,
+        stop: (id, observed) => fromTitleSheet(() => emit('abortPoolWorker', id, observed)),
+        copyId: () => fromTitleSheet(() => void copyId(props.conversation.id)),
+        delete: () => fromTitleSheet(() => (deleteAsked.value = true)),
+      },
+      true,
+    )
+  }
   return selectionEntries([{ id: props.conversation.id, pinned: listed.pinned }], {
     open: () => undefined,
     rename: () => fromTitleSheet(() => (renaming.value = true)),
@@ -868,7 +906,7 @@ const windowsArea = ref<InstanceType<typeof SessionWindows> | null>(null)
 /** On a phone, the list of windows the top bar's Tabs button opens. */
 const windowListOpen = ref(false)
 const agentsWindow = useAgentsWindow(() => shownAgents.value, {
-  stop: (id) => emit('abortSubagent', id),
+  stop: (id, round) => emit('abortSubagent', id, round),
   stopAll: () => emit('abortSubagents'),
 }, () => props.conversation, () => props.conversation.load === 'ready' && !props.catchingUp)
 /** The child the Agents window shows; none shows it empty. */
@@ -877,6 +915,7 @@ const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('ab
 const boardWindow = useBoardWindow(() => props.board)
 provideMessageBoard(() => ({
   board: props.board ?? null,
+  sort: (sort) => emit('sortBoard', sort),
   open: props.board ? () => windowsArea.value?.show('board') : undefined,
 }))
 // Another conversation's windows show their own tabs.
@@ -899,7 +938,10 @@ function showAgent(id: string | null): void {
 }
 
 const ownWindows = computed<OwnWindow[]>(() => {
-  const windows: OwnWindow[] = [agentsWindow.window.value, ...commandWindows.windows.value]
+  const windows: OwnWindow[] = [
+    ...(props.poolMode ? [] : [agentsWindow.window.value]),
+    ...commandWindows.windows.value,
+  ]
   const board = boardWindow.value
   if (board) {
     windows.push(board)
@@ -933,6 +975,17 @@ watch(
   },
   { immediate: true },
 )
+// Worker Pool mode replaces the per-conversation Agents window with the
+// sidebar's Worker Pool folder; remove any restored Agents window from stage.
+watch(
+  [() => props.poolMode, stage],
+  ([poolMode, current]) => {
+    if (poolMode && current.find('agents')) {
+      current.remove('agents')
+    }
+  },
+  { immediate: true },
+)
 // ↗ on a side question's card opens its window; a layout kept with one open
 // shows none, as the question it showed is not open.
 watch(fullQuestion, (question) => {
@@ -953,6 +1006,10 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
   if (node === null && blockId === null) {
     return undefined
   }
+  // A pool's worker has no tab here: its own conversation opens.
+  if (props.poolMode && node !== null) {
+    return () => emit('openConversation', { conversationId: node, node: null, blockId })
+  }
   return () => {
     if (node !== null) {
       showAgent(node)
@@ -962,39 +1019,50 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
     }
   }
 })
-// A message's link to an agent opens the Agents window on its tab, and leaves
-// it as it is when it shows that tab already. Agent 0's link brings this
-// transcript into view.
-provideMessageAgents(() => ({
-  find: (number) => findAgent(shownAgents.value, number),
-  open: (number) => {
-    const next = agentLinkWindow(
-      { open: agentsOpen.value, activeId: activeSubagentId.value },
-      shownAgents.value,
-      number,
-    )
-    if (!next) {
-      return
+// A message's link to an agent opens the Agents window on its tab (or opens
+// the pool worker conversation directly in Worker Pool mode).
+provideMessageAgents(() => {
+  if (props.poolMode) {
+    return {
+      find: (number) => {
+        if (number !== 0) {
+          emit('findPoolWorker', number)
+        }
+        return findPoolAgent(props.poolAgents ?? [], number)
+      },
+      open: (number) => {
+        const entry = props.poolAgents?.find((candidate) => candidate.number === number)
+        if (entry) {
+          emit('openConversation', { conversationId: entry.conversationId, node: null, blockId: null })
+        }
+      },
+      stop: (id, round) => emit('abortPoolWorker', id, round),
     }
-    if (next.open) {
-      showAgent(next.activeId)
-    } else if (stage.value.find('agents')) {
-      stage.value.minimize('agents')
-    }
-  },
-  // Stop Agent in the link's menu stops it as its tab's does; the
-  // conversation's own agent has no tab to stop.
-  stop: (number) => {
-    const agent = shownAgents.value.find((candidate) => candidate.number === number)
-    if (agent) {
-      emit('abortSubagent', agent.id)
-    }
-  },
-}))
+  }
+  return {
+    find: (number) => findAgent(shownAgents.value, number),
+    open: (number) => {
+      const next = agentLinkWindow(
+        { open: agentsOpen.value, activeId: activeSubagentId.value },
+        shownAgents.value,
+        number,
+      )
+      if (!next) {
+        return
+      }
+      if (next.open) {
+        showAgent(next.activeId)
+      } else if (stage.value.find('agents')) {
+        stage.value.minimize('agents')
+      }
+    },
+    stop: (id, round) => emit('abortSubagent', id, round),
+  }
+})
 // The page is told which child the Agents window shows, which a receipt's name
 // and a followed link open it on, and keeps that child read and followed.
 watch(
-  () => (agentsOpen.value ? activeSubagentId.value : null),
+  () => (props.poolMode ? null : agentsOpen.value ? activeSubagentId.value : null),
   (id) => emit('showSubagent', id),
   { immediate: true },
 )
@@ -1134,13 +1202,15 @@ watch(
           <h1
             ref="title"
             class="min-w-0 select-none truncate text-chrome font-normal leading-5 text-fg"
-            @dblclick="beginRename"
+            @dblclick="!poolMember && beginRename()"
           >
             {{ shownTitle }}
           </h1>
+          <Tag v-if="poolMember" class="shrink-0">#{{ poolMember.number }}</Tag>
+          <Tag v-if="poolMember?.profile" class="shrink-0">{{ poolMember.profile }}</Tag>
           <!-- A cut title shows whole in its tip, as a sidebar row's does. -->
           <Tooltip :trigger="title" :content="shownTitle" :show-if="isTextCut" placement="bottom-start" />
-          <Tooltip :content="shared('common.rename')" class="shrink-0">
+          <Tooltip v-if="!poolMember" :content="shared('common.rename')" class="shrink-0">
             <IconButton
               :icon="TextCursorInput"
               variant="ghost"
@@ -1357,6 +1427,7 @@ watch(
           <BoardPanel
             v-else-if="id === 'board' && board"
             :board="board"
+            @sort="(sort) => emit('sortBoard', sort)"
           />
         </template>
         <template #trailing="{ id }">

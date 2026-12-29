@@ -27,6 +27,10 @@
 //! then looked at, never woken, only while it is the device the agent ran on,
 //! and the file must be an image.
 //!
+//! A message from one agent to another takes the attachments its tags name
+//! along ([`carry`]): the recipient's conversation gets a record of the same
+//! blob under a number of its own, which the message then names.
+//!
 //! An attachment, the user's or an agent's, is written into a directory of a
 //! device ([`save_attachment`]). The runner downloads it from this backend as
 //! every file Jush downloads, resumed after a break
@@ -39,6 +43,7 @@
 //! its record are stored in one transaction, and a Fork's destination keeps its
 //! source's attachments, since its history names them.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -67,7 +72,7 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::DeviceCore;
+use crate::{DeviceCore, root_of};
 use crate::access::{ConversationDevice, DeviceAccessError};
 
 /// What the media type falls back to when neither the bytes nor the file's
@@ -386,6 +391,26 @@ async fn store(
             path: full_path,
         }),
     };
+    let node_id = attachment.node.clone();
+    let stored = keep_record(core, conversation, attachment).await?;
+    tracing::info!(
+        event = "attachment.stored",
+        %conversation,
+        node = node_id.as_ref().map(tracing::field::display),
+        attachment = %stored.number,
+        bytes = stored.size,
+        deduplicated,
+        by = if purpose == Purpose::Picture { "reply_picture" } else { "plugin" },
+        "an attachment was stored"
+    );
+    Ok(stored)
+}
+
+async fn keep_record(
+    core: &dyn DeviceCore,
+    conversation: &ConversationId,
+    attachment: Unnumbered,
+) -> Result<AttachmentRow, CopyError> {
     // A deletion reserves the file gate and then removes the conversation's
     // database, which a record written later would make again. So the record is
     // written under a lease of the gate, once the conversation is known to be
@@ -400,21 +425,58 @@ async fn store(
             drop(files);
         }
     };
-    let node_id = attachment.node.clone();
-    let stored = commit(core.tasks(), core.conversation_db(conversation), attachment, Numbering::SameBytes, announce)
+    commit(core.tasks(), core.conversation_db(conversation), attachment, Numbering::SameBytes, announce)
         .await
-        .map_err(CopyError::Unreadable)?;
-    tracing::info!(
-        event = "attachment.stored",
-        %conversation,
-        node = node_id.as_ref().map(tracing::field::display),
-        attachment = %stored.number,
-        bytes = stored.size,
-        deduplicated,
-        by = if purpose == Purpose::Picture { "reply_picture" } else { "plugin" },
-        "an attachment was stored"
-    );
-    Ok(stored)
+        .map_err(CopyError::Unreadable)
+}
+
+/// Gives `to` the attachments of `from` that the tags in `text`, a message
+/// from `from`'s agent to `to`'s, name, and answers `text` with the numbers
+/// they have in `to`. A tag without a file becomes an unavailable marker.
+///
+/// The same bytes keep one number, so the same message carried again reads the
+/// same. The bytes are not read.
+pub async fn carry(
+    core: &dyn DeviceCore,
+    from: &ConversationId,
+    to: &ConversationId,
+    text: &str,
+) -> Result<String, String> {
+    let message = conversation_attachments::tagged(text);
+    let named = message.numbers();
+    let mut numbers = BTreeMap::new();
+    if named.is_empty() {
+        return Ok(message.renumbered(&numbers));
+    }
+    let rows = core
+        .conversation_db(from)
+        .read(move |connection| conversation_attachments::read_all(connection, &named))
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or_default();
+    for row in rows {
+        core.blobs().keep(&row.blob).await;
+        let attachment = Unnumbered {
+            name: row.name,
+            media_type: row.media_type,
+            size: row.size,
+            pixels: row.pixels,
+            blob: row.blob,
+            node: Some(root_of(from)),
+            source: row.source,
+        };
+        let stored = keep_record(core, to, attachment).await.map_err(|error| error.to_string())?;
+        tracing::info!(
+            event = "attachment.carried",
+            conversation = %from,
+            attachment = %row.number,
+            to_conversation = %to,
+            to_attachment = %stored.number,
+            "a message took an attachment along"
+        );
+        numbers.insert(row.number, stored.number);
+    }
+    Ok(message.renumbered(&numbers))
 }
 
 /// An attachment's record before the conversation gives it its number.
@@ -439,7 +501,7 @@ pub(crate) enum Numbering {
     Next,
     /// The number of the attachment that has its blob already, or the next
     /// one when none has: the agent's file keeps one number however often
-    /// a tool shows it or the agent uploads it.
+    /// a tool shows it, the agent uploads it or a message brings it.
     SameBytes,
 }
 

@@ -39,7 +39,8 @@
 //!   blob namespace, `blobs/<userId>/`, which nothing else removes. A Cloud's
 //!   disks stay the machine manager's.
 
-use jush_web_api_protocol::ids::ConversationId;
+use jush_web_api_protocol::ids::{ConversationId, DeviceId};
+use jush_shared_types::Timestamp;
 use rusqlite::params;
 
 use super::StorageError;
@@ -47,36 +48,60 @@ use super::columns::decode;
 use super::store::CoreStore;
 use super::conversation_index::conversation_by_id;
 
+/// What remains to release once the conversation is no longer in the
+/// index. Its spelling and the devices it reached go with the record.
+pub struct Removed {
+    pub id: ConversationId,
+    pub devices: Vec<DeviceId>,
+}
+
+/// Step 1, on the writer. A native owner can include other records it
+/// owns in this transaction. Usage is a ledger, not part of a deletion.
+pub fn remove_in(
+    tx: &rusqlite::Transaction<'_>, id: &ConversationId, now: Timestamp,
+) -> Result<Option<Removed>, StorageError> {
+    let Some(record) = conversation_by_id(tx, id)? else { return Ok(None) };
+    let id = record.id;
+    let mut devices = super::conversation_index::reached_in(tx, &id)?;
+    if !devices.contains(&record.target.device) { devices.push(record.target.device); }
+    tx.execute("DELETE FROM conversation_devices WHERE conversation_id = ?1", [id.as_str()])?;
+    if tx.execute("DELETE FROM conversations WHERE id = ?1", [id.as_str()])? != 1 {
+        return Err(StorageError::Corrupt { table: "conversations", column: "id", reason: "the deletion was not saved".to_owned() });
+    }
+    super::command_history::forget(tx, &id)?;
+    tx.execute("INSERT INTO conversation_deletions (id, deleted_at) VALUES (?1, ?2)", params![id.as_str(), now.as_millisecond()])?;
+    Ok(Some(Removed { id, devices }))
+}
+
 impl CoreStore {
-    /// Step 1 of a deletion: removes the conversation `id` with its work,
-    /// the devices it reached, waits for the user and its commands' rows, and
-    /// records the deletion as pending, in one transaction.
-    ///
-    /// Answers the id as the record spelled it, which names its database; none
-    /// when there is no such conversation. The usage the conversation incurred
-    /// stays in the ledger: it is the account of what was used.
+    pub async fn remove(&self, id: ConversationId) -> Result<Vec<Removed>, StorageError> {
+        self.call(move |db, now| {
+            let tx = db.transaction()?;
+            let removed = remove_in(&tx, &id, now)?;
+            tx.commit()?;
+            Ok(removed.into_iter().collect())
+        }).await
+    }
+
     pub async fn delete_conversation(&self, id: ConversationId) -> Result<Option<ConversationId>, StorageError> {
-        self.call(move |connection, now| {
-            let transaction = connection.transaction()?;
-            let Some(record) = conversation_by_id(&transaction, &id)? else {
-                return Ok(None);
-            };
-            let id = record.id;
-            // The work and the waits for the user go with the record through
-            // their foreign keys; the devices it reached do not cascade.
-            transaction.execute(
-                "DELETE FROM conversation_devices WHERE conversation_id = ?1",
-                [id.as_str()],
-            )?;
-            transaction.execute("DELETE FROM conversations WHERE id = ?1", [id.as_str()])?;
-            // Its commands' rows hold its scripts, which go with it.
-            super::command_history::forget(&transaction, &id)?;
-            transaction.execute(
-                "INSERT INTO conversation_deletions (id, deleted_at) VALUES (?1, ?2)",
-                params![id.as_str(), now.as_millisecond()],
-            )?;
-            transaction.commit()?;
-            Ok(Some(id))
+        Ok(self.remove(id).await?.pop().map(|removed| removed.id))
+    }
+
+    /// Those of `conversations` that do not exist, or no longer do.
+    pub async fn absent_conversations(
+        &self,
+        conversations: Vec<ConversationId>,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.call(move |connection, _| {
+            let mut exists =
+                connection.prepare_cached("SELECT EXISTS (SELECT 1 FROM conversations WHERE id = ?1)")?;
+            let mut absent = Vec::new();
+            for conversation in conversations {
+                if !exists.query_row([conversation.as_str()], |row| row.get::<_, bool>(0))? {
+                    absent.push(conversation);
+                }
+            }
+            Ok(absent)
         })
         .await
     }

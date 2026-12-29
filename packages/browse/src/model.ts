@@ -35,6 +35,9 @@
 //   request of the server's life started with too, as a vendor's prompt cache
 //   does: each conversation and agent keeps its own prefix, and a request
 //   whose start changed reads less.
+// - An answer that fails is a refusal in the vendor's form, such as a 529, in
+//   place of a stream. The backend tries some again, and each try takes the
+//   next answer, so a check queues one for each try.
 // - The queue lives as long as the tool's server. A server that starts again
 //   for changed code has none.
 import type { Server } from 'bun'
@@ -55,6 +58,18 @@ export type Step =
   | { run: string, background?: boolean, service?: boolean, device?: string }
   /** Nothing for this many milliseconds. */
   | { wait: number }
+  /**
+   * The whole answer, a refusal: this HTTP status, with the vendor's error
+   * type and message, and headers such as `retry-after`.
+   */
+  | { fail: number, type?: string, message?: string, headers?: Record<string, string> }
+  /** Why the reply ends, as its last step, such as `refusal` or `max_tokens`. */
+  | { stop: string }
+  /**
+   * Who takes the answer: a request whose JSON holds this text, such as a word
+   * of its conversation's first message. An answer without one goes to any.
+   */
+  | { to: string }
 
 /** The model's reply to one request. */
 export type Answer = Step[]
@@ -180,7 +195,8 @@ export class ScriptedModel {
     const tools = request.tools ?? []
     const turn = tools.length > 0
     const shell = tools.find((tool) => commandProperty(tool) !== null)
-    const queued = turn ? this.queue[0] ?? null : null
+    const at = turn ? this.queue.findIndex((answer) => answer.every((step) => !('to' in step) || body.includes(step.to))) : -1
+    const queued = this.queue[at] ?? null
     if (queued?.some((step) => 'run' in step) && !shell) {
       const message = `The scripted model's next answer runs a command, and the request offers no tool that takes one: ${tools.map((tool) => tool.name).join(', ')}`
       return Response.json({ type: 'error', error: { type: 'invalid_request_error', message } }, { status: 400 })
@@ -209,11 +225,16 @@ export class ScriptedModel {
         this.cached.push(prompt)
       }
     }
-    const taken = turn ? this.queue.shift() ?? null : null
+    const taken = at >= 0 ? this.queue.splice(at, 1)[0]! : null
     const system = typeof request.system === 'string'
       ? request.system
       : (request.system ?? []).map((block) => block.text ?? '').join('\n')
     this.asked.push({ at: Date.now(), tools: tools.map((tool) => tool.name), last: lastSaid(request), body, system, answer: taken })
+    const refusal = taken?.find((step) => 'fail' in step)
+    if (refusal) {
+      const { fail: status, type = 'api_error', message = 'The scripted model refuses this request', headers } = refusal
+      return Response.json({ type: 'error', error: { type, message } }, { status, headers })
+    }
     const steps: Answer = taken ?? [{ say: turn ? NOTHING_QUEUED : NO_TURN }]
     const encoder = new TextEncoder()
     const events = this.events(steps, shell, inputTokens - cacheRead, cacheRead, gone)
@@ -258,6 +279,17 @@ export class ScriptedModel {
       if ('wait' in step) {
         await Bun.sleep(step.wait)
         continue
+      }
+      if ('stop' in step) {
+        stop = step.stop
+        break
+      }
+      if ('to' in step) {
+        continue
+      }
+      if ('fail' in step) {
+        // `answer` refused the request in place of this stream.
+        return
       }
       if ('run' in step) {
         // `answer` refused the request before the stream when it offers no such tool.

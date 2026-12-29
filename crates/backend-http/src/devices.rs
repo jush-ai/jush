@@ -8,7 +8,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use jush_backend_product_store::devices::DeviceOrigin;
 use jush_backend_user_shard::devices::claims::{self, ClaimRefusal, PairOptions};
-use jush_backend_user_shard::devices::{listed_device, listed_devices};
+use jush_backend_user_shard::devices::{change_device, listed_devices};
 use jush_core_api::body::JsonBody;
 use jush_core_api::caller::Principal;
 use jush_core_api::devices::{device_not_found, owned_device};
@@ -34,10 +34,11 @@ pub(super) async fn claim(
         code,
         replace,
         ephemeral,
+        restricted,
     }): JsonBody<Claim>,
 ) -> Result<(StatusCode, Json<ListedDeviceAnswer>), ApiError> {
     let status = if replace.is_some() { StatusCode::OK } else { StatusCode::CREATED };
-    let options = PairOptions { replace, ephemeral };
+    let options = PairOptions { replace, ephemeral, restricted };
     match claims::claim(&state.services, &user, &code, options).await {
         Ok(device) => Ok((status, Json(ListedDeviceAnswer { device }))),
         Err(ClaimRefusal::TooManyAttempts) => Err(ApiError::new(
@@ -63,28 +64,26 @@ pub(super) async fn list(State(state): State<AppState>, Principal(user): Princip
     Ok(Json(ListedDevices { devices }))
 }
 
-/// Renames a paired device, or sets its route.
+/// Renames a paired device, sets its route, or whether it is restricted.
 pub(super) async fn change(
     State(state): State<AppState>,
     Principal(user): Principal,
     Path(id): Path<String>,
-    JsonBody(ChangeDevice { name, route }): JsonBody<ChangeDevice>,
+    JsonBody(ChangeDevice { name, route, restricted }): JsonBody<ChangeDevice>,
 ) -> Result<Json<ListedDeviceAnswer>, ApiError> {
     let kept = "The Cloud keeps its name and is always reached through the server";
     let device = paired_device(&state, &user, &id).await?.ok_or_else(|| managed(kept))?;
     let change = DeviceChange {
         name: name.map(Trimmed::into_string),
         route,
+        restricted,
         ..DeviceChange::default()
     };
     let changed = state
         .api
         .shards
         .of(&user)
-        .call(move |core, _| async move {
-            core.change_device(device.clone(), change).await?;
-            listed_device(&core, &device).await
-        })
+        .call(move |core, _| async move { change_device(&core, device, change).await })
         .await??;
     // A revocation between the lookup and the change took the device.
     let device = changed.ok_or_else(device_not_found)?;

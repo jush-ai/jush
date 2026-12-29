@@ -4,13 +4,13 @@
 
 use std::borrow::Cow;
 
-use bytes::Bytes;
 use jush_provider_common::{
-    InferenceRequest, Searches, json_body,
+    InferenceRequest, Searches,
     openai_request::{
         AssistantReplay, InputItem, Reasoning, ReasoningReplay, ResponsesDialect, ResponsesTool,
         SummaryOff, ToolMedia, prompt_cache_key, responses_input, responses_reasoning,
     },
+    responses_socket::Encoded,
 };
 use http::{
     HeaderMap, HeaderValue,
@@ -18,7 +18,6 @@ use http::{
 };
 use jush_shared_types::{PERSISTENT_EFFORT, ThinkingConfig, is_blank};
 use serde::Serialize;
-use tokio_tungstenite::tungstenite::Utf8Bytes;
 
 use crate::{SIGNATURE_TAG, auth::Credentials, session::TURN_STATE_HEADER};
 
@@ -32,79 +31,11 @@ const PERSISTENT_WIRE_EFFORT: &str = "disabled";
 const LEGACY_ULTRA_EFFORT: &str = "ultra";
 const LEGACY_ULTRA_WIRE_EFFORT: &str = "xhigh";
 
-/// One encoded `input` item, kept with its raw JSON and lightweight semantic
-/// shape so incremental WebSocket continuations can match previously sent and
-/// server-emitted items without re-parsing large user or tool-output payloads.
-#[derive(Debug, Clone)]
-pub(crate) struct EncodedItem {
-    pub(crate) raw_json: String,
-    pub(crate) semantic: SemanticItem,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum SemanticItem {
-    SentOnly,
-    Reasoning {
-        id: Option<String>,
-        encrypted_content: Option<String>,
-    },
-    FunctionCall {
-        call_id: String,
-        name: String,
-        arguments: serde_json::Value,
-    },
-    AssistantText(String),
-    Recorded(serde_json::Value),
-}
-
-/// A request's body, encoded once: over server-sent events as it is, over a
-/// fresh WebSocket as one full `response.create` message with the same fields
-/// in the same bytes, and over a reused WebSocket as an incremental
-/// `response.create` message carrying only the suffix after
-/// `previous_response_id`.
-#[derive(Debug, Clone)]
-pub(crate) struct Encoded {
-    /// Serialized JSON object of every non-`input` field: serves as both the
-    /// exact wire prefix and the non-input equality signature for incremental
-    /// continuation checks.
-    pub(crate) meta_json: String,
-    pub(crate) items: Vec<EncodedItem>,
-    pub(crate) http: Bytes,
-    /// Present when the transport may use a WebSocket.
-    pub(crate) websocket: Option<Utf8Bytes>,
-}
-
-impl Encoded {
-    /// Builds an incremental WebSocket `response.create` carrying
-    /// `previous_response_id` and only `self.items[from_index..]`.
-    pub(crate) fn websocket_incremental(
-        &self,
-        previous_response_id: &str,
-        from_index: usize,
-    ) -> Utf8Bytes {
-        let meta_fields = &self.meta_json[1..self.meta_json.len() - 1];
-        let prev_json = serde_json::to_string(previous_response_id)
-            .expect("a response id serializes as a JSON string");
-        let suffix = &self.items[from_index..];
-        let suffix_len: usize = suffix.iter().map(|item| item.raw_json.len() + 1).sum();
-        let mut message =
-            String::with_capacity(self.meta_json.len() + prev_json.len() + suffix_len + 64);
-        message.push_str("{\"type\":\"response.create\",");
-        message.push_str(meta_fields);
-        message.push_str(",\"previous_response_id\":");
-        message.push_str(&prev_json);
-        message.push_str(",\"input\":[");
-        append_items(&mut message, suffix);
-        message.push_str("]}");
-        Utf8Bytes::from(message)
-    }
-}
-
-/// The body of `request`, and its WebSocket message when `websocket`.
-/// OpenAI's web search goes with every request while the entry turns it on,
-/// beside Jush's tools, live, as the Codex CLI's `--search` sends it, and with
-/// the sources of each search (`crates/provider-common/src/wire/responses.rs`).
-pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Searches) -> Encoded {
+/// The body of `request`. OpenAI's web search goes with every request while
+/// the entry turns it on, beside Jush's tools, live, as the Codex CLI's
+/// `--search` sends it, and with the sources of each search
+/// (`crates/provider-common/src/wire/responses.rs`).
+pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Encoded {
     let dialect = ResponsesDialect {
         signature_tag: SIGNATURE_TAG,
         assistant: AssistantReplay::Identified,
@@ -112,6 +43,7 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
         tool_media: ToolMedia::Inline,
         searches: Some(searches),
         reasoning_updates: Some(wire_effort),
+        files: None,
     };
     // The system prompt goes at the start of `input` as a developer message
     // rather than in the top-level `instructions` field, matching the Codex
@@ -125,7 +57,6 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
     if !is_blank(&request.system_prompt) {
         input.insert(0, InputItem::developer(&request.system_prompt));
     }
-    let items: Vec<EncodedItem> = input.into_iter().map(encode_item).collect();
     let meta = BodyMeta {
         model: &request.model_id,
         tools: request
@@ -146,86 +77,7 @@ pub(crate) fn encode(request: &InferenceRequest, websocket: bool, searches: Sear
         reasoning: resolve_reasoning(top_level_thinking),
         service_tier: request.service_tier_id.as_deref(),
     };
-    let meta_json = String::from_utf8(json_body(&meta)).expect("a JSON body is UTF-8");
-    let items_len: usize = items.iter().map(|item| item.raw_json.len() + 1).sum();
-    let mut http_text = String::with_capacity(meta_json.len() + items_len + 16);
-    http_text.push_str(&meta_json[..meta_json.len() - 1]);
-    http_text.push_str(",\"input\":[");
-    append_items(&mut http_text, &items);
-    http_text.push_str("]}");
-    let websocket = websocket.then(|| websocket_message(http_text.as_bytes()));
-    Encoded {
-        meta_json,
-        items,
-        http: Bytes::from(http_text.into_bytes()),
-        websocket,
-    }
-}
-
-fn append_items(out: &mut String, items: &[EncodedItem]) {
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(&item.raw_json);
-    }
-}
-
-fn encode_item(item: InputItem<'_>) -> EncodedItem {
-    let raw_json = serde_json::to_string(&item).expect("an input item serializes to JSON");
-    let semantic = match item {
-        InputItem::Developer(_)
-        | InputItem::ConfigurationUpdate(_)
-        | InputItem::User(_)
-        | InputItem::FunctionCallOutput(_) => SemanticItem::SentOnly,
-        InputItem::Reasoning(reasoning) => SemanticItem::Reasoning {
-            id: reasoning.id,
-            encrypted_content: reasoning.encrypted_content,
-        },
-        InputItem::FunctionCall(_) => parse_function_call(&raw_json),
-        InputItem::Assistant(_) => parse_assistant_text(&raw_json),
-        InputItem::Recorded(_) => serde_json::from_str(&raw_json)
-            .map(SemanticItem::Recorded)
-            .unwrap_or(SemanticItem::SentOnly),
-    };
-    EncodedItem { raw_json, semantic }
-}
-
-fn parse_function_call(raw_json: &str) -> SemanticItem {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return SemanticItem::SentOnly;
-    };
-    let (Some(call_id), Some(name), Some(arguments)) = (
-        value.get("call_id").and_then(serde_json::Value::as_str),
-        value.get("name").and_then(serde_json::Value::as_str),
-        value.get("arguments").and_then(serde_json::Value::as_str),
-    ) else {
-        return SemanticItem::SentOnly;
-    };
-    let parsed = serde_json::from_str(arguments)
-        .unwrap_or_else(|_| serde_json::Value::String(arguments.to_owned()));
-    SemanticItem::FunctionCall {
-        call_id: call_id.to_owned(),
-        name: name.to_owned(),
-        arguments: parsed,
-    }
-}
-
-fn parse_assistant_text(raw_json: &str) -> SemanticItem {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return SemanticItem::SentOnly;
-    };
-    let text = value
-        .get("content")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|parts| parts.first())
-        .and_then(|part| part.get("text"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    match text {
-        Some(text) => SemanticItem::AssistantText(text),
-        None => SemanticItem::SentOnly,
-    }
+    Encoded::new(&meta, input, "")
 }
 
 /// Maps a catalog reasoning effort onto the wire value the Codex backend
@@ -243,18 +95,6 @@ fn resolve_reasoning(thinking: Option<&ThinkingConfig>) -> Option<Reasoning<'_>>
     let mut reasoning = responses_reasoning(thinking, SummaryOff::Auto)?;
     reasoning.effort = wire_effort(reasoning.effort);
     Some(reasoning)
-}
-
-/// The body as the WebSocket's `response.create` message: the type, then
-/// the body's own fields.
-fn websocket_message(body: &[u8]) -> Utf8Bytes {
-    // The body is a JSON object with at least its model, so it opens with a
-    // brace followed by its first field, and JSON text is UTF-8.
-    let fields = std::str::from_utf8(&body[1..]).expect("a JSON body is UTF-8");
-    let mut message = String::with_capacity(body.len() + 26);
-    message.push_str("{\"type\":\"response.create\",");
-    message.push_str(fields);
-    Utf8Bytes::from(message)
 }
 
 #[derive(Serialize)]

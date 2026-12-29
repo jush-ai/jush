@@ -55,6 +55,7 @@ export {
   type ForkOptions,
   type Turn,
 } from './conversation'
+export type { StopResult } from '@jush-agent/conversation-client'
 export type { ConversationEvent } from './events'
 export type { ConversationChanges, ConversationFiles, DeviceFiles } from './files'
 export type { ConversationHistory, TranscriptPageOptions } from './history'
@@ -63,6 +64,7 @@ export type { Models, Usage, UsageReportOptions } from './models'
 export type { CommandHistoryOptions, CoreCommands, CoreHistory, HistorySearchOptions } from './commands'
 export type { CorePortForwards } from './port-forwards'
 export type { CorePlugins, Subagents } from './settings'
+export type { Team } from './subagents'
 export type { SideQuestionAsk, SideQuestions } from './side-questions'
 export type { ConversationWidgets } from './widgets'
 // The types the methods take and answer, which `@jush-agent/protocol`

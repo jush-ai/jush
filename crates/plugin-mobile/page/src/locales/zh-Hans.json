@@ -1,6 +1,38 @@
 {
   "window": { "name": "模拟器" },
-  "open": { "listFailed": "无法加载模拟器", "loading": "正在加载模拟器…", "none": "没有模拟器", "here": "已打开", "running": "正在运行", "elsewhere": "另一个对话已打开它。", "unavailable": "不可用", "opening": "正在打开“{name}”…", "booting": "正在启动“{name}”…" },
+  "open": { "listFailed": "无法加载模拟器", "loading": "正在加载模拟器…", "none": "没有模拟器", "here": "已打开", "running": "正在运行", "elsewhere": "另一个对话已打开它。", "unavailable": "不可用", "opening": "正在打开“{name}”…", "booting": "正在启动“{name}”…", "phoneScreen": "手机屏幕", "newVirtualDisplay": "新建虚拟屏" },
+  "virtualDisplay": { "name": "{phone} · 虚拟屏 {number}", "new": "{phone} · 虚拟屏" },
+  "settings": {
+    "keywords": "模拟器, 手机, 安卓, Android, iPhone, 拟人输入, 点按, 滑动, 打字",
+    "humanInput": "拟人输入",
+    "humanInputDescription": "智能体和 Skydive 点按、滑动和打字时，采用真人的节奏和轨迹。对新打开的设备生效。",
+    "connectPhone": "连接手机…",
+    "phonesOn": "{device} 上的手机",
+    "loadingPhones": "正在加载手机…",
+    "phonesFailed": "无法加载手机",
+    "noPhones": "没有手机",
+    "disconnect": "断开连接",
+    "trouble": { "unauthorized": "请在手机上允许调试", "offline": "离线", "not-answering": "无响应" }
+  },
+  "connect": {
+    "title": "连接手机到 {device}",
+    "way": "连接方式",
+    "qrCode": "二维码",
+    "pairingCode": "配对码",
+    "address": "地址",
+    "qrCodeHint": "在手机上打开“开发者选项 › 无线调试 › 使用二维码配对设备”。手机和 {device} 需要在同一网络。",
+    "waiting": "正在等待手机…",
+    "scanFailed": "手机未能配对。请重试，然后扫描新的二维码。",
+    "pairingCodeHint": "在手机上打开“开发者选项 › 无线调试 › 使用配对码配对设备”，输入手机上显示的内容。",
+    "addressHint": "适用于配对过的手机。输入手机“无线调试”页面上的 IP 地址和端口。",
+    "pairedHint": "手机已配对，但 {device} 没有在网络中找到它。输入手机“无线调试”页面上的 IP 地址和端口。",
+    "addressField": "IP 地址和端口",
+    "badAddress": "请按手机上显示的样子输入 IP 地址和端口。",
+    "badCode": "请输入手机上显示的 6 位数字。",
+    "cancel": "取消",
+    "retry": "重试",
+    "connect": "连接"
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "向左旋转",
@@ -45,7 +77,9 @@
     "control": "模拟器无法执行此操作",
     "open": "无法打开模拟器",
     "save": "无法存储文件",
-    "deviceFilesUnreachable": "目前无法访问设备上的文件。"
+    "deviceFilesUnreachable": "目前无法访问设备上的文件。",
+    "setHumanInput": "无法更改拟人输入",
+    "disconnectPhone": "无法断开手机"
   },
   "reasons": {
     "invalid_input": "模拟器无法接受此操作。",
@@ -62,6 +96,9 @@
     "io_error": "无法在设备上写入文件。",
     "driver_error": "模拟器无法执行此操作。",
     "device_lost": "模拟器已停止。",
+    "adb_missing": "此设备上没有 adb。",
+    "pairing_failed": "手机未接受配对码。请在手机上获取新的配对码后重试。",
+    "phone_unreachable": "设备无法连接到该手机。请确认两者在同一网络，并且手机允许调试。",
     "cancelled": "请求已取消。",
     "mobile_unavailable": "无法在这台设备上启动模拟器。",
     "capture_failed": "无法显示模拟器屏幕。",

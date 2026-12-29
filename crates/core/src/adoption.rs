@@ -15,10 +15,13 @@
 //! or removes devices by a rule of its own takes it too
 //! ([`Core::device_gate`]).
 
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use axum::extract::ws::Message;
 use jush_core_store::StorageError;
+use jush_core_store::running_jobs::RecordedJob;
 use jush_core_store::devices::{DeviceChange, DeviceRecord, NewDevice, RunnerReport};
 use jush_core_store::tokens::TokenHash;
 use jush_core_sync::Part;
@@ -38,12 +41,17 @@ use tokio::sync::oneshot;
 use super::Core;
 use super::policy::CorePolicy;
 
+pub(super) type JobOpenings = RefCell<HashMap<ConversationId, HashMap<String, RecordedJob>>>;
+
 /// Why a connection that did not answer its ping ended when a new one of
 /// its device arrived.
 const REPLACED: &str = "replaced by a new connection of the device's runner";
 
 /// Why a runner's connection ended when its device's token was made anew.
 const TOKEN_REPLACED: &str = "the device has a new token";
+
+/// Why the calls of a device's commands ended when it was restricted.
+const RESTRICTED: &str = "the device was restricted";
 
 /// What a runner's hello says of the jobs it keeps (`crates/runner/src/connection/kept.rs`).
 pub struct KeptJobs {
@@ -52,6 +60,19 @@ pub struct KeptJobs {
     pub jobs: Vec<KeptJob>,
     /// The session the runner carries on, if it had one.
     pub resume: Option<Resume>,
+}
+
+/// The conversations a runner's welcome names, by their ids
+/// (`crates/runner-protocol/src/wire/mod.rs`).
+struct NamedConversations {
+    /// Those whose scratch directories the runner keeps, released ones
+    /// included (`crates/runner-jobs/src/scratch.rs`).
+    conversations: Vec<String>,
+    /// The released ones among them, whose scratch directories it removes.
+    over: Vec<String>,
+    /// Those the runner holds services for: it lets go of every other at
+    /// once.
+    held: Vec<String>,
 }
 
 /// A runner that whoever runs the core gave its device's token over the
@@ -167,61 +188,17 @@ impl Core {
                 // Without them a restarted backend stops the device's jobs
                 // as ones it has no command for, and their commands stay
                 // running in their conversations' records.
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "running_jobs", error = &error as &dyn std::error::Error, "the device's running jobs could not be read");
-                Vec::new()
-            }
-        };
-        // The user's conversations, released ones included, whose scratch
-        // directories the runner keeps, and which of them are released, whose
-        // scratch directories it removes (`crates/runner-jobs/src/scratch.rs`).
-        // Without them the runner would remove every one, so a runner whose
-        // welcome cannot name them is dropped and connects again.
-        let records = match self.store().conversations().await {
-            Ok(records) => records,
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the user's conversations could not be read");
+                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "running_jobs", error = &error as &dyn std::error::Error, "the device's running jobs could not be read; the runner reconnects");
                 return;
             }
         };
-        let conversations = records.iter().map(|record| record.id.to_string()).collect();
-        let over = records.iter().filter(|record| record.released).map(|record| record.id.to_string()).collect();
-        // What the device is to hold services for, and the packages it is to
-        // hold none of: it lets go of every other at once. Without them it
-        // would release what is in use, so a runner whose welcome cannot name
-        // them is dropped and connects again.
-        let idle = self.idle_released();
-        // Beside the conversations whose records name the device: those a
-        // restart is resuming, whose trees are not open yet, first those
-        // still marked, then those whose mark was taken; and last those whose
-        // open tree has a live subagent there, which a move of the
-        // conversation left on it. Read in that order, a conversation that
-        // goes from one to the next meanwhile is named by one of them.
-        let held = match self.store().conversations_on(device.id.clone()).await {
-            Ok(held) => held,
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "held_conversations", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations the device holds could not be read");
+        let named = match self.conversations_named(&device).await {
+            Ok(named) => named,
+            Err((what, error)) => {
+                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what, outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations a runner's welcome names could not be read");
                 return;
             }
         };
-        let marked = match self.store().interrupted_turns().await {
-            Ok(marked) => marked.into_iter().map(|mark| mark.conversation),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device.id, what = "interrupted_turns", outcome = "runner_reconnects", error = &error as &dyn std::error::Error, "the conversations a restart resumes could not be read");
-                return;
-            }
-        };
-        let resuming = self.restart_resumes().all();
-        let with_agents = self.conversations_with_agents_on(&device.id);
-        let held: Vec<String> = held
-            .into_iter()
-            .chain(marked)
-            .chain(resuming)
-            .chain(with_agents)
-            .filter(|id| !idle.contains(id))
-            .map(|id| id.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
         let stopped = match self.plugins().stopped_packages().await {
             Ok(stopped) => stopped,
             Err(error) => {
@@ -305,9 +282,9 @@ impl Core {
         let welcome = Inbound::HelloOk {
             device_id: device.id.to_string(),
             device_name: device.name.clone(),
-            conversations,
-            over,
-            held,
+            conversations: named.conversations,
+            over: named.over,
+            held: named.held,
             stopped,
             session: session.number(),
             received: beginning.received(),
@@ -333,15 +310,27 @@ impl Core {
             // agent sends it once it takes it up.
             recorded: recorded
                 .iter()
-                .filter(|recorded| recorded.sent)
+                .filter(|recorded| recorded.dispatch.sent())
                 .map(|recorded| recorded.job.clone())
                 .collect(),
         };
         // A closing core takes no runner; dropping the socket closes it.
-        let Some((serving, reported)) = self.bind(&device.id, runner, hello) else {
+        let Some((serving, reported)) = self.bind(&device, runner, hello) else {
             return;
         };
-        self.take_up(recorded.into_iter().map(|recorded| recorded.conversation));
+        let jobs = self.devices().jobs(&device.id);
+        for job in recorded {
+            if job.dispatch.sent() {
+                let core = Rc::downgrade(&self);
+                let unclaimed = job.clone();
+                jobs.on_unclaimed_end(&job.job, move || {
+                    if let Some(core) = core.upgrade() {
+                        core.take_up(unclaimed.conversation.clone(), Some(unclaimed));
+                    }
+                });
+            }
+            self.take_up(job.conversation.clone(), Some(job));
+        }
         if started_anew {
             self.spawn_package_lost(device.id.clone());
         }
@@ -358,6 +347,52 @@ impl Core {
         self.serve_bound(device.id, serving, socket, gate).await;
     }
 
+    /// The conversations the welcome of `device`'s runner names; else what
+    /// could not be read. Without them the runner would remove every scratch
+    /// directory and release what is in use, so one whose welcome cannot name
+    /// them is dropped and connects again.
+    async fn conversations_named(&self, device: &DeviceRecord) -> Result<NamedConversations, (&'static str, StorageError)> {
+        let idle = self.idle_released();
+        let on_device = self
+            .store()
+            .conversations_on(device.id.clone())
+            .await
+            .map_err(|error| ("held_conversations", error))?;
+        // Whoever runs a restricted device learns of the conversations that
+        // reach it now, and of no other.
+        if device.restricted {
+            let with_agents = self.conversations_with_agents_on(&device.id);
+            let reaching: BTreeSet<ConversationId> = on_device.into_iter().chain(with_agents).collect();
+            return Ok(NamedConversations {
+                conversations: reaching.iter().map(ToString::to_string).collect(),
+                over: Vec::new(),
+                held: reaching.iter().filter(|id| !idle.contains(*id)).map(ToString::to_string).collect(),
+            });
+        }
+        let records = self.store().conversations().await.map_err(|error| ("conversations", error))?;
+        // Beside the conversations whose records name the device: those a
+        // restart is resuming, whose trees are not open yet, first those
+        // still marked, then those whose mark was taken; and last those whose
+        // open tree has a live subagent there, which a move of the
+        // conversation left on it. Read in that order, a conversation that
+        // goes from one to the next meanwhile is named by one of them.
+        let marked = self.store().interrupted_turns().await.map_err(|error| ("interrupted_turns", error))?;
+        let resuming = self.restart_resumes().all();
+        let with_agents = self.conversations_with_agents_on(&device.id);
+        let held: BTreeSet<ConversationId> = on_device
+            .into_iter()
+            .chain(marked.into_iter().map(|mark| mark.conversation))
+            .chain(resuming)
+            .chain(with_agents)
+            .filter(|id| !idle.contains(id))
+            .collect();
+        Ok(NamedConversations {
+            conversations: records.iter().map(|record| record.id.to_string()).collect(),
+            over: records.iter().filter(|record| record.released).map(|record| record.id.to_string()).collect(),
+            held: held.iter().map(ToString::to_string).collect(),
+        })
+    }
+
     /// Has a new runner, on `platform`, take the place of the one that served
     /// `device`, once it holds its token: the one before removes itself and
     /// loses its commands, and once its connection settled, what it reported
@@ -367,7 +402,9 @@ impl Core {
         self.devices().revoke_for_replacement(device);
         self.devices().settled(device).await;
         match self.store().clear_device_report(device.clone(), platform).await {
-            Ok(running) => self.take_up(running.into_iter()),
+            Ok(running) => {
+                for conversation in running { self.take_up(conversation, None); }
+            }
             Err(error) => {
                 tracing::warn!(event = "runner_adoption.clear_failed", device_id = %device, what = "report", error = &error as &dyn std::error::Error, "what the replaced runner left on its device could not be cleared");
             }
@@ -402,7 +439,7 @@ impl Core {
             started_here: self.starts(&device.id),
             recorded: Default::default(),
         };
-        let Some((serving, reported)) = self.bind(&device.id, runner, hello) else {
+        let Some((serving, reported)) = self.bind(&device, runner, hello) else {
             return;
         };
         if replaces {
@@ -466,13 +503,16 @@ impl Core {
     /// published before.
     fn bind(
         self: &Rc<Self>,
-        device: &DeviceId,
+        record: &DeviceRecord,
         runner: RunnerInfo,
         hello: Hello,
     ) -> Option<(Serving, impl Future<Output = ()> + 'static)> {
         if self.is_closing() {
             return None;
         }
+        let device = &record.id;
+        let jobs = self.devices().jobs(device);
+        jobs.set_restricted(record.restricted);
         let instance = hello.instance;
         let home = runner.identity.home_dir.clone();
         let (link, driver) = Link::new(LinkOptions {
@@ -485,7 +525,7 @@ impl Core {
             pipes: self.pipes().clone(),
             policy: Rc::new(CorePolicy::new(self, device.clone())),
             ping: self.services().runners.ping,
-            jobs: self.devices().jobs(device),
+            jobs,
             session: self.devices().session(device),
             hello,
         });
@@ -530,37 +570,42 @@ impl Core {
     /// next hello says they were lost, to the upgrade when the release changed
     /// (`crates/runner-client/src/device_jobs.rs`).
     pub async fn take_up_stopped_device(self: Rc<Self>, device: DeviceId) {
-        match self.store().running_jobs(device.clone()).await {
-            Ok(recorded) => self.take_up(recorded.into_iter().map(|recorded| recorded.conversation)),
-            Err(error) => {
-                tracing::warn!(event = "runner_adoption.read_failed", device_id = %device, what = "stopped_device_jobs", error = &error as &dyn std::error::Error, "the stopped device's running jobs could not be read");
-            }
+        let jobs = self.retry_handoff("read stopped device jobs", &device, || {
+            self.store().running_jobs(device.clone())
+        }).await;
+        for job in jobs.into_iter().flatten() {
+            self.take_up(job.conversation.clone(), Some(job));
         }
     }
 
-    /// Restores the tree of each of `conversations`, whose commands ran on a
-    /// device whose runner just connected, as an `open` does.
-    ///
-    /// The agent that ran each command takes it up again and hears of its end
-    /// (`crates/agent-session/src/reports.rs`). A tree that is live already is
-    /// left as it is.
-    fn take_up(self: &Rc<Self>, conversations: impl Iterator<Item = ConversationId>) {
-        let conversations: std::collections::BTreeSet<ConversationId> = conversations.collect();
-        for conversation in conversations {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let opening = self.tree_openers().token();
-            let core = self.clone();
-            self.tasks().spawn_local(async move {
-                let _opening = opening;
-                if core.is_closing() {
-                    return;
+    /// The tree takes up its own commands. Only the entries seen at
+    /// hello need reconciliation. Revocation already removed its entries.
+    fn take_up(self: &Rc<Self>, conversation: ConversationId, job: Option<RecordedJob>) {
+        if self.is_closing() { return }
+        let mut openings = self.job_openings.borrow_mut();
+        let opening = openings.contains_key(&conversation);
+        let pending = openings.entry(conversation.clone()).or_default();
+        if let Some(job) = job { pending.insert(job.job.clone(), job); }
+        if opening { return }
+        let permit = self.tree_openers().token();
+        let core = self.clone();
+        self.tasks().spawn_local(async move {
+            let _permit = permit;
+            while !core.is_closing() {
+                let jobs: Vec<_> = core.job_openings.borrow_mut().get_mut(&conversation)
+                    .expect("the opener owns the entry").drain().map(|(_, job)| job).collect();
+                if let Err(error) = core.restore_for_work(&conversation, "open job owner").await {
+                    tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error);
                 }
-                if let Err(error) = core.restore_tree(&conversation).await {
-                    tracing::warn!(event = "runner_adoption.tree_restore_failed", %conversation, %error, "the tree whose commands ran on the device was not restored");
+                if !jobs.is_empty() {
+                    core.retry_handoff("check job records", &conversation, || {
+                        core.device_core().reconcile_jobs(&conversation, &jobs)
+                    }).await;
                 }
-            });
-        }
+                if core.job_openings.borrow()[&conversation].is_empty() { break }
+            }
+            core.job_openings.borrow_mut().remove(&conversation);
+        });
     }
 
     /// Removes a device, which nothing refuses.
@@ -590,7 +635,7 @@ impl Core {
         self.devices().revoke(&device, left.clone());
         // The commands recorded on it that the backend no longer holds, as
         // after a restart, are taken up to be lost with it.
-        self.take_up(removal.running.iter().cloned());
+        for conversation in &removal.running { self.take_up(conversation.clone(), None); }
         // The forwards it was an end of went with it.
         self.forwards_changed().await;
         Ok(left)
@@ -609,15 +654,48 @@ impl Core {
     /// Changes what the program says of `device`; none when there is no such
     /// device. The conversations that reach it go by its new name, which
     /// their pages and their agents' next context block see.
+    ///
+    /// The device's gate orders it with a runner's adoption, so the runner
+    /// that serves the device next is as restricted as the record says.
     pub async fn change_device(&self, device: DeviceId, change: DeviceChange) -> Result<Option<DeviceDto>, StorageError> {
-        let Some(changed) = self.store().change_device(device, change).await? else {
+        let gate = self.device_gate(&device).await;
+        self.change_device_held(device, change, &gate).await
+    }
+
+    /// [`Self::change_device`] for a caller that holds the device's gate.
+    ///
+    /// A device restricted from now on loses at once what it had: the calls
+    /// its commands made end, its commands reach no command of the core's,
+    /// what was read of its files for the agents goes, and the plugins'
+    /// directories are removed from it. One no longer restricted gets them
+    /// back.
+    pub async fn change_device_held(
+        &self,
+        device: DeviceId,
+        change: DeviceChange,
+        _gate: &KeyedPermit<DeviceId>,
+    ) -> Result<Option<DeviceDto>, StorageError> {
+        let Some(changed) = self.store().change_device(device.clone(), change).await? else {
             return Ok(None);
         };
+        let jobs = self.devices().jobs(&device);
+        let restricted = changed.device.restricted;
+        if jobs.is_restricted() != restricted {
+            jobs.set_restricted(restricted);
+            if restricted {
+                self.devices().session(&device).stop_all_calls(RESTRICTED);
+                self.project_files().clear_device(&device);
+            } else {
+                self.project_files().online(&device);
+            }
+            self.device_core().install_on(&device);
+        }
         self.mark(Part::Devices);
         for conversation in changed.conversations {
             self.mark(Part::Conversation(conversation));
         }
-        // Its route decides whether its forwards' runners talk directly.
+        // Its route decides whether its forwards' runners talk directly, and
+        // a restricted device listens for none.
         self.forwards_changed().await;
         Ok(Some(self.devices().dto(changed.device)))
     }

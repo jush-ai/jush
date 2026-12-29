@@ -84,8 +84,15 @@ pub enum ToServer {
 
 /// What a notification did as it was sent: counted then, delivered after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Notified {
+    pub marked: bool,
+    pub delivery: Delivery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Notified {
+pub enum Delivery {
     /// It goes to `to` of the user's browsers.
     Sending { to: usize },
     /// Every browser that would show it shows its conversation already.

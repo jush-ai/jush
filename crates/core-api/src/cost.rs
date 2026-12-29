@@ -26,6 +26,9 @@ pub(crate) async fn recent(
     Query(query): Query<RecentQuery>,
 ) -> Result<Json<RecentCost>, ApiError> {
     let record = owned(&state.services, &user, &id).await?;
-    let agents = state.store(&user).await?.conversation_recent(record.id, query.window).await?;
+    let agents = state.shards.of(&user).call(move |core, _| async move {
+        let scope = crate::usage::scope(&core, vec![record.id]).await?;
+        core.store().conversation_recent(scope, query.window).await
+    }).await??;
     Ok(Json(RecentCost { agents }))
 }

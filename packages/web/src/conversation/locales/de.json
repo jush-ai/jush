@@ -25,6 +25,7 @@
     "changeWorkflow": "Workflow konnte nicht geändert werden",
     "pauseSchedule": "Zeitplan konnte nicht geändert werden",
     "deleteSchedule": "Zeitplan konnte nicht gelöscht werden",
+    "sortBoard": "Aufgabenboard konnte nicht sortiert werden",
     "clearDraft": "Entwurf konnte nicht verworfen werden",
     "recallMessage": "Nachricht konnte nicht zurückgeholt werden",
     "connectionLost": "Verbindung unterbrochen",
@@ -36,7 +37,6 @@
     "askSideQuestion": "Frage konnte nicht gestellt werden",
     "sendFollowUp": "Nachfrage konnte nicht gesendet werden",
     "retrySideQuestion": "Wiederholen nicht möglich",
-    "stopSideQuestion": "Stoppen nicht möglich",
     "deleteSideQuestion": "Löschen nicht möglich",
     "foldSideQuestion": "Nebenfrage konnte nicht geändert werden"
   },

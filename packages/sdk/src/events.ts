@@ -3,7 +3,7 @@
  * are about it, each as plain JSON, and where a loop that joins takes up what
  * an earlier loop already follows.
  */
-import { transcriptEvents, type ClientSessionEvent, type TranscriptRead } from '@jush-agent/conversation-client'
+import { transcriptEvents, type ClientSessionEvent, type SubagentLink, type TranscriptRead } from '@jush-agent/conversation-client'
 import type { Version } from '@jush-agent/protocol'
 
 /**
@@ -12,6 +12,8 @@ import type { Version } from '@jush-agent/protocol'
  */
 export type ConversationEvent =
   | Exclude<ClientSessionEvent, { type: 'disconnected' }>
+  /** The targets of agent links, not nodes of this conversation's lane. */
+  | { type: 'subagents'; agents: SubagentLink[] }
   /** The connection to the core ended, and why; the conversation connects again by itself. */
   | { type: 'disconnected'; message: string }
 
@@ -23,7 +25,7 @@ export function plainEvent(event: ClientSessionEvent): ConversationEvent {
 /**
  * Whether `event` is about the agent `node` of the conversation `root`: its
  * own transcript, commands and requests, and every agent's entry, which names
- * the subagents a transcript shows. What waits for the main agent, and the
+ * the side questions a transcript shows. What waits for the main agent, and the
  * answers to what was asked of it, are the main agent's.
  */
 export function isAbout(event: ClientSessionEvent, node: string, root: string): boolean {

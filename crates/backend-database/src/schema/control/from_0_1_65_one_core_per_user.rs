@@ -70,6 +70,8 @@ pub(super) const MIGRATION: Migration = Migration::Code(control_from_0_1_65_one_
 
 /// The schema of a core's database as this step writes it.
 const CORE_SCHEMA: &str = include_str!("core_at_one_core_per_user.sql");
+const SUBAGENTS: &str = include_str!("subagents_at_one_core_per_user.sql");
+const WORKFLOWS: &str = include_str!("workflows_at_one_core_per_user.sql");
 
 /// The schema of the database of what the server keeps for the web app, as
 /// this step writes it.
@@ -112,6 +114,11 @@ const TABLES: &[(&str, Keeper, &str)] = &[
     ("plugin_oauth_clients", Keeper::Core, "?1 = ?1"),
     ("conversations", Keeper::Both, OF_USER),
     ("running_jobs", Keeper::Core, OF_CONVERSATIONS),
+    ("failure_waits", Keeper::Core, OF_CONVERSATIONS),
+    ("subagent_conversations", Keeper::Core, OF_CONVERSATIONS),
+    ("subagent_rounds", Keeper::Core, OF_CONVERSATIONS),
+    ("delegation_receipts", Keeper::Core,
+        "job_id IN (SELECT job_id FROM running_jobs JOIN conversations ON id = conversation_id WHERE user_id = ?1)"),
     ("conversation_devices", Keeper::Core, OF_CONVERSATIONS),
     ("conversation_work", Keeper::Core, OF_CONVERSATIONS),
     ("plugin_reports", Keeper::Core, OF_CONVERSATIONS),
@@ -223,6 +230,7 @@ const COMPUTED: &[(&str, &str, &str)] = &[
         ),
     ),
     ("conversations", "released", "archived_at IS NOT NULL"),
+    ("subagent_conversations", "description", "(SELECT title FROM conversations WHERE id = subagent_conversations.conversation_id)"),
     ("conversation_devices", "reached_at", "attached_at"),
     // An account whose sign-in its CLI keeps has no secret here, but for one
     // of Claude Code's that no request used since the server kept them: its
@@ -288,7 +296,9 @@ fn control_from_0_1_65_one_core_per_user(transaction: &Transaction<'_>, steps: &
     }
     transaction.execute_batch(CONTROL_RECORDS)?;
     transaction.execute_batch(
-        "DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
+        "DROP TABLE pending_finishes; DROP TABLE schedule_calls; DROP TABLE schedule_runs; DROP TABLE schedules;
+         DROP TABLE project_board_rows; DROP TABLE project_boards;
+         ALTER TABLE server_settings DROP COLUMN legacy_subagents_extracted;
          DROP TABLE pending_wakes; DROP TABLE conversation_pins; DROP TABLE user_instructions;
          DROP TABLE conversation_board_rows; DROP TABLE conversation_boards; DROP TABLE device_workflows;
          DROP TABLE directory_worktrees;",
@@ -441,7 +451,15 @@ const CLOUD_RESET: &str = "Cloud was reset: system packages and configuration we
 /// control database.
 fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
     write_database(&directory.join("core.sqlite"), CORE_SCHEMA, |written| {
+        for (plugin, schema) in [("subagents", SUBAGENTS), ("workflows", WORKFLOWS)] {
+            written.execute_batch(schema)?;
+            written.execute(
+                "INSERT INTO plugin_schemas (plugin, version) VALUES (?1, ?2)",
+                params![plugin, jush_core_store::schema::version_of(schema)],
+            )?;
+        }
         copy_tables(transaction, written, user, Keeper::Core)?;
+        copy_assignments(transaction, written, user)?;
         copy_cloud_resets(transaction, written, user)?;
         copy_credentials(transaction, written, user, steps)?;
         copy_schedules(transaction, written, user, steps)?;
@@ -470,6 +488,55 @@ fn write_core(transaction: &Transaction<'_>, user: &str, directory: &Path, steps
              SET metadata = json_remove(metadata, '$.title', '$.attachedDevices', '$.pins', '$.workflow');",
         )
     })
+}
+
+/// Private ownership, the original dispatch, the current loan and a
+/// report's destination need not agree. Copy each from its own record.
+fn copy_assignments(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
+    for (select, insert) in [
+        (
+            "SELECT id, next_agent_number FROM conversations WHERE user_id = ?1 AND next_agent_number > 1",
+            "INSERT INTO subagent_counters (root_id, next) VALUES (?1, ?2)",
+        ),
+        (
+            "SELECT id, next_agent_number, pool_workflow_id FROM projects WHERE user_id = ?1",
+            "INSERT INTO workflow_projects (project_id, next_agent_number, pool_workflow_id) VALUES (?1, ?2, ?3)",
+        ),
+        (
+            "SELECT sc.conversation_id, sc.project_id, sc.workflow_id FROM subagent_conversations sc
+               JOIN conversations c ON c.id = sc.conversation_id WHERE c.user_id = ?1",
+            "INSERT INTO workflow_members (conversation_id, project_id, workflow_id) VALUES (?1, ?2, ?3)",
+        ),
+        (
+            "SELECT j.job_id, j.round, j.delegation, j.reply_generation FROM running_jobs j
+               JOIN conversations c ON c.id = j.conversation_id WHERE c.user_id = ?1",
+            "INSERT INTO subagent_jobs (job_id, round, delegation, reply_generation) VALUES (?1, ?2, ?3, ?4)",
+        ),
+        (
+            "SELECT w.recipient_id, w.message_id, w.sender_id, w.sender_round, w.dispatch_site, w.notice,
+                    coalesce(w.report, 'unproven') FROM pending_wakes w
+               JOIN conversations child ON child.id = w.recipient_id
+               JOIN conversations caller ON caller.id = w.sender_id
+              WHERE w.wake_kind = 'subagent' AND child.user_id = ?1 AND caller.user_id = ?1 ORDER BY w.rowid",
+            "INSERT INTO subagent_reports (child_id, message_id, caller_id, caller_round, dispatch_site, notice, report)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        ),
+        (
+            "SELECT id FROM conversations WHERE user_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM server_settings WHERE legacy_subagents_extracted)
+               AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = conversations.id)",
+            "INSERT INTO subagent_imports (conversation_id) VALUES (?1)",
+        ),
+    ] {
+        let mut query = from.prepare(select)?;
+        let mut insert = to.prepare(insert)?;
+        let mut rows = query.query([user])?;
+        while let Some(row) = rows.next()? {
+            let columns = (0..row.as_ref().column_count()).map(|index| row.get::<_, Value>(index));
+            insert.execute(params_from_iter(columns.collect::<rusqlite::Result<Vec<_>>>()?))?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes the database of what the server keeps of `user` for the web app in
@@ -514,6 +581,11 @@ fn write_database(
     let written = database.transaction()?;
     written.execute_batch(schema)?;
     write(&written)?;
+    // Some relationships point to a row copied later. Check them all
+    // before making this directory the only place their data is kept.
+    if written.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(corrupt_text("the split would leave an unresolved foreign key"));
+    }
     let version: i32 = jush_core_store::schema::version_of(schema);
     written.pragma_update(None, "user_version", version)?;
     written.commit()?;
@@ -660,7 +732,7 @@ struct ScheduleRun {
 /// again, as the secret its id in lowercase names.
 fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn ControlSteps) -> rusqlite::Result<()> {
     let mut rows = from.prepare(
-        "SELECT id, conversation_id, name, trigger, time_zone, max_runs_per_day, if_busy, prompt, paused, since,
+        "SELECT id, conversation_id, name, trigger, time_zone, max_runs_per_day, unread, prompt, paused, since,
                 secret, watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id,
                 (SELECT archived_at IS NOT NULL FROM conversations WHERE id = schedules.conversation_id) AS archived
            FROM schedules WHERE conversation_id IN (SELECT id FROM conversations WHERE user_id = ?1)",
@@ -670,9 +742,11 @@ fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn Co
         let id: String = row.get("id")?;
         let time_zone: String = row.get("time_zone")?;
         let runs = schedule_runs(from, &id)?;
+        // An outstanding input already has a turn ID. Count it only when
+        // the conversation acknowledges it, never here and again on recovery.
         let woke: Vec<i64> = runs
             .iter()
-            .filter(|run| run.turn.is_some() && run.cause != "end")
+            .filter(|run| run.turn.is_some() && run.document["input"].is_null() && run.cause != "end")
             .map(|run| run.at)
             .collect();
         let latest = |cause: &str| runs.iter().filter(|run| run.cause == cause).map(|run| run.at).max();
@@ -700,7 +774,7 @@ fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn Co
         put("trigger", trigger);
         put("timeZone", time_zone.clone().into());
         put("maxRunsPerDay", row.get::<_, Option<i64>>("max_runs_per_day")?.into());
-        put("ifBusy", row.get::<_, String>("if_busy")?.into());
+        put("unread", row.get::<_, bool>("unread")?.into());
         put("prompt", row.get::<_, String>("prompt")?.into());
         put("paused", (row.get::<_, i64>("paused")? != 0).into());
         put("archived", (row.get::<_, i64>("archived")? != 0).into());
@@ -720,10 +794,22 @@ fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn Co
         put("lastTime", latest("time").map(time).transpose()?.into());
         put("lastDone", latest("done").map(time).transpose()?.into());
         put("deliveries", deliveries.into());
-        put(
-            "runs",
-            runs.into_iter().take(RUNS_KEPT).map(|run| run.document).collect::<Vec<_>>().into(),
-        );
+        // A live run is a delivery record, not just a row of recent history.
+        let kept = runs.into_iter().enumerate().filter_map(|(at, run)| {
+            (at < RUNS_KEPT || run.state == "running").then_some(run.document)
+        }).collect::<Vec<_>>();
+        put("runs", kept.into());
+        let mut finishes = from.prepare(
+            "SELECT run_id, source_id, end_id, since, at FROM pending_finishes
+             WHERE schedule_id = ?1 ORDER BY at, rowid",
+        )?;
+        let finishes = finishes.query_map([&id], |row| Ok(serde_json::json!({
+            "run": row.get::<_, String>(0)?, "source": row.get::<_, String>(1)?,
+            "end": row.get::<_, String>(2)?, "since": time(row.get(3)?)?, "at": time(row.get(4)?)?,
+        })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !finishes.is_empty() {
+            put("finishes", finishes.into());
+        }
         to.execute(
             "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",
             params![SCHEDULES_PLUGIN, format!("schedule.{id}"), serde_json::Value::Object(record).to_string()],
@@ -745,7 +831,7 @@ fn copy_schedules(from: &Connection, to: &Connection, user: &str, steps: &dyn Co
 /// The runs of the schedule `id`, newest first.
 fn schedule_runs(from: &Connection, id: &str) -> rusqlite::Result<Vec<ScheduleRun>> {
     let mut rows = from.prepare(
-        "SELECT id, cause, at, task_id, state, note, line, turn_id, agent_id, notified
+        "SELECT id, cause, at, task_id, state, note, line, turn_id, agent_id, notified, input
            FROM schedule_runs WHERE schedule_id = ?1 ORDER BY at DESC, rowid DESC",
     )?;
     let mut rows = rows.query([id])?;
@@ -770,6 +856,8 @@ fn schedule_runs(from: &Connection, id: &str) -> rusqlite::Result<Vec<ScheduleRu
             "turn": turn,
             "agent": row.get::<_, Option<String>>("agent_id")?,
             "notified": row.get::<_, i64>("notified")? != 0,
+            "input": row.get::<_, Option<String>>("input")?
+                .map(|text| serde_json::from_str::<serde_json::Value>(&text).map_err(corrupt)).transpose()?,
         });
         runs.push(ScheduleRun { at, cause, state, turn, document });
     }
@@ -807,7 +895,7 @@ fn copy_calls(
     steps: &dyn ControlSteps,
 ) -> rusqlite::Result<Vec<serde_json::Value>> {
     let mut rows = from.prepare(
-        "SELECT id, at, delivery_id, state, method, headers, body FROM schedule_calls
+        "SELECT id, at, delivery_id, state, method, headers, body, run_id FROM schedule_calls
           WHERE schedule_id = ?1 ORDER BY id",
     )?;
     let mut rows = rows.query([id])?;
@@ -831,6 +919,7 @@ fn copy_calls(
         let document = serde_json::json!({
             "at": time(at)?,
             "method": row.get::<_, String>("method")?,
+            "run": row.get::<_, Option<String>>("run_id")?,
             "headers": headers,
             "body": body,
         });
@@ -997,34 +1086,50 @@ fn copy_workflows(from: &Connection, to: &Connection, user: &str) -> rusqlite::R
     };
     let read = |text: String| serde_json::from_str::<serde_json::Value>(&text).map_err(corrupt);
 
-    let mut board_rows = from.prepare(
-        "SELECT row_key, cells_json, updated_at FROM conversation_board_rows WHERE conversation_id = ?1 ORDER BY position",
-    )?;
-    let mut conversations = from.prepare(
-        "SELECT c.id, c.workflow_kind, c.workflow_id, c.workflow_worktree, b.schema_json
-           FROM conversations c LEFT JOIN conversation_boards b ON b.conversation_id = c.id
-          WHERE c.user_id = ?1 AND (c.workflow_kind <> 'default' OR b.schema_json IS NOT NULL)",
-    )?;
-    let mut conversations = conversations.query([user])?;
-    while let Some(row) = conversations.next()? {
-        let id: String = row.get("id")?;
-        let kind: String = row.get("workflow_kind")?;
-        let mut document = serde_json::json!({
-            "choice": workflow_choice(&kind, row.get("workflow_id")?, row.get("workflow_worktree")?),
-        });
-        if let Some(schema) = row.get::<_, Option<String>>("schema_json")? {
-            let mut rows = Vec::new();
-            let mut kept = board_rows.query([&id])?;
-            while let Some(kept) = kept.next()? {
-                rows.push(serde_json::json!({
-                    "key": kept.get::<_, String>("row_key")?,
-                    "cells": read(kept.get("cells_json")?)?,
-                    "updatedAt": time(kept.get("updated_at")?)?,
-                }));
+    // A project and a conversation can each have several boards. Their
+    // keys are local to a single workflow, including the legacy empty ID.
+    for (scope, owner) in [("conversation", "conversations"), ("project", "projects")] {
+        let mut board_rows = from.prepare(&format!(
+            "SELECT row_key, cells_json, updated_at FROM {scope}_board_rows
+               WHERE {scope}_id = ?1 AND workflow_id = ?2 ORDER BY position",
+        ))?;
+        let mut boards = from.prepare(&format!(
+            "SELECT workflow_id, schema_json, sort_json FROM {scope}_boards WHERE {scope}_id = ?1 ORDER BY workflow_id",
+        ))?;
+        let extra = if scope == "conversation" { ", workflow_kind, workflow_id, workflow_worktree" } else { "" };
+        let mut owners = from.prepare(&format!(
+            "SELECT id{extra} FROM {owner} WHERE user_id = ?1 AND (
+               EXISTS (SELECT 1 FROM {scope}_boards b WHERE b.{scope}_id = {owner}.id){})",
+            if scope == "conversation" { " OR workflow_kind <> 'default'" } else { "" },
+        ))?;
+        let mut owners = owners.query([user])?;
+        while let Some(row) = owners.next()? {
+            let id: String = row.get("id")?;
+            let mut document = serde_json::json!({});
+            if scope == "conversation" {
+                let kind: String = row.get("workflow_kind")?;
+                document["choice"] = workflow_choice(&kind, row.get("workflow_id")?, row.get("workflow_worktree")?);
             }
-            document["board"] = serde_json::json!({ "schema": read(schema)?, "rows": rows });
+            let mut held = boards.query([&id])?;
+            while let Some(board) = held.next()? {
+                let workflow: String = board.get("workflow_id")?;
+                let mut rows = Vec::new();
+                let mut kept = board_rows.query([&id, &workflow])?;
+                while let Some(kept) = kept.next()? {
+                    rows.push(serde_json::json!({
+                        "key": kept.get::<_, String>("row_key")?,
+                        "cells": read(kept.get("cells_json")?)?,
+                        "updatedAt": time(kept.get("updated_at")?)?,
+                    }));
+                }
+                let mut value = serde_json::json!({ "schema": read(board.get("schema_json")?)?, "rows": rows });
+                if let Some(sort) = board.get::<_, Option<String>>("sort_json")? {
+                    value["sort"] = read(sort)?;
+                }
+                document["boards"][&workflow] = value;
+            }
+            keep(format!("{scope}.{id}"), document)?;
         }
-        keep(format!("conversation.{id}"), document)?;
     }
 
     let mut starting = serde_json::Map::new();
@@ -1083,11 +1188,12 @@ const CONVERSATIONS_PLUGIN: &str = "conversations";
 fn copy_wakes(from: &Connection, to: &Connection, user: &str) -> rusqlite::Result<()> {
     let mut rows = from.prepare(
         "SELECT recipient.id AS recipient, recipient.title, wake.message_id, wake.recipient_node,
-                sender.id AS sender, wake.sender_node, wake.notice
+                sender.id AS sender, wake.sender_node, wake.notice, wake.end_id, wake.sender_round, wake.reply_generation
            FROM pending_wakes wake
            JOIN conversations recipient ON recipient.id = wake.recipient_id
            JOIN conversations sender ON sender.id = wake.sender_id
-          WHERE recipient.user_id = ?1 AND sender.user_id = ?1 ORDER BY wake.rowid",
+          WHERE recipient.user_id = ?1 AND sender.user_id = ?1 AND wake.wake_kind = 'conversation'
+          ORDER BY wake.rowid",
     )?;
     let mut rows = rows.query([user])?;
     while let Some(row) = rows.next()? {
@@ -1103,6 +1209,16 @@ fn copy_wakes(from: &Connection, to: &Connection, user: &str) -> rusqlite::Resul
         });
         if !title.is_empty() {
             wake["title"] = title.into();
+        }
+        if let Some(end) = row.get::<_, Option<String>>("end_id")? {
+            wake["end"] = end.into();
+        }
+        if let (Some(round), Some(generation)) = (
+            row.get::<_, Option<i64>>("sender_round")?, row.get::<_, Option<i64>>("reply_generation")?,
+        ) {
+            wake["guard"] = serde_json::json!({
+                "owner": "subagents", "address": { "round": round, "generation": generation },
+            });
         }
         if let Some(node) = row.get::<_, Option<String>>("recipient_node")? {
             wake["agent"] = node.into();
@@ -1120,7 +1236,7 @@ fn copy_wakes(from: &Connection, to: &Connection, user: &str) -> rusqlite::Resul
                 _ => "stopped",
             }
             .into();
-            wake["notice"] = serde_json::json!({ "id": notice["id"], "text": notice["content"], "facts": facts });
+            wake["notice"] = serde_json::json!({ "id": notice["id"], "at": notice["timestamp"], "text": notice["content"], "facts": facts });
         }
         to.execute(
             "INSERT INTO plugin_values (plugin, key, document, revision, blobs) VALUES (?1, ?2, ?3, 1, '[]')",

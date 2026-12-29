@@ -17,6 +17,7 @@ brush-builtins = "0.3"
 jush-command-protocol = { path = "../command-protocol" }
 jush-command-sdk = { path = "../command-sdk" }
 jush-runner-process = { path = "../runner-process" }
+jush-shared-local-socket = { path = "../shared-local-socket" }
 jush-runner-protocol = { path = "../runner-protocol" }
 brush-winnow-args-adapter = "0.1"
 bytes.workspace = true

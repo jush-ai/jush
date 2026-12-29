@@ -19,7 +19,7 @@ use jush_core_store::StorageError;
 use jush_core_store::columns::decode;
 use crate::store::ProductStore;
 use crate::conversations::conversation_by_id;
-use crate::places::members;
+use crate::places::affiliates;
 use crate::projects::{
     ProjectRecord, ProjectsChanged, insert_project, merge, new_project_id, project_at, project_by_id, revive,
 };
@@ -182,7 +182,7 @@ impl ProductStore {
         &self,
         id: WorkspaceId,
     ) -> Result<Option<Vec<ConversationId>>, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(None, move |connection, _| {
             if !owns(connection, &id)? {
                 return Ok(None);
             }
@@ -194,7 +194,7 @@ impl ProductStore {
     /// Deletes the user's workspace `id` and its projects, once its
     /// conversations are deleted, as one transaction.
     pub async fn delete_workspace(&self, id: WorkspaceId) -> Result<WorkspaceDeletion, StorageError> {
-        self.call(move |connection, _| {
+        self.changing(move |connection, _| {
             let transaction = connection.transaction()?;
             if !owns(&transaction, &id)? {
                 return Ok(WorkspaceDeletion::Missing);
@@ -205,6 +205,13 @@ impl ProductStore {
             if !conversations_in(&transaction, &id)?.is_empty() {
                 return Ok(WorkspaceDeletion::Changed);
             }
+            // A member that already moved can still have a fallback key
+            // here. Repair only those keys, never transfer a resident.
+            transaction.execute(
+                "UPDATE conversations SET workspace_id = entry.workspace_id FROM entries entry
+                 WHERE conversations.id = entry.id AND conversations.workspace_id = ?1 AND entry.workspace_id <> ?1",
+                [id.as_str()],
+            )?;
             transaction.execute("DELETE FROM projects WHERE workspace_id = ?1", [id.as_str()])?;
             transaction.execute("DELETE FROM workspaces WHERE id = ?1", [id.as_str()])?;
             transaction.commit()?;
@@ -228,7 +235,7 @@ impl ProductStore {
         conversations: Vec<ConversationId>,
         projects: Vec<ProjectId>,
     ) -> Result<Result<ProjectsChanged, MoveRefusal>, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             if !owns(&transaction, &id)? {
                 return Ok(Err(MoveRefusal::WorkspaceNotFound));
@@ -241,7 +248,7 @@ impl ProductStore {
                 if record.workspace == id {
                     continue;
                 }
-                let members = members(&transaction, project)?;
+                let members = affiliates(&transaction, project)?;
                 let into = project_at(&transaction, &id, &record.device, &record.path)?;
                 match &into {
                     Some(into) => {
@@ -262,7 +269,7 @@ impl ProductStore {
                 moved.conversations.extend(members);
             }
             for conversation in &conversations {
-                let Some(record) = conversation_by_id(&transaction, conversation)? else {
+                let Some(record) = conversation_by_id(&transaction, conversation)?.filter(|row| !row.member) else {
                     return Ok(Err(MoveRefusal::ConversationNotFound));
                 };
                 if record.workspace == id {
@@ -273,18 +280,34 @@ impl ProductStore {
                     None => None,
                 };
                 set_workspace(&transaction, conversation, &id)?;
-                if let Some(ProjectRecord { device, path, .. }) = project {
-                    match project_at(&transaction, &id, &device, &path)? {
+                let destination = if let Some(ProjectRecord { device, path, .. }) = project {
+                    let into = match project_at(&transaction, &id, &device, &path)? {
                         Some(into) => {
                             revive(&transaction, &into.id)?;
+                            into.id
                         }
-                        None => {
-                            insert_project(&transaction, new_project_id(), &id, &device, &path, now)?;
-                        }
-                    }
+                        None => insert_project(&transaction, new_project_id(), &id, &device, &path, now)?.id,
+                    };
                     moved.projects = true;
-                    moved.merge(crate::saved::moved(&transaction, conversation, now)?);
+                    Some(into)
+                } else { None };
+                // The projection names only private dependents. A loan stays
+                // with its project even when the original root moves away.
+                let home = destination.as_ref().map(ProjectId::as_str);
+                transaction.execute(
+                    "INSERT INTO member_moves (member, destination)
+                     SELECT id, ?2 FROM guests WHERE root_id = ?1 AND project_id IS NOT ?2",
+                    params![conversation.as_str(), home],
+                )?;
+                transaction.execute("UPDATE guests SET project_id = ?2 WHERE root_id = ?1", params![conversation.as_str(), home])?;
+                let mut private = transaction.prepare_cached("SELECT id FROM guests WHERE root_id = ?1")?;
+                for child in private.query_map([conversation.as_str()], |row| row.get::<_, String>(0))? {
+                    let child = decode("guests", "id", ConversationId::try_from(child?))?;
+                    set_workspace(&transaction, &child, &id)?;
+                    moved.merge(crate::saved::moved(&transaction, &child, now)?);
+                    moved.conversations.insert(child);
                 }
+                if destination.is_some() { moved.merge(crate::saved::moved(&transaction, conversation, now)?); }
                 moved.conversations.insert(conversation.clone());
             }
             transaction.commit()?;
@@ -371,7 +394,7 @@ fn workspace_by_id(connection: &Connection, id: &WorkspaceId) -> Result<Option<W
 
 fn conversations_in(connection: &Connection, id: &WorkspaceId) -> Result<Vec<ConversationId>, StorageError> {
     connection
-        .prepare_cached("SELECT id FROM conversations WHERE workspace_id = ?1")?
+        .prepare_cached("SELECT id FROM entries WHERE workspace_id = ?1 ORDER BY is_member, id")?
         .query_map([id.as_str()], |row| row.get::<_, String>(0))?
         .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
         .collect()

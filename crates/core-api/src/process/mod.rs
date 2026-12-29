@@ -123,6 +123,9 @@ pub enum ProcessError {
 
 /// The process's cores and services, which its routes reach.
 struct Process {
+    /// A native installation must see a core in its sweep, or the open
+    /// must see the installation before it takes up the core's work.
+    installing: tokio::sync::RwLock<()>,
     cores: Arc<OpenCores>,
     api: Api,
     release: Arc<ReleaseFiles>,
@@ -253,7 +256,7 @@ impl Process {
             public_url: public,
             clock: clock.clone(),
             plugins: Vec::new(),
-            offered_plugins: jush_built_in_plugins::plugins(skills),
+            offered_plugins: jush_built_in_plugins::plugins(skills, jush_plugin_subagents::Subagents::new()),
             packages: Arc::new(ServedPackages(release.clone())),
             models_dev_url: ModelsDevClient::DEFAULT_URL
                 .parse()
@@ -319,6 +322,7 @@ impl Process {
         let core_routes = core_routes(api.clone(), release.clone(), closing.clone());
         tracing::info!(event = "process.started", "the process's services started");
         Ok(Arc::new(Self {
+            installing: Default::default(),
             cores,
             api,
             release,
@@ -439,14 +443,21 @@ async fn put_plugin(
 /// built-in plugin has, and a plugin with a command of a name that another
 /// plugin takes, is refused, 400.
 async fn add(process: Arc<Process>, id: String) -> Result<StatusCode, ApiError> {
-    process
-        .api
-        .services
-        .plugins
-        .add(&id)
-        .map_err(|error| ApiError::invalid_body(error.to_string()))?;
-    to_the_end(async move { process.adopt_plugins().await }).await;
-    Ok(StatusCode::NO_CONTENT)
+    to_the_end(async move {
+        let native = id == jush_plugin_subagents::PLUGIN;
+        let _installing = if native { Some(process.installing.write().await) } else { None };
+        process.api.services.plugins.add(&id).map_err(|error| ApiError::invalid_body(error.to_string()))?;
+        if native {
+            for core in process.cores.all_held() {
+                let registered = process.api.shards.of(&core).call(|core, _| async move {
+                    jush_plugin_subagents::Runtime::register(&core).await
+                }).await;
+                if process.cores.serving(&core).is_some() { registered?? }
+            }
+        }
+        process.adopt_plugins().await;
+        Ok(StatusCode::NO_CONTENT)
+    }).await
 }
 
 /// `PUT /plugins/{id}/versions/{version}`: declares the program's plugin
@@ -529,6 +540,7 @@ async fn open(
     JsonBody(open): JsonBody<OpenCore>,
 ) -> Result<(StatusCode, Json<OpenedCore>), ApiError> {
     let (id, opened) = to_the_end(async move {
+        let _installing = process.installing.read().await;
         let api = &process.api;
         process.cores.open(&PathBuf::from(open.dir), &api.services, &api.shards).await
     })

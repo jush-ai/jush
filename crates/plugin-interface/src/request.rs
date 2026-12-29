@@ -303,9 +303,9 @@ pub enum Request {
     /// `conversation` started (`running`) or stopped running, for a plugin
     /// that follows it ([`crate::Manifest::running`]) and the user has on. A
     /// conversation runs while any agent of its tree works on a turn or
-    /// waits for its commands. A plugin hears each change once, in order,
-    /// and nothing of a conversation that ran before the backend started:
-    /// what it keeps by them is lost with the backend.
+    /// waits for its commands. Live changes can coalesce. A separate call
+    /// with `saved` confirms an end on disk. Only live changes start or
+    /// cancel idle timers: the next confirmation waits for this one to return.
     ///
     /// `last_turn` is the main agent's latest ended turn as the change
     /// happened, none before it ended one: a turn that ended between a start
@@ -325,6 +325,10 @@ pub enum Request {
         last_turn: Option<crate::EndedTurn>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asked_turn: Option<crate::EndedTurn>,
+        /// Set only on the confirmation, never on the live status change.
+        /// Another turn may already be running when this arrives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<crate::SavedRest>,
     },
     /// `conversation` works in another directory from now on, `directory` on
     /// `device`, for a plugin that keeps something of a conversation

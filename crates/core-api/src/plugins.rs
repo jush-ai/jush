@@ -103,9 +103,21 @@ pub(crate) async fn switch(
     let switched = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.switch_plugin(&plugin, enabled).await })
+        .call(move |core, _| async move {
+            if plugin == jush_plugin_subagents::PLUGIN {
+                jush_plugin_subagents::Runtime::switch(&core, enabled).await
+            } else {
+                core.switch_plugin(&plugin, enabled).await.map(|()| true)
+            }
+        })
         .await?;
-    switch_answer(switched)
+    match switched {
+        Ok(false) => Err(ApiError::new(
+            StatusCode::CONFLICT, ErrorCode::ConversationBusy,
+            "Wait for subagents to finish and deliver their reports before turning off the plugin.",
+        )),
+        result => switch_answer(result.map(drop)),
+    }
 }
 
 /// `PUT /plugins/:plugin/features/:feature { enabled }`: turns the

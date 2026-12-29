@@ -18,6 +18,7 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
+jush-plugin-subagents = { path = "../plugin-subagents/plugin" }
 jush-agent-session = { path = "../agent-session" }
 jush-built-in-plugins = { path = "../built-in-plugins" }
 jush-command-protocol = { path = "../command-protocol" }
@@ -55,6 +56,8 @@ bytes.workspace = true
 # Request IDs: 80 random bits in lowercase Crockford base-32.
 data-encoding = "2"
 rand = "0.9"
+# The page connection uses preset dictionaries for successive updates.
+flate2 = { version = "1", features = ["zlib-rs"] }
 futures-util.workspace = true
 garde.workspace = true
 jiff.workspace = true

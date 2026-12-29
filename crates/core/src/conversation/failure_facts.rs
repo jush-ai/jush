@@ -14,8 +14,8 @@
 //!   take now.
 //! - A request through an offline device names the device.
 //!
-//! The end of a failed turn's hold (`retry_resume.rs`) reads here too whether
-//! a usage limit under rotation has passed: one of the accounts has room now.
+//! What a failed turn waits for (`failure_waits.rs`) reads here too whether a
+//! request could succeed before the time its vendor named.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ use jush_web_api_protocol::ids::{CredentialId, ProviderId};
 
 use jush_core_providers::vault::entries::Vault;
 use jush_provider_registry::registry::ProviderRegistry;
-use jush_provider_registry::rotation::Candidate;
+use jush_provider_registry::rotation::{Candidate, ReadAgain};
 use jush_provider_registry::entry::ProviderEntry;
 
 use crate::device_requests::through_device;
@@ -110,11 +110,7 @@ async fn quota_moment(
     reader: &Reader,
     error: &ErrorBlock,
 ) -> Option<Timestamp> {
-    let named = error
-        .account
-        .as_deref()
-        .and_then(|account| CredentialId::try_from(account).ok());
-    let provider = match named {
+    let provider = match named_account(error) {
         Some(account) => match provider_registry.for_account(&reader.entry, &account).await {
             Ok(provider) => provider?,
             Err(failure) => {
@@ -168,34 +164,82 @@ async fn account_facts(
     }
 }
 
-/// Whether the usage limit `error` records has passed for an entry that
-/// rotates among its accounts: one of them has room for the error's model now,
-/// which the next request would take. False for any other failure, an entry
-/// that does not rotate, and accounts that cannot be read.
-pub(crate) async fn rotation_has_room(vault: &Vault, provider_registry: &ProviderRegistry, error: &ErrorBlock) -> bool {
-    if error.code.as_deref() != Some(ErrorCode::UsageLimit.as_str()) {
-        return false;
-    }
+/// Whether a request of the conversation that failed with `error` could succeed
+/// before the time its vendor named, as the entry's accounts say now. `refused`
+/// is the account the vendor refused.
+///
+/// - A usage limit under rotation: one of the accounts has room, which the
+///   next request would take.
+/// - Without rotation: the entry uses another account than the one refused, or,
+///   after a usage limit, its usage was read since and shows no window used up.
+///
+/// False for accounts that cannot be read.
+pub(crate) async fn could_succeed(
+    vault: &Vault,
+    provider_registry: &ProviderRegistry,
+    error: &ErrorBlock,
+    refused: Option<&CredentialId>,
+) -> bool {
     let Some(reader) = reader(vault, provider_registry, &error.model.provider_id).await else {
         return false;
     };
+    let used_up = error.code.as_deref() == Some(ErrorCode::UsageLimit.as_str());
+    let now = provider_registry.now();
     if matches!(reader.entry.rotation(), Rotation::Manual) {
+        return reader.entry.active() != refused || (used_up && shows_room(&reader, error, now));
+    }
+    if !used_up {
         return false;
     }
     let Some(candidates) = several_accounts(provider_registry, &reader.entry).await else {
-        return false;
+        return shows_room(&reader, error, now);
     };
-    let now = provider_registry.now();
     provider_registry
         .rotation()
         .all_used_up(&reader.entry.id, &candidates, &error.model.model, Metered::Account, now)
         .is_none()
 }
 
+/// Whether the usage of the entry's active account was read after it was
+/// refused with `error`, and shows no window used up.
+fn shows_room(reader: &Reader, error: &ErrorBlock, now: Timestamp) -> bool {
+    let Some(quota) = reader.provider.quota() else {
+        return false;
+    };
+    let read_since = quota
+        .latest()
+        .and_then(|snapshot| snapshot.read_at(Metered::Account))
+        .is_some_and(|read_at| read_at > error.created_at);
+    read_since && quota.used_up_until(Metered::Account, now).is_none()
+}
+
+/// The account the vendor refused with `error`: the one the error block names
+/// under rotation, else the active one of its entry; none for an entry without
+/// accounts.
+pub(crate) async fn refused_account(vault: &Vault, error: &ErrorBlock) -> Option<CredentialId> {
+    if let Some(account) = named_account(error) {
+        return Some(account);
+    }
+    let id = ProviderId::try_from(error.model.provider_id.as_str()).ok()?;
+    match vault.entry(id).await {
+        Ok(entry) => entry?.active().cloned(),
+        Err(unread) => {
+            tracing::warn!(event = "failure_facts.read_failed", provider = %error.model.provider_id, what = "refused_account", error = &unread as &dyn std::error::Error, "the account a vendor refused was not read");
+            None
+        }
+    }
+}
+
+/// The account the error block names, under rotation the one its request used.
+fn named_account(error: &ErrorBlock) -> Option<CredentialId> {
+    let account = error.account.as_deref()?;
+    CredentialId::try_from(account).ok()
+}
+
 /// The accounts of `entry` when it has several; none for one account, and
 /// when they cannot be read.
 async fn several_accounts(provider_registry: &ProviderRegistry, entry: &ProviderEntry) -> Option<Vec<Candidate>> {
-    match provider_registry.candidates(entry, false).await {
+    match provider_registry.candidates(entry, ReadAgain::None).await {
         Ok(candidates) if candidates.len() >= 2 => Some(candidates),
         Ok(_) => None,
         Err(error) => {
@@ -216,11 +260,7 @@ async fn signed_out(
     entry: &ProviderEntry,
     error: &ErrorBlock,
 ) -> Option<SignedOutAccount> {
-    let named = error
-        .account
-        .as_deref()
-        .and_then(|account| CredentialId::try_from(account).ok());
-    let account = named.or_else(|| entry.active().cloned())?;
+    let account = named_account(error).or_else(|| entry.active().cloned())?;
     let record = match vault.account(entry.id.clone(), account).await {
         Ok(record) => record?,
         Err(failure) => {

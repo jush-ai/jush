@@ -12,7 +12,7 @@
  *
  * The window's tabs, controls, touches and the agent's activity show here.
  */
-import { LIVE_CONTROL_FRAME, LIVE_VIDEO_CODEC, type LiveActivity, type ViewerInput } from '@jush-agent/protocol'
+import { LIVE_CONTROL_FRAME, type LiveActivity, type ViewerInput } from '@jush-agent/protocol'
 import {
   closeResultSchema,
   foldDeviceSchema,
@@ -23,6 +23,8 @@ import {
   pressButtonSchema,
   recordDeviceSchema,
   rotateDeviceSchema,
+  type DefaultName,
+  type DeviceKind,
   type LiveButtonMark,
   type LiveCorner,
   type LiveCorners,
@@ -36,19 +38,18 @@ import {
 } from '@jush-agent/plugin-mobile'
 import { PluginCallError } from '@jush-agent/web-ui/plugins/page'
 import type { DeviceDownload } from '@jush-agent/web-ui/devices/installed'
-import { encodeControl, encodeVideo } from '@jush-agent/web-ui/live/frames'
+import { encodeControl } from '@jush-agent/web-ui/live/frames'
 import type { OpenUserStream, UserStreamHandlers } from '@jush-agent/web-ui/plugins/streams'
 import type { WorkTab } from '@jush-agent/web-ui/agent/work-tabs'
 import { addedWorkTab } from '@jush-agent/plugin-mobile/live/controller'
 import { shallowRef } from 'vue'
 import { productWould } from '../product-would'
 import { GALLERY_DEVICE } from './devices'
+import { PaintedPictures } from './painted-pictures'
 import type { GalleryWorkRecord } from './work-record'
 import type { GalleryPlugin } from './plugins'
 import { PROJECT_ROOT } from './project'
 
-/** How often a screen is painted and sent: a still screen needs few frames. */
-const FPS = 10
 /** How long the gallery's runner takes to restart. */
 const RESTART_MS = 6000
 /** The plugin's program as an updated runner downloads it, of a typical size. */
@@ -67,9 +68,13 @@ const DOWNLOAD_STEP_BYTES = 851_968
 const SCALE = 3
 const decoder = new TextDecoder()
 
-/** A simulator of the gallery's Mac: its screen upright in points, its corners and its buttons upright. */
+/** A simulator of the gallery's Mac, or a phone its adb reaches or a virtual display on one: its screen upright in points, its corners and its buttons upright. */
 interface GallerySimulator {
   name: string
+  /** What the name is made of, for a virtual display opened without one. */
+  defaultName?: DefaultName
+  /** What it is; a simulator, unless it says. */
+  kind?: DeviceKind
   platform: MobilePlatform
   /** The model the driver reads, which the toolbar shows after the name. */
   model: string
@@ -215,6 +220,19 @@ const SIMULATORS: readonly GallerySimulator[] = [
   },
 ]
 
+/** The Android phone the Mac's adb reaches, whose virtual displays are as large as its screen. */
+const PHONE: GallerySimulator = {
+  name: 'Test Phone',
+  kind: 'phone',
+  platform: 'android',
+  model: 'Pixel 9',
+  os: 'Android 16',
+  nativeId: '192.0.2.10:5555',
+  points: { width: 411, height: 923 },
+  corners: alike({ kind: 'round', radius: 0 }),
+  buttons: [],
+}
+
 const LANDSCAPE: readonly Orientation[] = ['landscape-left', 'landscape-right']
 
 /** Whether a foldable shows its inner display: the one its hinge lit, or open at all for an Android foldable. */
@@ -286,7 +304,9 @@ function shows(tab: WorkTab): string | undefined {
 }
 
 /** A simulator another conversation has open, which Open lists and does not offer. */
-const ELSEWHERE = { name: 'Demo iPhone', platform: 'ios', model: 'iPhone 17', os: 'iOS 26.5', state: 'booted', nativeId: '2A3B4C5D-6E7F-4A8B-9C0D-1E2F3A4B5C6D', elsewhere: true } as const
+const ELSEWHERE = { name: 'Demo iPhone', kind: 'simulator', platform: 'ios', model: 'iPhone 17', os: 'iOS 26.5', state: 'booted', nativeId: '2A3B4C5D-6E7F-4A8B-9C0D-1E2F3A4B5C6D', elsewhere: true } as const
+/** A virtual display of another conversation, which Open leaves out. */
+const VIRTUAL_ELSEWHERE = { name: 'Sign Up', kind: 'virtual-display', platform: 'android', model: PHONE.model, os: PHONE.os, state: 'booted', nativeId: `${PHONE.nativeId}/virtual-9`, elsewhere: true } as const
 
 /** How long a shut-down simulator takes to boot in the gallery, a stand-in for the minute a device's can take. */
 const BOOT_MS = 3000
@@ -315,6 +335,8 @@ export interface GalleryMobile {
    * when it is given, else the next one: its tab joins the Simulators window.
    */
   agentOpens(model?: string): Promise<void>
+  /** The agent opens a virtual display of the phone, called Checkout, as `jush mobile open --virtual --name Checkout` does. */
+  agentOpensVirtual(): Promise<void>
   /** The agent taps each open device at a point of its screen, as `jush mobile tap` does. */
   agentTaps(): void
   /** The agent starts or stops recording the first open device, as `jush mobile record` does. */
@@ -339,10 +361,13 @@ export interface GalleryMobile {
   runnerUpdates(): void
 }
 
-export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | null = null): GalleryMobile {
+/** The simulators of `host`, the conversation's own device unless it says another it reaches. */
+export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | null = null, host = GALLERY_DEVICE): GalleryMobile {
   const open = new Map<string, OpenDevice>()
   /** The simulators that run, by native id: the first one at first, as a device's own use may have left it. */
-  const booted = new Set<string>(SIMULATORS.slice(0, 1).map((simulator) => simulator.nativeId))
+  const booted = new Set<string>([...SIMULATORS.slice(0, 1), PHONE].map((simulator) => simulator.nativeId))
+  /** The phone's virtual displays, each until it closes. */
+  let virtuals: readonly GallerySimulator[] = []
   let numbers = 0
   const views = new Set<MobileView>()
 
@@ -391,19 +416,49 @@ export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | n
       shown = { id: `m${numbers}`, simulator, orientation: 'portrait', dark: false, screen: 'home', scrolled: 0, off: false, touch: null, activity: { active: false }, recording: false, controlRecording: false, degrees: 0, lit: 'outer' }
       open.set(shown.id, shown)
     }
-    if (!work.all.some((tab) => tab.kind === 'mobile' && shows(tab) === shown.id)) {
-      const data = { device: shown.id, nativeId: simulator.nativeId, name: simulator.name, platform: simulator.platform, model: simulator.model }
-      work.apply({ type: 'create', tab: { id: addedWorkTab(GALLERY_DEVICE, shown.id), kind: 'mobile', device: GALLERY_DEVICE, data } })
+    if (!work.all.some((tab) => tab.kind === 'mobile' && tab.device === host && shows(tab) === shown.id)) {
+      const data = {
+        device: shown.id,
+        nativeId: simulator.nativeId,
+        name: simulator.name,
+        ...(simulator.defaultName && { defaultName: { ...simulator.defaultName } }),
+        platform: simulator.platform,
+        kind: simulator.kind ?? 'simulator',
+        model: simulator.model,
+      }
+      work.apply({ type: 'create', tab: { id: addedWorkTab(host, shown.id), kind: 'mobile', device: host, data } })
     }
     changed(shown.id)
     return shown
   }
 
+  /** A new virtual display of the phone, called `name` or after the phone. */
+  function newVirtual(name?: string): GallerySimulator {
+    const taken = new Set(virtuals.map((each) => each.nativeId))
+    let number = 1
+    while (taken.has(`${PHONE.nativeId}/virtual-${number}`)) {
+      number += 1
+    }
+    const made: GallerySimulator = {
+      ...PHONE,
+      kind: 'virtual-display',
+      nativeId: `${PHONE.nativeId}/virtual-${number}`,
+      name: name ?? `${PHONE.name} · virtual ${number}`,
+      ...(name === undefined && { defaultName: { phone: PHONE.name, number } }),
+    }
+    virtuals = [...virtuals, made]
+    booted.add(made.nativeId)
+    return made
+  }
+
   function closeDevice(id: string): void {
     clearTimeout(lingering.get(id))
     lingering.delete(id)
+    // A virtual display goes with its device.
+    const closing = open.get(id)?.simulator
+    virtuals = virtuals.filter((each) => each !== closing)
     if (open.delete(id)) {
-      for (const tab of work.all.filter((each) => each.kind === 'mobile' && shows(each) === id)) {
+      for (const tab of work.all.filter((each) => each.kind === 'mobile' && each.device === host && shows(each) === id)) {
         work.apply({ type: 'remove', id: tab.id })
       }
       changed(id)
@@ -414,10 +469,12 @@ export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | n
     switch (method) {
       case 'list': {
         await beat(400)
-        const devices = SIMULATORS.map((simulator) => {
+        const devices = [...SIMULATORS, PHONE, ...virtuals].map((simulator) => {
           const shown = [...open.values()].find((each) => each.simulator === simulator)
           return {
             name: simulator.name,
+            defaultName: simulator.defaultName,
+            kind: simulator.kind ?? 'simulator',
             platform: simulator.platform,
             model: simulator.model,
             os: simulator.os,
@@ -427,11 +484,15 @@ export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | n
             elsewhere: false,
           }
         })
-        return listResultSchema.parse({ devices: [...devices, ELSEWHERE], unavailable: [] })
+        return listResultSchema.parse({ devices: [...devices, ELSEWHERE, VIRTUAL_ELSEWHERE], unavailable: [] })
       }
       case 'open': {
-        const { device: nativeId } = openInputSchema.parse(params)
-        const simulator = SIMULATORS.find((each) => each.nativeId === nativeId)
+        const { device: nativeId, virtual, name } = openInputSchema.parse(params)
+        if (virtual && nativeId === PHONE.nativeId) {
+          const shown = await openDevice(newVirtual(name))
+          return openedSchema.parse({ device: shown.id, tab: addedWorkTab(host, shown.id) })
+        }
+        const simulator = [...SIMULATORS, PHONE, ...virtuals].find((each) => each.nativeId === nativeId)
         if (!simulator) {
           throw new PluginCallError('device_not_found', `no simulator ${nativeId}`, { type: 'status', status: '409 Conflict' })
         }
@@ -440,7 +501,7 @@ export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | n
           booted.add(nativeId)
         }
         const shown = await openDevice(simulator)
-        return openedSchema.parse({ device: shown.id, tab: addedWorkTab(GALLERY_DEVICE, shown.id) })
+        return openedSchema.parse({ device: shown.id, tab: addedWorkTab(host, shown.id) })
       }
       case 'close': {
         const { device: id } = onDeviceSchema.parse(params)
@@ -624,6 +685,9 @@ export function galleryMobile(work: GalleryWorkRecord, screen: GalleryScreen | n
         agentUsed(await openDevice(next))
       }
     },
+    agentOpensVirtual: async () => {
+      agentUsed(await openDevice(newVirtual('Checkout')))
+    },
     agentTaps: () => {
       for (const shown of open.values()) {
         const size = upright(shown)
@@ -728,13 +792,8 @@ class MobileView {
   /** The foldable's display whose pictures it carries; none for the lit one. */
   private display: 'outer' | 'inner' | null = null
   looked = false
-  private encoder: VideoEncoder | null = null
-  private painting: ReturnType<typeof setInterval> | null = null
+  private readonly pictures = new PaintedPictures((frame) => this.handlers.data(frame), 2_000_000, () => this.restart())
   private readonly heartbeat: ReturnType<typeof setInterval>
-  private readonly canvas = document.createElement('canvas')
-  private generation = 0
-  private sequence = 0
-  private readonly started = performance.now()
 
   /** The finger on the watched screen. */
   private finger: { x: number; y: number } | null = null
@@ -839,7 +898,7 @@ class MobileView {
           this.state()
           this.restart()
         } else {
-          this.pause()
+          this.pictures.stop()
         }
         break
       case 'input':
@@ -932,20 +991,8 @@ class MobileView {
     }
   }
 
-  /** Nobody looks at the stream: its pictures stop. */
-  private pause(): void {
-    if (this.painting !== null) {
-      clearInterval(this.painting)
-      this.painting = null
-    }
-    if (this.encoder && this.encoder.state !== 'closed') {
-      this.encoder.close()
-    }
-    this.encoder = null
-  }
-
   restart(): void {
-    this.pause()
+    this.pictures.stop()
     const device = this.device()
     if (!device) {
       return
@@ -957,16 +1004,12 @@ class MobileView {
       width: Math.round((points.width * SCALE * scale) / 2) * 2,
       height: Math.round((points.height * SCALE * scale) / 2) * 2,
     }
-    this.generation += 1
-    this.sequence = 0
-    this.canvas.width = size.width
-    this.canvas.height = size.height
     this.send({ type: 'inputs', inputs: { pointer: 'touch' } })
     this.send({ type: 'activity', activity: device.activity })
     this.screen(device)
     this.send({
       type: 'stream',
-      generation: this.generation,
+      generation: this.pictures.begin(size.width, size.height),
       width: size.width,
       height: size.height,
       pointsWidth: points.width,
@@ -976,63 +1019,22 @@ class MobileView {
     })
     // A turn draws the frame again, turned.
     this.frame()
-    const generation = this.generation
-    this.encoder = new VideoEncoder({
-      output: (chunk) => {
-        if (generation !== this.generation) {
-          return
-        }
-        this.sequence += 1
-        const data = new Uint8Array(chunk.byteLength)
-        chunk.copyTo(data)
-        this.handlers.data(encodeVideo({
-          source: this.display ? `${device.id}.${this.display}` : device.id,
-          generation,
-          sequence: this.sequence,
-          key: chunk.type === 'key',
-          timestamp: chunk.timestamp,
-          width: size.width,
-          height: size.height,
-          data,
-        }))
-      },
-      error: () => this.restart(),
-    })
-    this.encoder.configure({
-      codec: LIVE_VIDEO_CODEC,
-      width: size.width,
-      height: size.height,
-      framerate: FPS,
-      bitrate: 2_000_000,
-      latencyMode: 'realtime',
-      hardwareAcceleration: 'prefer-software',
-      avc: { format: 'annexb' },
-    })
-    let frames = 0
     const display = this.display
-    this.painting = setInterval(() => {
+    this.pictures.run(display ? `${device.id}.${display}` : device.id, (context) => {
       // A display the device does not light is black.
       if (display && display !== (innerLit(device) ? 'inner' : 'outer')) {
-        const context = this.canvas.getContext('2d')
-        context?.setTransform(1, 0, 0, 1, 0, 0)
-        context?.fillRect(0, 0, this.canvas.width, this.canvas.height)
+        context.setTransform(1, 0, 0, 1, 0, 0)
+        context.fillStyle = '#000000'
+        context.fillRect(0, 0, size.width, size.height)
       } else {
-        this.paint(device, points, size.width / points.width)
+        this.paint(context, device, points, size.width / points.width)
       }
-      const frame = new VideoFrame(this.canvas, { timestamp: Math.round((performance.now() - this.started) * 1000) })
-      try {
-        this.encoder?.encode(frame, { keyFrame: frames % (FPS * 2) === 0 })
-      } finally {
-        frame.close()
-        frames += 1
-      }
-    }, 1000 / FPS)
+    })
   }
 
   /** A phone's screen worth looking at: a home screen of app icons or Settings; a screen that is off keeps its last picture. */
-  private paint(device: OpenDevice, points: { width: number; height: number }, ratio: number): void {
-    const context = this.canvas.getContext('2d')
-    if (!context || device.off) {
+  private paint(context: CanvasRenderingContext2D, device: OpenDevice, points: { width: number; height: number }, ratio: number): void {
+    if (device.off) {
       return
     }
     context.setTransform(ratio, 0, 0, ratio, 0, 0)
@@ -1102,6 +1104,6 @@ class MobileView {
 
   stop(): void {
     clearInterval(this.heartbeat)
-    this.pause()
+    this.pictures.stop()
   }
 }

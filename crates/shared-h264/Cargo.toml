@@ -12,6 +12,7 @@ doctest = false
 bench = false
 
 [dependencies]
+bytes.workspace = true
 jush-shared-openh264 = { path = "../shared-openh264" }
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 openh264-sys2 = { version = "0.9", default-features = false }

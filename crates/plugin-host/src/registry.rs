@@ -126,6 +126,10 @@ impl Registered {
         (self.current && says(self)) || self.versions.values().any(says)
     }
 
+    pub(crate) fn offers_subagents(&self) -> bool {
+        self.declares(|manifest| manifest.subagents)
+    }
+
     /// Its page's state of `scope`, if it declares one.
     pub(crate) fn state(&self, scope: Scope) -> Option<&State> {
         self.page.as_ref().and_then(|page| page.state(scope))

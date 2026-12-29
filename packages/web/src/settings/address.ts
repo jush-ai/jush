@@ -33,10 +33,29 @@ type SettingsEntry = z.infer<typeof settingsEntrySchema>
 /** The page settings open over when nothing says another: the chat. */
 const DEFAULT_PAGE = '/chat'
 
+function firstEntry(over: string): SettingsEntry {
+  return { settingsOver: over, settingsDepth: 1, settingsFromList: false, settingsFromSection: false }
+}
+
 /** What the history says of the current entry; null for an entry no settings navigation made, such as a link. */
 function currentEntry(router: Router): SettingsEntry | null {
   const parsed = settingsEntrySchema.safeParse(router.options.history.state)
   return parsed.success ? parsed.data : null
+}
+
+/**
+ * A link has no chat entry under it. Give it the same history as settings
+ * opened from chat, without showing the chat in between. On a phone this
+ * is also the entry Back closes, not a second one for the dialog.
+ */
+export function ensureSettingsEntry(router: Router): SettingsEntry {
+  const current = currentEntry(router)
+  if (current) return current
+  const entry = firstEntry(DEFAULT_PAGE)
+  const { history } = router.options
+  history.replace(DEFAULT_PAGE)
+  history.push(router.currentRoute.value.fullPath, entry)
+  return entry
 }
 
 /** The section the route opens: undefined while settings are closed, null for none chosen. */
@@ -80,7 +99,7 @@ export async function openSettings(router: Router, section: string | null = null
   if (routeSection(route) === undefined) {
     await router.push({
       ...location(section),
-      state: { settingsOver: route.fullPath, settingsDepth: 1, settingsFromList: false, settingsFromSection: false } satisfies SettingsEntry,
+      state: firstEntry(route.fullPath),
     })
     return
   }
@@ -100,7 +119,7 @@ export async function showSection(router: Router, section: string | null, detail
   if (routeSection(route) === section && fromDetail === detail) {
     return
   }
-  const entry = currentEntry(router) ?? { settingsOver: DEFAULT_PAGE, settingsDepth: 1, settingsFromList: false, settingsFromSection: false }
+  const entry = ensureSettingsEntry(router)
   if (section !== null && routeSection(route) === section && detail === null && entry.settingsFromSection) {
     router.back()
     return
@@ -126,8 +145,7 @@ export async function showSection(router: Router, section: string | null, detail
 
 /**
  * Closes settings: back past every settings entry to the page they opened
- * over, so Back afterwards leaves that page as it would have; settings a
- * link opened take their own entry's place with the chat.
+ * over, so Back afterwards leaves that page as it would have.
  */
 export async function closeSettings(router: Router): Promise<void> {
   const entry = currentEntry(router)

@@ -11,8 +11,8 @@
 defineProps<{
   /** Whether the agent's input is being delivered now. */
   active: boolean
-  /** What the note says, such as "The agent is using this device". */
-  label: string
+  /** What the note says, such as "The agent is using this device"; no note without it, as where the view says it elsewhere. */
+  label?: string
   /** Where the agent last acted, in the overlay's CSS pixels; none before it acted. */
   mark: { x: number; y: number } | null
 }>()
@@ -27,7 +27,7 @@ defineProps<{
       leave-to-class="opacity-0"
     >
       <div
-        v-if="active"
+        v-if="active && label"
         class="absolute left-1/2 top-2 flex max-w-[calc(100%-16px)] -translate-x-1/2 items-center gap-1.5 truncate rounded-full bg-surface-float px-2.5 py-1 text-[12px] leading-4 text-fg shadow-float"
         role="status"
       >

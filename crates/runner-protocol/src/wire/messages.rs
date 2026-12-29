@@ -128,7 +128,12 @@ pub enum Inbound {
     /// programs of the release's `packages` into its artifact cache, keeping
     /// the ones it runs now, and answers `prefetched` or `prefetch_failed`
     /// (`crates/runner/src/update.rs`).
+    ///
+    /// `id` is the digest of what it names: two server releases can hold the
+    /// same runner release and other programs.
     Prefetch {
+        #[garde(custom(digest))]
+        id: String,
         #[garde(custom(digest))]
         release: String,
         #[garde(custom(digest))]
@@ -1030,6 +1035,22 @@ pub enum Inbound {
         body: Option<PipeRef>,
         answer: PipeRef,
     },
+    /// A TCP connection the backend makes for the user from this device, such
+    /// as a provider's WebSocket
+    /// (`crates/core/src/device_requests.rs`): the runner
+    /// connects to `host` at `port` and answers `connected`, then writes what
+    /// `input` carries to the connection and what it reads into `output`; or
+    /// it answers `connect_failed` and touches neither pipe.
+    Connect {
+        id: String,
+        /// A name, as the device resolves it, or an address.
+        #[garde(length(min = 1, max = 255))]
+        host: String,
+        #[garde(range(min = 1))]
+        port: u16,
+        input: PipeRef,
+        output: PipeRef,
+    },
 }
 
 impl Inbound {
@@ -1145,7 +1166,8 @@ impl Inbound {
             | Self::ForwardConnect { .. }
             | Self::ForwardOpened { .. }
             | Self::ForwardRefused { .. }
-            | Self::HttpRequest { .. } => Carriage::Scoped,
+            | Self::HttpRequest { .. }
+            | Self::Connect { .. } => Carriage::Scoped,
         }
     }
 
@@ -1310,17 +1332,17 @@ pub enum Outbound {
     Pong {
         jobs: u64,
     },
-    /// The executable of the runner release a `prefetch` named is in
+    /// The executable of the runner release the `prefetch` `id` named is in
     /// place in the installation.
     Prefetched {
         #[garde(custom(digest))]
-        release: String,
+        id: String,
     },
-    /// A `prefetch` failed, for `reason`; the update after the switch
+    /// The `prefetch` `id` failed, for `reason`; the update after the switch
     /// downloads what is missing.
     PrefetchFailed {
         #[garde(custom(digest))]
-        release: String,
+        id: String,
         reason: String,
     },
     SyncDone {
@@ -1714,6 +1736,16 @@ pub enum Outbound {
     /// The request `id` got no answer: the address refused the connection,
     /// or the request could not be made, as `message` says.
     HttpFailed {
+        id: String,
+        message: String,
+    },
+    /// The connection the backend's `connect` `id` asked for is open, and its
+    /// pipes carry it.
+    Connected {
+        id: String,
+    },
+    /// The connection `id` was not made, as `message` says.
+    ConnectFailed {
         id: String,
         message: String,
     },
@@ -3008,7 +3040,9 @@ impl Outbound {
             | Self::ForwardState { .. }
             | Self::ForwardOpen { .. }
             | Self::HttpAnswered { .. }
-            | Self::HttpFailed { .. } => Carriage::Scoped,
+            | Self::HttpFailed { .. }
+            | Self::Connected { .. }
+            | Self::ConnectFailed { .. } => Carriage::Scoped,
         }
     }
 }

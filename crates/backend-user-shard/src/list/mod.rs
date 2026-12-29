@@ -31,9 +31,13 @@
 pub mod cloud_project;
 pub mod conversations;
 mod lane;
+mod mail;
+pub(crate) mod schedule_index;
+pub(crate) mod schedules;
 pub(crate) mod plugin;
+pub mod pools;
 pub mod projects;
-mod rows;
+pub(crate) mod rows;
 pub mod search;
 pub mod starting;
 mod suggested_replies;
@@ -80,6 +84,9 @@ pub struct ConversationList {
     /// One archive, restore or deletion of a project at a time, so the list
     /// and the core agree on the last of them.
     archives: SerialGate,
+    /// Only another switch of this project waits while the server checks
+    /// a workflow on its device. Admission stays on the index writer.
+    pool_switches: KeyedSerialGate<jush_web_api_protocol::ids::ProjectId>,
     /// The conversations whose first message was let start, whose model is
     /// remembered once they run (`plugin.rs`).
     first_messages: RefCell<HashSet<ConversationId>>,
@@ -95,8 +102,29 @@ impl ConversationList {
             sends: KeyedSerialGate::new(),
             workspace_changes: SerialGate::new(),
             archives: SerialGate::new(),
+            pool_switches: KeyedSerialGate::new(),
             first_messages: RefCell::default(),
         }
+    }
+
+    /// The recipient's gate is already held. Never wait for a second gate
+    /// while holding it. An archive holds the same group in the other order.
+    pub(crate) async fn hold_for_delivery(
+        &self, core: &Core, id: &ConversationId,
+    ) -> Result<Option<jush_shared_gates::GateLease>, String> {
+        let scope = || async {
+            let row = self.store.conversation(id.clone()).await.map_err(|e| e.to_string())?
+                .ok_or_else(|| ChangeRefusal::NotFound.to_string())?;
+            if row.archived() { return Err(lane::ARCHIVED.to_owned()) }
+            Ok(row.private_root)
+        };
+        let Some(root) = scope().await? else { return Ok(None) };
+        let hold = core.conversations().slot(&root).file_gate().try_enter(jush_shared_gates::Purpose::Demand)
+            .ok_or_else(|| ChangeRefusal::TurnInFlight.to_string())?;
+        if scope().await?.as_ref() != Some(&root) || core.store().conversation(root).await.map_err(|e| e.to_string())?.is_none() {
+            return Err(ChangeRefusal::NotFound.to_string());
+        }
+        Ok(Some(hold))
     }
 
     /// The list beside `core`, one of the server's.

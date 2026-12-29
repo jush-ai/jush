@@ -161,7 +161,8 @@ impl Installed {
 
     /// Puts the executable of `release`, whose decompressed copy `expected`
     /// describes, in place ahead of an update, downloaded from `backend`
-    /// while this runner goes on serving.
+    /// while this runner goes on serving. The next server release can hold the
+    /// runner release that runs here, which no update will replace.
     pub async fn prefetch(
         &self,
         backend: &BackendUrl,
@@ -171,8 +172,10 @@ impl Installed {
         cancel: &CancellationToken,
     ) -> io::Result<()> {
         let _lock = InstallerLock::take(&self.root)?;
-        let http = jush_shared_artifacts::download_client_allowing_http().map_err(io::Error::other)?;
-        place(&self.root.join("releases"), &http, backend.url(), token, release, expected, cancel).await?;
+        if release != self.release {
+            let http = jush_shared_artifacts::download_client_allowing_http().map_err(io::Error::other)?;
+            place(&self.root.join("releases"), &http, backend.url(), token, release, expected, cancel).await?;
+        }
         self.prune_ahead(release).await;
         Ok(())
     }

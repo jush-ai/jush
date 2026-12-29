@@ -20,6 +20,7 @@ import { formatBytes } from '../files/format'
 import { mathExtensions } from './math'
 import { scrollingTable } from './table'
 import { closeOpenBlocks, type CanOpen } from './open-inline'
+import { FULL_SRC_ATTRIBUTE } from '../agent/media-source'
 import { declaredSize, type PixelSize } from '../files/thumbnail'
 import type { ShownMedium } from '../files/media-viewer'
 import { t } from '../locales/text'
@@ -257,9 +258,12 @@ function sizeAttributes(size: PixelSize | null): string {
  * a click opens in the viewer to play. It is a tile, as an image is.
  */
 function attachmentVideo(id: string, attachment: MessageAttachment): string {
-  const video = `<video src="${escapeHtml(attachment.url)}" muted playsinline preload="metadata" aria-label="${escapeHtml(attachment.name)}"${sizeAttributes(declaredSize(attachment))}></video>`
+  // Name the link, not the decorative video: without a playback source the
+  // browser announces a video as unplayable even when its poster is ready.
+  const link = attachmentLink(id, attachment, ` class="message-video" aria-label="${escapeHtml(attachment.name)}"`)
+  const video = `<video ${FULL_SRC_ATTRIBUTE}="${escapeHtml(attachment.url)}" muted playsinline preload="none" aria-hidden="true"${sizeAttributes(declaredSize(attachment))}></video>`
   const mark = '<span class="media-play-mark" aria-hidden="true"></span>'
-  return `${attachmentLink(id, attachment, ' class="message-video"')}${video}${mark}</a>`
+  return `${link}${video}${mark}</a>`
 }
 
 /**
@@ -301,13 +305,30 @@ function blockMedium(id: string): MessageAttachment | null {
 }
 
 /**
+ * An attachment's image element: loads its thumbnail when available and carries
+ * `data-full-src` so hover previews, Copy/Save Image, and comments use the
+ * original. When rendered inside an external link (`standaloneFile`), it also
+ * carries `data-attachment-file` directly because no attachment `<a>` wraps it.
+ */
+function attachmentImage(attachment: MessageAttachment, alt: string, title = '', standaloneFile = false): string {
+  const src = attachment.thumbnailUrl ?? attachment.url
+  const full = attachment.thumbnailUrl && attachment.thumbnailUrl !== attachment.url
+    ? ` ${FULL_SRC_ATTRIBUTE}="${escapeHtml(attachment.url)}"`
+    : ''
+  const file = standaloneFile
+    ? ` ${ATTACHMENT_FILE_ATTRIBUTE}="${escapeHtml(JSON.stringify(attachmentFile(attachment)))}"`
+    : ''
+  return `<img src="${escapeHtml(src)}" alt="${escapeHtml(alt)}"${title}${full}${file}${sizeAttributes(declaredSize(attachment))} />`
+}
+
+/**
  * An attachment's image or video as a tile, its record's size its box before
  * its bytes arrive, which a click opens large.
  */
 function attachmentTile(id: string, attachment: MessageAttachment): string {
   if (attachment.mediaType.startsWith('video/'))
     return attachmentVideo(id, attachment)
-  const image = `<img src="${escapeHtml(attachment.url)}" alt="${escapeHtml(attachment.name)}"${sizeAttributes(declaredSize(attachment))} />`
+  const image = attachmentImage(attachment, attachment.name)
   return `${attachmentLink(id, attachment)}${image}</a>`
 }
 
@@ -503,7 +524,7 @@ const messageRenderer: RendererObject = {
     if (source.kind === 'url')
       return `<img src="${escapeHtml(source.src)}" alt="${escapeHtml(token.text)}"${title} />`
     const { attachment } = source
-    const image = `<img src="${escapeHtml(attachment.url)}" alt="${escapeHtml(token.text)}"${title}${sizeAttributes(declaredSize(attachment))} />`
+    const image = attachmentImage(attachment, token.text, title, openLinks > 0)
     // An image inside a link follows the link, as a web image does.
     return openLinks > 0 ? image : `${attachmentLink(source.id, attachment)}${image}</a>`
   },

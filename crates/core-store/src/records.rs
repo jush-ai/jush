@@ -57,7 +57,7 @@ use super::contents::{self, Hash, LEVEL};
 ///   it as `facts` ([`contexts_declared`]); and whose message from another
 ///   conversation names its sender's as the sender's `conversation`, where
 ///   format 26 names the plugin that sent it ([`conversations_sent`]);
-/// - format 24 is format 25 whose `user` blocks name the schedule's run that
+/// - format 24 is format 25 whose `user` and `steer` blocks name the schedule's run that
 ///   sent them as `schedule`, where format 25 names the plugin that sent
 ///   them as `sentBy`: the run reads as the schedules plugin's facts
 ///   ([`schedules_sent`]);
@@ -86,7 +86,8 @@ use super::contents::{self, Hash, LEVEL};
 /// senders, their format 22 assignments and their format 23 labels, each
 /// with comments as format 20 holds them. A block of any of them reads its
 /// assignments and labels as they are, its senders dropped and its comments
-/// as format 20's.
+/// as format 20's. The server also wrote product notices as `plugin` with
+/// `plugin` and `subject`, without a plugin message's `sentBy`.
 pub(crate) const FORMAT: i64 = 26;
 
 /// A value of at least this many bytes is a content. A shorter one costs
@@ -158,11 +159,7 @@ fn left_running(block: &Value) -> Option<&'static str> {
     if block["type"] != "tool_call" || block["status"] == "executing" || view["kind"] != "shell" || view["status"] != "running" {
         return None;
     }
-    let service = block["input"]
-        .as_str()
-        .and_then(|input| serde_json::from_str::<Value>(input).ok())
-        .and_then(|input| input["service"].as_bool())
-        .unwrap_or_default();
+    let service = block["input"].as_str().is_some_and(jush_shared_types::ShellCommand::starts_service);
     Some(if service { "service" } else { "command" })
 }
 
@@ -428,7 +425,7 @@ impl<'c> Codec<'c> {
             comments_placed(&mut value);
             senders_dropped(&mut value);
         }
-        if stored.format <= 24 {
+        if stored.format <= 24 && matches!(value["type"].as_str(), Some("user" | "steer")) {
             schedules_sent(&mut value);
         }
         if stored.format <= 25 {
@@ -466,9 +463,8 @@ fn times_unkept(block: &mut Value) {
 
 /// A block of format 25 or earlier as format 26 reads it: a `context` block
 /// says how a request sends it, as its source's name said, and what an
-/// instructions block's text holds is its facts. The pinned documents and
-/// Persistent mode's guidance were sources of the core, and are the plugins
-/// `pins` and `persistent-mode`.
+/// instructions block's text holds is its facts. Older host sources now belong to
+/// `conversations`, `pins` and `persistent-mode`.
 fn contexts_declared(block: &mut Value) {
     if block["type"] != "context" {
         return;
@@ -488,6 +484,7 @@ fn contexts_declared(block: &mut Value) {
         SIDE_QUESTIONS_SOURCE => (None, ContextBlockKind::SIDE_QUESTIONS),
         USER_TIME_SOURCE => (None, ContextBlockKind::USER_TIME),
         "instructions" => (None, kind(ContextRole::User, true, ContextPlace::Shared)),
+        "project_peers" => (Some("conversations"), ContextBlockKind::default()),
         "pinned_documents" => (Some("pins"), kind(ContextRole::User, true, ContextPlace::Agent)),
         "persistent_mode" => (Some("persistent-mode"), kind(ContextRole::Developer, true, ContextPlace::Turn)),
         _ => return,
@@ -507,6 +504,13 @@ pub(crate) fn conversations_sent(message: &mut Value) -> bool {
     let Value::Object(fields) = message else {
         return false;
     };
+    if let Some(event) = fields.get_mut("event")
+        && event["type"] == "plugin" && event.get("plugin").is_some() && event.get("subject").is_some()
+        && event.get("sentBy").is_none()
+    {
+        event["type"] = "plugin_notice".into();
+        return true;
+    }
     let Some(sender) = fields.get("sender").filter(|sender| sender.get("conversation").is_some()).cloned() else {
         return false;
     };
@@ -547,12 +551,17 @@ pub(crate) fn conversations_sent(message: &mut Value) -> bool {
                 number => (
                     format!("agent {number}"),
                     "that agent",
-                    format!("`jush conversation send {id} --agent {number}`"),
+                    if sender["id"] == conversation["id"] {
+                        format!("`jush conversation send {id}`")
+                    } else {
+                        format!("`jush conversation send {id} --agent {number}`")
+                    },
                 ),
             };
             let answered = if conversation["wakes"] == true {
                 format!(
-                    "When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to {back}; send to it with {answer} only what it needs before then."
+                    "The sender asked Jush for the main agent\u{2019}s last answer when this work ends.{} Use {answer} only for earlier updates.",
+                    if number == 0 { "" } else { " A stopped or reassigned sender gets no automatic reply." }
                 )
             } else {
                 format!("Your answers reach {back} only by {answer}.")
@@ -586,18 +595,18 @@ pub(crate) fn conversations_sent(message: &mut Value) -> bool {
     true
 }
 
-/// A block of format 24 or earlier as format 25 reads it: a `user` block's
-/// schedule run, its id, its schedule's id and name and when it fired, are
-/// the facts of the schedules plugin that sent it.
-fn schedules_sent(block: &mut Value) {
-    if block.get("type").and_then(Value::as_str) != Some("user") {
-        return;
+/// The same run mark was written on queued input, user blocks and steers.
+/// Notification is a delivery property, not part of the plugin's facts.
+pub(crate) fn schedules_sent(message: &mut Value) -> bool {
+    let Value::Object(fields) = message else { return false };
+    let Some(mut run) = fields.remove("schedule") else { return false };
+    let unread = run.as_object_mut().and_then(|facts| facts.remove("unread"));
+    let mut sent = serde_json::json!({ "plugin": "schedules", "facts": run });
+    if let Some(unread) = unread {
+        sent["unread"] = unread;
     }
-    if let Value::Object(fields) = block
-        && let Some(run) = fields.remove("schedule")
-    {
-        fields.insert("sentBy".to_owned(), serde_json::json!({ "plugin": "schedules", "facts": run }));
-    }
+    fields.insert("sentBy".to_owned(), sent);
+    true
 }
 
 /// A block of format 23 or earlier as format 24 reads it: the sender its

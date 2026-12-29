@@ -7,6 +7,7 @@
     "revokeFailed": "Could Not Revoke Device",
     "renameFailed": "Could Not Rename Device",
     "routeFailed": "Could Not Change the Route",
+    "accessFailed": "Could Not Change Access",
     "elevateFailed": "Could Not Request Administrator Rights",
     "elevationUnavailable": "No Prompt Shown",
     "elevationUnavailableMessage": "Windows can’t show a prompt on {device} right now.",

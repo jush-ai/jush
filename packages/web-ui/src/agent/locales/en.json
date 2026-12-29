@@ -51,6 +51,7 @@
       "fromAgent": "Message from agent",
       "fromConversation": "Message from conversation",
       "fromPlugin": "Message from plugin",
+      "pluginNotice": "Message from {plugin}",
       "finished": "Agent finished",
       "failed": "Agent failed",
       "stopped": "Agent stopped",
@@ -212,6 +213,11 @@
     "sendToConversation": "Send to Conversation",
     "sendToNew": "New Conversation",
     "sendFailed": "Could Not Send to Conversation"
+  },
+  "stopFailed": "Could Not Stop",
+  "stopSave": {
+    "title": "Save Not Confirmed",
+    "message": "The task in “{title}” stopped, but it may run after Jush restarts."
   },
   "subagents": {
     "mainAgent": "Main agent",
@@ -386,7 +392,9 @@
     "failed": "Couldn’t Read Workflows",
     "unavailable": "Workflows Unavailable",
     "gone": "This workflow is no longer in the project. Choose another.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Worker pool workflows can only be enabled from the project’s main directory."
   },
   "context": {
     "window": "Context window",
@@ -398,6 +406,7 @@
     "untilCompaction": "{tokens} until compaction",
     "afterTurn": "Available after the turn ends",
     "availableFrom": "Available from {from} context (now {now})",
+    "compactedByProvider": "The provider compacts automatically",
     "nothingToClear": "Nothing to clear",
     "usageLimits": "Usage limits",
     "refreshUsage": "Refresh usage",

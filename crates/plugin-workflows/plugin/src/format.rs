@@ -50,7 +50,8 @@ Fields:
   instructions  For the agent leading the conversation: when to use which profile and how to split the work. Optional.
   subagent_instructions  For every subagent of the conversation, the user's profiles' included, added to its system prompt after Jush's own and before its profile's instructions: what all of them share, such as when to message the lead. Optional.
   user_profiles  false keeps the user's own profiles out, so the conversation spawns only the workflow's. Optional, true by default; a profile of the workflow's takes the place of a user's of the same id.
-  board         Optional read-only task board for this conversation, updated by lead and subagents via `jush board`: false (off, default), true (built-in 5-column board: agent, task, status, elapsed, updated), or an object with:
+  pool          true turns on a project-wide worker pool: workers run as project conversations folded under a pinned Worker Pool row in the sidebar, shared by every conversation in the project alongside any board defined here. Only a user in the Workflow menu can enable or leave a pool workflow (never `jush workflows use`). Optional, false by default.
+  board         Optional read-only task board, updated via `jush board` (per conversation, or shared across the project when `pool: true`), isolated per workflow: false (off, default), true (built-in 5-column board: agent, task, status, elapsed, updated), or an object with:
     enabled       true by default; false turns the board off while keeping its schema checked.
     title         Optional single-line window title (max 64 chars); defaults to Task Board.
     columns       Required list of columns when enabled. Each has:
@@ -115,6 +116,11 @@ pub struct Workflow {
     #[serde(default = "user_profiles_default")]
     #[garde(skip)]
     pub user_profiles: bool,
+    /// Whether this workflow enables a project-wide worker pool shared across
+    /// every conversation in the project.
+    #[serde(default)]
+    #[garde(skip)]
+    pub pool: bool,
     /// Optional task board enabled by this workflow.
     #[serde(default)]
     #[garde(dive)]
@@ -357,7 +363,7 @@ fn one_line(value: &str, _: &()) -> garde::Result {
     Ok(())
 }
 
-/// The same rule as a user profile's name (`crates/core/src/subagents.rs`),
+/// The same rule as a user profile's name (`crates/plugin-subagents/plugin/src/preferences.rs`),
 /// whose limit of 40 characters that crate owns.
 fn profile_id(value: &str, _: &()) -> garde::Result {
     let mut chars = value.chars();

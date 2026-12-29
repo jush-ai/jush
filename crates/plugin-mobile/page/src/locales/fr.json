@@ -1,6 +1,38 @@
 {
   "window": { "name": "Simulateurs" },
-  "open": { "listFailed": "Impossible de charger les simulateurs", "loading": "Chargement des simulateurs…", "none": "Aucun simulateur", "here": "Ouvert", "running": "En cours", "elsewhere": "Une autre conversation l’a ouvert.", "unavailable": "Non disponible", "opening": "Ouverture de {name}…", "booting": "Démarrage de {name}…" },
+  "open": { "listFailed": "Impossible de charger les simulateurs", "loading": "Chargement des simulateurs…", "none": "Aucun simulateur", "here": "Ouvert", "running": "En cours", "elsewhere": "Une autre conversation l’a ouvert.", "unavailable": "Non disponible", "opening": "Ouverture de {name}…", "booting": "Démarrage de {name}…", "phoneScreen": "Écran du téléphone", "newVirtualDisplay": "Nouvel écran virtuel" },
+  "virtualDisplay": { "name": "{phone} · Écran virtuel {number}", "new": "{phone} · Écran virtuel" },
+  "settings": {
+    "keywords": "simulateur, émulateur, téléphone, Android, iPhone, saisie humaine, toucher, balayer, human input",
+    "humanInput": "Saisie humaine",
+    "humanInputDescription": "L’agent et Skydive touchent, balaient et écrivent au rythme et avec les gestes d’une personne. S’applique aux appareils ouverts à partir de maintenant.",
+    "connectPhone": "Connecter un téléphone…",
+    "phonesOn": "Téléphones sur {device}",
+    "loadingPhones": "Chargement des téléphones…",
+    "phonesFailed": "Impossible de charger les téléphones",
+    "noPhones": "Aucun téléphone",
+    "disconnect": "Déconnecter",
+    "trouble": { "unauthorized": "Autorisez le débogage sur le téléphone", "offline": "Hors ligne", "not-answering": "Ne répond pas" }
+  },
+  "connect": {
+    "title": "Connecter un téléphone à {device}",
+    "way": "Mode de connexion",
+    "qrCode": "Code QR",
+    "pairingCode": "Code d’association",
+    "address": "Adresse",
+    "qrCodeHint": "Sur le téléphone, ouvrez « Options pour les développeurs › Débogage sans fil › Associer l’appareil avec un QR code ». Le téléphone et {device} doivent être sur le même réseau.",
+    "waiting": "En attente du téléphone…",
+    "scanFailed": "Impossible d’associer le téléphone. Réessayez, puis scannez le nouveau code QR.",
+    "pairingCodeHint": "Sur le téléphone, ouvrez « Options pour les développeurs › Débogage sans fil › Associer l’appareil avec un code d’association », puis saisissez ce qui s’affiche.",
+    "addressHint": "Pour un téléphone déjà associé. Saisissez l’adresse IP et le port affichés dans « Débogage sans fil ».",
+    "pairedHint": "Le téléphone est associé, mais {device} ne l’a pas trouvé sur le réseau. Saisissez l’adresse IP et le port affichés dans « Débogage sans fil ».",
+    "addressField": "Adresse IP et port",
+    "badAddress": "Saisissez l’adresse IP et le port tels que le téléphone les affiche.",
+    "badCode": "Saisissez les six chiffres affichés sur le téléphone.",
+    "cancel": "Annuler",
+    "retry": "Réessayer",
+    "connect": "Connecter"
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Pivoter à gauche",
@@ -45,7 +77,9 @@
     "control": "Le simulateur n’a pas pu le faire",
     "open": "Impossible d’ouvrir le simulateur",
     "save": "Impossible d’enregistrer le fichier",
-    "deviceFilesUnreachable": "Les fichiers de l’appareil sont inaccessibles pour le moment."
+    "deviceFilesUnreachable": "Les fichiers de l’appareil sont inaccessibles pour le moment.",
+    "setHumanInput": "Impossible de modifier la saisie humaine",
+    "disconnectPhone": "Impossible de déconnecter le téléphone"
   },
   "reasons": {
     "invalid_input": "Le simulateur ne peut pas accepter cela.",
@@ -62,6 +96,9 @@
     "io_error": "Le fichier n’a pas pu être écrit sur l’appareil.",
     "driver_error": "Le simulateur n’a pas pu le faire.",
     "device_lost": "Le simulateur s’est arrêté.",
+    "adb_missing": "Cet appareil n’a pas adb.",
+    "pairing_failed": "Le téléphone n’a pas accepté le code. Obtenez-en un nouveau sur le téléphone et réessayez.",
+    "phone_unreachable": "L’appareil ne peut pas joindre ce téléphone. Vérifiez que les deux sont sur le même réseau et que le téléphone autorise le débogage.",
     "cancelled": "La demande a été annulée.",
     "mobile_unavailable": "Les simulateurs n’ont pas pu démarrer sur cet appareil.",
     "capture_failed": "L’écran du simulateur n’a pas pu être affiché.",

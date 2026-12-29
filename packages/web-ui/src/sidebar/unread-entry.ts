@@ -40,14 +40,16 @@ function compare(a: EntryPlace, b: EntryPlace): number {
  * urgent and then the latest first, else those that run, the latest first.
  */
 function lineUp(rows: readonly EntrySource[]): { kind: 'unread' | 'running'; places: EntryPlace[] } {
+  // Pool worker conversations stay out of the sidebar's unread/running cycle.
+  const eligible = rows.filter((row) => !row.pool)
   const place = (row: EntrySource, rank: number): EntryPlace => ({ id: row.id, rank, updatedAt: row.updatedAt })
-  const news = rows.flatMap((row) => {
+  const news = eligible.flatMap((row) => {
     const rank = newsRank(row)
     return rank === null ? [] : [place(row, rank)]
   })
   if (news.length > 0)
     return { kind: 'unread', places: news.toSorted(compare) }
-  return { kind: 'running', places: rows.filter((row) => isRunning(row.status)).map((row) => place(row, 0)).toSorted(compare) }
+  return { kind: 'running', places: eligible.filter((row) => isRunning(row.status)).map((row) => place(row, 0)).toSorted(compare) }
 }
 
 /** What the entry says of `rows`. */
@@ -57,7 +59,7 @@ export function unreadEntry(rows: readonly EntrySource[]): UnreadEntry {
     return { kind: 'idle' }
   return kind === 'unread'
     ? { kind, count: places.length, tone: NEWS_TONES[places[0].rank] }
-    : { kind, count: places.length, working: rows.some((row) => row.status === 'active') }
+    : { kind, count: places.length, working: rows.some((row) => !row.pool && row.status === 'active') }
 }
 
 /**

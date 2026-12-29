@@ -52,6 +52,12 @@ export interface BoardRow {
   updatedAt: string
 }
 
+/** The column the user picked, even if the workflow no longer has it. */
+export interface BoardSort {
+  columnId: string
+  direction: 'asc' | 'desc'
+}
+
 export interface ConversationBoard {
   /** Whether the chosen workflow has the board now; false while rows of an earlier one remain. */
   enabled: boolean
@@ -60,5 +66,7 @@ export interface ConversationBoard {
   /** The workflow's title; null for the window's own. */
   title: string | null
   columns: BoardColumn[]
+  /** In insertion order. Only the view applies the sort. */
   rows: BoardRow[]
+  sort?: BoardSort
 }

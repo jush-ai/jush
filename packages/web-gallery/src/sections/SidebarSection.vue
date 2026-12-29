@@ -19,6 +19,7 @@ import GallerySettingsFull from '../components/GallerySettingsFull.vue'
 import GallerySpecimen from '../components/GallerySpecimen.vue'
 import AppSidebar from '@jush-agent/web-ui/sidebar/AppSidebar.vue'
 import SidebarUnreadEntry from '@jush-agent/web-ui/sidebar/SidebarUnreadEntry.vue'
+import GalleryPoolSidebar from '../components/GalleryPoolSidebar.vue'
 import { FRAME_INPUT, USER_ACTION_EVENTS } from '@jush-agent/web-ui/ui/user-input'
 import type { UnreadEntry } from '@jush-agent/web-ui/sidebar/unread-entry'
 import ChatSession from '@jush-agent/web-ui/agent/ChatSession.vue'
@@ -42,7 +43,7 @@ import { appOverlayStore } from '@jush-agent/web-ui/overlay/appOverlay'
 import { providePageHost, sidebarEntries, withPluginSections } from '@jush-agent/web-ui/plugins/page'
 import { PLUGIN_PAGES } from '../generated/pages'
 import { createSettingsState } from '../fixtures/settings'
-import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
+import { galleryPageHost, openExaSignIn, skillsPlugin, simulatorsPlugin, webPlugin } from '../fixtures/plugins'
 import { productWould } from '../product-would'
 import WorkspaceSwitcher from '@jush-agent/web-ui/workspaces/WorkspaceSwitcher.vue'
 import { groupDot, type DotSource } from '@jush-agent/web-ui/sidebar/conversation-dot'
@@ -185,7 +186,7 @@ function addConversations(): void {
 const settings = createSettingsState()
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web) },
+    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web), mobile: simulatorsPlugin(settings.simulators) },
     { openLink: openExaSignIn },
   ),
 )
@@ -1337,6 +1338,15 @@ onBeforeUnmount(() => {
           </div>
         </GallerySpecimen>
       </div>
+    </GallerySection>
+
+    <GallerySection
+      title="Worker Pool"
+      note="A project running a pool-enabled workflow gains a pinned Worker Pool folder as its first child, folded by default. Its running dot and count reserve a fixed width so starting or finishing workers never shifts layout. Finished workers vanish immediately from the active list—staying visible only while open until navigating away—and move to the folder’s own searchable Pool History popover, excluded from Unread and Archived."
+    >
+      <GallerySpecimen wide variant="live · expand Worker Pool, open Pool History, right-click for pool actions">
+        <GalleryPoolSidebar />
+      </GallerySpecimen>
     </GallerySection>
 
     <GallerySection

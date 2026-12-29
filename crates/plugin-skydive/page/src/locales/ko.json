@@ -1,0 +1,44 @@
+{
+  "window": { "name": "Skydive" },
+  "state": { "working": "작업 중", "stopped": "중지됨", "failed": "실패" },
+  "stop": "중지",
+  "send": "보내기",
+  "message": "Skydive에 메시지 보내기",
+  "speakers": { "agent": "에이전트", "user": "나", "skydive": "Skydive" },
+  "region": {
+    "connecting": "기기에 연결하는 중…",
+    "downloading": "다운로드 중…",
+    "screen": "화면을 기다리는 중…",
+    "waiting": "기기를 기다리는 중…",
+    "couldntShow": "화면을 표시할 수 없음",
+    "unsupported": "이 브라우저에서는 실시간 비디오를 표시할 수 없습니다."
+  },
+  "failures": {
+    "send": "메시지를 보낼 수 없음",
+    "stop": "작업을 중지할 수 없음"
+  },
+  "reasons": {
+    "invalid_input": "Skydive가 해당 내용을 받을 수 없습니다.",
+    "task_not_found": "이 작업의 파일이 더 이상 기기에 없습니다.",
+    "surface_gone": "이 작업이 조작하던 화면이 더 이상 열려 있지 않습니다.",
+    "task_failed": "Skydive가 계속할 수 없었습니다.",
+    "io_error": "기기에서 작업을 시작할 수 없었습니다.",
+    "cancelled": "요청이 취소되었습니다.",
+    "skydive_unavailable": "이 기기에서 Skydive를 시작할 수 없었습니다.",
+    "picture_failed": "기기가 화면을 보낼 수 없었습니다.",
+    "conversation_not_found": "이 대화가 더 이상 존재하지 않습니다.",
+    "conversation_archived": "이 대화는 보관되었습니다.",
+    "conversation_busy": "대화가 사용 중입니다. 잠시 후 다시 시도하십시오.",
+    "device_stopped": "기기가 중지되었습니다.",
+    "device_offline": "기기가 오프라인입니다.",
+    "device_not_found": "해당 기기가 더 이상 존재하지 않습니다.",
+    "cloud_unavailable": "지금은 클라우드를 사용할 수 없습니다.",
+    "cloud_resetting": "클라우드를 재설정하는 중입니다.",
+    "cloud_capacity": "지금은 클라우드에 여유가 없습니다.",
+    "cloud_crash_loop": "클라우드가 계속 중지됩니다.",
+    "device_operation_failed": "기기에서 수행할 수 없었습니다.",
+    "unknown_plugin_method": "이 페이지가 오래되었습니다. 새로고침하십시오.",
+    "plugin_disabled": "Skydive가 꺼져 있습니다."
+  },
+  "status": "기기가 상태 {status}(으)로 응답했습니다."
+}

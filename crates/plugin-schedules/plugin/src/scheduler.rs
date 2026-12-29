@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use jush_conversation_list_protocol::listed;
-use jush_plugin_interface::{AgentFacts, EndedTurn, PluginError, PluginPort, Scope, conversation_name};
+use jush_plugin_interface::{AgentFacts, SavedRest, PluginError, PluginPort, Scope, conversation_name};
 use jush_shared_types::{Attribution, NodeId, ScheduleId, ScheduleRunId, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
 use rand::RngCore;
@@ -29,13 +29,13 @@ use serde_json::{Map, Value};
 use crate::message;
 use crate::plan::{self, Plan, PlanError};
 use crate::protocol::{
-    AgentTurn, ConversationSchedule, IfBusy, LastRun, MonthDay, NEW_NAME, Repeat, RepeatUnit, RunCause, RunNote,
+    AgentTurn, ConversationSchedule, LastRun, MonthDay, NEW_NAME, Repeat, RepeatUnit, RunCause, RunNote,
     RunState, ScheduleAgent, ScheduleDto, SchedulePatch, ScheduleRunDto, SchedulesState, Task, Timing, Trigger,
     Weekday,
 };
-use crate::runs::{self, Admit, Fired, Payload};
-use crate::store::{self, DayCount, Record, Run, Stored};
-use crate::{State, ToServer, now};
+use crate::runs::{self, retry};
+use crate::store::{self, Body, DayCount, PendingFinish, Record, Run, Stored};
+use crate::{State, Target, ToServer, now};
 
 /// Why a change of a schedule was refused.
 #[derive(Debug, thiserror::Error)]
@@ -104,7 +104,7 @@ enum Save {
 }
 
 /// A new secret: 32 random bytes in URL-safe base64.
-fn new_secret() -> String {
+pub fn new_secret() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -178,11 +178,11 @@ pub(crate) fn uncount_run(record: &mut Record, at: Timestamp) {
 /// The day's count of the runs `record` keeps, of the day that holds `now`
 /// in its time zone: those not skipped. What a new time zone counts from.
 fn recount(record: &Record, now: Timestamp) -> Option<DayCount> {
-    let (start, _) = today(record, now)?;
+    let (start, until) = today(record, now)?;
     let ran = record
         .runs
         .iter()
-        .filter(|run| run.at >= start && run.state != RunState::Skipped)
+        .filter(|run| run.at >= start && run.at < until && run.state != RunState::Skipped)
         .count();
     Some(DayCount { start, ran: u32::try_from(ran).unwrap_or(u32::MAX) })
 }
@@ -193,7 +193,7 @@ fn recount(record: &Record, now: Timestamp) -> Option<DayCount> {
 pub(crate) fn limit_reached(record: &Record, now: Timestamp) -> Option<Timestamp> {
     let limit = record.max_runs_per_day?;
     let (start, tomorrow) = today(record, now)?;
-    let ran = record.day.filter(|day| day.start == start).map_or(0, |day| day.ran);
+    let ran = record.day.filter(|day| day.start == start).or_else(|| recount(record, now)).map_or(0, |day| day.ran);
     (ran >= limit).then_some(tomorrow)
 }
 
@@ -205,13 +205,13 @@ pub(crate) fn hold_back(record: &mut Record, now: Timestamp, calls: u32) -> bool
     let Some(limit) = record.max_runs_per_day else {
         return false;
     };
-    let Some((start, _)) = today(record, now) else {
+    let Some((start, until)) = today(record, now) else {
         return false;
     };
     let held = record
         .runs
         .iter_mut()
-        .find(|run| run.at >= start && matches!(run.note, Some(RunNote::Limit { .. })));
+        .find(|run| run.at >= start && run.at < until && matches!(run.note, Some(RunNote::Limit { .. })));
     match held {
         Some(run) => {
             let Some(RunNote::Limit { calls: count, .. }) = &mut run.note else {
@@ -220,7 +220,7 @@ pub(crate) fn hold_back(record: &mut Record, now: Timestamp, calls: u32) -> bool
             if calls == 0 {
                 return false;
             }
-            *count += calls;
+            *count = count.saturating_add(calls);
         }
         None => record.push_run(runs::skipped(runs::cause_of(&record.trigger), now, RunNote::Limit { limit, calls })),
     }
@@ -353,7 +353,7 @@ impl State {
             trigger: record.trigger.clone(),
             time_zone: record.time_zone.clone(),
             max_runs_per_day: record.max_runs_per_day,
-            if_busy: record.if_busy,
+            unread: record.unread,
             prompt: record.prompt.clone(),
             paused: record.paused,
             next_at: self.next_fire(&stored.id, record, archived, now()),
@@ -362,7 +362,7 @@ impl State {
             agent: agent_of(record, agents),
             created_in: record.created_in.clone(),
             edited_in: record.edited_in.clone(),
-            runs: record.runs.iter().map(run_dto).collect(),
+            runs: record.runs.iter().take(crate::protocol::RUNS_KEPT).map(run_dto).collect(),
         }
     }
 
@@ -436,7 +436,7 @@ impl State {
     /// last try, recorded or not, and at once before its first.
     pub(crate) fn watch_due(&self, id: &ScheduleId, record: &Record, every_minutes: u32) -> jiff::Timestamp {
         let recorded = record.watch.as_ref().map(|watch| watch.checked_at);
-        let tried = self.tried.borrow().get(id).copied();
+        let tried = self.tried.borrow().get(id).copied().filter(|at| *at >= record.since);
         match recorded.max(tried) {
             Some(last) => Plan::every(every_minutes, last.to_jiff())
                 .next_after(last.to_jiff())
@@ -495,10 +495,10 @@ impl State {
                 Err(_) => "UTC".into(),
             },
             max_runs_per_day: None,
-            if_busy: IfBusy::Queue,
+            unread: false,
             prompt: String::new(),
             paused: false,
-            archived: held,
+            held,
             since: now,
             watch: None,
             created_at: now,
@@ -514,6 +514,8 @@ impl State {
             day: None,
             last_time: None,
             last_done: None,
+            last_finish: None,
+            finishes: Vec::new(),
             deliveries: Vec::new(),
             runs: Vec::new(),
         };
@@ -533,18 +535,24 @@ impl State {
         port: &PluginPort,
         conversation: &ConversationId,
         id: &ScheduleId,
-        patch: SchedulePatch,
         new_secret: bool,
         by: Option<AgentTurn>,
+        edit: impl Fn(&Record) -> Result<SchedulePatch, PluginError>,
     ) -> Result<(ScheduleDto, Option<String>), ScheduleError> {
-        let _changing = self.changing.lock().await;
-        let stored = self.owned(port, conversation, id).await?;
-        self.save(port, stored, patch, Save::Edit { new_secret }, by).await
+        // The product can hold or release the trigger on its own writer.
+        // Reapply task edits to the winning list, not a stale whole list.
+        loop {
+            let _changing = self.changing.lock().await;
+            let stored = self.owned(port, conversation, id).await?;
+            let patch = edit(&stored.record)?;
+            let result = self.save(port, stored, patch, Save::Edit { new_secret }, by.clone()).await;
+            match result {
+                Err(ScheduleError::Plugin(PluginError::Port { refusal: jush_plugin_interface::PortRefusal::Conflict })) => continue,
+                result => return result,
+            }
+        }
     }
 
-    /// Applies `patch` to `stored`, checks the whole, and writes it; a
-    /// change of what it does, anything but whether it is on, names `by` as
-    /// its last editor. The caller holds the lock.
     async fn save(
         &self,
         port: &PluginPort,
@@ -582,8 +590,8 @@ impl State {
         if let Some(limit) = patch.max_runs_per_day {
             schedule.max_runs_per_day = limit;
         }
-        if let Some(if_busy) = patch.if_busy {
-            schedule.if_busy = if_busy;
+        if let Some(unread) = patch.unread {
+            schedule.unread = unread;
         }
         if let Some(prompt) = patch.prompt {
             schedule.prompt = prompt;
@@ -675,31 +683,20 @@ impl State {
         // off, or over, never fires.
         let revived = before.over(now) && !schedule.over(now);
         let resumed = before.paused && !schedule.paused;
-        if new || before.trigger != schedule.trigger || before.time_zone != schedule.time_zone || resumed || revived {
-            schedule.since = now;
+        if !new && (before.trigger != schedule.trigger || before.time_zone != schedule.time_zone || resumed || revived) {
+            schedule.restart(now);
         }
-        // A watch whose command changed, or that was turned on or given a
-        // new end after its end came, records its output first: a change
-        // while it was off fires nothing.
-        let command = |trigger: &Trigger| match trigger {
-            Trigger::Change { command, .. } => Some(command.clone()),
-            _ => None,
-        };
-        if command(&before.trigger) != command(&schedule.trigger) || resumed || revived {
-            schedule.watch = None;
-        }
-        // A pause or another trigger drops what was pending, before the
-        // change is written, so nothing from before it fires.
-        let drops = !new && ((schedule.paused && !before.paused) || before.trigger != schedule.trigger);
+        let drops = !new && ((schedule.paused && !before.paused) || before.since != schedule.since
+            || before.trigger != schedule.trigger || before.time_zone != schedule.time_zone);
         if drops {
-            self.drop_pending(&id);
+            schedule.watch = None;
+            schedule.finishes.clear();
         }
         let url = matches!(schedule.trigger, Trigger::Url {});
         let replaced = matches!(save, Save::Edit { new_secret: true });
         if replaced && !url {
             return Err(ScheduleError::NoSecret);
         }
-        let has_secret = !new && store::secret(port, &id).await?.is_some();
         schedule.updated_at = now;
         // The server finds the user whose core holds the schedule a URL
         // names before the schedule is written, so its first call finds it.
@@ -708,19 +705,16 @@ impl State {
                 .await
                 .map_err(PluginError::from)?;
         }
-        let mut secret_shown = None;
-        if url && (!has_secret || replaced) {
-            let secret = new_secret();
-            store::set_secret(port, &id, Some(secret.clone())).await?;
-            secret_shown = Some(secret);
-        } else if !url && has_secret {
-            store::set_secret(port, &id, None).await?;
-        }
-        let revision = (!new).then_some(stored.revision);
-        stored.revision = store::write(port, &id, &stored.record, revision).await?;
-        if drops {
-            store::drop_calls(port, &id).await?;
-        }
+        let secret = if url || matches!(before.trigger, Trigger::Url {}) {
+            store::change_secret(port, &id, url, replaced).await?
+        } else { None };
+        let show = matches!(secret, Some(crate::SecretChange::Rotate { .. }));
+        let calls = if drops && matches!(before.trigger, Trigger::Url {}) {
+            store::release(port, &id, None).await?
+        } else { vec![] };
+        stored.revision = store::save(port, &stored, calls, secret).await?;
+        let secret_shown = if show { store::secret(port, &id).await? } else { None };
+        if drops { self.drop_pending(&id) }
         self.tried.borrow_mut().remove(&id);
         self.changed(port).await;
         Ok((self.dto_of(port, &stored).await?, secret_shown))
@@ -746,9 +740,9 @@ impl State {
 
     /// Removes the schedule `stored`: what the plugin holds of it in memory
     /// goes, and the server forgets its URL. The caller holds the lock.
-    async fn remove(&self, port: &PluginPort, stored: &Stored) -> Result<(), PluginError> {
-        self.forget(&stored.id);
+    pub(crate) async fn remove(&self, port: &PluginPort, stored: &Stored) -> Result<(), PluginError> {
         store::remove(port, stored).await?;
+        self.forget(&stored.id);
         let deleted = serde_json::to_value(ToServer::Deleted { schedule: stored.id.clone() }).expect("a message encodes");
         // A failure leaves a URL the server routes to this core, which
         // refuses its calls.
@@ -767,35 +761,6 @@ impl State {
         self.tried.borrow_mut().remove(id);
     }
 
-    /// Deletes the schedule `id` of `conversation`, as it ends or is spent,
-    /// while `still` holds of it as it is then: one set anew meanwhile
-    /// stays. A failure is logged, and the schedule stays.
-    pub(crate) async fn delete_spent(
-        &self,
-        port: &PluginPort,
-        conversation: &ConversationId,
-        id: &ScheduleId,
-        still: impl FnOnce(&Record) -> bool,
-    ) {
-        let deleted = async {
-            let _changing = self.changing.lock().await;
-            let stored = self.owned(port, conversation, id).await?;
-            if !still(&stored.record) {
-                return Ok(false);
-            }
-            self.remove(port, &stored).await?;
-            Ok::<_, ScheduleError>(true)
-        }
-        .await;
-        match deleted {
-            Ok(true) => self.changed(port).await,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(event = "schedule.spent_not_deleted", %conversation, schedule = %id, %error, "a spent schedule stays");
-            }
-        }
-    }
-
     /// `jush schedule run`: a run whatever the timing, the daily limit or
     /// whether the schedule is paused, of the repeat's task `task`, which
     /// may be left out when the repeat has only one. Answers the schedule
@@ -807,7 +772,8 @@ impl State {
         id: &ScheduleId,
         task: Option<String>,
     ) -> Result<(Stored, Run), ScheduleError> {
-        let stored = self.owned(port, conversation, id).await?;
+        let _changing = self.changing.lock().await;
+        let mut stored = self.owned(port, conversation, id).await?;
         let task = match (runs::tasks_of(&stored.record.trigger), task) {
             (None, None) => None,
             (None, Some(_)) => return Err(ScheduleError::NoTasks),
@@ -820,16 +786,15 @@ impl State {
         if task.is_some_and(|task| jush_shared_types::is_blank(&task.prompt)) {
             return Err(ScheduleError::NoMessage);
         }
-        let fired = Fired {
-            cause: RunCause::Now,
-            at: now(),
-            task: task.map(|task| task.id.clone()),
-            payload: Payload::None,
-        };
-        let run = self
-            .fire(port, &stored.id, fired, |_| Admit::Run)
-            .await
-            .ok_or(ScheduleError::NotRecorded)?;
+        let task = task.map(|task| task.id.clone());
+        let run = stored.record.start_text(RunCause::Now, now(), task, message::Extra::None);
+        stored.revision = store::commit(port, &stored, vec![]).await.map_err(|error| {
+            tracing::warn!(event = "schedule_run.start_failed", schedule = %id, %error);
+            ScheduleError::NotRecorded
+        })?;
+        drop(_changing);
+        self.work(id);
+        self.changed(port).await;
         Ok((stored, run))
     }
 
@@ -844,17 +809,10 @@ impl State {
     /// and an end that did comes after it.
     pub(crate) async fn follow(&self, port: PluginPort) {
         self.opened.send_replace(Some(port.clone()));
-        self.settle_left(&port).await;
-        self.resume_calls(&port).await;
+        let mut first = true;
         loop {
-            let next = match self.fire_due(&port).await {
-                Ok(next) => next,
-                Err(error) => {
-                    // The next change or the next start reads them again.
-                    tracing::warn!(event = "schedules.read_failed", %error, "the schedules were not read");
-                    None
-                }
-            };
+            let Some(next) = retry(&port, "read triggers", || self.fire_due(&port, first)).await else { break };
+            first = false;
             let wait = next.map(|next| {
                 Duration::try_from(next.to_jiff().duration_since(now().to_jiff())).unwrap_or(Duration::ZERO)
             });
@@ -880,48 +838,43 @@ impl State {
     /// and answers the nearest next time or end. A schedule whose
     /// conversation is gone goes with it, and one whose conversation was
     /// archived or restored since the last look follows that first.
-    async fn fire_due(&self, port: &PluginPort) -> Result<Option<Timestamp>, PluginError> {
+    async fn fire_due(&self, port: &PluginPort, first: bool) -> Result<Option<Timestamp>, PluginError> {
         let now = now();
         let mut nearest: Option<Timestamp> = None;
         let mut keep = |at: Timestamp| nearest = Some(nearest.map_or(at, |nearest| nearest.min(at)));
-        let mut conversations: HashMap<ConversationId, Option<bool>> = HashMap::new();
+        let mut targets = HashMap::new();
         for stored in store::all(port).await? {
-            let conversation = &stored.record.conversation;
-            let archived = match conversations.get(conversation) {
-                Some(archived) => *archived,
-                None => {
-                    let archived = archived(port, conversation).await?;
-                    conversations.insert(conversation.clone(), archived);
-                    archived
-                }
-            };
-            let Some(archived) = archived else {
-                self.delete_spent(port, conversation, &stored.id, |_| true).await;
-                continue;
-            };
-            // Its next look, which this wakes, reads it as it is now.
-            if stored.record.archived != archived {
-                self.follow_archive(port, &stored.id, archived).await?;
-                continue;
-            }
             let record = &stored.record;
-            let over = record.over(now);
-            // One whose end ran waits for a new end, which `edit` sets.
-            if over && record.ended {
-                continue;
+            if !record.finishes.is_empty() || record.runs.iter().any(|run| run.input.is_some()) || (first && record.working()) {
+                self.work(&stored.id);
             }
-            if let Some(end) = record.ends_at
-                && !over
-            {
-                keep(end);
-            }
-            if record.on(archived) {
-                self.fire_trigger(port, &stored, now, &mut keep).await?;
-            }
-            if over {
-                self.end_schedule(port, &stored, archived).await?;
+            let attempt = async {
+                let to = record.target();
+                let target = match targets.get(&to) {
+                    Some(target) => *target,
+                    None => {
+                        let target = record.availability(port).await?;
+                        targets.insert(to, target);
+                        target
+                    }
+                };
+                if target == Target::Gone || record.held != (target != Target::Active) {
+                    return self.follow_target(port, &stored.id).await;
+                }
+                if record.over(now) && record.ended { return Ok(()) }
+                if let Some(end) = record.ends_at.filter(|end| *end > now) { keep(end) }
+                if record.on(false) { self.fire_trigger(port, &stored, now, &mut keep).await? }
+                if record.over(now) { self.end_schedule(port, &stored).await? }
+                Ok(())
+            }.await;
+            if let Err(error) = attempt {
+                tracing::warn!(event = "schedule.deferred", schedule = %stored.id, %error);
+                // Retry this occurrence on the next pass. A failed write
+                // must not postpone another schedule's earlier deadline.
+                keep(Timestamp::truncate(now.to_jiff() + jiff::SignedDuration::from_secs(1)));
             }
         }
+        if first { self.resume_calls(port).await? }
         Ok(nearest)
     }
 
@@ -948,15 +901,25 @@ impl State {
                 let Ok(plan) = Plan::new(timing, &record.time_zone, record.since.to_jiff()) else {
                     return Ok(());
                 };
-                let mut after = record.last_time.unwrap_or(record.since).to_jiff();
-                let read = record.set_at();
-                // Each task due runs as its own run, once for its latest
-                // missed time; in time order, so the last fired is the
-                // latest.
-                for (due, task) in plan.due(after, upto.to_jiff()) {
-                    let fired = Fired::time(Timestamp::truncate(due), task.map(str::to_owned));
-                    self.fire(port, &stored.id, fired, |fresh| Admit::when(fresh.set_at() == read)).await;
-                    after = after.max(due);
+                let cursor = record.last_time.unwrap_or(record.since).max(record.since);
+                let mut after = cursor.to_jiff();
+                let due = plan.due(after, upto.to_jiff());
+                if !due.is_empty() {
+                    let recorded = self.change(port, &stored.id, |fresh| {
+                        if !fresh.on(false) || fresh.since != record.since || fresh.trigger != record.trigger
+                            || fresh.ends_at != record.ends_at || fresh.time_zone != record.time_zone
+                            || fresh.last_time.unwrap_or(fresh.since).max(fresh.since) != cursor
+                        { return None }
+                        for (at, task) in due {
+                            after = after.max(at);
+                            fresh.start_text(RunCause::Time, Timestamp::truncate(at), task.map(str::to_owned), message::Extra::None);
+                        }
+                        Some(())
+                    }).await?;
+                    if recorded.is_some() {
+                        self.work(&stored.id);
+                        self.changed(port).await;
+                    } else { self.rearm() }
                 }
                 if !over && let Some(next) = plan.next_after(after) {
                     keep(Timestamp::truncate(next));
@@ -973,11 +936,15 @@ impl State {
                     // The limit holds back the command only once it is
                     // due; until then nothing was skipped.
                     Some(tomorrow) if due <= now => {
-                        self.count_held_back(port, &stored.id, 0).await?;
+                        let changed = self.change(port, &stored.id, |fresh| {
+                            (fresh.since == record.since && fresh.live(false, now) && limit_reached(fresh, now).is_some()
+                                && hold_back(fresh, now, 0)).then_some(())
+                        }).await?;
+                        if changed.is_some() { self.changed(port).await }
                         keep(tomorrow);
                     }
                     Some(_) => keep(due),
-                    None if due <= now => self.start_watch(&stored.id),
+                    None if due <= now => self.start_watch(&stored.id, record.since),
                     None => keep(due),
                 }
             }
@@ -998,149 +965,126 @@ impl State {
     /// the URL's calls that came before the end, and wait for their burst's
     /// quiet or a run's end, start their run first, and the end waits until
     /// no run of the schedule works, whose end passes the scheduler again.
-    async fn end_schedule(&self, port: &PluginPort, stored: &Stored, archived: bool) -> Result<(), PluginError> {
+    async fn end_schedule(&self, port: &PluginPort, stored: &Stored) -> Result<(), PluginError> {
         let record = &stored.record;
-        let Some(end) = record.ends_at else {
-            return Ok(());
-        };
-        self.drop_pending(&stored.id);
-        let read = record.set_at();
-        if !record.on(archived) {
-            tracing::info!(event = "schedule.ended_off", schedule = %stored.id, conversation = %record.conversation, "a schedule that was off reached its end");
-            self.delete_spent(port, &record.conversation, &stored.id, |fresh| fresh.set_at() == read).await;
+        let Some(end) = record.ends_at else { return Ok(()) };
+        if record.working() || !record.finishes.is_empty() { return Ok(()) }
+        if record.on(false) && matches!(record.trigger, Trigger::Url {}) && self.burst(port, &stored.id, None).await? {
             return Ok(());
         }
-        if matches!(record.trigger, Trigger::Url {}) {
-            let calls = store::take_calls(port, &stored.id).await?;
-            if !calls.is_empty() {
-                // They came before the end, and run before it.
-                let fired = Fired { cause: RunCause::Url, at: now(), task: None, payload: Payload::Calls(calls) };
-                self.fire(port, &stored.id, fired, |_| Admit::Run).await;
-                return Ok(());
-            }
-        }
-        if record.working() {
-            return Ok(());
-        }
-        let done_of = match &record.trigger {
-            Trigger::Done { conversation } => listed(port, conversation)
-                .await
-                .ok()
-                .flatten()
-                .map(|facts| conversation_name(conversation, facts.title.as_deref())),
-            _ => None,
-        };
-        let trigger = message::trigger_words(record, done_of.as_deref());
-        let fired = Fired { cause: RunCause::End, at: end, task: None, payload: Payload::End { trigger } };
-        // A run this pass fired before it, as for a time a closed core
-        // missed, holds the end back until that run's end passes here again.
-        self.fire(port, &stored.id, fired, |fresh| {
-            Admit::when(fresh.set_at() == read && !fresh.ended && !fresh.working())
-        })
-        .await;
-        Ok(())
-    }
-
-    /// The schedule's conversation was archived or restored since the
-    /// scheduler last looked. Archived, it wakes nothing, which its reads
-    /// say by themselves, and what it had under way drops, as a pause drops
-    /// it; restored, it counts from now, a watch recording its output first.
-    async fn follow_archive(&self, port: &PluginPort, id: &ScheduleId, archived: bool) -> Result<(), PluginError> {
-        self.drop_pending(id);
-        if archived {
-            store::drop_calls(port, id).await?;
+        let _changing = self.changing.lock().await;
+        let Some(mut fresh) = store::read(port, &stored.id).await? else { return Ok(()) };
+        // A missed clock batch, a manual run or an edit may have won.
+        // Reread instead of letting an earlier end spend the new timing.
+        if fresh.revision != stored.revision { self.rearm(); return Ok(()) }
+        if !record.on(false) {
+            self.remove(port, &fresh).await?;
         } else {
-            self.tried.borrow_mut().remove(id);
+            let done_of = match &record.trigger {
+                Trigger::Done { conversation } => listed(port, conversation).await?
+                    .map(|facts| conversation_name(conversation, facts.title.as_deref())),
+                _ => None,
+            };
+            let trigger = message::trigger_words(record, done_of.as_deref());
+            let extra = message::Extra::End { woke: record.woke, last: record.last_woke, trigger };
+            fresh.record.start_text(RunCause::End, end, None, extra);
+            store::commit(port, &fresh, vec![]).await?;
+            self.drop_pending(&stored.id);
+            self.work(&stored.id);
         }
-        let now = now();
-        self.change(port, id, |record| {
-            if record.archived == archived {
-                return None;
-            }
-            record.archived = archived;
-            if !archived {
-                record.since = now;
-                record.watch = None;
-            }
-            Some(())
-        })
-        .await?;
+        drop(_changing);
         self.changed(port).await;
         Ok(())
     }
 
-    /// Counts a trigger the daily limit held back (`hold_back`).
-    pub(crate) async fn count_held_back(&self, port: &PluginPort, id: &ScheduleId, calls: u32) -> Result<(), PluginError> {
-        let now = now();
-        let changed = self.change(port, id, |record| hold_back(record, now, calls).then_some(())).await?;
-        if changed.is_some() {
-            self.changed(port).await;
+    pub(crate) async fn target_changed(&self, port: &PluginPort, conversation: &ConversationId) -> Result<(), PluginError> {
+        for stored in store::all(port).await? {
+            if same(&stored.record.target(), conversation) {
+                self.follow_target(port, &stored.id).await?;
+                if stored.record.working() { self.work(&stored.id) }
+            }
         }
         Ok(())
     }
 
-    /// `conversation` started or stopped running: the runs whose message
-    /// went there settle, and as it stops after a turn ended, each schedule
-    /// that waits for it to finish runs.
-    pub(crate) async fn conversation_running(
-        &self,
-        conversation: &ConversationId,
-        running: bool,
-        last_turn: Option<EndedTurn>,
-        port: &PluginPort,
-    ) {
-        self.settle(port, conversation).await;
-        if !running && let Some(turn) = last_turn {
-            if let Err(error) = self.done(port, conversation, turn).await {
-                tracing::warn!(event = "schedule.done_not_fired", %conversation, %error, "the schedules waiting for a conversation to finish were not run");
-            }
+    async fn follow_target(&self, port: &PluginPort, id: &ScheduleId) -> Result<(), PluginError> {
+        let _changing = self.changing.lock().await;
+        let Some(mut stored) = store::read(port, id).await? else { return Ok(()) };
+        let target = stored.record.availability(port).await?;
+        if target == Target::Gone {
+            self.remove(port, &stored).await?;
+        } else {
+            let held = target != Target::Active;
+            if !stored.record.hold(held, now()) { return Ok(()) }
+            let calls = if held && matches!(stored.record.trigger, Trigger::Url {}) {
+                store::release(port, id, None).await?
+            } else { vec![] };
+            store::commit(port, &stored, calls).await?;
+            self.drop_pending(id);
+            self.tried.borrow_mut().remove(id);
         }
+        drop(_changing);
+        self.changed(port).await;
+        Ok(())
     }
 
-    /// `conversation` finished working, its last turn `turn`: runs each
-    /// schedule that waits for it and was set before that turn ended,
-    /// unless the day's limit holds it back. A finish told again, as after
-    /// the core opened, runs nothing. The finish is recorded with its run,
-    /// in one write.
-    async fn done(&self, port: &PluginPort, conversation: &ConversationId, turn: EndedTurn) -> Result<(), PluginError> {
-        let now = now();
-        let waiting: Vec<Stored> = store::all(port)
-            .await?
-            .into_iter()
-            .filter(|stored| matches!(&stored.record.trigger, Trigger::Done { conversation: of } if same(of, conversation)))
-            .collect();
-        if waiting.is_empty() {
-            return Ok(());
+    /// The host serializes saved ends from a conversation. Accept a
+    /// reference before returning, never the busy indicator or an answer
+    /// copied from memory. Registration and delivery need not hold it up.
+    pub(crate) async fn conversation_running(
+        &self, conversation: &ConversationId, saved: Option<SavedRest>, port: &PluginPort,
+    ) {
+        retry(port, "accept saved end", || self.accept(port, conversation, saved.as_ref())).await;
+    }
+
+    async fn accept(
+        &self, port: &PluginPort, conversation: &ConversationId, saved: Option<&SavedRest>,
+    ) -> Result<(), PluginError> {
+        let _changing = self.changing.lock().await;
+        for mut stored in store::all(port).await? {
+            let record = &mut stored.record;
+            if record.working() && same(&record.target(), conversation) { self.work(&stored.id) }
+            let Some(rest) = saved else { continue };
+            if !matches!(&record.trigger, Trigger::Done { conversation: of } if same(of, conversation))
+                || !record.live(false, rest.at) || rest.at < record.since
+                || record.last_done.is_some_and(|last| last > rest.at)
+                || record.last_finish.as_ref() == Some(&rest.end.id)
+                || record.finishes.iter().any(|finish| finish.end == rest.end.id)
+                || record.availability(port).await? != Target::Active
+            { continue }
+            record.last_finish = Some(rest.end.id.clone());
+            record.last_done = Some(rest.at);
+            record.finishes.push(PendingFinish {
+                run: runs::new_run_id(), source: conversation.clone(), end: rest.end.id.clone(), since: record.since, at: rest.at,
+            });
+            store::commit(port, &stored, vec![]).await?;
+            self.work(&stored.id);
         }
-        let title = listed(port, conversation).await?.and_then(|facts| facts.title);
-        let finished = message::Finished { conversation: conversation.clone(), title, end: turn.clone() };
-        for stored in waiting {
-            let Some(archived) = archived(port, &stored.record.conversation).await? else {
-                continue;
-            };
-            if !stored.record.live(archived, now) {
-                continue;
+        Ok(())
+    }
+
+    pub(crate) async fn register_finish(&self, port: &PluginPort, id: &ScheduleId) -> Result<(), PluginError> {
+        let _changing = self.changing.lock().await;
+        let Some(mut stored) = store::read(port, id).await? else { return Ok(()) };
+        let record = &mut stored.record;
+        if record.finishes.is_empty() { return Ok(()) }
+        let finish = record.finishes.remove(0);
+        if record.live(false, finish.at) && record.since == finish.since
+            && matches!(&record.trigger, Trigger::Done { conversation } if same(conversation, &finish.source))
+            && record.availability(port).await? == Target::Active
+        {
+            if limit_reached(record, finish.at).is_some() {
+                hold_back(record, finish.at, 1);
+            } else {
+                let body = Body::Finish {
+                    prompt: record.prompt.clone(), zone: record.time_zone.clone(), source: finish.source, end: finish.end,
+                };
+                record.start(finish.run, RunCause::Done, finish.at, None, body);
             }
-            let fired = Fired {
-                cause: RunCause::Done,
-                at: now,
-                task: None,
-                payload: Payload::Done(finished.clone()),
-            };
-            self.fire(port, &stored.id, fired, |record| {
-                let after = record.last_done.map_or(record.since, |last| last.max(record.since));
-                if !record.live(archived, now) || turn.at <= after {
-                    return Admit::No;
-                }
-                record.last_done = Some(turn.at);
-                if limit_reached(record, now).is_some() {
-                    hold_back(record, now, 1);
-                    return Admit::Hold;
-                }
-                Admit::Run
-            })
-            .await;
         }
+        store::commit(port, &stored, vec![]).await?;
+        drop(_changing);
+        self.changed(port).await;
         Ok(())
     }
 
@@ -1149,7 +1093,7 @@ impl State {
         {
             let _changing = self.changing.lock().await;
             for stored in store::all(port).await? {
-                if same(&stored.record.conversation, conversation) {
+                if same(&stored.record.conversation, conversation) || same(&stored.record.target(), conversation) {
                     self.remove(port, &stored).await?;
                 }
             }

@@ -14,15 +14,15 @@
 //! into one core per user writes these too
 //! (`crates/backend-database/src/schema/control/from_0_1_65_one_core_per_user.rs`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jush_plugin_interface::{PluginError, PluginPort, SecretName, StoredValue};
-use jush_shared_types::{B64Bytes, BlobRef, Labels, NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
+use jush_shared_types::{B64Bytes, BlobRef, BlockId, Labels, NodeId, ScheduleId, ScheduleRunId, Timestamp, TurnId};
 use jush_web_api_protocol::ids::ConversationId;
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{AgentTurn, IfBusy, RUNS_KEPT, RunCause, RunNote, RunState, Trigger};
+use crate::protocol::{AgentTurn, RUNS_KEPT, RunCause, RunNote, RunState, Timing, Trigger};
+use crate::{Change, SecretChange, Target, ToServer};
 
 const SCHEDULE: &str = "schedule.";
 const CALL: &str = "call.";
@@ -40,12 +40,14 @@ pub(crate) struct Record {
     pub trigger: Trigger,
     pub time_zone: String,
     pub max_runs_per_day: Option<u32>,
-    pub if_busy: IfBusy,
+    #[serde(default)]
+    pub unread: bool,
     pub prompt: String,
     pub paused: bool,
-    /// Whether its conversation was archived when the scheduler last
-    /// looked: a restore it finds makes the schedule count from then.
-    pub archived: bool,
+    /// Held by an archive, a stop or a change of access. The original
+    /// storage key was `archived`; a hold never changes the user's pause.
+    #[serde(rename = "archived")]
+    pub held: bool,
     /// When its trigger was last set, or it was last turned on, restored
     /// with its conversation or given a new end after its end came: nothing
     /// it would have fired before fires.
@@ -81,6 +83,12 @@ pub(crate) struct Record {
     /// that last fired it or was held back by the limit: a later finish
     /// fires it, the same one told again does not.
     pub last_done: Option<Timestamp>,
+    /// Two ends can share a millisecond. Only the same end is a replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finish: Option<BlockId>,
+    /// Accepted subscription events that have yet to be charged to a run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finishes: Vec<PendingFinish>,
     /// The delivery IDs its URL took in the last hour, which a call sent
     /// again names.
     pub deliveries: Vec<Delivery>,
@@ -90,10 +98,35 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn restart(&mut self, at: Timestamp) {
+        // The timestamp also identifies the activation. A pause and a
+        // restore in the same millisecond must still retire the old one.
+        self.since = Timestamp::from_millisecond(self.since.as_millisecond() + 1).unwrap_or(at).max(at);
+        self.watch = None;
+        self.finishes.clear();
+    }
+
+    pub(crate) fn hold(&mut self, held: bool, at: Timestamp) -> bool {
+        if self.held == held { return false }
+        self.held = held;
+        if held { self.finishes.clear() } else { self.restart(at) }
+        true
+    }
+
+    pub(crate) fn target(&self) -> ConversationId {
+        self.agent.as_ref().map_or_else(|| self.conversation.clone(), |agent| {
+            ConversationId::try_from(agent.as_str()).expect("an agent is a conversation")
+        })
+    }
+
+    pub(crate) async fn availability(&self, port: &PluginPort) -> Result<Target, PluginError> {
+        ToServer::Target { conversation: self.target() }.ask(port).await
+    }
+
     /// Whether it wakes its conversation while that is `archived`: it is
     /// not paused, and its conversation is not archived.
     pub(crate) fn on(&self, archived: bool) -> bool {
-        !self.paused && !archived
+        !self.paused && !self.held && !archived
     }
 
     /// Whether its end came by `now`: nothing fires it any more.
@@ -112,23 +145,30 @@ impl Record {
         self.runs.iter().any(|run| run.state == RunState::Running)
     }
 
-    /// What says it was set anew: its last edit, a pause or a resume among
-    /// them, and when it counts from, which a restore moves. Work decided on
-    /// a read of it goes on only while this is the same.
-    pub(crate) fn set_at(&self) -> (Timestamp, Timestamp) {
-        (self.updated_at, self.since)
-    }
-
     /// Records `run` as its latest, forgetting the oldest that ended past
     /// [`RUNS_KEPT`]: a run that works stays until it ends.
     pub(crate) fn push_run(&mut self, run: Run) {
         self.runs.insert(0, run);
-        while self.runs.len() > RUNS_KEPT {
-            let Some(oldest) = self.runs.iter().rposition(|run| run.state != RunState::Running) else {
-                break;
-            };
-            self.runs.remove(oldest);
+        // A later manual run can outlive the appointment. Keep proof
+        // that the appointment fired until that last run settles too.
+        let mut position = 0;
+        let appointment = self.appointment();
+        let end = self.ends_at;
+        self.runs.retain(|run| {
+            position += 1;
+            position <= RUNS_KEPT || run.state == RunState::Running || spends(run, appointment, end)
+        });
+    }
+
+    fn appointment(&self) -> Option<Timestamp> {
+        match self.trigger {
+            Trigger::Time { timing: Timing::Once { at } } if self.since < at => Some(at),
+            _ => None,
         }
+    }
+
+    pub(crate) fn spent(&self) -> bool {
+        !self.working() && self.runs.iter().any(|run| spends(run, self.appointment(), self.ends_at))
     }
 
     pub(crate) fn run_mut(&mut self, id: &ScheduleRunId) -> Option<&mut Run> {
@@ -165,6 +205,35 @@ pub(crate) struct Delivery {
     pub at: Timestamp,
 }
 
+/// An end may no longer be the source's latest when the scheduler reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingFinish {
+    pub run: ScheduleRunId,
+    pub source: ConversationId,
+    pub end: BlockId,
+    pub since: Timestamp,
+    pub at: Timestamp,
+}
+
+/// The immutable input of a run until its message reaches the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RunInput {
+    pub since: Timestamp,
+    pub name: String,
+    pub unread: bool,
+    pub body: Body,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum Body {
+    Text { text: String },
+    Calls { prompt: String, zone: String },
+    Finish { prompt: String, zone: String, source: ConversationId, end: BlockId },
+}
+
 /// One run of a schedule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -186,12 +255,16 @@ pub(crate) struct Run {
     pub agent: Option<NodeId>,
     /// Its agent ran `jush notify send` while it worked: it ends Notified.
     pub notified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<RunInput>,
 }
 
 /// A call of a URL that waits for a run, as its value holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WaitingCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<ScheduleRunId>,
     pub at: Timestamp,
     pub method: String,
     /// Each header a run's message shows, in the order they came.
@@ -206,6 +279,14 @@ pub(crate) struct Stored {
     pub id: ScheduleId,
     pub record: Record,
     pub revision: u64,
+}
+
+fn spends(run: &Run, appointment: Option<Timestamp>, end: Option<Timestamp>) -> bool {
+    run.turn.is_some() && run.input.is_none() && match run.cause {
+        RunCause::Time => appointment == Some(run.at),
+        RunCause::End => end == Some(run.at),
+        _ => false,
+    }
 }
 
 fn key(id: &ScheduleId) -> String {
@@ -256,60 +337,76 @@ pub(crate) async fn write(
     Ok(port.write_value(key(id), document, revision).await?)
 }
 
-/// Removes the schedule, then its waiting calls and its secret.
-pub(crate) async fn remove(port: &PluginPort, stored: &Stored) -> Result<(), PluginError> {
-    port.remove_value(key(&stored.id), stored.revision).await?;
-    drop_calls(port, &stored.id).await?;
-    set_secret(port, &stored.id, None).await
+/// The schedule revision guards all its calls, including the absence of
+/// any calls after the set a burst read. No other writer can add a call
+/// without advancing that same revision.
+pub(crate) async fn commit(
+    port: &PluginPort, stored: &Stored, calls: Vec<Change>,
+) -> Result<u64, PluginError> {
+    save(port, stored, calls, None).await
 }
 
-/// The URL trigger's secret of the schedule `id`; none for one without.
+pub(crate) async fn save(
+    port: &PluginPort, stored: &Stored, mut calls: Vec<Change>, secret: Option<SecretChange>,
+) -> Result<u64, PluginError> {
+    if calls.is_empty() && secret.is_none() {
+        return write(port, &stored.id, &stored.record, stored.revision()).await;
+    }
+    calls.push(update(stored));
+    commit_all(port, calls, secret).await?;
+    Ok(stored.revision + 1)
+}
+
+impl Stored {
+    fn revision(&self) -> Option<u64> { (self.revision != 0).then_some(self.revision) }
+}
+
+async fn commit_all(port: &PluginPort, changes: Vec<Change>, secret: Option<SecretChange>) -> Result<(), PluginError> {
+    if (ToServer::Commit { changes, secret }).ask::<bool>(port).await? { return Ok(()) }
+    Err(PluginError::Port { refusal: jush_plugin_interface::PortRefusal::Conflict })
+}
+
+pub(crate) async fn remove(port: &PluginPort, stored: &Stored) -> Result<(), PluginError> {
+    let mut changes = releases(port, &stored.id, |_| true).await?;
+    changes.push(Change::Remove { key: key(&stored.id), revision: stored.revision });
+    let secret = if matches!(stored.record.trigger, Trigger::Url {}) {
+        change_secret(port, &stored.id, false, false).await?
+    } else { None };
+    commit_all(port, changes, secret).await
+}
+
 pub(crate) async fn secret(port: &PluginPort, id: &ScheduleId) -> Result<Option<String>, PluginError> {
     Ok(port.secret(secret_name(id)?).await?.map(|secret| secret.value))
 }
 
-/// Gives the schedule `id` the secret `secret`, or takes its secret away.
-pub(crate) async fn set_secret(port: &PluginPort, id: &ScheduleId, secret: Option<String>) -> Result<(), PluginError> {
+pub(crate) async fn change_secret(
+    port: &PluginPort, id: &ScheduleId, url: bool, replaced: bool,
+) -> Result<Option<SecretChange>, PluginError> {
     let name = secret_name(id)?;
-    let current = port.secret(name.clone()).await?;
-    match (secret, current) {
-        (Some(secret), current) => {
-            port.write_secret(name, secret, current.map(|current| current.revision)).await?;
-        }
-        (None, Some(current)) => port.remove_secret(name, current.revision).await?,
-        (None, None) => {}
-    }
-    Ok(())
+    let revision = port.secret(name.clone()).await?.map(|secret| secret.revision);
+    Ok(match (url, revision) {
+        (true, revision) if replaced || revision.is_none() => Some(SecretChange::Rotate { name, revision }),
+        (false, Some(revision)) => Some(SecretChange::Forget { name, revision }),
+        _ => None,
+    })
 }
 
-/// Keeps a call of the schedule `id`'s URL until a run takes it; its body,
-/// when it has one, becomes a blob first.
+fn call_change(key: String, revision: Option<u64>, call: WaitingCall) -> Change {
+    let blobs = call.body.iter().cloned().collect();
+    Change::Set { key, revision, value: serde_json::to_value(call).expect("a call encodes"), blobs }
+}
+
+/// When two calls arrive in one millisecond their schedule revision
+/// keeps them in arrival order.
 pub(crate) async fn keep_call(
-    port: &PluginPort,
-    id: &ScheduleId,
-    at: Timestamp,
-    method: String,
-    headers: Vec<(String, String)>,
-    body: B64Bytes,
-) -> Result<(), PluginError> {
-    let body = match body.as_bytes().is_empty() {
-        true => None,
-        false => Some(port.put_blob(body).await?),
-    };
-    let blobs = body.iter().cloned().collect();
-    let call = WaitingCall { at, method, headers, body };
-    let mut random = [0u8; 4];
-    rand::rng().fill_bytes(&mut random);
-    // The time first, its digits padded, so the keys sort in the order the
-    // calls came.
-    let name = format!("{}{:015}-{}", calls_of(id), at.as_millisecond().max(0), hex::encode(random));
-    let document = serde_json::to_value(&call).expect("a call encodes as JSON");
-    port.write_value_naming(name, document, None, blobs).await?;
-    Ok(())
+    port: &PluginPort, schedule: &Stored, at: Timestamp, method: String, headers: Vec<(String, String)>, body: B64Bytes,
+) -> Result<Change, PluginError> {
+    let body = if body.as_bytes().is_empty() { None } else { Some(port.put_blob(body).await?) };
+    let call = WaitingCall { run: None, at, method, headers, body };
+    let key = format!("{}{:015}-r{:020}", calls_of(&schedule.id), at.as_millisecond().max(0), schedule.revision);
+    Ok(call_change(key, None, call))
 }
 
-/// The calls of the schedule `id` waiting for a run, oldest first, with
-/// their keys and revisions.
 async fn waiting(port: &PluginPort, id: &ScheduleId) -> Result<Vec<(String, WaitingCall, u64)>, PluginError> {
     let prefix = calls_of(id);
     port.values()
@@ -334,13 +431,8 @@ pub(crate) struct Call {
     pub body: Option<(BlobRef, B64Bytes)>,
 }
 
-/// Takes the calls of the schedule `id` waiting for a run, oldest first.
-///
-/// Every body is read before any call's value goes, so a read that fails
-/// leaves them all for the next try. A value that does not go is logged and
-/// its call carried all the same: it may run again, but is never lost.
-pub(crate) async fn take_calls(port: &PluginPort, id: &ScheduleId) -> Result<Vec<Call>, PluginError> {
-    let waiting = waiting(port, id).await?;
+pub(crate) async fn claimed(port: &PluginPort, id: &ScheduleId, run: &ScheduleRunId) -> Result<Vec<Call>, PluginError> {
+    let waiting: Vec<_> = waiting(port, id).await?.into_iter().filter(|(_, call, _)| call.run.as_ref() == Some(run)).collect();
     let mut calls = Vec::with_capacity(waiting.len());
     for (_, call, _) in &waiting {
         let body = match &call.body {
@@ -355,25 +447,31 @@ pub(crate) async fn take_calls(port: &PluginPort, id: &ScheduleId) -> Result<Vec
         };
         calls.push(Call { at: call.at, method: call.method.clone(), headers: call.headers.clone(), body });
     }
-    for (key, _, revision) in waiting {
-        if let Err(error) = port.remove_value(key, revision).await {
-            tracing::warn!(event = "schedule_call.kept", schedule = %id, %error, "a taken call stays, and may run again");
-        }
-    }
     Ok(calls)
 }
 
-/// Drops the calls of the schedule `id` waiting for a run.
-pub(crate) async fn drop_calls(port: &PluginPort, id: &ScheduleId) -> Result<(), PluginError> {
-    for (key, _, revision) in waiting(port, id).await? {
-        port.remove_value(key, revision).await?;
-    }
-    Ok(())
+pub(crate) async fn claim(port: &PluginPort, id: &ScheduleId, run: &ScheduleRunId) -> Result<Vec<Change>, PluginError> {
+    Ok(waiting(port, id).await?.into_iter().filter_map(|(key, mut call, revision)| {
+        if call.run.is_some() { return None }
+        call.run = Some(run.clone());
+        Some(call_change(key, Some(revision), call))
+    }).collect())
 }
 
-/// Whether calls of the schedule `id` wait for a run.
+async fn releases(
+    port: &PluginPort, id: &ScheduleId, take: impl Fn(&WaitingCall) -> bool,
+) -> Result<Vec<Change>, PluginError> {
+    Ok(waiting(port, id).await?.into_iter().filter_map(|(key, call, revision)| {
+        take(&call).then_some(Change::Remove { key, revision })
+    }).collect())
+}
+
+pub(crate) async fn release(port: &PluginPort, id: &ScheduleId, run: Option<&ScheduleRunId>) -> Result<Vec<Change>, PluginError> {
+    releases(port, id, |call| call.run.as_ref() == run).await
+}
+
 pub(crate) async fn has_calls(port: &PluginPort, id: &ScheduleId) -> Result<bool, PluginError> {
-    Ok(!waiting(port, id).await?.is_empty())
+    Ok(waiting(port, id).await?.into_iter().any(|(_, call, _)| call.run.is_none()))
 }
 
 /// The schedules with calls waiting for a run.
@@ -381,11 +479,43 @@ pub(crate) async fn with_calls(port: &PluginPort) -> Result<BTreeSet<ScheduleId>
     Ok(port
         .values()
         .await?
-        .into_keys()
-        .filter_map(|key| {
+        .into_iter()
+        .filter_map(|(key, value)| {
+            if !value.value["run"].is_null() { return None }
             let rest = key.strip_prefix(CALL)?;
             let (id, _) = rest.rsplit_once('.')?;
             ScheduleId::try_from(id).ok()
         })
         .collect())
+}
+
+fn update(stored: &Stored) -> Change {
+    Change::Set {
+        key: key(&stored.id), revision: stored.revision(), blobs: vec![],
+        value: serde_json::to_value(&stored.record).expect("a schedule encodes"),
+    }
+}
+
+/// Reconcile the plugin's own documents inside the product transition.
+/// A quick stop and restart, even before the scheduler sees either event,
+/// retires the old activation and just its unclaimed calls.
+pub fn holds(
+    values: BTreeMap<String, StoredValue>, at: Timestamp,
+    mut target: impl FnMut(&ConversationId) -> Result<Option<Target>, PluginError>,
+) -> Result<Vec<Change>, PluginError> {
+    let mut changes = Vec::new();
+    for (name, value) in &values {
+        let Some(id) = name.strip_prefix(SCHEDULE) else { continue };
+        let mut schedule = stored(id, value.clone())?;
+        let Some(target) = target(&schedule.record.target())? else { continue };
+        if target == Target::Gone || !schedule.record.hold(target != Target::Active, at) { continue }
+        if schedule.record.held {
+            let prefix = calls_of(&schedule.id);
+            for (key, call) in values.range(prefix.clone()..).take_while(|(key, _)| key.starts_with(&prefix)) {
+                if call.value["run"].is_null() { changes.push(Change::Remove { key: key.clone(), revision: call.revision }) }
+            }
+        }
+        changes.push(update(&schedule));
+    }
+    Ok(changes)
 }

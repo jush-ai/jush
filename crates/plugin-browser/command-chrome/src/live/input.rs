@@ -49,15 +49,26 @@ pub(crate) type Input = input::Input<BrowserInput>;
 
 /// Delivers one viewer's input to the tab it watches.
 pub(crate) struct BrowserInput {
-    writer: Writer,
+    /// Where the viewer hears of a failure; none for the operator of a
+    /// surface, whose failures go to the log.
+    writer: Option<Writer>,
     mac: bool,
+    /// Whose input it is, for the tab's recordings and its marks.
+    by: InputBy,
 }
 
 impl BrowserInput {
     /// Input of a viewer on a Mac when `mac`, whose failures `writer` tells
     /// the viewer.
     pub fn new(writer: Writer, mac: bool) -> Self {
-        Self { writer, mac }
+        Self { writer: Some(writer), mac, by: InputBy::User }
+    }
+
+    /// Input of a program that operates the tab for the agent
+    /// (`crates/plugin-browser/command-chrome/src/live/surface.rs`), whose
+    /// keys are a Mac's when `mac`.
+    pub fn operator(mac: bool) -> Self {
+        Self { writer: None, mac, by: InputBy::Agent }
     }
 }
 
@@ -88,15 +99,20 @@ impl Deliver for BrowserInput {
     }
 
     async fn deliver(&self, tab: &BrowserTab, held: &mut Held, message: LiveViewerMessage) {
-        if let Err(error) = deliver(tab, held, message, self.mac, &self.writer).await
+        if let Err(error) = deliver(tab, held, message, self).await
             && !tab.ended().is_cancelled()
         {
-            self.writer.notice("input_failed", &error.to_string()).await;
+            match &self.writer {
+                Some(writer) => writer.notice("input_failed", &error.to_string()).await,
+                None => {
+                    tracing::warn!(event = "surface.input_failed", tab = %tab.id(), %error, "an operator's input did not reach its tab");
+                }
+            }
         }
     }
 
     async fn release(&self, tab: Option<&BrowserTab>, held: Held) {
-        release(tab, held).await;
+        release(tab, held, self.by).await;
     }
 }
 
@@ -149,9 +165,9 @@ async fn deliver(
     tab: &BrowserTab,
     held: &mut Held,
     message: LiveViewerMessage,
-    mac: bool,
-    writer: &Writer,
+    from: &BrowserInput,
 ) -> Result<()> {
+    let &BrowserInput { mac, by, .. } = from;
     if target(&message) != Some(tab.id()) || tab.state().dialog.is_open() {
         return Ok(());
     }
@@ -184,7 +200,7 @@ async fn deliver(
                     DispatchTouchEventType::TouchEnd => InputPhase::Up,
                     _ => InputPhase::Move,
                 };
-                super::inputs::touch(tab, x, y, phase, InputBy::User);
+                super::inputs::touch(tab, x, y, phase, by);
                 let points = if held.touching {
                     vec![TouchPoint::new(x, y)]
                 } else {
@@ -221,7 +237,7 @@ async fn deliver(
                 .modifiers(keyboard::click_modifiers(i64::from(modifiers), mac))
                 .build()
                 .map_err(BrowserError::Configuration)?;
-            super::inputs::mouse(tab, &event, InputBy::User);
+            super::inputs::mouse(tab, &event, by);
             dispatch(tab, page.execute(event)).await
         }
         LiveViewerMessage::Input { input: ViewerInput::Wheel {
@@ -243,7 +259,7 @@ async fn deliver(
                 .modifiers(i64::from(modifiers))
                 .build()
                 .map_err(BrowserError::Configuration)?;
-            super::inputs::mouse(tab, &event, InputBy::User);
+            super::inputs::mouse(tab, &event, by);
             dispatch(tab, page.execute(event)).await
         }
         LiveViewerMessage::Input { input: ViewerInput::Key {
@@ -284,12 +300,12 @@ async fn deliver(
                 event.location = pressed.location;
                 event.is_keypad = pressed.is_keypad;
             }
-            super::inputs::key(tab, &event, InputBy::User);
+            super::inputs::key(tab, &event, by);
             dispatch(tab, page.execute(event)).await
         }
         LiveViewerMessage::Input { input: ViewerInput::Text { text }, .. } => {
             held.composing = false;
-            super::inputs::typed(tab, &text, InputBy::User);
+            super::inputs::typed(tab, &text, by);
             dispatch(tab, page.execute(InsertTextParams::new(text))).await
         }
         LiveViewerMessage::Input { input: ViewerInput::Composition { text }, .. } => {
@@ -306,7 +322,7 @@ async fn deliver(
         }
         LiveViewerMessage::Paste { text, html, .. } => {
             held.composing = false;
-            super::inputs::typed(tab, &text, InputBy::User);
+            super::inputs::typed(tab, &text, by);
             dispatch(tab, paste(tab, &text, &html)).await
         }
         LiveViewerMessage::Choice {
@@ -317,9 +333,11 @@ async fn deliver(
             ..
         } => {
             let accepted = observers::choose(tab, &token, revision, &value, &indices).await?;
-            writer
-                .control(&LiveModuleMessage::Choice { token, accepted })
-                .await;
+            if let Some(writer) = &from.writer {
+                writer
+                    .control(&LiveModuleMessage::Choice { token, accepted })
+                    .await;
+            }
             Ok(())
         }
         _ => Ok(()),
@@ -343,7 +361,7 @@ async fn paste(tab: &BrowserTab, text: &str, html: &str) -> Result<()> {
 
 /// Releases what this viewer holds on `tab`. A dialog holds the releases
 /// back until someone answers it.
-async fn release(tab: Option<&BrowserTab>, held: Held) {
+async fn release(tab: Option<&BrowserTab>, held: Held, by: InputBy) {
     let Some(tab) = tab else { return };
     if tab.ended().is_cancelled() {
         return;
@@ -376,11 +394,11 @@ async fn release(tab: Option<&BrowserTab>, held: Held) {
     // finger lifts here, the moment this viewer let go.
     for release in &releases {
         if let InputRelease::Mouse(event) = release {
-            super::inputs::mouse(tab, event, InputBy::User);
+            super::inputs::mouse(tab, event, by);
         }
     }
     if held.touching {
-        super::inputs::touch(tab, held.point.0, held.point.1, InputPhase::Up, InputBy::User);
+        super::inputs::touch(tab, held.point.0, held.point.1, InputPhase::Up, by);
     }
     if tab.state().dialog.is_open() {
         tab.state().dialog.defer(releases).await;

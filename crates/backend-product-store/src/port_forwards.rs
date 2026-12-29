@@ -10,6 +10,8 @@
 //! What a forward does now is its Listen On runner's to say, not a record's.
 //! A forward goes with either of its devices.
 
+use std::collections::BTreeSet;
+
 use jush_core_store::StorageError;
 use jush_core_store::columns::{decode, instant};
 use jush_shared_types::Timestamp;
@@ -41,6 +43,10 @@ pub enum PortForwardRefusal {
     /// A device that is not one of the user's devices.
     #[error("No such device")]
     NoSuchDevice,
+    /// It would listen on a restricted device, whose programs would then
+    /// reach another one.
+    #[error("Restricted devices cannot listen on port forwards")]
+    RestrictedListenDevice,
 }
 
 /// What a change answers: the forward as stored, or why it was not.
@@ -64,8 +70,13 @@ impl ProductStore {
     /// Makes a forward from its defaults, on, listening on `first_device` on
     /// port 8080 or the next port none of the user's forwards there uses,
     /// connecting to `localhost:11434` on no device yet, with `patch` over
-    /// them.
-    pub async fn create_port_forward(&self, first_device: DeviceId, patch: PortForwardPatch) -> Result<Stored, StorageError> {
+    /// them. None of `restricted` may listen.
+    pub async fn create_port_forward(
+        &self,
+        first_device: DeviceId,
+        patch: PortForwardPatch,
+        restricted: BTreeSet<DeviceId>,
+    ) -> Result<Stored, StorageError> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let listen_device = patch.listen_device.unwrap_or(first_device);
@@ -95,6 +106,9 @@ impl ProductStore {
             if !has_devices(&transaction, &forward)? {
                 return Ok(Err(PortForwardRefusal::NoSuchDevice));
             }
+            if restricted.contains(&forward.listen_device) {
+                return Ok(Err(PortForwardRefusal::RestrictedListenDevice));
+            }
             transaction.execute(
                 "INSERT INTO port_forwards (id, listen_device_id, listen_port, connect_device_id, connect_address, enabled, created_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -114,13 +128,20 @@ impl ProductStore {
         .await
     }
 
-    /// Changes the forward `id` by `patch`.
-    pub async fn change_port_forward(&self, id: PortForwardId, patch: PortForwardPatch) -> Result<Stored, StorageError> {
+    /// Changes the forward `id` by `patch`. One that listens on a device of
+    /// `restricted` can only be turned off, or changed while it is off.
+    pub async fn change_port_forward(
+        &self,
+        id: PortForwardId,
+        patch: PortForwardPatch,
+        restricted: BTreeSet<DeviceId>,
+    ) -> Result<Stored, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let Some(kept) = by_id(&transaction, &id)? else {
                 return Ok(Err(PortForwardRefusal::NotFound));
             };
+            let listens_elsewhere = patch.listen_device.is_some();
             let forward = PortForwardRecord {
                 listen_device: patch.listen_device.unwrap_or(kept.listen_device),
                 listen_port: patch.listen_port.unwrap_or(kept.listen_port),
@@ -132,6 +153,9 @@ impl ProductStore {
             };
             if !has_devices(&transaction, &forward)? {
                 return Ok(Err(PortForwardRefusal::NoSuchDevice));
+            }
+            if (forward.enabled || listens_elsewhere) && restricted.contains(&forward.listen_device) {
+                return Ok(Err(PortForwardRefusal::RestrictedListenDevice));
             }
             transaction.execute(
                 "UPDATE port_forwards SET listen_device_id = ?2, listen_port = ?3, connect_device_id = ?4,
@@ -148,6 +172,15 @@ impl ProductStore {
             )?;
             transaction.commit()?;
             Ok(Ok(forward))
+        })
+        .await
+    }
+
+    /// Turns off the forwards that listen on `device`; whether any was on.
+    pub async fn turn_off_port_forwards(&self, device: DeviceId) -> Result<bool, StorageError> {
+        self.call(move |connection, _| {
+            let off = "UPDATE port_forwards SET enabled = 0 WHERE listen_device_id = ?1 AND enabled = 1";
+            Ok(connection.execute(off, [device.as_str()])? > 0)
         })
         .await
     }

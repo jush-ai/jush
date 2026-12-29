@@ -4,7 +4,8 @@
     "runOn": "Run On",
     "addDevice": "Add Device…",
     "attached": "Attached",
-    "detach": "Detach"
+    "detach": "Detach",
+    "restricted": "Restricted"
   },
   "lock": {
     "archived": "This conversation is archived.",

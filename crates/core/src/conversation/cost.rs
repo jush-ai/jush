@@ -34,6 +34,7 @@ impl Core {
         {
             tree.cost_changed(agent, written.cost, written.chart);
         }
+        self.control().usage_changed(&written.conversation);
     }
 }
 

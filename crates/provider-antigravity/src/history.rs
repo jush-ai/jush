@@ -811,7 +811,7 @@ pub(crate) fn part_text(part: &UserPart) -> String {
 }
 
 /// A tool's result as one text, a medium named in it.
-fn result_text(output: &[ResultPart]) -> String {
+pub(crate) fn result_text(output: &[ResultPart]) -> String {
     output
         .iter()
         .map(|part| match part {

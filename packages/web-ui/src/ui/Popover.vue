@@ -17,6 +17,7 @@ import { useOverlayTarget } from '../overlay/overlayContainer'
 import { usePinnedOpen } from '../overlay/pinnedOpen'
 import { createOverlayFamily, overlayFamilyKey, overlayOwnerKey } from '../overlay/overlayFamily'
 import { useFocusReturn } from '../overlay/focusReturn'
+import { leavePanel } from '../overlay/leave'
 import { useOverlay } from '../composables/useOverlay'
 import { stackAbove } from '../overlay/stacking'
 import { inwardAlignment, regionOf, regionSpan } from './region'
@@ -345,7 +346,7 @@ const overlayMotion = {
     </div>
   </Sheet>
   <Teleport v-else-if="ready" :to="teleportTarget">
-    <Transition v-bind="overlayMotion" :css="!instant">
+    <Transition v-bind="overlayMotion" :css="!instant" @before-leave="leavePanel">
       <div
         v-if="isOpen"
         ref="floatingRef"

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use jush_command_protocol::{ColorScheme, CommandLocale};
+use jush_command_protocol::{COMMAND_LOCALE_LANGUAGES, ColorScheme};
 use jush_shared_types::{IDLE_COMPACTION_CONTEXT_FLOOR, MAX_SAFE_INTEGER, Nullable};
 use garde::Validate;
 use schemars::JsonSchema;
@@ -266,6 +266,22 @@ impl std::fmt::Display for Language {
     }
 }
 
+/// The time zone and languages a program or the page supplied. Sharing
+/// local time is a separate preference, not part of a browser report.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SavedLocale {
+    #[garde(length(chars, min = 1, max = 64))]
+    pub time_zone: String,
+    #[garde(
+        length(min = 1, max = COMMAND_LOCALE_LANGUAGES),
+        inner(length(chars, min = 1, max = 64))
+    )]
+    pub languages: Vec<String>,
+}
+
 /// A user's saved preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -279,9 +295,9 @@ pub struct Preferences {
         skip_serializing_if = "Option::is_none",
         with = "unwrap_or_skip"
     )]
-    #[schemars(with = "CommandLocale")]
+    #[schemars(with = "SavedLocale")]
     #[garde(dive)]
-    pub command_locale: Option<CommandLocale>,
+    pub command_locale: Option<SavedLocale>,
     /// The color scheme the user's page last reported showing, which the
     /// conversation browser starts with.
     #[serde(
@@ -292,6 +308,16 @@ pub struct Preferences {
     #[schemars(with = "ColorScheme")]
     #[garde(skip)]
     pub color_scheme: Option<ColorScheme>,
+    /// Whether the model is told the user's date, time and time zone, and the
+    /// conversation's browser runs in that zone. Absent means yes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub share_local_time: Option<bool>,
     /// Whether a turn that failed with a known time to try again, such as a
     /// usage limit that resets at 09:00, resumes by itself at that time.
     /// Absent means no.
@@ -405,6 +431,13 @@ pub struct SmallModelSettings {
 }
 
 impl Preferences {
+    /// Whether the model and the pages of the conversation's browser learn
+    /// the user's local time, Settings › Agent's switch, on unless the user
+    /// turned it off.
+    pub fn shares_local_time(&self) -> bool {
+        self.share_local_time.unwrap_or(true)
+    }
+
     /// Whether the user turned the entry `provider` off.
     pub fn hides_provider(&self, provider: &ProviderId) -> bool {
         self.hidden_providers.contains(provider)
@@ -470,9 +503,9 @@ pub struct PreferencesPatch {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
-    #[schemars(with = "Option<CommandLocale>")]
+    #[schemars(with = "Option<SavedLocale>")]
     #[garde(dive)]
-    pub command_locale: Option<Option<CommandLocale>>,
+    pub command_locale: Option<Option<SavedLocale>>,
     /// The color scheme the user's page shows.
     #[serde(
         default,
@@ -482,6 +515,16 @@ pub struct PreferencesPatch {
     #[schemars(with = "ColorScheme")]
     #[garde(skip)]
     pub color_scheme: Option<ColorScheme>,
+    /// Whether the model is told the user's date, time and time zone, and the
+    /// conversation's browser runs in that zone. Absent means yes.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "unwrap_or_skip"
+    )]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub share_local_time: Option<bool>,
     /// Whether a turn that failed with a known time to try again, such as a
     /// usage limit that resets at 09:00, resumes by itself at that time.
     /// Absent means no.

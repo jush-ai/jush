@@ -28,6 +28,9 @@ pub enum ControlReason {
     IoError,
     DriverError,
     DeviceLost,
+    AdbMissing,
+    PairingFailed,
+    PhoneUnreachable,
     Cancelled,
     /// The package's resident did not start on the device.
     MobileUnavailable,
@@ -72,6 +75,9 @@ impl From<MobileErrorCode> for ControlReason {
             MobileErrorCode::IoError => Self::IoError,
             MobileErrorCode::DriverError => Self::DriverError,
             MobileErrorCode::DeviceLost => Self::DeviceLost,
+            MobileErrorCode::AdbMissing => Self::AdbMissing,
+            MobileErrorCode::PairingFailed => Self::PairingFailed,
+            MobileErrorCode::PhoneUnreachable => Self::PhoneUnreachable,
             MobileErrorCode::Cancelled => Self::Cancelled,
         }
     }

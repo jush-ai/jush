@@ -25,6 +25,7 @@
     "changeWorkflow": "No se pudo cambiar el flujo de trabajo",
     "pauseSchedule": "No se pudo cambiar la programación",
     "deleteSchedule": "No se pudo eliminar la programación",
+    "sortBoard": "No se pudo ordenar el tablero de tareas",
     "clearDraft": "No se pudo borrar el borrador",
     "recallMessage": "No se pudo recuperar el mensaje",
     "connectionLost": "Se perdió la conexión",
@@ -36,7 +37,6 @@
     "askSideQuestion": "No se pudo preguntar",
     "sendFollowUp": "No se pudo enviar la pregunta de seguimiento",
     "retrySideQuestion": "No se pudo reintentar",
-    "stopSideQuestion": "No se pudo detener",
     "deleteSideQuestion": "No se pudo eliminar",
     "foldSideQuestion": "No se pudo cambiar la pregunta al margen"
   },

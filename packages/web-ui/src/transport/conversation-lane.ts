@@ -12,5 +12,9 @@ export function createConversationClient(
   options: ConversationClientOptions = {},
   before: () => Promise<unknown> | undefined = () => undefined,
 ): ConversationClient {
-  return onConnection(pageConnection, conversation, options, before)
+  return onConnection(pageConnection, conversation, {
+    ...options,
+    // The Agents window follows the same command stream as a full conversation.
+    understands: [...(options.understands ?? []), 'shell_progress'],
+  }, before)
 }

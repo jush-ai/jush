@@ -52,7 +52,7 @@ impl ControlService {
         let path = path.to_owned();
         control
             .call(move |connection, _| {
-                sqlite::configure(connection)?;
+                sqlite::configure_index(connection)?;
                 schema::CONTROL.apply(connection, &path, seals.as_ref())?;
                 // A step that moved most records out, as the one that gave
                 // each user a core did, leaves their pages free: the file

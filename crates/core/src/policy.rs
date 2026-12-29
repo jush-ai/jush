@@ -127,6 +127,9 @@ impl LinkPolicy for CorePolicy {
             // refused. A conversation that cannot be read is refused by what
             // the call then needs.
             let core = self.core()?;
+            if core.devices().jobs(&self.device).is_restricted() {
+                return Err(jush_runner_client::RESTRICTED_RPC_REFUSAL.to_owned());
+            }
             let Ok(conversation) = ConversationId::try_from(conversation) else {
                 return Ok(());
             };
@@ -229,15 +232,10 @@ impl LinkPolicy for CorePolicy {
                 .await
                 .map_err(|error| error.to_string())?
                 .into_iter()
-                .find(|recorded| recorded.sent && recorded.job == job)
+                .find(|recorded| recorded.dispatch.sent() && recorded.job == job)
                 .map(|recorded| recorded.conversation)
                 .ok_or("rpc requires a live job dispatched to this device")?;
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = core.tree_openers().token();
-            if core.is_closing() {
-                return Err("the backend is shutting down".into());
-            }
+            let _opening = core.use_trees().ok_or("the backend is shutting down")?;
             core.restore_tree(&conversation).await?;
             core.agent().take_up_job(&root_of(&conversation), &job).await
         })
@@ -278,6 +276,7 @@ impl LinkPolicy for CorePolicy {
             let sequence = match sequence {
                 ResidentSequence::Tab => Sequence::Tab,
                 ResidentSequence::Device => Sequence::Device,
+                ResidentSequence::Skydive => Sequence::Skydive,
             };
             core.store().databases()
                 .db(&conversation)

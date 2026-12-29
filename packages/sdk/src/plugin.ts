@@ -131,7 +131,7 @@ export interface PluginDefinition {
   /**
    * The subagents the agents of a conversation can start, whatever commands
    * its `commands` names; nothing to leave them to the next plugin that has
-   * `subagents`, and to `core.subagents` after the last. It is called when an
+   * `subagents`, and to `subagents.settings(core)` after the last. It is called when an
    * agent starts a subagent or lists its profiles, and before each request,
    * which tells the agent whether it can start any. An error it throws fails
    * the start, and so do plugins that take longer than 10 seconds together.
@@ -156,9 +156,10 @@ export interface PluginDefinition {
    */
   onConversationMoved?(request: Extract<PluginRequest, { type: 'conversation_moved' }>, port: PluginPort): Promise<void>
   /**
-   * A conversation started or stopped running, with the main agent's latest
-   * ended turn; `askedTurn` is the turn the user asked for that ended before
-   * it stopped.
+   * Without `saved`, the conversation started or stopped running. With
+   * `saved`, an end is now on disk, even if another turn has started.
+   * `askedTurn` accompanies the confirmation when the user asked for a reply.
+   * The next confirmation for this conversation waits for this call to return.
    */
   onConversationRunning?(request: Extract<PluginRequest, { type: 'conversation_running' }>, port: PluginPort): Promise<void>
   /**

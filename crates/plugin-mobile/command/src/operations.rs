@@ -4,7 +4,11 @@
 //! for a settled picture.
 
 use jush_shared_types::output::warning;
-use std::{sync::Arc, time::Duration};
+use std::{
+    hash::{BuildHasher, RandomState},
+    sync::Arc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -15,18 +19,21 @@ use tokio_util::sync::CancellationToken;
 use jush_command_package_mobile_protocol::mobile::{
     Appearance, AppearanceChoice, ElementSummary, AppearanceResult, CloseResult, Direction, ElementRef, EraseResult,
     FLAT_DEGREES, FoldResult, FoldTo, InstallResult, LaunchResult, Posture,
-    InspectResult, Key, KeyResult, MobileOperation, OpenResult, Orientation,
+    InspectResult, Key, KeyResult, MobileOperation, OpenInput, OpenResult, Orientation,
     MobilePlatform, RecordAction, RecordInput, RecordTarget, Rotation, RotateResult,
-    FIND_SECONDS, ScreenshotResult, SwipeResult, TapResult, TypeResult, TypedField, WAIT_SECONDS, WaitResult,
+    CommandSettings, DisconnectResult, FIND_SECONDS, PairResult, ScreenshotResult, SurfaceResult, SwipeResult, TapResult,
+    TypeResult, TypedField, WAIT_SECONDS,
+    WaitResult,
 };
-use jush_live_view_protocol::LivePoint;
 use jush_shared_recording::{Answer, Library, Reading, started};
 use jush_shared_recording_protocol::{Input, InputBy};
 
 use crate::{
-    devices::{Devices, OpenDevice},
-    driver::{Button, Folded, KeyPress, Points},
+    devices::{Devices, NewVirtual, OpenDevice},
+    driver::{Button, Folded, KeyPress, Lifts, Points},
     error::MobileError,
+    human::TYPING,
+    live::Hub,
     refs::Listed,
     scale::Scale,
     target::{self, Selector, Target},
@@ -74,6 +81,8 @@ pub struct Call<'a> {
     /// Whether the agent runs it, which the view shows; the user's window
     /// controls are the user's, and show nothing (`crates/plugin-mobile/command/src/live.rs`).
     pub agent: bool,
+    /// What the user set in Settings › Simulators.
+    pub settings: CommandSettings,
     pub cancel: &'a CancellationToken,
 }
 
@@ -109,6 +118,7 @@ impl Outcome {
 
 pub async fn run(
     devices: &Arc<Devices>,
+    hub: &Arc<Hub>,
     call: &Call<'_>,
     operation: MobileOperation,
 ) -> Result<Outcome, MobileError> {
@@ -161,10 +171,51 @@ pub async fn run(
                     .collect();
                 Ok(outcome)
             }
-            (MobileOperation::Open(input), _) => open_device(devices, call, &input.device).await,
+            (MobileOperation::Open(input), _) => open_device(devices, call, &input).await,
+            (MobileOperation::Pair(input), _) => {
+                let phone = devices.phones()?.pair(&input.address, &input.code).await?;
+                let text = match &phone {
+                    Some(phone) => format!("Paired and connected {}.\n", phone.text()),
+                    None => "Paired, but adb did not discover the phone on the network. Connect it with jush mobile connect \
+                             and the IP address and port its Wireless debugging screen shows, which are not the ones shown \
+                             with the code.\n"
+                        .to_owned(),
+                };
+                Outcome::result(PairResult { phone }, text)
+            }
+            (MobileOperation::Connect(input), _) => {
+                let phone = devices.phones()?.connect(&input.address).await?;
+                let text = format!("Connected {}.\n", phone.text());
+                Outcome::result(phone, text)
+            }
+            (MobileOperation::Disconnect(input), _) => {
+                devices.phones()?.disconnect(&input.phone).await?;
+                let text = format!("Disconnected {}.\n", input.phone);
+                Outcome::result(DisconnectResult { phone: input.phone }, text)
+            }
+            (MobileOperation::Scan(input), _) => {
+                let phones = devices.phones()?;
+                let scanned = tokio::select! {
+                    scanned = phones.scan(&input.name, &input.password) => scanned?,
+                    () = call.cancel.cancelled() => return Err(MobileError::Cancelled),
+                };
+                // Its caller is the page, which reads the result alone.
+                Outcome::result(scanned, String::new())
+            }
             (MobileOperation::Close(input), _) => {
+                // What a phone's screens are when they close, which says
+                // whose they were.
+                let closing = devices.of(call.conversation).into_iter().find(|open| open.handle == input.device);
+                let serial = closing.as_ref().and_then(|open| open.device.serial());
+                let on_phone = closing.as_ref().zip(serial).filter(|(open, serial)| open.native_id.starts_with(serial.as_str()));
                 let ended = devices.close(call.conversation, &input.device).await?;
                 let text = match (&ended.failure, ended.shut_down) {
+                    (None, true) if on_phone.is_some() => {
+                        format!("Closed {}, a virtual display, with what ran on it.\n", input.device)
+                    }
+                    (None, false) if on_phone.is_some() => {
+                        format!("Closed {}; the phone stays as it is.\n", input.device)
+                    }
                     (Some(failure), _) => format!(
                         "Closed {}, but it did not shut down: {failure}. It stays booted; shut it down with the platform's own tools.\n",
                         input.device
@@ -244,14 +295,13 @@ pub async fn run(
                 let (at, element) = match input.at.as_slice() {
                     [target] => {
                         let listed = element(&open, target, input.timeout).await?;
-                        (listed.1.frame.centre(), Some(listed))
+                        (landing(&open, &listed.1), Some(listed))
                     }
                     [x, y] => (point(&scale, x, y)?, None),
                     _ => return Err(MobileError::Usage("tap takes an element, or x and y".into())),
                 };
-                let seconds = if input.long == Some(true) { LONG_PRESS_SECONDS } else { 0.0 };
                 let _lift = open.touching(at, at);
-                acting(&open, call, at, open.device.tap(at, seconds)).await?;
+                acting(&open, call, at, tap(&open, at, input.long == Some(true))).await?;
                 let point = scale.point(at);
                 let summary = element.map(|(reference, listed)| summary(reference, &listed));
                 let text = match &summary {
@@ -286,7 +336,13 @@ pub async fn run(
                     }
                 };
                 let _lift = open.touching(from, to);
-                acting(&open, call, to, open.device.swipe(from, to)).await?;
+                let swiping = async {
+                    match open.human() {
+                        Some(human) => human.swipe(&open.device, from, to, Lifts::Moving).await,
+                        None => open.device.swipe(from, to, Lifts::Moving).await,
+                    }
+                };
+                acting(&open, call, to, swiping).await?;
                 let (start, end) = (scale.point(from), scale.point(to));
                 let text = match &element {
                     Some(element) => format!(
@@ -327,7 +383,7 @@ pub async fn run(
                         None
                     }
                     Some((_, listed)) => {
-                        let at = listed.frame.centre();
+                        let at = landing(&open, listed);
                         let tapped = typing::Tapped {
                             role: listed.role.clone(),
                             label: listed.label.clone(),
@@ -340,7 +396,7 @@ pub async fn run(
                         for within in [typing::RETAP, typing::LANDING] {
                             {
                                 let _lift = open.touching(at, at);
-                                acting(&open, call, at, open.device.tap(at, 0.0)).await?;
+                                acting(&open, call, at, tap(&open, at, false)).await?;
                             }
                             match typing::focus_after(&open.device, &tapped, before.as_ref(), within).await? {
                                 typing::Focus::Came(focused) => {
@@ -505,6 +561,13 @@ pub async fn run(
             }
             (MobileOperation::Wait(input), Some(open)) => wait(&open, input).await,
             (MobileOperation::Record(input), open) => record(call, open, input).await,
+            (MobileOperation::Surface(_), Some(open)) => {
+                let address = hub.surface(&open).await?;
+                // The address alone, so a command takes it as
+                // --surface "$(jush mobile surface m1)".
+                let text = format!("{address}\n");
+                Outcome::result(SurfaceResult { address }, text)
+            }
             (MobileOperation::Install(input), Some(open)) => {
                 let file = std::path::Path::new(call.cwd).join(&input.file);
                 if !file.exists() {
@@ -617,7 +680,12 @@ fn queue_of(operation: &MobileOperation) -> Queue {
         MobileOperation::Close(_) | MobileOperation::List(_) | MobileOperation::Open(_) | MobileOperation::Erase(_) => {
             Queue::Both
         }
-        MobileOperation::Logs(_) => Queue::Free,
+        MobileOperation::Logs(_)
+        | MobileOperation::Surface(_)
+        | MobileOperation::Pair(_)
+        | MobileOperation::Connect(_)
+        | MobileOperation::Disconnect(_)
+        | MobileOperation::Scan(_) => Queue::Free,
     }
 }
 
@@ -632,41 +700,65 @@ async fn turn(open: &OpenDevice, queue: Queue) -> Vec<tokio::sync::MutexGuard<'_
     }
 }
 
-async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, query: &str) -> Result<Outcome, MobileError> {
-    let open = devices.open(call.conversation, query).await?;
+async fn open_device(devices: &Arc<Devices>, call: &Call<'_>, input: &OpenInput) -> Result<Outcome, MobileError> {
+    let human = call.settings.human_input;
+    let new_virtual = input.virtual_display == Some(true);
+    if input.name.is_some() && !new_virtual {
+        return Err(MobileError::Usage("--name goes with --virtual: every other device has a name of its own".into()));
+    }
+    if input.seed.is_some() && !human {
+        return Err(MobileError::Usage(
+            "--seed repeats human input, which the user has off in Settings › Simulators".into(),
+        ));
+    }
+    let display = new_virtual.then(|| NewVirtual { name: input.name.clone() });
+    let open = devices.open(call.conversation, &input.device, display).await?;
+    // The user's setting holds from an open on. Opening a device that is open
+    // already leaves the draws of its input where they are.
+    let seed = match (human, input.seed, open.human()) {
+        (false, _, _) => None,
+        (true, Some(seed), _) => Some(seed),
+        (true, None, Some(human)) => Some(human.seed()),
+        // Each hasher of the standard library has keys of its own.
+        (true, None, None) => Some(RandomState::new().hash_one(()) as u32),
+    };
+    if input.seed.is_some() || seed != open.human().map(|human| human.seed()) {
+        devices.set_human(&open, seed);
+    }
     if call.agent {
         // Opening is the agent's first command on the device, ended.
         drop(open.agent_uses());
     }
+    if let Some(app) = &input.app
+        && let Err(error) = open.device.launch(app, false).await
+    {
+        // A virtual display made for an app that does not start is no use;
+        // any other device was open before, or stays for the next try.
+        if new_virtual && let Err(unclosed) = devices.close(call.conversation, &open.handle).await {
+            tracing::warn!(event = "mobile_device.stayed_open", handle = %open.handle, error = %unclosed, "a virtual display stayed open after its app did not start");
+        }
+        return Err(MobileError::Driver(error));
+    }
     let screen = *open.device.screen().borrow();
     let scale = Scale::of(&screen);
-    let serial = open.device.serial();
-    let native = match (open.platform, &serial) {
-        (MobilePlatform::Ios, _) => format!("simctl id {}", open.native_id),
-        (MobilePlatform::Android, Some(serial)) => format!("AVD {} · adb serial {serial}", open.native_id),
-        (MobilePlatform::Android, None) => format!("AVD {}", open.native_id),
+    let opened = OpenResult {
+        device: open.handle.clone(),
+        name: open.name.clone(),
+        platform: open.platform,
+        os: open.os.clone(),
+        native_id: open.native_id.clone(),
+        serial: open.device.serial(),
+        display: open.device.virtual_display(),
+        orientation: screen.orientation,
+        width: scale.width,
+        height: scale.height,
+        posture: screen.fold.map(Folded::posture),
+        degrees: screen.fold.and_then(Folded::degrees),
+        booted: open.booted,
+        seed,
     };
-    let folded = screen.fold.map(|fold| format!(" · {}", text::folded(fold))).unwrap_or_default();
-    let text = format!(
-        "{}  {} · {} · {}×{}{folded} · {native}\n",
-        open.handle, open.name, open.os, scale.width, scale.height
-    );
-    Outcome::result(
-        OpenResult {
-            device: open.handle.clone(),
-            name: open.name.clone(),
-            platform: open.platform,
-            os: open.os.clone(),
-            native_id: open.native_id.clone(),
-            serial,
-            orientation: screen.orientation,
-            width: scale.width,
-            height: scale.height,
-            posture: screen.fold.map(Folded::posture),
-            booted: open.booted,
-        },
-        text,
-    )
+    let text = opened.text();
+    Outcome::result(opened, text)
 }
 
 /// How a wait for a settled picture ended.
@@ -810,6 +902,7 @@ fn typed_text(open: &OpenDevice, characters: usize, typed: &typing::Typed) -> (V
                     label: field.label.clone(),
                     identifier: field.identifier.clone(),
                     frame: field.frame,
+                    controls: Vec::new(),
                 };
                 TypedField {
                     element: summary(refs.add(listed.clone()), &listed),
@@ -893,6 +986,22 @@ fn across(listed: &Listed, direction: Direction) -> (Points, Points) {
     )
 }
 
+/// Where a tap on `listed` goes: its middle, or about there while the device's
+/// human input is on.
+fn landing(open: &OpenDevice, listed: &Listed) -> Points {
+    match open.human() {
+        Some(human) => human.landing(listed, open.device.screen().borrow().points),
+        None => listed.frame.centre(),
+    }
+}
+
+async fn tap(open: &OpenDevice, at: Points, long: bool) -> crate::driver::Result<()> {
+    match open.human() {
+        Some(human) => human.tap(&open.device, at, long).await,
+        None => open.device.tap(at, if long { LONG_PRESS_SECONDS } else { 0.0 }).await,
+    }
+}
+
 /// Delivers input at `at`, which the view marks when the agent taps
 /// (`crates/plugin-mobile/command/src/live.rs`).
 async fn acting<T>(
@@ -902,10 +1011,7 @@ async fn acting<T>(
     input: impl std::future::Future<Output = crate::driver::Result<T>>,
 ) -> Result<T, MobileError> {
     if call.agent {
-        open.agent_tapped(LivePoint {
-            x: at.x.clamp(0.0, 4096.0),
-            y: at.y.clamp(0.0, 4096.0),
-        });
+        open.agent_tapped(at);
     }
     Ok(input.await?)
 }
@@ -935,11 +1041,14 @@ async fn press(open: &OpenDevice, key: Key, by: InputBy) -> Result<(), MobileErr
                 "back is Android's button; an iOS app goes back with its own control".into(),
             ));
         }
-        Key::Enter => 0x28,
+        Key::Enter => crate::keys::ENTER,
         Key::Escape => 0x29,
         Key::Delete => 0x2a,
-        Key::Tab => 0x2b,
+        Key::Tab => crate::keys::TAB,
     };
+    if let (InputBy::Agent, Some(human)) = (by, open.human()) {
+        return Ok(human.press_key(&open.device, usage).await?);
+    }
     open.device.key(KeyPress { usage, down: true }).await?;
     Ok(open.device.key(KeyPress { usage, down: false }).await?)
 }
@@ -1247,12 +1356,14 @@ fn reading_of<'a>(call: &'a Call<'_>, input: &'a RecordInput, output: Option<&'a
 /// Types `text` on the device as the agent, the recording drawing each run
 /// of keys as it goes out.
 async fn typed(open: &Arc<OpenDevice>, text: &str) -> Result<typing::Typed, MobileError> {
-    crate::keys::TYPED.scope(told(open), typing::type_text(&open.device, text)).await
+    let typing = TYPING.scope(open.human(), typing::type_text(&open.device, text));
+    crate::keys::TYPED.scope(told(open), typing).await
 }
 
 /// `typed` at `field`, the one a tap focused.
 async fn typed_at(open: &Arc<OpenDevice>, text: &str, field: Option<typing::Field>) -> Result<typing::Typed, MobileError> {
-    crate::keys::TYPED.scope(told(open), typing::type_at(&open.device, field, text)).await
+    let typing = TYPING.scope(open.human(), typing::type_at(&open.device, field, text));
+    crate::keys::TYPED.scope(told(open), typing).await
 }
 
 /// Reports each run of keys `type` sends as the agent's input.

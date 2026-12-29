@@ -20,7 +20,7 @@ use jush_core_store::conversation_index::ConversationRecord;
 use jush_core_device_access::root_of;
 use jush_core_sync::Registration;
 use jush_conversation_lane_protocol::{
-    ClientFrame, Follow, Followed, Refusal, RemoveOutcome, SendMessage, ServerFrame, ShellStatus,
+    ClientFrame, ClientFrameKind, Follow, Followed, Refusal, RemoveOutcome, SendMessage, ServerFrame, ShellStatus,
     TranscriptPatch,
 };
 use jush_shared_types::{Block, BlockId, Labels, ModelSelection, NodeId, TurnId, UserContentBlock};
@@ -255,10 +255,7 @@ pub(super) async fn serve_session(
     mut commands: mpsc::Receiver<Command>,
 ) {
     // Counted before any wait, as a conversation lane is.
-    let _serving = core.tree_openers().token();
-    if core.is_closing() {
-        return;
-    }
+    let Some(_serving) = core.use_trees() else { return };
     let mut newest = latest.subscribe();
     let mut session = Session {
         root: root_of(&conversation),
@@ -339,12 +336,7 @@ impl Session {
                 let response = self.configure(params).await;
                 self.peer.respond(id, response).await?;
             }
-            Command::Cancel => self.cancel().await?,
-            Command::Close { id } => {
-                self.close().await?;
-                self.peer.respond(id, Ok(CloseSessionResponse::new())).await?;
-                return Err(End::Closed);
-            }
+            Command::Cancel | Command::Close { .. } => self.cancel(command.request()).await?,
         }
         self.settle().await
     }
@@ -935,13 +927,37 @@ impl Session {
         self.peer.respond(request, Err::<PromptResponse, _>(failed(why))).await
     }
 
-    /// Stops what the client's prompts wait for, as the page's Stop does, and
-    /// the subagents they started too, which the answers would wait for. A
-    /// prompt that still waits in the queue leaves it, and is answered at
-    /// once.
-    async fn cancel(&mut self) -> Result<(), End> {
+    /// Cancel is a notification. A refused stop answers the prompts still
+    /// waiting for the work, and the close request if there is one. A close
+    /// without prompts must not stop work another client sent.
+    async fn cancel(&mut self, close: Option<RequestId>) -> Result<(), End> {
+        let refusal = if close.is_some() && self.prompts.is_empty() {
+            None
+        } else {
+            match self.stop_prompts().await {
+                Ok(refusal) => refusal,
+                Err(End::Lost(error)) if close.is_some() => Some(error),
+                Err(end) => return Err(end),
+            }
+        };
+        if close.is_some() || refusal.is_some() {
+            for prompt in std::mem::take(&mut self.prompts) {
+                let result = refusal.clone().map_or_else(|| Ok(PromptResponse::new(StopReason::Cancelled)), Err);
+                self.peer.respond(prompt.request, result).await?;
+            }
+        }
+        if let Some(id) = close {
+            self.peer.respond(id, refusal.map_or_else(|| Ok(CloseSessionResponse::new()), Err)).await?;
+            return Err(End::Closed);
+        }
+        Ok(())
+    }
+
+    /// A prompt still in the queue leaves it and is answered at once. The
+    /// others wait for the root and its children, as on the page.
+    async fn stop_prompts(&mut self) -> Result<Option<Error>, End> {
         if !matches!(self.state, Conversation::Made(Some(_))) {
-            return Ok(());
+            return Ok(None);
         }
         let waited = !self.prompts.is_empty();
         let queued = self.queued();
@@ -950,14 +966,16 @@ impl Session {
                 continue;
             };
             let answer = self.frame(ClientFrame::DequeueMessage { message_id: message_id.clone() }).await?;
-            // A message the turn took already may still be answered.
+            // The queue includes the running turn's first message until it
+            // is written. Only a confirmed removal settles a prompt here.
             let removed = answer.sent.iter().any(|frame| {
                 matches!(frame, ServerFrame::RemoveResult { id, outcome: RemoveOutcome::Removed, .. } if id == message_id.as_str())
             });
             self.take(answer.sent).await?;
-            if removed {
-                self.unshow(&message_id);
+            if !removed {
+                continue;
             }
+            self.unshow(&message_id);
             if let Some(prompt) = self.prompts.remove(at) {
                 self.peer.respond(prompt.request, Ok(PromptResponse::new(StopReason::Cancelled))).await?;
             }
@@ -965,25 +983,21 @@ impl Session {
         for prompt in &mut self.prompts {
             prompt.stopped = true;
         }
-        let answer = self.frame(ClientFrame::Abort {}).await?;
+        let answer = self.frame(ClientFrame::Abort { save_id: None }).await?;
         self.take(answer.sent).await?;
         if waited {
             let answer = self.frame(ClientFrame::AbortSubagents {}).await?;
+            let refusal = answer.refused.iter().chain(&answer.sent).find_map(|frame| match frame {
+                ServerFrame::Rejected { command: ClientFrameKind::AbortSubagents, refusal, .. } => Some(failed(&refusal.reason)),
+                _ => None,
+            });
             self.take(answer.sent).await?;
+            if refusal.is_some() {
+                return Ok(refusal);
+            }
         }
-        self.catch_up().await
-    }
-
-    /// Cancels what the client waits for and answers it, as `session/close`
-    /// asks.
-    async fn close(&mut self) -> Result<(), End> {
-        if !self.prompts.is_empty() {
-            self.cancel().await?;
-        }
-        for prompt in std::mem::take(&mut self.prompts) {
-            self.peer.respond(prompt.request, Ok(PromptResponse::new(StopReason::Cancelled))).await?;
-        }
-        Ok(())
+        self.catch_up().await?;
+        Ok(None)
     }
 
     async fn configure(&mut self, params: SetSessionConfigOptionRequest) -> Result<SetSessionConfigOptionResponse, Error> {
@@ -1105,7 +1119,7 @@ impl Session {
         let Conversation::Made(Some(following)) = &self.state else {
             return Ok(());
         };
-        let idle = !tree.works();
+        let idle = !tree.works() && !self.core.control().working(&self.conversation);
         let queued = self.queued();
         let mut answers = Vec::new();
         let mut left = Vec::new();

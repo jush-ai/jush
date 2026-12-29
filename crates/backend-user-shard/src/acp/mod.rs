@@ -219,10 +219,7 @@ struct Sessions {
 pub async fn serve(core: Rc<Core>, mut client: AcpClient) {
     // Counted before any wait, as a conversation lane is: the core's
     // close ends it before the agents shut down.
-    let _serving = core.tree_openers().token();
-    if core.is_closing() {
-        return;
-    }
+    let Some(_serving) = core.use_trees() else { return };
     let mut sessions = Sessions {
         core: core.clone(),
         peer: Peer(client.replies),
@@ -425,5 +422,5 @@ fn initialized() -> InitializeResponse {
                 .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
                 .session_capabilities(SessionCapabilities::new().close(SessionCloseCapabilities::new())),
         )
-        .agent_info(Implementation::new("jush", env!("CARGO_PKG_VERSION")).title("Jush".to_owned()))
+        .agent_info(Implementation::new("jush", jush_shared_artifacts::build_version()).title("Jush".to_owned()))
 }

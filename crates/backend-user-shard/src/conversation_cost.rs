@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 use jush_core::Core;
 use jush_core::usage::{EntryNames, Tally, sum_of};
 use jush_core_store::StorageError;
-use jush_core_store::tree;
-use jush_core_store::usage::{LedgerCall, turn_hit_rate, window_ms};
+use jush_core_store::usage::{LedgerCall, UsageScope, turn_hit_rate, window_ms};
 use jush_plugin_conversations::protocol::{
     AccountRow, AgentRow, ConversationCost, CostAnswer, MediaRow, MissRow, ModelRow, OutcomeRow, PurposeRow, WindowCost,
 };
@@ -30,16 +29,11 @@ pub(crate) async fn cost(core: &Core, id: ConversationId) -> Result<Option<CostA
         return Ok(None);
     };
     let row = ConversationList::of(core).store().conversation(record.id.clone()).await?;
-    let (calls, now) = core.store().conversation_calls(record.id.clone()).await?;
-    let profiles: BTreeMap<u64, Option<String>> = core
-        .store()
-        .databases()
-        .read(&record.id, tree::subagents)
-        .await?
-        .unwrap_or_default()
-        .into_iter()
-        .map(|subagent| (subagent.record.number, subagent.record.profile))
-        .collect();
+    let members = crate::list::pools::runtime(core).index.rooted(record.id.clone()).await?;
+    let mut scope = UsageScope::default();
+    scope.include(record.id.clone(), members.iter().map(|m| (m.conversation_id.clone(), m.number)).collect());
+    let (calls, now) = core.store().conversation_calls(scope).await?;
+    let profiles = members.into_iter().map(|member| (member.number, member.profile)).collect();
     let names = EntryNames::of_calls(core, &calls).await;
     Ok(Some(CostAnswer {
         unpriced: calls.iter().any(LedgerCall::unpriced),

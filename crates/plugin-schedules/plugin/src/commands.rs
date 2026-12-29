@@ -12,14 +12,14 @@ use jush_conversation_list_protocol::listed;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name, decode_args};
 use jush_shared_types::output::{Cell, Fields, Table, warning};
-use jush_shared_types::{NodeId, ScheduleId, Timestamp};
+use jush_shared_types::{ScheduleId, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::text::Trimmed;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    AgentTurn, FirstOrLast, HolidayPlace, IfBusy, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto, SchedulePatch,
+    AgentTurn, FirstOrLast, HolidayPlace, MonthDay, Repeat, RepeatUnit, RunState, ScheduleDto, SchedulePatch,
     Task, Timing, Trigger, WeekOfMonth, Weekday,
 };
 use crate::scheduler::{ScheduleError, new_task};
@@ -33,7 +33,7 @@ const ENTRY: &str = "Wakes you once, on a repeating cycle, every interval, by cr
 
 const LIST_SUMMARY: &str = "List this conversation's schedules: id, whether it is on, its trigger's kind, its next run, its end, its last run, the number of the agent it wakes (0 for the main agent), and its name; show gives the timing and the tasks.";
 const SHOW_SUMMARY: &str = "Show one schedule: its trigger, a repeat's tasks with their ids, its prompt, state and latest runs; a URL trigger's address.";
-const CREATE_SUMMARY: &str = "Create a schedule, on at once, with the message each run sends on stdin. One trigger: --repeat with --task-at for its first task, --at, --every, --cron, --watch with --every for a change, --url, or --when-done. It wakes you, also after you end: a subagent goes on with the run's message, and its parent gets its next report. --for or --until ends it: its end wakes you once, saying so, and deletes it.";
+const CREATE_SUMMARY: &str = "Create a schedule, on at once, with the message each run sends on stdin. One trigger: --repeat with --task-at for its first task, --at, --every, --cron, --watch with --every for a change, --url, or --when-done. It wakes you, also after you end, unless you were stopped: a subagent goes on with the run's message, and its parent gets its next report. --for or --until ends it: its end wakes you once, saying so, and deletes it.";
 const EDIT_SUMMARY: &str = "Change the parts the options name and keep the others. --repeat changes a repeat's cycle and keeps its tasks; another trigger option replaces the trigger. A repeat's task: --task picks one by its id (the only one by default) for --task-at, --holidays and stdin; --add-task adds one; --delete-task removes one. Without tasks, stdin replaces the message. --for or --until sets a new end, --no-end removes it. --paused pauses it, --on turns it on.";
 const RUN_SUMMARY: &str = "Run a schedule now, whatever its timing, its limit or whether it is paused; --task picks a repeat's task when it has several.";
 const DELETE_SUMMARY: &str = "Delete a schedule and its runs' records.";
@@ -49,7 +49,7 @@ struct IdArgs {
 }
 
 /// The options `create` and `edit` share.
-#[derive(Deserialize, JsonSchema, Default)]
+#[derive(Clone, Deserialize, JsonSchema, Default)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct PartsArgs {
     name: Option<String>,
@@ -70,7 +70,8 @@ struct PartsArgs {
     for_: Option<String>,
     until: Option<String>,
     no_end: Option<bool>,
-    if_busy: Option<String>,
+    unread: Option<bool>,
+    quiet: Option<bool>,
     prompt: Option<String>,
 }
 
@@ -133,7 +134,8 @@ fn schedule_group() -> GroupBuilder {
             .describe("for", "Ends it this long from now, such as 30m, 24h or 7d: nothing fires it after, and its end wakes you once, saying it ended, and deletes it. Not with --at.")
             .describe("until", "Ends it at a local time in --tz, such as \"2026-10-25 18:00\", as --for does.")
             .describe("no-end", "Remove its end.")
-            .describe("if-busy", "While the agent it wakes works: queue, the default, waits for its running turn to end; steer reaches the running turn, as the composer's Steer does.")
+            .describe("unread", "The end of each run marks this conversation unread and notifies the user, as your answer to the user does, for runs whose answer the user waits for.")
+            .describe("quiet", "The end of a run does neither, the default: what is worth telling goes with `jush notify send`.")
             .describe("prompt", "The message each run sends, a repeat's task's or a single trigger's, written as the user would write it; stdin.")
             .stdin_field("prompt")
     };
@@ -338,12 +340,9 @@ async fn print_shown(
     };
     fields
         .field("Time zone", schedule.time_zone.as_str())
-        .field("Max runs per day", schedule.max_runs_per_day);
+        .field("Max runs per day", schedule.max_runs_per_day)
+        .field("Marks unread", schedule.unread);
     fields
-        .field("If busy", match schedule.if_busy {
-            IfBusy::Queue => "queue",
-            IfBusy::Steer => "steer",
-        })
         .field("Next run", schedule.next_at)
         .field("Ends", schedule.ends_at)
         .field("Created", schedule.created_at);
@@ -459,7 +458,7 @@ fn days(text: &str) -> Result<Vec<Weekday>, PluginError> {
 }
 
 /// What `edit` does to a repeat's tasks.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct TaskOps {
     /// The task --task-at, --holidays and stdin change.
     task: Option<String>,
@@ -478,7 +477,7 @@ impl TaskOps {
 fn patch(args: PartsArgs, zone: String, current: Option<&Record>, ops: TaskOps) -> Result<SchedulePatch, PluginError> {
     let creating = current.is_none();
     let zone = args.tz.clone().unwrap_or(zone);
-    let mut prompt = args.prompt.map(|prompt| prompt.trim().to_owned()).filter(|prompt| !prompt.is_empty());
+    let mut prompt = args.prompt.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
     let mut chosen = Vec::new();
     if let Some(at) = &args.at {
         chosen.push(Trigger::Time {
@@ -642,7 +641,6 @@ fn patch(args: PartsArgs, zone: String, current: Option<&Record>, ops: TaskOps) 
         }
     }
 
-    let if_busy = args.if_busy.as_deref().map(if_busy).transpose()?;
     let max_runs_per_day = match (args.max_runs_per_day, args.no_limit == Some(true)) {
         (Some(_), true) => return Err(failed("--max-runs-per-day and --no-limit contradict each other")),
         (Some(limit), false) => Some(Some(limit)),
@@ -660,13 +658,19 @@ fn patch(args: PartsArgs, zone: String, current: Option<&Record>, ops: TaskOps) 
         (None, None, true) => Some(None),
         _ => return Err(failed("--for, --until and --no-end contradict each other; give one")),
     };
+    let unread = match (args.unread == Some(true), args.quiet == Some(true)) {
+        (true, true) => return Err(failed("--unread and --quiet contradict each other")),
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+    };
     let patch = SchedulePatch {
         name: args.name.map(Trimmed::from),
         trigger,
         time_zone: args.tz.or(creating.then_some(zone)),
         max_runs_per_day,
-        if_busy,
         prompt: schedule_prompt,
+        unread,
         paused: None,
         ends_at,
     };
@@ -795,15 +799,6 @@ fn holidays(text: &str) -> Result<Option<HolidayPlace>, PluginError> {
     }))
 }
 
-/// `queue` or `steer`.
-fn if_busy(text: &str) -> Result<IfBusy, PluginError> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "queue" => Ok(IfBusy::Queue),
-        "steer" => Ok(IfBusy::Steer),
-        _ => Err(failed(format!("--if-busy {text:?}: give queue or steer"))),
-    }
-}
-
 /// The user's time zone, as the command's context reports it; UTC for one
 /// this release does not know.
 fn user_zone(invocation: &RpcInvocation) -> String {
@@ -826,60 +821,38 @@ fn agent_turn(invocation: &RpcInvocation) -> Option<AgentTurn> {
 
 async fn create(state: &State, args: PartsArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
     let conversation = conversation_of(invocation)?;
-    let agent = schedule_agent(port, &conversation, invocation.caller.as_ref().map(|caller| &caller.node)).await?;
     let zone = user_zone(invocation);
     let patch = patch(args, zone.clone(), None, TaskOps::default())?;
     // The schedule's runs continue the work the turn that made it did.
     let by = agent_turn(invocation).zip(invocation.caller.as_ref().map(|caller| caller.attribution()));
-    let (schedule, secret) = state.create(port, &conversation, agent, patch, by, zone).await?;
+    let (schedule, secret) = state.create(port, &conversation, None, patch, by, zone).await?;
     print_shown(port, invocation, schedule, secret).await
-}
-
-/// The subagent a schedule the agent `caller` creates wakes: the caller
-/// itself; none for the main agent and for a side question, whose work is
-/// the main agent's and which no agent list names.
-async fn schedule_agent(
-    port: &PluginPort,
-    conversation: &ConversationId,
-    caller: Option<&NodeId>,
-) -> Result<Option<NodeId>, PluginError> {
-    let Some(node) = caller else {
-        return Ok(None);
-    };
-    let agents = port.agents(conversation.clone()).await?;
-    Ok(agents
-        .iter()
-        .skip(1)
-        .any(|agent| agent.id == *node)
-        .then(|| node.clone()))
 }
 
 async fn edit(state: &State, args: EditArgs, invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, PluginError> {
     let conversation = conversation_of(invocation)?;
     let id = id_of(&args.id)?;
-    let current = state.owned(port, &conversation, &id).await.map_err(|error| refused(&id, error))?;
     let ops = TaskOps {
         task: args.task,
         add: args.add_task == Some(true),
         delete: args.delete_task,
     };
-    let zone = current.record.time_zone.clone();
-    let mut patch = patch(args.parts, zone, Some(&current.record), ops)?;
-    patch.paused = match (args.paused == Some(true), args.on == Some(true)) {
+    let paused = match (args.paused == Some(true), args.on == Some(true)) {
         (true, true) => return Err(failed("--paused and --on contradict each other; give one")),
         (true, false) => Some(true),
         (false, true) => Some(false),
         (false, false) => None,
     };
     let new_secret = args.new_secret == Some(true);
-    if patch == SchedulePatch::default() && !new_secret {
-        return Err(failed("nothing to change: give an option, or the message on stdin"));
-    }
     let by = agent_turn(invocation);
-    let (schedule, secret) = state
-        .edit(port, &conversation, &id, patch, new_secret, by)
-        .await
-        .map_err(|error| refused(&id, error))?;
+    let (schedule, secret) = state.edit(port, &conversation, &id, new_secret, by, |record| {
+        let mut patch = patch(args.parts.clone(), record.time_zone.clone(), Some(record), ops.clone())?;
+        patch.paused = paused;
+        if patch == SchedulePatch::default() && !new_secret {
+            return Err(failed("nothing to change: give an option, or the message on stdin"));
+        }
+        Ok(patch)
+    }).await.map_err(|error| refused(&id, error))?;
     print_shown(port, invocation, schedule, secret).await
 }
 

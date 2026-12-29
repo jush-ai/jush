@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 
-use jush_plugin_interface::{DirectoryFile, DeviceDirectory};
+use jush_plugin_interface::{COMMAND_SETTINGS, DirectoryFile, DeviceDirectory};
 use jush_plugin_host::store::{PluginValue, ValueWrite, Written};
 use jush_shared_types::BlobRef;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -27,6 +27,25 @@ const TABLE: &str = "plugin_values";
 const DIRECTORIES: &str = "plugin_directories";
 
 impl CoreStore {
+    /// The settings of each plugin's commands, by the plugin's id
+    /// ([`COMMAND_SETTINGS`]).
+    pub async fn command_settings(&self) -> Result<BTreeMap<String, serde_json::Value>, StorageError> {
+        self.call(move |connection, _| {
+            let mut statement = connection.prepare_cached(
+                "SELECT plugin, document, revision FROM plugin_values
+                 WHERE key = ?1",
+            )?;
+            let mut rows = statement.query([COMMAND_SETTINGS])?;
+            let mut settings = BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let value = plugin_value(&row.get::<_, String>(1)?, row.get(2)?)?;
+                settings.insert(row.get(0)?, value.document);
+            }
+            Ok(settings)
+        })
+        .await
+    }
+
     /// Each plugin `user` turned on or off, by id; one the user never
     /// switched is on.
     pub async fn user_plugins(&self) -> Result<BTreeMap<String, bool>, StorageError> {
@@ -104,17 +123,7 @@ impl CoreStore {
         key: String,
     ) -> Result<Option<PluginValue>, StorageError> {
         self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT document, revision FROM plugin_values
-                 WHERE plugin = ?1 AND key = ?2",
-            )?;
-            let row = statement
-                .query_row(params![plugin, key], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })
-                .optional()?;
-            row.map(|(document, revision)| plugin_value(&document, revision))
-                .transpose()
+            value_in(connection, &plugin, &key)
         })
         .await
     }
@@ -138,21 +147,7 @@ impl CoreStore {
         &self,
         plugin: String,
     ) -> Result<BTreeMap<String, PluginValue>, StorageError> {
-        self.call(move |connection, _| {
-            let mut statement = connection.prepare_cached(
-                "SELECT key, document, revision FROM plugin_values
-                 WHERE plugin = ?1",
-            )?;
-            let mut rows = statement.query(params![plugin])?;
-            let mut values = BTreeMap::new();
-            while let Some(row) = rows.next()? {
-                let key: String = row.get(0)?;
-                let value = plugin_value(&row.get::<_, String>(1)?, row.get(2)?)?;
-                values.insert(key, value);
-            }
-            Ok(values)
-        })
-        .await
+        self.call(move |connection, _| values_in(connection, &plugin)).await
     }
 
     /// Writes `plugin`'s value `key` for `user` if it is still at
@@ -160,44 +155,12 @@ impl CoreStore {
     /// transaction, so two writes never build on the same revision. The
     /// value names `blobs`.
     pub async fn write_plugin_value(&self, write: ValueWrite) -> Result<Written, StorageError> {
-        let text = write.document.to_string();
-        let named = blob_list(&write.blobs);
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let before: Option<i64> = transaction
-                .query_row(
-                    "SELECT revision FROM plugin_values
-                     WHERE plugin = ?1 AND key = ?2",
-                    params![write.plugin, write.key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let stored = before
-                .map(|revision| decode(TABLE, "revision", u64::try_from(revision)))
-                .transpose()?;
-            if stored != write.revision {
-                return Ok(Written::Conflict);
-            }
-            let revision = write.revision.map_or(1, |revision| revision + 1);
-            transaction.execute(
-                "INSERT INTO plugin_values (plugin, key, document, revision, blobs)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (plugin, key) DO UPDATE SET
-                   document = excluded.document,
-                   revision = excluded.revision,
-                   blobs = excluded.blobs",
-                params![
-                    write.plugin,
-                    write.key,
-                    text,
-                    i64::try_from(revision).unwrap_or(i64::MAX),
-                    named,
-                ],
-            )?;
+            let result = write_in(&transaction, write)?;
             transaction.commit()?;
-            Ok(Written::Revision(revision))
-        })
-        .await
+            Ok(result)
+        }).await
     }
 
     /// Removes `plugin`'s value `key` for `user` if it is still at
@@ -211,26 +174,9 @@ impl CoreStore {
     ) -> Result<Written, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
-            let before: Option<i64> = transaction
-                .query_row(
-                    "SELECT revision FROM plugin_values
-                     WHERE plugin = ?1 AND key = ?2",
-                    params![plugin, key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let Some(stored) = before else {
-                return Ok(Written::Conflict);
-            };
-            if decode(TABLE, "revision", u64::try_from(stored))? != revision {
-                return Ok(Written::Conflict);
-            }
-            transaction.execute(
-                "DELETE FROM plugin_values WHERE plugin = ?1 AND key = ?2",
-                params![plugin, key],
-            )?;
+            let result = remove_in(&transaction, &plugin, &key, revision)?;
             transaction.commit()?;
-            Ok(Written::Revision(revision))
+            Ok(result)
         })
         .await
     }
@@ -322,4 +268,88 @@ fn plugin_value(document: &str, revision: i64) -> Result<PluginValue, StorageErr
         document: decode(TABLE, "document", serde_json::from_str(document))?,
         revision: decode(TABLE, "revision", u64::try_from(revision))?,
     })
+}
+
+/// A conditional value change in the same transaction as an installed
+/// plugin's own tables. A stale page cannot overwrite a concurrent switch.
+pub fn write_in(connection: &rusqlite::Transaction<'_>, write: ValueWrite) -> Result<Written, StorageError> {
+    let text = write.document.to_string();
+    let named = blob_list(&write.blobs);
+    let before: Option<i64> = connection
+        .query_row(
+            "SELECT revision FROM plugin_values
+             WHERE plugin = ?1 AND key = ?2",
+            params![write.plugin, write.key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let stored = before
+        .map(|revision| decode(TABLE, "revision", u64::try_from(revision)))
+        .transpose()?;
+    if stored != write.revision {
+        return Ok(Written::Conflict);
+    }
+    let revision = write.revision.map_or(1, |revision| revision + 1);
+    let rows = connection.execute(
+        "INSERT INTO plugin_values (plugin, key, document, revision, blobs)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (plugin, key) DO UPDATE SET
+           document = excluded.document,
+           revision = excluded.revision,
+           blobs = excluded.blobs",
+        params![
+            write.plugin,
+            write.key,
+            text,
+            i64::try_from(revision).unwrap_or(i64::MAX),
+            named,
+        ],
+    )?;
+    if rows != 1 { return Err(rusqlite::Error::StatementChangedRows(rows).into()) }
+    Ok(Written::Revision(revision))
+}
+
+/// Delete only the revision the plugin read. A batch can now change a
+/// document and release the blobs it claimed in the same transaction.
+pub fn remove_in(
+    tx: &rusqlite::Transaction<'_>, plugin: &str, key: &str, revision: u64,
+) -> Result<Written, StorageError> {
+    let Ok(revision_sql) = i64::try_from(revision) else { return Ok(Written::Conflict) };
+    let rows = tx.execute(
+        "DELETE FROM plugin_values WHERE plugin = ?1 AND key = ?2 AND revision = ?3",
+        params![plugin, key, revision_sql],
+    )?;
+    Ok(if rows == 1 { Written::Revision(revision) } else { Written::Conflict })
+}
+
+/// Reads a plugin's value on the index writer.
+pub fn value_in(connection: &Connection, plugin: &str, key: &str) -> Result<Option<PluginValue>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT document, revision FROM plugin_values
+         WHERE plugin = ?1 AND key = ?2",
+    )?;
+    let row = statement
+        .query_row(params![plugin, key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .optional()?;
+    row.map(|(document, revision)| plugin_value(&document, revision))
+        .transpose()
+}
+
+/// Snapshot a plugin's documents while another program changes what
+/// their conversations may do, on the same index writer.
+pub fn values_in(connection: &Connection, plugin: &str) -> Result<BTreeMap<String, PluginValue>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT key, document, revision FROM plugin_values
+         WHERE plugin = ?1",
+    )?;
+    let mut rows = statement.query(params![plugin])?;
+    let mut values = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let value = plugin_value(&row.get::<_, String>(1)?, row.get(2)?)?;
+        values.insert(key, value);
+    }
+    Ok(values)
 }

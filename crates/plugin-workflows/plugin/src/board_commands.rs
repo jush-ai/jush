@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
-use jush_plugin_interface::{PluginError, PluginPort, PortHandled, Scope, decode_args};
+use jush_plugin_interface::{PluginError, PluginPort, PortHandled, decode_args};
 use jush_shared_types::output::{Cell, Table};
 use jush_shared_types::{MAX_SAFE_INTEGER, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::board::{BoardAutoStamp, BoardCellValue, BoardColumn, BoardColumnType, BoardRow, BoardSchema, ConversationBoard};
 use crate::page::{Lists, board, now};
 use crate::protocol::WorkflowChoice;
-use crate::store::{KeptBoard, KeptConversation, Store};
+use crate::store::{KeptBoard, Store};
 use crate::{offer, refused};
 
 const SUMMARY: &str = "Read and update this conversation's workflow-defined task board. Available to both the main agent and every subagent while the active workflow enables a board. Row updates are atomic per column so parallel agents do not overwrite each other. Place `<board />` on its own line in a reply to embed the live board directly in chat.";
@@ -142,7 +142,7 @@ async fn schema(call: &Call<'_>, choice: &WorkflowChoice) -> Result<Result<Optio
     let WorkflowChoice::Workflow { id, worktree } = choice else {
         return Ok(Ok(None));
     };
-    Ok(offer::found(call.port)
+    Ok(offer::found(call.port, call.conversation)
         .await?
         .and_then(|found| found.of(*worktree).usable(id).map(|(_, workflow)| workflow.board_schema())))
 }
@@ -150,15 +150,16 @@ async fn schema(call: &Call<'_>, choice: &WorkflowChoice) -> Result<Result<Optio
 impl Call<'_> {
     /// The conversation's choice and its workflow's columns, for a command
     /// that changes the board.
-    async fn active(&self) -> Result<(WorkflowChoice, BoardSchema), PluginError> {
-        let choice = self.store.conversation(self.port, self.conversation).await?.choice;
+    async fn active(&self) -> Result<((crate::binding::Owner, WorkflowChoice), BoardSchema), PluginError> {
+        let view = crate::binding::view(self.port, self.conversation).await?;
+        let choice = view.kept.choice;
         let WorkflowChoice::Workflow { id, .. } = &choice else {
             return Err(PluginError::failed(
                 "this conversation's workflow does not enable a task board; pick a project workflow with `board` configured",
             ));
         };
         match schema(self, &choice).await? {
-            Ok(Some(schema)) => Ok((choice, schema)),
+            Ok(Some(schema)) => Ok(((view.owner, choice), schema)),
             Ok(None) => Err(PluginError::failed(format!("workflow \"{id}\" does not enable a task board"))),
             Err(reason) => {
                 Err(PluginError::failed(format!("this conversation's workflow \"{id}\" is unavailable: {reason}")))
@@ -170,40 +171,26 @@ impl Call<'_> {
     /// workflow `choice`, and shows the pages the board when it changed.
     async fn change<R>(
         &self,
-        choice: &WorkflowChoice,
+        (owner, choice): &(crate::binding::Owner, WorkflowChoice),
         change: impl FnOnce(&mut Option<KeptBoard>) -> R,
     ) -> Result<R, PluginError> {
-        let (answer, changed) = self
-            .store
-            .change_conversation(self.port, self.conversation, |kept: &mut KeptConversation| {
-                (kept.choice == *choice).then(|| change(&mut kept.board))
-            })
-            .await?;
-        if changed {
-            self.port.changed(Scope::Conversation).await?;
-        }
-        answer.ok_or_else(|| PluginError::failed("this conversation's workflow changed while updating the task board"))
+        self.store.update_board(
+            self.port, self.conversation, owner, choice, Some(self.invocation.job_id.clone()), change,
+        ).await
     }
 
     /// The calling agent's number, 0 for the main agent.
     async fn caller_number(&self) -> Result<u64, PluginError> {
-        let caller = self
-            .invocation
-            .caller
-            .as_ref()
-            .ok_or_else(|| PluginError::failed("`self` requires an agent caller"))?;
-        self.port
-            .agents(self.conversation.clone())
-            .await?
-            .into_iter()
-            .find(|agent| agent.id == caller.node)
-            .map(|agent| agent.number)
-            .ok_or_else(|| PluginError::failed("could not resolve the calling agent's number"))
+        let caller = self.invocation.caller.as_ref().ok_or_else(|| PluginError::failed("`self` requires an agent caller"))?;
+        if caller.node.as_str() != self.conversation.as_str() {
+            return Err(PluginError::failed("`self` requires the main agent of a conversation"));
+        }
+        Ok(crate::binding::view(self.port, self.conversation).await?.member.unwrap_or(0))
     }
 
-    /// Verifies that the conversation has an agent `number`.
     async fn check_agent(&self, number: u64) -> Result<(), PluginError> {
-        if number != 0 && !self.port.agents(self.conversation.clone()).await?.iter().any(|agent| agent.number == number) {
+        let check = crate::binding::ToServer::Knows { conversation: self.conversation.clone(), number };
+        if number != 0 && !check.ask::<bool>(self.port).await? {
             return Err(PluginError::failed(format!("no subagent {number} in this conversation")));
         }
         Ok(())
@@ -266,7 +253,7 @@ async fn set(call: &Call<'_>, SetArgs { row, fields }: SetArgs) -> Result<u8, Pl
             let created = cells.is_none();
             let cells = patched(cells, patches, &schema, now)?;
             let row = BoardRow { key: key.clone(), cells, updated_at: now };
-            let board = board.get_or_insert_with(|| KeptBoard { schema: schema.clone(), rows: Vec::new() });
+            let board = board.get_or_insert_with(|| KeptBoard { schema: schema.clone(), rows: Vec::new(), sort: None });
             board.schema = schema;
             match at {
                 Some(at) => board.rows[at] = row.clone(),
@@ -387,7 +374,7 @@ async fn clear(call: &Call<'_>) -> Result<u8, PluginError> {
 }
 
 async fn list(call: &Call<'_>) -> Result<u8, PluginError> {
-    let kept = call.store.conversation(call.port, call.conversation).await?;
+    let mut kept = call.store.conversation(call.port, call.conversation).await?;
     let schema = schema(call, &kept.choice).await?;
     let why = match &schema {
         Ok(Some(_)) => None,
@@ -395,7 +382,10 @@ async fn list(call: &Call<'_>) -> Result<u8, PluginError> {
         Err(reason) => Some(format!("is unavailable ({reason})")),
     };
     let (shown, why) = match schema {
-        Ok(schema) => (board(schema, kept.board), why),
+        Ok(schema) => {
+            let rows = call.store.board(call.port, call.conversation, &mut kept, schema.is_some()).await?;
+            (board(schema, rows), why)
+        }
         // While its device does not run, the board is what the page shows.
         Err(_) => {
             let shown = call.lists.state(call.store, call.port, call.conversation).await?.board;
@@ -407,7 +397,8 @@ async fn list(call: &Call<'_>) -> Result<u8, PluginError> {
         return Err(PluginError::failed(format!("this conversation's workflow {}", why.unwrap_or_default())));
     };
     if call.invocation.json {
-        return call.json(&board).await;
+        // Sort is a display preference, not part of the agent's work.
+        return call.json(&ConversationBoard { sort: None, ..board }).await;
     }
     if let Some(why) = why {
         call.port

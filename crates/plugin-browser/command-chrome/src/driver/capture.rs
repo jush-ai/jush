@@ -548,6 +548,10 @@ impl Capture {
         self.command(CaptureCommand::Repeat { capture: self.id });
     }
 
+    pub fn mark(&self, mark: u32) {
+        self.command(CaptureCommand::Mark { capture: self.id, mark });
+    }
+
     pub fn encoding(&self, bitrate: u32, fps: u32) {
         self.command(CaptureCommand::Encoding {
             capture: self.id,
@@ -1036,6 +1040,7 @@ fn frame(bytes: &Bytes) -> std::result::Result<Inbound, DecodeError> {
             timestamp: header.timestamp,
             width: header.width,
             height: header.height,
+            mark: header.mark,
             data: bytes.slice_ref(data),
         },
         header.changed,

@@ -48,46 +48,51 @@ impl<SE: brush_core::ShellExtensions> builtins::Builtin<SE> for JobsCommand {
             return error::unimp("jobs -n");
         }
 
+        context.shell.jobs_mut().refresh();
+        let mut listed = Vec::new();
+        let mut result = ExecutionResult::success();
         if self.job_specs.is_empty() {
-            for job in &context.shell.jobs().jobs {
-                self.display_job(&context, job)?;
+            for job in context.shell.jobs().listed() {
+                if self.display_job(&context, job)? {
+                    listed.push(job.id);
+                }
             }
-            return Ok(ExecutionResult::success());
         }
 
         // Each job a spec names, as bash lists them: a spec that names none fails the command,
         // and the others are still listed.
-        let mut result = ExecutionResult::success();
         for spec in &self.job_specs {
-            let found = context
-                .shell
-                .jobs_mut()
-                .resolve_job_spec(spec)
-                .map(|job| job.id);
-            let job = found.and_then(|id| context.shell.jobs().jobs.iter().find(|job| job.id == id));
-            match job {
-                Some(job) => self.display_job(&context, job)?,
+            match context.shell.jobs().listed_job(spec) {
+                Some(job) => {
+                    if self.display_job(&context, job)? {
+                        listed.push(job.id);
+                    }
+                }
                 None => {
                     writeln!(context.stderr(), "{}: {spec}: no such job", context.command_name)?;
                     result = ExecutionResult::general_error();
                 }
             }
         }
+        if !self.show_pids_only {
+            context.shell.jobs_mut().report(&listed);
+        }
         Ok(result)
     }
 }
 
 impl JobsCommand {
+    /// Writes `job` unless the options leave it out, and returns whether it did.
     fn display_job(
         &self,
         context: &brush_core::ExecutionContext<'_, impl brush_core::ShellExtensions>,
         job: &jobs::Job,
-    ) -> Result<(), brush_core::Error> {
+    ) -> Result<bool, brush_core::Error> {
         if self.running_jobs_only && !matches!(job.state, jobs::JobState::Running) {
-            return Ok(());
+            return Ok(false);
         }
         if self.stopped_jobs_only && !matches!(job.state, jobs::JobState::Stopped) {
-            return Ok(());
+            return Ok(false);
         }
 
         if self.show_pids_only {
@@ -98,6 +103,6 @@ impl JobsCommand {
             writeln!(context.stdout(), "{job}")?;
         }
 
-        Ok(())
+        Ok(true)
     }
 }

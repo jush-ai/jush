@@ -7,7 +7,7 @@ use jush_shared_types::{
     WakeupPlacement, is_blank,
 };
 
-use jush_agent_store::Kind;
+use jush_agent_store::{Kind, turn_of};
 
 use super::{is_compaction, opens_input_turn};
 
@@ -147,20 +147,6 @@ pub fn rewind(blocks: &[Block]) -> Option<Rewind> {
         input: start,
         turn,
     })
-}
-
-/// The turn a block of a turn's input belongs to.
-pub fn turn_of(block: &Block) -> Option<&TurnId> {
-    match block {
-        Block::User(block) => Some(&block.turn_id),
-        Block::Context(block) => Some(&block.turn_id),
-        Block::ReasoningUpdate(block) => Some(&block.turn_id),
-        Block::Wakeup(block) => Some(&block.turn_id),
-        Block::Steer(block) => Some(&block.turn_id),
-        Block::AgentMessage(block) => Some(&block.turn_id),
-        Block::Resume(block) => Some(&block.turn_id),
-        _ => None,
-    }
 }
 
 /// Why a history cannot be cut where a request asked.

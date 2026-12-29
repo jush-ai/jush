@@ -35,12 +35,12 @@ pub(crate) async fn answer(core: &Rc<Core>, message: ToServer) -> Result<Value, 
         ToServer::InstallCommands => {
             encode(&core.server_services().public_url.get().map(|backend| install_commands(backend.url())))
         }
-        ToServer::Pair { code, replace, ephemeral } => {
-            let options = PairOptions { replace, ephemeral };
+        ToServer::Pair { code, replace, ephemeral, restricted } => {
+            let options = PairOptions { replace, ephemeral, restricted };
             let paired = claims::claim(core.server_services(), core.user(), &code, options)
                 .await
                 .map_err(|refusal| claims::told_agent(&code, refusal))?;
-            encode(&PairedDevice { id: paired.id, name: paired.name })
+            encode(&PairedDevice { id: paired.id, name: paired.name, restricted: paired.restricted })
         }
         ToServer::Revoke { device } => encode(&Revoked {
             projects: core.remove_device(device).await.map_err(words)?,

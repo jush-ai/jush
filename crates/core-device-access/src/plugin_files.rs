@@ -32,6 +32,7 @@ use futures_util::FutureExt as _;
 use tokio::sync::Notify;
 
 use jush_core_blobs::blobs::UserBlobs;
+use jush_core_store::devices::DeviceRecord;
 use jush_runner_client::{DirectoryFile, DeviceSubscriber, Link, Look, LookAt, RemoteDevice, WeakLink};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
@@ -66,6 +67,9 @@ struct Installer {
     synced: Option<(WeakLink, String)>,
     /// Whether a task passes over the device now.
     running: bool,
+    /// Cancels an in-flight pass when sets or device access change, so a
+    /// stale pass cannot finish writing directories after restriction.
+    cancel: CancellationToken,
     /// A wake for that task: a set or the device's connection changed.
     wake: Rc<Notify>,
 }
@@ -109,8 +113,9 @@ impl dyn DeviceCore + '_ {
     /// stopped Cloud or an offline device is not running and is not woken, the
     /// read is no activity, and a transition ends it instead of waiting for it.
     ///
-    /// A path the device cannot read answers as unreadable. The rest answer in
-    /// the order of `reads`, with the device's number before it read them
+    /// A path the device cannot read answers as unreadable, and every path of a
+    /// restricted device as missing. The rest answer in the order of `reads`,
+    /// with the device's number before it read them
     /// (`crates/runner-device/src/subscriptions.rs`).
     pub async fn read_files(
         &self,
@@ -139,6 +144,13 @@ impl dyn DeviceCore + '_ {
         }
         let access = self.admit_stream(id, device, Attention::Looks, cancel).await?;
         let waits = Waits::until_ended(cancel, &access.open.ended);
+        // What an agent follows, such as instructions, workflows and skills,
+        // is never a restricted device's: it has no such file.
+        if self.devices().jobs(&access.device).is_restricted() {
+            let found = waits.wait(read_device_files(&access.admitted.device, &self.blobs(), &[])).await?;
+            let (_, read_at) = found.map_err(DeviceAccessError::Device)?;
+            return Ok((reads.iter().map(|_| DeviceFile::Missing).collect(), read_at));
+        }
         let found = waits.wait(read_device_files(&access.admitted.device, &self.blobs(), reads)).await?;
         Ok(found.map_err(DeviceAccessError::Device)?)
     }
@@ -261,11 +273,16 @@ impl dyn DeviceCore + '_ {
             let installer = devices.entry(device.clone()).or_default();
             if installer.running {
                 if now {
+                    // Cancel any in-flight pass immediately so stale writes
+                    // stop before the fresh pass runs.
+                    installer.cancel.cancel();
+                    installer.cancel = CancellationToken::new();
                     installer.wake.notify_one();
                 }
                 return;
             }
             installer.running = true;
+            installer.cancel = CancellationToken::new();
             installer.wake.clone()
         };
         let core = self.this();
@@ -283,7 +300,23 @@ async fn install_until_done(core: Rc<dyn DeviceCore>, device: DeviceId, wake: Rc
     loop {
         // A wake before this pass is one it answers.
         let _ = wake.notified().now_or_never();
-        match pass(&*core, &device).await {
+        let cancel = core
+            .plugin_installs()
+            .devices
+            .borrow()
+            .get(&device)
+            .map(|installer| installer.cancel.clone())
+            .unwrap_or_default();
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                pause = FIRST_RETRY;
+                continue;
+            }
+            () = core.closed() => break,
+            result = pass(&*core, &device) => result,
+        };
+        match outcome {
             Ok(()) => pause = FIRST_RETRY,
             Err(error) => {
                 tracing::warn!(
@@ -322,21 +355,28 @@ async fn install_until_done(core: Rc<dyn DeviceCore>, device: DeviceId, wake: Rc
 ///    (`DeviceCore::device_scopes`), [`WRITES_AT_ONCE`] at a time.
 ///
 /// A device that is offline, or one that runs subscription accounts alone and
-/// so no command, passes at once. A directory that fails leaves the others to
-/// go on, and fails the pass.
+/// so no command, passes at once. A restricted one is brought to empty sets,
+/// which removes what it received before. A directory that fails leaves the
+/// others to go on, and fails the pass.
 async fn pass(core: &dyn DeviceCore, device: &DeviceId) -> Result<(), String> {
     let Some(link) = core.devices().link(device) else {
         return Ok(());
     };
-    let record = core
+    let Some(record) = core
         .store()
         .device(device.clone())
         .await
-        .map_err(|error| error.to_string())?;
-    if record.is_none_or(|record| !record.is_device()) {
+        .map_err(|error| error.to_string())?
+        .filter(DeviceRecord::is_device)
+    else {
         return Ok(());
+    };
+    let mut sets = core.directory_sets().await?;
+    if record.restricted {
+        for (_, set) in &mut sets {
+            set.clear();
+        }
     }
-    let sets = core.directory_sets().await?;
     let scopes = core.device_scopes(device).await.map_err(|error| error.to_string())?;
     let revision = revision_of(&sets, &scopes);
     let installs = core.plugin_installs();

@@ -74,6 +74,11 @@ pub struct DeviceRecord {
     /// added it said: whoever has a shell there can read their sign-ins, so no
     /// list, conversation or agent reaches it.
     pub accounts_only: bool,
+    /// Whether it is restricted: whoever runs its machine is not trusted with
+    /// what the core reaches. Commands and files are sent to it; it runs no
+    /// command of the core's, and gives no instructions, skills or provider
+    /// requests a way. No conversation starts on it or moves to it.
+    pub restricted: bool,
 }
 
 /// What a device's runner reports of its machine and of itself as it
@@ -141,6 +146,8 @@ pub struct NewDevice {
     /// Whether it runs subscription accounts alone
     /// ([`DeviceRecord::accounts_only`]).
     pub accounts_only: bool,
+    /// Whether it is restricted ([`DeviceRecord::restricted`]).
+    pub restricted: bool,
 }
 
 /// What a change of a device sets: each field that is present.
@@ -150,6 +157,8 @@ pub struct DeviceChange {
     /// The sentence about it, or none for no sentence.
     pub about: Option<Option<String>>,
     pub route: Option<DeviceRoute>,
+    /// Whether it is restricted ([`DeviceRecord::restricted`]).
+    pub restricted: Option<bool>,
 }
 
 /// A text the program told the agents of a conversation about one of its
@@ -164,7 +173,7 @@ pub struct DeviceNotice {
 }
 
 const DEVICE_COLUMNS: &str =
-    "id, name, about, route, added_at, last_seen_at, platform, home, installed, report, accounts_only";
+    "id, name, about, route, added_at, last_seen_at, platform, home, installed, report, accounts_only, restricted";
 
 /// A new device's id, for a program that has none of its own for it.
 pub fn new_device_id() -> DeviceId {
@@ -449,8 +458,8 @@ impl CoreStore {
     /// Sets what `change` names of `device`; none when there is no such device.
     ///
     /// A conversation that runs on the device calls it by its name, and reads
-    /// the sentence about it: a new one of either advances its execution
-    /// context. The answer names those conversations.
+    /// the sentence about it and whether it is restricted: a new one of any
+    /// advances its execution context. The answer names those conversations.
     pub async fn change_device(
         &self,
         device: DeviceId,
@@ -464,14 +473,24 @@ impl CoreStore {
             let about = change.about.unwrap_or_else(|| before.about.clone());
             let changed = transaction
                 .prepare_cached(&format!(
-                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route), about = ?4
+                    "UPDATE devices SET name = coalesce(?1, name), route = coalesce(?2, route), about = ?4,
+                       restricted = coalesce(?5, restricted)
                      WHERE id = ?3 RETURNING {DEVICE_COLUMNS}"
                 ))?
                 .query_row(
-                    params![change.name, change.route.map(|route| route.to_string()), device.as_str(), about],
+                    params![
+                        change.name,
+                        change.route.map(|route| route.to_string()),
+                        device.as_str(),
+                        about,
+                        change.restricted
+                    ],
                     |row| Ok(device_row(row)),
                 )??;
-            let conversations = if changed.name == before.name && changed.about == before.about {
+            let conversations = if changed.name == before.name
+                && changed.about == before.about
+                && changed.restricted == before.restricted
+            {
                 Vec::new()
             } else {
                 transaction
@@ -557,8 +576,8 @@ fn add_in(
     now: Timestamp,
 ) -> Result<DeviceRecord, StorageError> {
     connection.execute(
-        "INSERT INTO devices (id, name, about, route, added_at, platform, home, accounts_only)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        "INSERT INTO devices (id, name, about, route, added_at, platform, home, accounts_only, restricted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT (id) DO NOTHING",
         params![
             id.as_str(),
@@ -569,6 +588,7 @@ fn add_in(
             new.platform.unwrap_or(RunnerPlatform::Linux).to_string(),
             new.home,
             new.accounts_only,
+            new.restricted,
         ],
     )?;
     device_in(connection, id)?.ok_or(StorageError::Corrupt {
@@ -632,5 +652,6 @@ fn device_row(row: &Row<'_>) -> Result<DeviceRecord, StorageError> {
             .map(|text| json(TABLE, "report", &text))
             .transpose()?,
         accounts_only: row.get("accounts_only")?,
+        restricted: row.get("restricted")?,
     })
 }

@@ -22,6 +22,7 @@ jush-command-package-mobile-protocol = { path = "../protocol" }
 jush-command-protocol = { path = "../../command-protocol" }
 jush-command-sdk = { path = "../../command-sdk" }
 jush-live-view = { path = "../../live-view" }
+jush-live-view-coding = { path = "../../live-view-coding" }
 jush-live-view-protocol = { path = "../../live-view-protocol" }
 jush-shared-artifacts = { path = "../../shared-artifacts" }
 jush-shared-h264 = { path = "../../shared-h264" }
@@ -51,6 +52,10 @@ hyper = { version = "1", features = ["http1", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 notify = "8.2"
 roxmltree = "0.21"
+# A phone's screen, which scrcpy's server sends as H.264
+# (`crates/plugin-mobile/command/src/android/scrcpy.rs`), decoded with Cisco's
+# library.
+openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
 # The screen's corners as SystemUI draws them
 # (`crates/plugin-mobile/command/src/live.rs`): the rounded-corner drawable
 # read from its APK, copied to a
@@ -90,12 +95,8 @@ rustix = { version = "1", features = ["process"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [build-dependencies]
-# The iOS helper's build: its downloads' digests, idb's source archive, and
-# the archive the program carries (`crates/plugin-mobile/command/src/ios/mod.rs`).
-flate2 = "1"
+# The digests of the helpers the build fetches.
 sha2 = "0.10"
-tar = { version = "0.4", default-features = false }
-zstd = { version = "0.13", default-features = false }
 # The emulator's gRPC interface, compiled without protoc.
 protox = "0.10"
 tonic-prost-build = "0.14"

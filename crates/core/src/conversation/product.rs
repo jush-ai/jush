@@ -4,7 +4,6 @@
 //!   conversation names.
 //! - The toolset of the plugins the user has on, with the product's
 //!   `jush history` group, narrowed to the commands the conversation names.
-//! - The user's subagent settings, which each spawn reads.
 //! - The device each node reaches, the conversation's current primary device,
 //!   and another device a plugin gives a `shell` call that names one.
 //! - The execution context source, which tells a node that the conversation's
@@ -16,17 +15,11 @@ use std::rc::{Rc, Weak};
 
 use jush_agent_server::{ProductPrompt, PromptSource};
 use jush_agent_tools::{
-    CapabilityEntry, ContextAnswer, ContextSource, ConversationProfiles, DeviceResolver, Named,
-    NewProfileDraft, NodeContext, Profile, SeenBlock,
-    ProfileEdit, ProfileModel, SubagentSettings, SubagentSource, Toolset, ToolsetSource,
-    diff_capabilities, runs_on as job_model,
+    CapabilityEntry, ContextAnswer, ContextSource, DeviceResolver, Named, NodeContext, SeenBlock,
+    Toolset, ToolsetSource, diff_capabilities,
 };
-use jush_conversation_lane_protocol::{CacheChart, JobModel};
-use jush_shared_types::{
-    CAPABILITIES_SOURCE, ContextBlockKind, ModelSelection, NodeId, PictureFailure,
-};
-
-use super::runs_on::runs_on;
+use jush_conversation_lane_protocol::CacheChart;
+use jush_shared_types::{CAPABILITIES_SOURCE, ContextBlockKind, NodeId, PictureFailure};
 
 use super::history::history_group;
 use jush_core_device_access::access::DeviceRole;
@@ -41,8 +34,6 @@ use jush_device_interface::{CommandList, Device as _, DeviceError, DeviceErrorKi
 use jush_plugin_interface::{EXECUTION_SOURCE, PluginId};
 use jush_shared_types::TurnId;
 use jush_core_store::StorageError;
-use jush_provider_registry::entry::ProviderEntry;
-use jush_web_api_protocol::subagents::SubagentProfile;
 use futures_util::future::LocalBoxFuture;
 use tokio_util::sync::CancellationToken;
 
@@ -59,12 +50,12 @@ const INSTRUCTIONS: &str = "You are Jush, an agent that works for the user on th
 const GUIDE_START: &str = "Guidelines:\n- Commands run on the conversation's primary device, in its working directory; a context block names both. The directory stays between turns";
 const GUIDE_FILES: &str = ", and Files shows it";
 const GUIDE_MOVE: &str = "; to work in another directory, move there with `jush device move` first";
-const GUIDE_WAIT: &str = ".\n- To wait for a command or a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop.\n- The user reads only your replies, rendered as Markdown. Be concise.";
-const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on another device, a subagent `[File icons](agent:4)`, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
+const GUIDE_WAIT: &str = ".\n- To wait for a command, end your turn: its end wakes you, and you continue then. Never wait with sleep or a loop.\n- The user reads only your replies, rendered as Markdown. Be concise.";
+const GUIDE_LINKS: &str = "\n- Link what the user can open: a device file `[runner.md](docs/runner.md#L438)`, or `device:<id>/abs/path` on another device, a commit `[Fix the cart total](commit:3f2a9c1)`, or `commit:src/v8@86229da` in another repository, a conversation `[Login test](conversation:<id>)`.";
 
 /// The guide of a conversation whose list names `commands`, every command
 /// of `plugins` when none.
-fn guide(plugins: &Registry, commands: Option<&CommandList>) -> String {
+fn guide(plugins: &Registry, commands: Option<&CommandList>, extra: &str) -> String {
     let has = |path: &[&str]| {
         plugins.has_command(path)
             && commands.is_none_or(|list| list.names(&path.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()))
@@ -78,6 +69,7 @@ fn guide(plugins: &Registry, commands: Option<&CommandList>) -> String {
     }
     guide.push_str(GUIDE_WAIT);
     guide.push_str(GUIDE_LINKS);
+    guide.push_str(extra);
     guide
 }
 
@@ -105,6 +97,7 @@ impl PromptSource for CorePrompts {
                 Some(record) => (record.system_prompt, record.commands.as_deref().map(CommandList::new)),
                 None => (None, None),
             };
+            let tools = core.control().tools(root, false, commands.as_ref()).await?;
             Ok(match system_prompt {
                 Some(prompt) => ProductPrompt {
                     identity: Rc::from(prompt),
@@ -112,7 +105,7 @@ impl PromptSource for CorePrompts {
                 },
                 None => ProductPrompt {
                     identity: Rc::from(INSTRUCTIONS),
-                    guide: Rc::from(guide(&core.services().plugins.current(), commands.as_ref())),
+                    guide: Rc::from(guide(&core.services().plugins.current(), commands.as_ref(), tools.guide)),
                 },
             })
         })
@@ -134,11 +127,11 @@ impl Core {
 /// A toolset's revision: the plugins'; whether a plugin lets agents read other
 /// conversations' histories; and, when the conversation names its commands, the
 /// list, so two conversations of two lists never share a set.
-pub(crate) fn toolset_revision(plugins: String, histories: bool, commands: Option<&CommandList>) -> String {
+fn toolset_revision(plugins: String, histories: bool, commands: Option<&CommandList>, native: &str) -> String {
     let histories = if histories { ";histories" } else { "" };
     match commands {
-        Some(list) => format!("{plugins}{histories};{list}"),
-        None => format!("{plugins}{histories}"),
+        Some(list) => format!("{plugins}{histories}{native};{list}"),
+        None => format!("{plugins}{histories}{native}"),
     }
 }
 
@@ -150,7 +143,7 @@ pub(crate) struct CoreToolsets {
 }
 
 impl ToolsetSource for CoreToolsets {
-    fn revision<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<Rc<str>, String>> {
+    fn revision<'a>(&'a self, root: &'a NodeId, side: bool) -> LocalBoxFuture<'a, Result<Rc<str>, String>> {
         Box::pin(async move {
             let core = self
                 .core
@@ -163,11 +156,12 @@ impl ToolsetSource for CoreToolsets {
                 .await
                 .map_err(|error| error.to_string())?;
             let histories = core.plugins().opens_histories(&versions).await.map_err(|error| error.to_string())?;
-            Ok(Rc::from(toolset_revision(revision, histories, named.as_ref())))
+            let native = core.control().tools(root, side, named.as_ref()).await?;
+            Ok(Rc::from(toolset_revision(revision, histories, named.as_ref(), native.revision)))
         })
     }
 
-    fn current<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<Toolset, String>> {
+    fn current<'a>(&'a self, root: &'a NodeId, side: bool) -> LocalBoxFuture<'a, Result<Toolset, String>> {
         Box::pin(async move {
             let core = self
                 .core
@@ -175,16 +169,18 @@ impl ToolsetSource for CoreToolsets {
                 .ok_or_else(|| "the backend is shutting down".to_owned())?;
             let (named, versions) = core.tools_named(root).await.map_err(|error| error.to_string())?;
             let histories = core.plugins().opens_histories(&versions).await.map_err(|error| error.to_string())?;
-            let toolset = core
-                .plugins()
-                .toolset(vec![history_group(self.core.clone(), histories)], named.as_ref(), &versions)
-                .await
-                .map_err(|error| error.to_string())?;
-            let revision = toolset_revision(toolset.revision, histories, named.as_ref());
-            let commands = match named {
+            let native = core.control().tools(root, side, named.as_ref()).await?;
+            let history = history_group(self.core.clone(), histories, native.numbered_history);
+            let toolset = core.plugins().toolset(vec![history], named.as_ref(), &versions)
+                .await.map_err(|error| error.to_string())?;
+            let revision = toolset_revision(toolset.revision, histories, named.as_ref(), native.revision);
+            let mut commands = match named {
                 Some(list) => toolset.commands.named(Rc::new(list)),
                 None => toolset.commands,
             };
+            if let Some(install) = native.install {
+                install(&mut commands).map_err(|error| error.to_string())?;
+            }
             Ok(Toolset {
                 commands: Rc::new(commands),
                 revision: Rc::from(revision),
@@ -193,132 +189,7 @@ impl ToolsetSource for CoreToolsets {
     }
 }
 
-/// The user's subagent settings as the control store holds them now, and
-/// the changes `jush agent profiles` makes to them through the settings
-/// page's path.
-pub(crate) struct CoreSubagents {
-    /// Weak: the core owns the agent server that holds the source.
-    pub(crate) core: Weak<Core>,
-}
-
-impl CoreSubagents {
-    fn core(&self) -> Result<Rc<Core>, String> {
-        self.core
-            .upgrade()
-            .ok_or_else(|| "the backend is shutting down".to_owned())
-    }
-}
-
-impl SubagentSource for CoreSubagents {
-    fn current(&self) -> LocalBoxFuture<'_, Result<SubagentSettings, String>> {
-        Box::pin(async move {
-            let core = self.core()?;
-            let settings = core
-                .store().subagent_settings()
-                .await
-                .map_err(|error| error.to_string())?;
-            let entries = core.provider_entries().await.map_err(|error| error.to_string())?;
-            let profiles = settings
-                .profiles
-                .into_iter()
-                .map(|profile| profile_of(profile, &entries))
-                .collect();
-            Ok(SubagentSettings {
-                enabled: settings.enabled,
-                max_live: settings.max_live.bound(),
-                max_depth: settings.max_depth.bound(),
-                profiles,
-            })
-        })
-    }
-
-    fn runs_on<'a>(&'a self, selections: &'a [ModelSelection]) -> LocalBoxFuture<'a, Vec<JobModel>> {
-        Box::pin(async move {
-            let Ok(core) = self.core() else {
-                // The backend is shutting down: the frames name what the
-                // selections hold.
-                return selections
-                    .iter()
-                    .map(|selection| job_model(selection, None, None))
-                    .collect();
-            };
-            runs_on(core.services(), core.user(), selections).await
-        })
-    }
-
-    fn create_profile(
-        &self,
-        profile: NewProfileDraft,
-    ) -> LocalBoxFuture<'_, Result<Profile, String>> {
-        Box::pin(async move {
-            let core = self.core()?;
-            let created = core.create_drafted_profile(profile).await?;
-            Ok(answered(&core, created).await)
-        })
-    }
-
-    fn edit_profile<'a>(
-        &'a self,
-        name: &'a str,
-        edit: ProfileEdit,
-    ) -> LocalBoxFuture<'a, Result<Profile, String>> {
-        Box::pin(async move {
-            let core = self.core()?;
-            let changed = core.edit_named_profile(name, edit).await?;
-            Ok(answered(&core, changed).await)
-        })
-    }
-
-    fn delete_profile<'a>(&'a self, name: &'a str) -> LocalBoxFuture<'a, Result<(), String>> {
-        Box::pin(async move { self.core()?.delete_named_profile(name).await })
-    }
-
-    fn conversation_profiles<'a>(
-        &'a self,
-        root: &'a NodeId,
-    ) -> LocalBoxFuture<'a, Result<ConversationProfiles, String>> {
-        Box::pin(async move {
-            self.core()?
-                .conversation_profiles(&conversation_of(root))
-                .await
-        })
-    }
-}
-
-/// The profile a change wrote, as the agent reads it.
-async fn answered(core: &Core, profile: SubagentProfile) -> Profile {
-    // The write is done: entries that cannot be read only leave the entry's
-    // name out of the answer.
-    let entries = core.provider_entries().await.unwrap_or_default();
-    profile_of(profile, &entries)
-}
-
-/// A stored profile as the agent reads it, with its entry's name among
-/// `entries`.
-fn profile_of(profile: SubagentProfile, entries: &[ProviderEntry]) -> Profile {
-    Profile {
-        name: profile.name,
-        description: profile.description,
-        model: profile.model.map(|model| ProfileModel {
-            provider_name: entries
-                .iter()
-                .find(|entry| entry.id == model.provider_id)
-                .map(|entry| entry.label.clone()),
-            provider_id: model.provider_id.as_str().to_owned(),
-            model_id: model.model_id,
-            thinking_effort: model.thinking_effort,
-            service_tier_id: model.service_tier_id,
-        }),
-        context_limit: profile.context_limit,
-        instructions: profile.instructions,
-        can_spawn: profile.can_spawn,
-        web_search: profile.web_search,
-        enabled: profile.enabled,
-    }
-}
-
-/// Where a core's agents run: a subagent's own device, and each conversation's
-/// current primary device for its root.
+/// Resolves devices in the conversation's current execution context.
 pub struct CoreDevices {
     /// Weak: the core owns the agent server that holds the resolver.
     pub(crate) core: Weak<Core>,
@@ -519,6 +390,7 @@ impl ContextSource for UserCapabilities {
                 .capabilities(named.as_ref(), &versions)
                 .await
                 .map_err(|error| format!("the user's plugin capabilities cannot be read: {error}"))?;
+            let native = core.control().tools(node.root, node.side, named.as_ref()).await?;
             let entries: Vec<CapabilityEntry> = capabilities
                 .into_iter()
                 .map(|cap| CapabilityEntry {
@@ -526,6 +398,7 @@ impl ContextSource for UserCapabilities {
                     label: cap.label,
                     text: cap.text,
                 })
+                .chain(native.entry)
                 .collect();
             Ok(diff_capabilities(&entries, seen, ContextBlockKind::CAPABILITIES))
         })

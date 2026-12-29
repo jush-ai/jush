@@ -37,7 +37,7 @@ use jush_agent_store::{
     testing::MemoryTreeStore,
 };
 use jush_agent_tools::{
-    DeviceResolver, ProfileModel, SubagentSettings, Toolset, Unavailable,
+    DeviceResolver, Toolset,
     testing::{NoContext, NoDevice, NoShells},
 };
 use jush_agent_transcript::RandomIds;
@@ -341,6 +341,10 @@ impl ProviderRuntime for Recorded {
     fn request_limits(&self, model: &Model) -> RequestLimits {
         self.inner.request_limits(model)
     }
+
+    fn context_keeper(&self) -> jush_provider_common::ContextKeeper {
+        self.inner.context_keeper()
+    }
 }
 
 /// The fixture's agents: no device, so no shell tool runs.
@@ -412,14 +416,6 @@ impl ProviderResolver for DeepSeek {
         _model: &'a ModelSelection,
     ) -> LocalBoxFuture<'a, Result<String, ResolveError>> {
         Box::pin(async { Ok("openai".to_owned()) })
-    }
-
-    /// The fixture's user has no profile, so no spawn asks.
-    fn profile_selection<'a>(
-        &'a self,
-        _model: &'a ProfileModel,
-    ) -> LocalBoxFuture<'a, Result<ModelSelection, Unavailable>> {
-        Box::pin(async { Err(Unavailable::Entry) })
     }
 }
 
@@ -505,6 +501,7 @@ impl Conversation {
         let block_count = fixture.blocks.len();
         let initial = CheckpointUpdate {
             state: CheckpointState::idle(model),
+            withdrawn_schedules: Vec::new(),
             changed_blocks: fixture.blocks.into_iter().enumerate().collect(),
             block_count,
             moved_from: None,
@@ -519,12 +516,7 @@ impl Conversation {
                 commands: Rc::new(CommandSet::new()),
                 revision: Rc::from("none"),
             }),
-            subagents: Rc::new(SubagentSettings {
-                enabled: true,
-                max_live: None,
-                max_depth: None,
-                profiles: Vec::new(),
-            }),
+            control: Rc::new(()),
             prompts: Rc::new(ProductPrompt {
                 identity: Rc::from(SYSTEM_PROMPT),
                 guide: Rc::from(""),
@@ -540,6 +532,7 @@ impl Conversation {
             config: ServerConfig::default(),
             // No product shows the conversations' statuses.
             status_changed: Rc::new(|_| {}),
+            path_changed: Rc::new(|_| {}),
             idle_compaction_due: Rc::new(|_, _| {}),
             agents: Rc::new(jush_agent_server::testing::NoKeptAgents),
             reply_files: Rc::new(jush_agent_server::testing::NoDeviceFiles),

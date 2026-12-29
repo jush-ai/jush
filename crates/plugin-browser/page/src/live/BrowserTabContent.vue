@@ -6,6 +6,7 @@ import { IconButton } from '@jush-agent/plugin-sdk'
 import { Menu } from '@jush-agent/plugin-sdk'
 import { MenuItem } from '@jush-agent/plugin-sdk'
 import { Dropdown } from '@jush-agent/plugin-sdk'
+import { LiveNote } from '@jush-agent/plugin-sdk'
 import { ProgressLine } from '@jush-agent/plugin-sdk'
 import { RegionStatus } from '@jush-agent/plugin-sdk'
 import { Tooltip } from '@jush-agent/plugin-sdk'
@@ -13,7 +14,6 @@ import { PaneReading, downloadProgress, downloadUrl, formatByteRatio, formatByte
 import { clientPlatform } from '@jush-agent/utils'
 import type { LiveDownload } from '../generated/plugin'
 import LiveView from './LiveView.vue'
-import WaitingNote from './WaitingNote.vue'
 import { t } from '../locales/text'
 import { browserShortcut } from './input'
 import { startingLabel, type BrowserTabData, type BrowserTabsController, type KeptPicture } from './tabs'
@@ -100,16 +100,28 @@ let density: MediaQueryList | null = null
 
 /** The area as it stands now, for the picture and, while the tab is shown, for the view. */
 function measure(): void {
-  const bounds = area.value?.getBoundingClientRect()
-  // A hidden content measures nothing; its tab keeps the size it had.
-  if (!bounds || bounds.width < 1 || bounds.height < 1) {
+  const element = area.value
+  // The size it is laid out at: a window that opens shows smaller until it has
+  // grown into place. A hidden content measures nothing; its tab keeps the
+  // size it had.
+  const [width, height] = [element?.offsetWidth ?? 0, element?.offsetHeight ?? 0]
+  if (!element || width < 1 || height < 1) {
     return
   }
-  measured.value = panelSize(bounds.width, bounds.height)
-  snap.value = { x: deviceSnap(bounds.left, devicePixelRatio), y: deviceSnap(bounds.top, devicePixelRatio) }
+  measured.value = panelSize(width, height)
+  void place(element)
   if (props.shown) {
-    props.session.resize(panelReport(bounds.width, bounds.height))
+    props.session.resize(panelReport(width, height))
   }
+}
+
+/** Snaps the picture to where `element` stands once what moves it there, such as its window opening, is over. */
+async function place(element: HTMLElement): Promise<void> {
+  const moves = document.getAnimations().filter(({ effect }) => effect instanceof KeyframeEffect
+    && effect.target?.contains(element) && Number.isFinite(effect.getComputedTiming().endTime))
+  await Promise.allSettled(moves.map((move) => move.finished))
+  const bounds = element.getBoundingClientRect()
+  snap.value = { x: deviceSnap(bounds.left, devicePixelRatio), y: deviceSnap(bounds.top, devicePixelRatio) }
 }
 
 /** The screen's density can change when the window moves to another display. */
@@ -376,7 +388,7 @@ function stop(): void {
         class="relative min-h-0 flex-1"
         :class="BLANK_PAGE"
       >
-        <WaitingNote v-if="session.waiting()" />
+        <LiveNote v-if="session.waiting()" class="top-0" :label="t('region.waiting')" />
       </div>
     </div>
   </div>

@@ -4982,7 +4982,6 @@ dependencies = [
  "jush-backend-product-store",
  "jush-backend-runners",
  "jush-backend-user-shard",
- "jush-built-in-plugins",
  "jush-command-declarations",
  "jush-command-package-browser-protocol",
  "jush-command-protocol",
@@ -4995,19 +4994,9 @@ dependencies = [
  "jush-core-store",
  "jush-device-interface",
  "jush-machine-manager-protocol",
- "jush-plugin-conversations",
- "jush-plugin-credentials",
- "jush-plugin-devices",
- "jush-plugin-file-browser",
  "jush-plugin-image",
- "jush-plugin-instructions",
  "jush-plugin-interface",
- "jush-plugin-notifications",
- "jush-plugin-persistent-mode",
- "jush-plugin-pins",
- "jush-plugin-providers",
- "jush-plugin-schedules",
- "jush-plugin-workflows",
+ "jush-plugin-registry",
  "jush-provider-antigravity",
  "jush-provider-bytedance",
  "jush-provider-claude-code",
@@ -5032,6 +5021,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "thiserror 2.0.20",
+ "tikv-jemallocator",
  "tokio",
  "tokio-util",
  "tracing",
@@ -5180,6 +5170,7 @@ dependencies = [
  "jush-plugin-host",
  "jush-plugin-notifications",
  "jush-plugin-schedules",
+ "jush-plugin-workflows",
  "jush-provider-common",
  "jush-provider-registry",
  "jush-provider-relay",
@@ -5220,7 +5211,6 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
- "tokio-rusqlite",
  "uuid",
 ]
 
@@ -5296,6 +5286,8 @@ dependencies = [
  "jush-plugin-notifications",
  "jush-plugin-providers",
  "jush-plugin-schedules",
+ "jush-plugin-subagents",
+ "jush-plugin-workflows",
  "jush-provider-common",
  "jush-provider-registry",
  "jush-provider-relay",
@@ -5308,6 +5300,7 @@ dependencies = [
  "object_store",
  "rand 0.9.5",
  "reqwest",
+ "rusqlite",
  "rust-i18n",
  "semver",
  "serde",
@@ -5357,6 +5350,8 @@ dependencies = [
  "jush-plugin-interface",
  "jush-plugin-mobile",
  "jush-plugin-skills",
+ "jush-plugin-skydive",
+ "jush-plugin-subagents",
  "jush-plugin-video",
  "jush-plugin-web",
  "jush-plugin-widget",
@@ -5466,6 +5461,21 @@ dependencies = [
  "garde",
  "jush-live-view-protocol",
  "jush-shared-recording-protocol",
+ "jush-shared-types",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_plain",
+ "serde_with",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "jush-command-package-skydive-protocol"
+version = "0.1.65"
+dependencies = [
+ "garde",
+ "jush-live-view-protocol",
  "jush-shared-types",
  "schemars 1.2.2",
  "serde",
@@ -5630,6 +5640,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "data-encoding",
+ "flate2",
  "futures-util",
  "garde",
  "http-body",
@@ -5653,6 +5664,7 @@ dependencies = [
  "jush-device-interface",
  "jush-plugin-host",
  "jush-plugin-interface",
+ "jush-plugin-subagents",
  "jush-provider-antigravity",
  "jush-provider-claude-code",
  "jush-provider-common",
@@ -5695,16 +5707,23 @@ version = "0.1.65"
 dependencies = [
  "async-trait",
  "bytes",
+ "fast_image_resize",
  "futures-util",
+ "image",
  "jush-agent-store",
  "jush-shared-types",
  "jush-web-api-protocol",
+ "libwebp-sys2",
  "object_store",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tracing",
  "url",
+ "which",
 ]
 
 [[package]]
@@ -5940,6 +5959,7 @@ dependencies = [
  "jush-command-sdk",
  "jush-live-view",
  "jush-live-view-protocol",
+ "jush-shared-local-socket",
  "jush-shared-types",
  "serde",
  "serde_json",
@@ -5947,6 +5967,19 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "jush-live-view-coding"
+version = "0.1.65"
+dependencies = [
+ "bytes",
+ "fast_image_resize",
+ "jush-live-view",
+ "jush-shared-h264",
+ "jush-shared-openh264",
+ "tokio",
  "tracing",
 ]
 
@@ -6042,6 +6075,7 @@ dependencies = [
  "jush-command-protocol",
  "jush-command-sdk",
  "jush-live-view",
+ "jush-live-view-coding",
  "jush-live-view-protocol",
  "jush-shared-artifacts",
  "jush-shared-cli",
@@ -6054,6 +6088,7 @@ dependencies = [
  "kurbo",
  "libc",
  "notify",
+ "openh264",
  "prost",
  "protox",
  "roxmltree",
@@ -6073,7 +6108,6 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zip",
- "zstd 0.13.3",
 ]
 
 [[package]]
@@ -6120,7 +6154,6 @@ dependencies = [
  "serde_json",
  "serde_plain",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -6140,6 +6173,7 @@ dependencies = [
  "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
+ "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
  "schemars 1.2.2",
@@ -6279,6 +6313,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.20",
+ "tokio",
  "tokio-util",
  "url",
 ]
@@ -6377,6 +6412,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-plugin-registry"
+version = "0.1.65"
+dependencies = [
+ "jush-built-in-plugins",
+ "jush-plugin-conversations",
+ "jush-plugin-credentials",
+ "jush-plugin-devices",
+ "jush-plugin-file-browser",
+ "jush-plugin-instructions",
+ "jush-plugin-interface",
+ "jush-plugin-notifications",
+ "jush-plugin-persistent-mode",
+ "jush-plugin-pins",
+ "jush-plugin-providers",
+ "jush-plugin-schedules",
+ "jush-plugin-workflows",
+]
+
+[[package]]
 name = "jush-plugin-schedules"
 version = "0.1.65"
 dependencies = [
@@ -6389,6 +6443,7 @@ dependencies = [
  "jush-conversation-list-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
+ "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
  "rand 0.9.5",
@@ -6430,6 +6485,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-plugin-skydive"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-command-declarations",
+ "jush-command-package-skydive-protocol",
+ "jush-device-interface",
+ "jush-plugin-interface",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "serde_plain",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "jush-plugin-subagents"
+version = "0.1.65"
+dependencies = [
+ "futures-util",
+ "jush-agent-server",
+ "jush-agent-session",
+ "jush-agent-store",
+ "jush-agent-tools",
+ "jush-conversation-lane-protocol",
+ "jush-core",
+ "jush-core-device-access",
+ "jush-core-store",
+ "jush-core-sync",
+ "jush-device-interface",
+ "jush-plugin-host",
+ "jush-plugin-interface",
+ "jush-provider-registry",
+ "jush-shared-gates",
+ "jush-shared-types",
+ "jush-web-api-protocol",
+ "rusqlite",
+ "schemars 1.2.2",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "jush-plugin-video"
 version = "0.1.65"
 dependencies = [
@@ -6454,6 +6561,7 @@ dependencies = [
  "jush-command-package-fetch-protocol",
  "jush-device-interface",
  "jush-plugin-interface",
+ "jush-shared-artifacts",
  "schemars 1.2.2",
  "serde",
  "serde_json",
@@ -6488,12 +6596,17 @@ dependencies = [
  "garde",
  "hex",
  "jiff",
+ "jush-backend-product-store",
  "jush-conversation-list-protocol",
+ "jush-core-store",
  "jush-device-interface",
  "jush-device-paths",
+ "jush-plugin-host",
  "jush-plugin-interface",
+ "jush-plugin-subagents",
  "jush-shared-types",
  "jush-web-api-protocol",
+ "rusqlite",
  "schemars 1.2.2",
  "serde",
  "serde-saphyr",
@@ -6531,6 +6644,7 @@ dependencies = [
  "jush-device-interface",
  "jush-provider-common",
  "jush-provider-subscription-cli",
+ "jush-shared-artifacts",
  "jush-shared-types",
  "rmcp",
  "rusqlite",
@@ -6602,7 +6716,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tokio",
- "tokio-tungstenite",
  "tokio-util",
  "tracing",
 ]
@@ -6611,17 +6724,21 @@ dependencies = [
 name = "jush-provider-common"
 version = "0.1.65"
 dependencies = [
+ "async-compression",
  "async-stream",
  "base64 0.22.1",
  "bytes",
  "eventsource-stream",
+ "flate2",
  "futures-util",
  "http",
  "httpdate",
+ "hyper-util",
  "indexmap 2.14.2",
  "jiff",
  "jush-shared-artifacts",
  "jush-shared-gates",
+ "jush-shared-tcp",
  "jush-shared-types",
  "regex",
  "reqwest",
@@ -6633,9 +6750,12 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
+ "tower-service",
  "tracing",
  "uuid",
+ "zstd 0.13.3",
 ]
 
 [[package]]
@@ -6708,12 +6828,15 @@ dependencies = [
  "async-stream",
  "bytes",
  "futures-util",
+ "http",
  "jush-provider-common",
  "jush-shared-types",
  "reqwest",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -6817,7 +6940,9 @@ dependencies = [
  "jush-runner-shell",
  "jush-shared-artifacts",
  "jush-shared-cli",
+ "jush-shared-local-socket",
  "jush-shared-recording-protocol",
+ "jush-shared-tcp",
  "jush-shared-types",
  "libc",
  "objc2-core-foundation",
@@ -6952,6 +7077,7 @@ dependencies = [
  "jush-runner-process",
  "jush-runner-protocol",
  "jush-shared-artifacts",
+ "jush-shared-local-socket",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6979,6 +7105,7 @@ dependencies = [
  "jush-runner-protocol",
  "jush-shared-artifacts",
  "jush-shared-lanes",
+ "jush-shared-local-socket",
  "libc",
  "mach2",
  "process-wrap",
@@ -6989,13 +7116,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
- "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
- "uuid",
  "windows-sys 0.61.2",
 ]
 
@@ -7039,6 +7164,7 @@ dependencies = [
  "jush-command-sdk",
  "jush-runner-process",
  "jush-runner-protocol",
+ "jush-shared-local-socket",
  "libc",
  "process-wrap",
  "rlimit",
@@ -7159,6 +7285,7 @@ dependencies = [
 name = "jush-shared-h264"
 version = "0.1.65"
 dependencies = [
+ "bytes",
  "jush-shared-openh264",
  "openh264",
  "openh264-sys2",
@@ -7173,6 +7300,19 @@ name = "jush-shared-lanes"
 version = "0.1.65"
 dependencies = [
  "bytes",
+]
+
+[[package]]
+name = "jush-shared-local-socket"
+version = "0.1.65"
+dependencies = [
+ "jush-command-sdk",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7229,6 +7369,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "jush-shared-tcp"
+version = "0.1.65"
+dependencies = [
+ "http",
+ "hyper-util",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
 name = "jush-shared-types"
 version = "0.1.65"
 dependencies = [
@@ -7250,6 +7400,39 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-width 0.2.2",
+]
+
+[[package]]
+name = "jush-skydive"
+version = "0.1.65"
+dependencies = [
+ "bytes",
+ "fast_image_resize",
+ "flate2",
+ "garde",
+ "image",
+ "jush-command-package-skydive-protocol",
+ "jush-command-protocol",
+ "jush-command-sdk",
+ "jush-live-view",
+ "jush-live-view-coding",
+ "jush-live-view-protocol",
+ "jush-shared-cli",
+ "jush-shared-h264",
+ "jush-shared-local-socket",
+ "jush-shared-openh264",
+ "jush-shared-types",
+ "openh264",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "shlex",
+ "str0m",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -7488,6 +7671,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1d20bef17f513b9b3004532233187769cd072d790971f4e4da0e346eb6401e8"
 dependencies = [
  "cc",
+ "pkg-config",
+ "vcpkg",
+]
+
+[[package]]
+name = "libwebp-sys2"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4790186411a6843ecc0a141c8948c8e623a0bb5e886834b1b6c90f3dfa85bb99"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "libc",
  "pkg-config",
  "vcpkg",
 ]
@@ -10463,7 +10659,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10943,6 +11139,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -12746,18 +12962,20 @@ dependencies = [
  "fs_extra",
  "futures-util",
  "garde",
- "jush-backend",
  "jush-command-package-browser-protocol",
  "jush-command-package-fetch-protocol",
  "jush-command-package-file-protocol",
  "jush-command-package-mobile-protocol",
+ "jush-command-package-skydive-protocol",
  "jush-command-package-subscription-cli-protocol",
  "jush-command-protocol",
  "jush-conversation-lane-protocol",
  "jush-live-view-protocol",
  "jush-machine-manager-protocol",
  "jush-plugin-interface",
+ "jush-plugin-registry",
  "jush-plugin-widget",
+ "jush-plugin-workflows",
  "jush-provider-common",
  "jush-provider-registry",
  "jush-runner-protocol",

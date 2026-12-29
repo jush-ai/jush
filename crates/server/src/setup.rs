@@ -206,6 +206,12 @@ pub fn run(layout: &Layout, services: &dyn Services, mut options: Options) -> Re
     if !options.no_packages {
         step("Installing e2fsprogs, xfsprogs, bsdtar and nftables");
         manager.install()?;
+        if which::which("ffmpeg").is_err() {
+            step("Installing FFmpeg for media previews");
+            if !manager.media_decoder() {
+                eprintln!("FFmpeg is not available. Browsers will preview recordings themselves.");
+            }
+        }
     }
     require_tools()?;
     if !continuing {
@@ -452,27 +458,38 @@ fn machine() -> Result<PackageManager, Box<dyn std::error::Error>> {
 }
 
 impl PackageManager {
-    fn install(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let mut command = match self {
-            Self::Apt => {
-                let mut command = Command::new("apt-get");
-                command
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .args(["install", "-y", "-q", "e2fsprogs", "xfsprogs", "libarchive-tools", "nftables"]);
-                command
-            }
-            Self::Dnf => {
-                let mut command = Command::new("dnf");
-                command.args(["install", "-y", "-q", "e2fsprogs", "xfsprogs", "bsdtar", "nftables"]);
-                command
-            }
-            Self::Pacman => {
-                let mut command = Command::new("pacman");
-                command.args(["-S", "--needed", "--noconfirm", "e2fsprogs", "xfsprogs", "libarchive", "nftables"]);
-                command
-            }
+    fn install_command(&self) -> Command {
+        let (program, options): (_, &[_]) = match self {
+            Self::Apt => ("apt-get", &["install", "-y", "-q"]),
+            Self::Dnf => ("dnf", &["install", "-y", "-q"]),
+            Self::Pacman => ("pacman", &["-S", "--needed", "--noconfirm"]),
         };
-        let status = command.status()?;
+        let mut command = Command::new(program);
+        if matches!(self, Self::Apt) {
+            command.env("DEBIAN_FRONTEND", "noninteractive");
+        }
+        command.args(options);
+        command
+    }
+
+    /// Optional, and separate so a repository without codecs can still set up
+    /// a working server. An upgrade never installs host packages.
+    fn media_decoder(&self) -> bool {
+        let mut command = self.install_command();
+        if matches!(self, Self::Apt) {
+            command.arg("--no-install-recommends");
+        }
+        command.arg(if matches!(self, Self::Dnf) { "ffmpeg-free" } else { "ffmpeg" })
+            .status().is_ok_and(|status| status.success())
+    }
+
+    fn install(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let tar = match self {
+            Self::Apt => "libarchive-tools",
+            Self::Dnf => "bsdtar",
+            Self::Pacman => "libarchive",
+        };
+        let status = self.install_command().args(["e2fsprogs", "xfsprogs", tar, "nftables"]).status()?;
         if !status.success() {
             return Err(format!("installing the packages failed: {status}").into());
         }

@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
-import { effectScope, reactive, watch, type EffectScope } from 'vue'
+import { effectScope, markRaw, reactive, watch, type EffectScope, type Raw } from 'vue'
+import { Slot } from '@jush-agent/web-ui/infra/slot'
 import type { PluginCallError, StateFeed } from '@jush-agent/web-ui/plugins/page'
 import { apiRequest, readResponse } from '../api/client'
 import { pluginStateAnswerSchema, type ConversationMetadata, type PageState } from '@jush-agent/protocol'
@@ -12,8 +13,8 @@ import { readFailure } from './errors'
 interface Held {
   /** The revision of the state held; null while it holds none. */
   held: RunRevision | null
-  /** The state last read; undefined before the first answer. */
-  state: unknown
+  /** Local changes replay over the last state read until the plugin answers. */
+  state: Raw<Slot<unknown>>
   error: PluginCallError | null
   followers: number
   reading: boolean
@@ -47,7 +48,7 @@ export function conversationStates(
 
   function entryOf(key: string): Held {
     if (!held.has(key)) {
-      held.set(key, { held: null, state: undefined, error: null, followers: 0, reading: false, again: false })
+      held.set(key, { held: null, state: markRaw(new Slot<unknown>()), error: null, followers: 0, reading: false, again: false })
     }
     // The map's own (reactive) view of the entry, never the plain object it was made from.
     return held.get(key)!
@@ -59,6 +60,7 @@ export function conversationStates(
       entry.again = true
       return
     }
+    const since = entry.state.now()
     entry.reading = true
     try {
       const path = `/conversations/${encodeURIComponent(conversation)}/plugins/${encodeURIComponent(plugin)}/state`
@@ -66,7 +68,7 @@ export function conversationStates(
       const taken = { run: snapshot()?.run ?? null, revision: answer.revision }
       if (isNewer(taken, entry.held)) {
         entry.held = taken
-        entry.state = answer.state
+        entry.state.replace(answer.state, { since })
       }
       entry.error = null
     } catch (error) {
@@ -90,9 +92,17 @@ export function conversationStates(
     const taken = { run: metadataRunOf(conversation), revision }
     if (isNewer(taken, entry.held)) {
       entry.held = taken
-      entry.state = state
+      entry.state.replace(state)
       entry.error = null
     }
+  }
+
+  function shown(entry: Held | undefined): unknown {
+    return entry?.held ? entry.state.shown.value : undefined
+  }
+
+  function change(plugin: string, conversation: string, apply: (state: unknown) => unknown) {
+    return entryOf(`${conversation}\u0000${plugin}`).state.change(apply)
   }
 
   function follow(plugin: string, conversation: string): StateFeed {
@@ -116,7 +126,7 @@ export function conversationStates(
     }
     let stopped = false
     return {
-      value: () => entry.state,
+      value: () => shown(entry),
       error: () => entry.error,
       read: () => void read(entry, plugin, conversation),
       stop() {
@@ -139,10 +149,10 @@ export function conversationStates(
    * brought; undefined before the first.
    */
   function heldState(plugin: string, conversation: string): unknown {
-    return held.get(`${conversation}\u0000${plugin}`)?.state
+    return shown(held.get(`${conversation}\u0000${plugin}`))
   }
 
-  return { follow, hold, held: heldState }
+  return { follow, hold, held: heldState, change }
 }
 
 /**

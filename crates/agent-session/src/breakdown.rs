@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use jush_agent_store::media::{ModelView, references};
 use jush_agent_transcript::estimate::{block_tokens, prompt_tokens, text_tokens};
+use jush_provider_common::ContextKeeper;
 use jush_shared_types::{
     Block, CAPABILITIES_SOURCE, ContextRow, ContextRowKind, NODE_CAPABILITIES_SOURCE,
 };
@@ -49,7 +50,14 @@ pub(super) fn rows(
     for block in &view.blocks {
         fill.add(block, block_tokens(block, &request));
     }
-    fill.rows(estimate, window.map(|window| (window, core.model.model.output_limit)))
+    let buffered = core.context_keeper() == ContextKeeper::Jush;
+    fill.rows(
+        estimate,
+        window.map(|window| {
+            let threshold = if buffered { token_threshold(window, core.model.model.output_limit) } else { window };
+            (window, threshold)
+        }),
+    )
 }
 
 /// The view of the replayed blocks the session can weigh: all of them, or
@@ -110,8 +118,8 @@ impl Fill {
     }
 
     /// The rows for an estimate of `estimate`, in a window in use with the
-    /// output limit of its model, when it has one.
-    fn rows(self, estimate: u64, window: Option<(u64, Option<u32>)>) -> Vec<ContextRow> {
+    /// threshold its context keeper uses.
+    fn rows(self, estimate: u64, window: Option<(u64, u64)>) -> Vec<ContextRow> {
         let row = |kind, tokens, estimated| ContextRow {
             kind,
             source: None,
@@ -139,8 +147,8 @@ impl Fill {
         let messages = estimate.saturating_sub(above);
         let mut rows = vec![row(ContextRowKind::Messages, messages, true)];
         rows.extend(carried);
-        if let Some((window, output_limit)) = window {
-            let buffer = window - token_threshold(window, output_limit);
+        if let Some((window, threshold)) = window {
+            let buffer = window - threshold;
             let filled = above + messages;
             rows.push(row(ContextRowKind::CompactionBuffer, buffer, false));
             rows.push(row(

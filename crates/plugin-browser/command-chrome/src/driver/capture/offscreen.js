@@ -21,10 +21,10 @@ import { socket as address, codec } from './config.js';
 // A frame's header, big-endian: capture (u32), sequence (u32), flags (u8,
 // 1 = key frame, 2 = the area that changed follows, 4 = the picture coded
 // again at the module's asking), three reserved bytes,
-// timestamp in microseconds (f64), width and height in pixels (u16 each), and
-// the area that changed, x, y, width and height (u16 each), which a
-// recording's pictures have.
-const HEADER = 32;
+// timestamp in microseconds (f64), width and height in pixels (u16 each), the
+// area that changed, x, y, width and height (u16 each), which a recording's
+// pictures have, and the newest mark there was as the picture was taken (u32).
+const HEADER = 36;
 const socket = new WebSocket(address);
 socket.binaryType = 'arraybuffer';
 // The consumers by capture ID, and the sources by CDP target.
@@ -123,6 +123,8 @@ function pack(chunk, state) {
   const changed = state.changes?.get(chunk.timestamp);
   state.changes?.delete(chunk.timestamp);
   const repeat = state.repeats?.delete(chunk.timestamp);
+  const mark = state.marks?.get(chunk.timestamp) ?? 0;
+  state.marks?.delete(chunk.timestamp);
   view.setUint8(8, (chunk.type === 'key' ? 1 : 0) | (changed ? 2 : 0) | (repeat ? 4 : 0));
   view.setFloat64(12, chunk.timestamp);
   view.setUint16(20, sides.width);
@@ -133,6 +135,7 @@ function pack(chunk, state) {
     view.setUint16(28, changed.width);
     view.setUint16(30, changed.height);
   }
+  view.setUint32(32, mark);
   chunk.copyTo(new Uint8Array(data, HEADER));
   return data;
 }
@@ -319,7 +322,9 @@ function stop(id) {
 //
 // The hardware encoder where the browser has one, as the recording's: a tab
 // scrolled for 20 seconds took 65% of a core to watch with the software encoder
-// and 41% with the hardware's, and the viewers' pictures were the same.
+// and 41% with the hardware's, and the viewers' pictures were the same. Never
+// `prefer-hardware`, which starts no encoder at all on a device without a
+// hardware one.
 //
 // No content hint: with `text` Chrome's software H.264 encoder, where the
 // browser has no hardware one, runs its screen-content mode, whose rate control
@@ -335,7 +340,7 @@ function configure(state) {
     bitrate: state.bitrate,
     bitrateMode: 'variable',
     latencyMode: 'realtime',
-    hardwareAcceleration: 'prefer-hardware',
+    hardwareAcceleration: 'no-preference',
     avc: { format: 'annexb' },
   });
 }
@@ -388,6 +393,7 @@ function encode(state) {
   const visible = state.latest.visibleRect;
   const timestamp = Math.round(performance.now() * 1000);
   state.sides.set(timestamp, { width, height });
+  state.marks.set(timestamp, state.mark);
   // Only a picture that neither changed nor is a key frame answers a repeat.
   const asked = { force: state.force, dirty: state.dirty, repeat: !state.dirty && !state.force };
   if (asked.repeat) state.repeats.add(timestamp);
@@ -413,6 +419,7 @@ function encode(state) {
     state.encoding--;
     if (!state.sides.delete(timestamp)) return;
     state.repeats.delete(timestamp);
+    state.marks.delete(timestamp);
     state.force ||= asked.force;
     state.dirty ||= asked.dirty;
     state.repeat ||= asked.repeat;
@@ -442,6 +449,10 @@ function liveConsumer(message, source) {
     repeat: false,
     // The timestamps of the pictures in the encoder that answer a repeat.
     repeats: new Set(),
+    // The newest mark the module gave, and for each picture in the encoder
+    // the one there was as it was taken.
+    mark: 0,
+    marks: new Map(),
     latest: null,
     encoder: null,
     nextEncode: 0,
@@ -783,6 +794,11 @@ socket.addEventListener('message', event => {
       break;
     case 'repeat':
       if (state) state.repeat = true;
+      break;
+    case 'mark':
+      if (!state) break;
+      state.mark = message.mark;
+      state.repeat = true;
       break;
     case 'encoding':
       if (!state) break;

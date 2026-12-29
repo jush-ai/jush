@@ -65,6 +65,10 @@ impl IdleCompactions {
         self.timers.borrow_mut().clear();
     }
 
+    pub(crate) fn forget(&self, conversation: &ConversationId) {
+        self.timers.borrow_mut().remove(conversation);
+    }
+
     /// Lets go of the timer `number` of `conversation` as it fires, so that it
     /// runs on: dropping its handle would abort it.
     fn release(&self, conversation: &ConversationId, number: u64) {
@@ -84,9 +88,6 @@ impl Core {
     /// Every stored time has its timer, so a report of none for a
     /// conversation without one, as most answers are, writes nothing.
     pub(crate) fn follow_idle_compaction(&self, conversation: &ConversationId, due: Option<IdleCompactionDue>) {
-        if self.is_closing() {
-            return;
-        }
         if due.is_none() && !self.idle_compactions().timers.borrow().contains_key(conversation) {
             return;
         }
@@ -99,8 +100,12 @@ impl Core {
     }
 
     /// Arms the conversation's timer for `due`, replacing the one it had,
-    /// after writing `due` to its row when `write`.
+    /// after writing `due` to its row when `write`; none once the core
+    /// closes, whose close ended the timers and waits for its tasks.
     fn arm_idle_compaction(&self, conversation: ConversationId, due: Option<IdleCompaction>, write: bool) {
+        if self.is_closing() {
+            return;
+        }
         let compactions = self.idle_compactions();
         let number = compactions.next.get();
         compactions.next.set(number + 1);
@@ -227,15 +232,8 @@ async fn idle_compaction_timer(
     let Some(live) = core.upgrade() else {
         return;
     };
-    // Counted among the tree's openers before the timer lets go of its
-    // handle, which the core's close no longer aborts: the close waits for
-    // it before the agent shuts down, and it opens nothing once the close
-    // began.
-    let _opening = live.tree_openers().token();
+    let Some(_opening) = live.use_trees() else { return };
     live.idle_compactions().release(&conversation, number);
-    if live.is_closing() {
-        return;
-    }
     let Some(due) = due else {
         return;
     };

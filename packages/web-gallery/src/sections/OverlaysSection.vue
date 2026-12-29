@@ -19,7 +19,7 @@ import TextInput from '@jush-agent/web-ui/ui/TextInput.vue'
 import type { WindowRect } from '@jush-agent/web-ui/ui/floating-window'
 import { KEEPS_WINDOWS } from '@jush-agent/web-ui/ui/window-stack'
 import { useMediaViewer, type ShownMedium } from '@jush-agent/web-ui/files/media-viewer'
-import { galleryBlobSize, galleryBlobUrl, galleryBlobs } from '../fixtures/blobs'
+import { galleryBlobSize, galleryBlobUrl, galleryBlobs, galleryPreviewUrl } from '../fixtures/blobs'
 import { simulatedRequestId } from '../fixtures/request-failures'
 import Dropdown from '@jush-agent/web-ui/ui/Dropdown.vue'
 import DropdownTrigger from '@jush-agent/web-ui/ui/DropdownTrigger.vue'
@@ -89,6 +89,7 @@ const menuDevices: DeviceOption[] = shownAmong([
   { id: 'hk', name: 'hk-server', state: 'online', path: 'relay', downloadPercent: 40, mark: GALLERY_MARKS.debian },
   // Its server switched; it downloads the new runner, then restarts.
   { id: 'nas', name: 'home-nas', state: 'updating', downloadPercent: 26, mark: GALLERY_MARKS.ubuntu },
+  { id: 'gpu', name: 'gpu-box', state: 'online', path: 'internet', restricted: true, mark: GALLERY_MARKS.debian },
   { id: 'old', name: 'Old Laptop', state: 'offline', mark: GALLERY_MARKS.debian },
 ])
 const askedMove = useMoveQuestion()
@@ -376,10 +377,10 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
               >
                 <video
                   v-if="picture.kind === 'video'"
-                  :src="galleryBlobUrl(picture.blob, 'video/webm')"
+                  :poster="galleryPreviewUrl(galleryBlobUrl(picture.blob, 'video/webm'), 'sm')"
                   muted
                   playsinline
-                  preload="metadata"
+                  preload="none"
                   class="block h-5 w-9 object-cover"
                 />
                 <img
@@ -574,7 +575,7 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
           />
         </GallerySpecimen>
         <GallerySpecimen variant="device menu · a conversation with messages: a move asks first">
-          <GalleryDeviceMenu :devices="menuDevices" primary-id="mac" :attached-ids="['build', 'old']" has-messages />
+          <GalleryDeviceMenu :devices="menuDevices" primary-id="mac" :attached-ids="['build', 'gpu', 'old']" has-messages />
         </GallerySpecimen>
         <GallerySpecimen variant="device menu · a new conversation moves at once">
           <GalleryDeviceMenu :devices="menuDevices" :primary-id="null" />
@@ -829,7 +830,7 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
           </GallerySpecimen>
           <GallerySpecimen variant="ghost · md · choice">
             <Dropdown variant="ghost" :overlay-store="appOverlayStore">
-              <template #trigger>claude-sonnet</template>
+              <template #trigger>{{ itemLabel(dropdownChoiceSelected) }}</template>
               <template #content="{ close }">
                 <Menu>
                   <MenuItem

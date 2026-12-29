@@ -939,10 +939,22 @@ mod windows {
         powershell(&format!("{COMPARE}{ELEVATED}"), registration, &extra).await.is_ok()
     }
 
+    /// Asks for the task's start and sees that it runs. Windows takes the
+    /// request for a task whose user is not signed in, as when a runner is
+    /// installed over SSH on a computer no one uses, and neither runs the
+    /// task nor says so: the task stays `Ready`.
     pub async fn start(registration: &Registration) -> Result<(), String> {
-        // A start while the task's instance runs waits for it to end.
-        const START: &str = "Start-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop";
-        powershell(START, registration, &[]).await.map(drop)
+        // A start while the task's instance runs waits for it to end. A task
+        // that runs says so at the first look; the 5 s, which nothing else
+        // ends for one that does not, are for a computer busy with its start.
+        const START: &str = "Start-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop; \
+            $asked = [Diagnostics.Stopwatch]::StartNew(); \
+            while ((Get-ScheduledTask -TaskPath '\\' -TaskName $name -ErrorAction Stop).State -notin 'Running', 'Queued') { \
+              if ($asked.Elapsed.TotalSeconds -ge 5) { 'idle'; exit 0 }; Start-Sleep -Milliseconds 100 }";
+        match powershell(START, registration, &[]).await?.trim() {
+            "idle" => Err("Windows did not run the scheduled task, which it runs only while its user is signed in".to_owned()),
+            _ => Ok(()),
+        }
     }
 
     pub async fn remove(registration: &Registration) -> Result<(), String> {

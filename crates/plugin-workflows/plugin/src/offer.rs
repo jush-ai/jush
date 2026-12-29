@@ -20,8 +20,22 @@ const NOT_ASIDE: &str = "A side question follows no workflow; what an earlier bl
 
 /// What the search of the directory the port's conversation works in last
 /// found, or why nothing did.
-pub(crate) async fn found(port: &PluginPort) -> Result<Result<Found, String>, PortFailure> {
-    match port.working_directory().await {
+pub(crate) async fn found(
+    port: &PluginPort, conversation: &jush_web_api_protocol::ids::ConversationId,
+) -> Result<Result<Found, String>, PortFailure> {
+    // A member may be on another branch or device. It still works with
+    // the profiles and board offered by the owner of the assignment.
+    let view = crate::binding::view(port, conversation).await;
+    let found = match view {
+        Ok(view) if view.member.is_some() => {
+            let request = crate::binding::ToServer::Files { conversation: conversation.clone() };
+            port.starter(serde_json::to_value(request).expect("a file request encodes")).await
+                .map(|value| (!value.is_null()).then_some(value))
+        }
+        Err(error) => return Ok(Err(error.to_string())),
+        _ => port.working_directory().await,
+    };
+    match found {
         Ok(Some(found)) => Ok(serde_json::from_value(found).map_err(|error| format!("what was found does not read: {error}"))),
         Ok(None) => Ok(Err("the conversation's device is not running".to_owned())),
         Err(PortFailure::Refused(refusal)) => Ok(Err(refusal.to_string())),
@@ -31,13 +45,13 @@ pub(crate) async fn found(port: &PluginPort) -> Result<Result<Found, String>, Po
 
 /// The subagents of a conversation that chose `choice`; none to leave them to
 /// the user's settings.
-pub(crate) async fn offer(port: &PluginPort, choice: WorkflowChoice) -> Result<Option<SubagentOffer>, PortFailure> {
+pub(crate) async fn offer(port: &PluginPort, conversation: &jush_web_api_protocol::ids::ConversationId, choice: WorkflowChoice) -> Result<Option<SubagentOffer>, PortFailure> {
     let (id, worktree) = match choice {
         WorkflowChoice::Default => return Ok(None),
         WorkflowChoice::None => return Ok(Some(SubagentOffer::Off)),
         WorkflowChoice::Workflow { id, worktree } => (id, worktree),
     };
-    let usable = found(port).await?.and_then(|found| {
+    let usable = found(port, conversation).await?.and_then(|found| {
         found.of(worktree).usable(&id).map(|(_, workflow)| workflow)
     });
     Ok(Some(match usable {

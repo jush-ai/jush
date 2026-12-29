@@ -192,6 +192,20 @@ impl Posture {
             _ => Self::HalfOpen,
         }
     }
+
+    /// The posture as the commands print it, with the hinge's angle where
+    /// there is one: `half open at 130°`.
+    pub fn text(self, degrees: Option<u16>) -> String {
+        let posture = match self {
+            Self::Closed => "closed",
+            Self::HalfOpen => "half open",
+            Self::Open => "open",
+        };
+        match degrees {
+            Some(degrees) => format!("{posture} at {degrees}°"),
+            None => posture.to_owned(),
+        }
+    }
 }
 
 closed_set! {
@@ -282,19 +296,88 @@ impl Frame {
     }
 }
 
-/// One simulator as `list` shows it.
+closed_set! {
+    /// What a listed device is.
+    pub enum DeviceKind {
+        /// An iOS simulator or an Android emulator.
+        Simulator = "simulator",
+        /// An Android phone adb knows, by its own screen.
+        Phone = "phone",
+        /// A display Jush made on a phone, beside its own screen.
+        VirtualDisplay = "virtual-display",
+    }
+}
+
+/// What a virtual display opened without a name is called by, which the
+/// window says in the user's language.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultName {
+    /// Its phone's name.
+    pub phone: String,
+    /// Its number on the phone, from 1.
+    pub number: u32,
+}
+
+closed_set! {
+    /// Why adb lists a phone and cannot use it.
+    pub enum PhoneTrouble {
+        /// Its person has not allowed this device's debugging yet.
+        Unauthorized = "unauthorized",
+        /// Its connection broke.
+        Offline = "offline",
+        /// It does not answer, as while it starts.
+        NotAnswering = "not-answering",
+    }
+}
+
+/// How adb reaches a phone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneLink {
+    /// Over the network, rather than a cable.
+    pub network: bool,
+    /// What keeps adb from using it; none while it can.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "PhoneTrouble")]
+    pub trouble: Option<PhoneTrouble>,
+}
+
+/// What the user set of the plugin's commands in Settings › Simulators, which
+/// every command carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CommandSettings {
+    /// Whether the agent's input goes in as a person gives it, on each device
+    /// opened from then on.
+    pub human_input: bool,
+}
+
+/// One simulator as `list` shows it, or a phone's screen: an Android phone
+/// adb knows, which is booted while adb reaches it and booting while it does
+/// not, or a virtual display open on one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Simulator {
     pub name: String,
+    /// What `name` is made of, for a virtual display opened without a name.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "DefaultName")]
+    pub default_name: Option<DefaultName>,
+    pub kind: DeviceKind,
     pub platform: MobilePlatform,
     /// The kind of device it simulates, such as iPhone 17 Pro.
     pub model: String,
     /// Its system and version, such as iOS 26.5.
     pub os: String,
     pub state: PowerState,
-    /// The `simctl` id or AVD name the native tools take.
+    /// The `simctl` id, AVD name or `adb` serial the native tools take, or a
+    /// virtual display's serial and number, as Jush names it.
     pub native_id: String,
+    /// How adb reaches it, for a phone's own screen.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "PhoneLink")]
+    pub link: Option<PhoneLink>,
     /// Its handle while this conversation has it open.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "DeviceId")]
@@ -406,7 +489,8 @@ macro_rules! operations {
                 }
             }
 
-            /// The device it acts on; `list` and `open` act on none yet.
+            /// The device it acts on; `list`, `open` and what connects a phone
+            /// act on none yet.
             pub fn device(&self) -> Option<&DeviceId> {
                 match self {
                     $(Self::$variant(input) => input.device(),)*
@@ -431,10 +515,15 @@ operations! {
     "appearance" => Appearance(AppearanceInput) -> AppearanceResult;
     "wait" => Wait(WaitInput) -> WaitResult;
     "record" => Record(RecordInput) -> RecordResult;
+    "surface" => Surface(SurfaceInput) -> SurfaceResult;
     "install" => Install(InstallInput) -> InstallResult;
     "launch" => Launch(LaunchInput) -> LaunchResult;
     "logs" => Logs(LogsInput) -> LogsResult;
     "erase" => Erase(EraseInput) -> EraseResult;
+    "pair" => Pair(PairInput) -> PairResult;
+    "connect" => Connect(ConnectInput) -> ConnectedPhone;
+    "disconnect" => Disconnect(DisconnectInput) -> DisconnectResult;
+    "scan" => Scan(ScanInput) -> ScanResult;
 }
 
 /// What every input says of the device it acts on.
@@ -483,19 +572,183 @@ pub struct ListResult {
 }
 
 /// `open`: boots a simulator when it is shut down and opens it in the
-/// conversation.
+/// conversation, or opens a phone's screen or a new virtual display of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct OpenInput {
-    /// A simulator's name, simctl id or AVD name, as list shows it
+    /// A simulator's or phone's name, or its simctl id, AVD name or adb serial, as list shows it
     #[garde(length(chars, min = 1))]
     pub device: String,
+    /// Open a new virtual display of an Android phone, as large as its screen, which stays as it is
+    #[serde(default, rename = "virtual", skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "bool")]
+    #[garde(skip)]
+    pub virtual_display: Option<bool>,
+    /// Name the virtual display after what it is for, such as Checkout; the user's window shows the name
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(length(chars, min = 1))]
+    pub name: Option<String>,
+    /// Launch this installed app on it, such as com.example.app
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(length(chars, min = 1))]
+    pub app: Option<String>,
+    /// Repeat the human input drawn from this seed, which an earlier open printed
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u32")]
+    #[garde(skip)]
+    pub seed: Option<u32>,
 }
 
 impl DeviceInput for OpenInput {
     fn device(&self) -> Option<&DeviceId> {
         None
     }
+}
+
+/// A phone adb just connected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectedPhone {
+    /// Its adb serial, which open takes.
+    pub native_id: String,
+    pub name: String,
+    pub model: String,
+    pub os: String,
+}
+
+impl ConnectedPhone {
+    /// The phone as a command names it.
+    pub fn text(&self) -> String {
+        format!("{} · {} · adb serial {}", self.name, self.os, self.native_id)
+    }
+}
+
+/// `pair`: pairs adb with a phone by the code its Wireless debugging shows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct PairInput {
+    /// The IP address and port shown with the code, such as 192.0.2.10:37123
+    #[garde(custom(network_address))]
+    pub address: String,
+    /// The six digits the phone shows
+    #[garde(custom(pairing_code))]
+    pub code: String,
+}
+
+impl DeviceInput for PairInput {
+    fn device(&self) -> Option<&DeviceId> {
+        None
+    }
+}
+
+/// What a pairing brought.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PairResult {
+    /// The phone, once adb connected it; none when adb did not discover it,
+    /// so it is connected by its address.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "ConnectedPhone")]
+    pub phone: Option<ConnectedPhone>,
+}
+
+/// `connect`: connects adb to a phone over the network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectInput {
+    /// Its IP address and port, such as 192.0.2.10:41235; port 5555 without one
+    #[garde(custom(network_address))]
+    pub address: String,
+}
+
+impl DeviceInput for ConnectInput {
+    fn device(&self) -> Option<&DeviceId> {
+        None
+    }
+}
+
+/// `disconnect`: ends adb's connection to a phone over the network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct DisconnectInput {
+    /// The phone's adb serial, as list shows it
+    #[garde(length(chars, min = 1))]
+    pub phone: String,
+}
+
+impl DeviceInput for DisconnectInput {
+    fn device(&self) -> Option<&DeviceId> {
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DisconnectResult {
+    /// The phone's adb serial.
+    pub phone: String,
+}
+
+/// `scan`: waits for the phone that read the QR code the settings show, and
+/// pairs with it. The user's page alone runs it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+pub struct ScanInput {
+    /// The name in the QR code, which the phone announces itself by.
+    #[garde(custom(scanned_word))]
+    pub name: String,
+    /// The password in the QR code.
+    #[garde(custom(scanned_word))]
+    pub password: String,
+}
+
+impl DeviceInput for ScanInput {
+    fn device(&self) -> Option<&DeviceId> {
+        None
+    }
+}
+
+/// What a wait for a scan brought.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScanResult {
+    /// Whether a phone read the code and was paired; false while none did, so
+    /// the page asks again.
+    pub paired: bool,
+    /// The phone, as `pair` answers it.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "ConnectedPhone")]
+    pub phone: Option<ConnectedPhone>,
+}
+
+/// A garde rule: the value is letters, digits and hyphens, which adb's requests
+/// and the QR code carry as they are.
+fn scanned_word(value: &str, _: &()) -> garde::Result {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-') {
+        return Ok(());
+    }
+    Err(garde::Error::new("is not letters, digits and hyphens"))
+}
+
+/// A garde rule: the value is a host, with a port or without one, as adb's
+/// requests take it between colons.
+fn network_address(value: &str, _: &()) -> garde::Result {
+    let (host, port) = value.rsplit_once(':').map_or((value, None), |(host, port)| (host, Some(port)));
+    let named = !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    if named && port.is_none_or(|port| port.parse::<u16>().is_ok_and(|port| port != 0)) {
+        return Ok(());
+    }
+    Err(garde::Error::new("is not an IP address and port, such as 192.0.2.10:37123"))
+}
+
+/// A garde rule: the value is digits, as a phone shows its pairing code.
+fn pairing_code(value: &str, _: &()) -> garde::Result {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Ok(());
+    }
+    Err(garde::Error::new("is not a pairing code, such as 482915"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -506,10 +759,14 @@ pub struct OpenResult {
     pub platform: MobilePlatform,
     pub os: String,
     pub native_id: String,
-    /// The `adb` serial of an Android emulator, such as `emulator-5554`,
-    /// which `adb -s` takes.
+    /// The `adb` serial of an Android emulator or phone, such as
+    /// `emulator-5554`, which `adb -s` takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// Android's number of a virtual display, which `am start --display`
+    /// takes; none for a device's own screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u32>,
     pub orientation: Orientation,
     /// The screenshot's size.
     pub width: u32,
@@ -517,8 +774,36 @@ pub struct OpenResult {
     /// How far a foldable is open; none for a device that does not fold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub posture: Option<Posture>,
+    /// The hinge's angle; none on a device without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degrees: Option<u16>,
     /// Whether this open booted it, so closing it shuts it down.
     pub booted: bool,
+    /// The seed of its human input; none while the user has that off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u32>,
+}
+
+impl OpenResult {
+    /// The line `open` prints.
+    pub fn text(&self) -> String {
+        let native = match (self.platform, &self.serial) {
+            (MobilePlatform::Ios, _) => format!("simctl id {}", self.native_id),
+            // A phone's screens are named by its serial, an AVD by its own name.
+            (MobilePlatform::Android, Some(serial)) if self.native_id.starts_with(serial.as_str()) => match self.display {
+                Some(display) => format!("adb serial {serial} · display {display}"),
+                None => format!("adb serial {serial}"),
+            },
+            (MobilePlatform::Android, Some(serial)) => format!("AVD {} · adb serial {serial}", self.native_id),
+            (MobilePlatform::Android, None) => format!("AVD {}", self.native_id),
+        };
+        let folded = self.posture.map(|posture| format!(" · {}", posture.text(self.degrees))).unwrap_or_default();
+        let human = self.seed.map(|seed| format!(" · human input, seed {seed}")).unwrap_or_default();
+        format!(
+            "{}  {} · {} · {}×{}{folded} · {native}{human}\n",
+            self.device, self.name, self.os, self.width, self.height
+        )
+    }
 }
 
 device_input! {
@@ -773,6 +1058,20 @@ pub struct AppearanceResult {
 }
 
 device_input! {
+    /// `surface`: offers a device to a program on this computer that operates
+    /// screens.
+    pub struct SurfaceInput {
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceResult {
+    /// The address of the socket that offers the device.
+    pub address: String,
+}
+
+device_input! {
     /// `wait`: until text or an element appears, or an element is gone.
     pub struct WaitInput {
         /// Wait until an element shows this text, as text= finds it
@@ -813,7 +1112,7 @@ pub struct WaitResult {
 device_input! {
     /// `install`: an app's build onto the device.
     pub struct InstallInput {
-        /// The build on this device: an .apk for an Android emulator, an .app for an iOS simulator
+        /// The build on this device: an .apk for an Android emulator or phone, an .app for an iOS simulator
         #[garde(length(chars, min = 1, max = PATH_LENGTH))]
         pub file: String,
     }
@@ -1001,6 +1300,12 @@ closed_set! {
         DriverError = "driver_error",
         /// The device stopped while it was open.
         DeviceLost = "device_lost",
+        /// This device has no `adb`.
+        AdbMissing = "adb_missing",
+        /// The phone did not take the pairing code.
+        PairingFailed = "pairing_failed",
+        /// adb does not reach the phone.
+        PhoneUnreachable = "phone_unreachable",
         Cancelled = "cancelled",
     }
 }
@@ -1056,10 +1361,14 @@ pub fn positionals(name: &str) -> &'static [&'static str] {
         "appearance" => &["device", "appearance"],
         "wait" => &["device"],
         "record" => &["target", "action", "text"],
+        "surface" => &["device"],
         "install" => &["device", "file"],
         "launch" => &["device", "app"],
         "logs" => &["device"],
         "erase" => &["device"],
+        "pair" => &["address", "code"],
+        "connect" => &["address"],
+        "disconnect" => &["phone"],
         _ => &[],
     }
 }

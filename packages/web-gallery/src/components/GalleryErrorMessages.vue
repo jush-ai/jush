@@ -69,6 +69,10 @@ function errorRecord(
     },
   }
 }
+/** A record of a failure Jush found itself, with no answer of the vendor's. */
+function ownRecord(code: string, message: string): Block {
+  return { type: 'error', id: code, createdAt: '2026-09-11T12:00:00Z', model: demoModel, message, code }
+}
 /** The Compatible API entry the key records ran on; every other entry is a subscription. */
 const KEY_ENTRY = 'compatible-api'
 provideCredentialKinds(() => (providerId) => providerId === KEY_ENTRY ? 'api_key' : 'subscription')
@@ -99,6 +103,9 @@ const records: Block[] = [
     'Gemini API request failed with HTTP 404: {"error":{"code":404,"message":"This model models/gemini-example-pro is no longer available to new users.","status":"NOT_FOUND"}}',
     'model_unavailable · API key',
   ),
+  ownRecord('history_foreign', 'Another provider’s model answered in this conversation, and agy goes on only in its own sessions. Start a new conversation, or choose another provider’s model.'),
+  ownRecord('history_gone', 'This account has no session of agy for this conversation. Switch to the account that has it, start a new conversation, or choose another provider’s model.'),
+  ownRecord('history_inside_turn', 'agy goes back only to the end of a turn. Edit the message that started the turn, start a new conversation, or choose another provider’s model.'),
   errorRecord('auth_missing', 401, 'No credentials are configured for this provider.'),
   errorRecord(
     'context_length_exceeded',

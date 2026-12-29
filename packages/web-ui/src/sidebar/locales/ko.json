@@ -146,7 +146,41 @@
     "move": {
       "one": "{name} 대화를 이동할 수 없습니다",
       "many": "대화 {count}개를 이동할 수 없습니다"
-    }
+    },
+    "poolSwitch": "워커 풀을 전환할 수 없습니다",
+    "poolStop": "워커를 중지할 수 없습니다"
+  },
+  "pool": {
+    "title": "워커 풀",
+    "history": "풀 기록",
+    "searchHistory": "풀 기록 검색",
+    "noHistory": "완료된 워커가 아직 없습니다",
+    "loadingHistory": "풀 기록 불러오는 중…",
+    "failedHistory": "풀 기록을 불러올 수 없습니다",
+    "retryHistory": "다시 시도",
+    "expand": "펼치기",
+    "collapse": "접기",
+    "stop": "중지",
+    "stopAll": "실행 중 모두 중지",
+    "leave": "풀 모드 종료…",
+    "running": "{count}개 실행 중",
+    "outcomeError": "실패",
+    "outcomeAborted": "중지됨"
+  },
+  "poolSwitch": {
+    "enableTitle": "‘{project}’에서 워커 풀을 활성화할까요?",
+    "enableBody": "‘{project}’의 모든 대화가 ‘{workflow}’(으)로 전환되고 프로젝트 워커 풀과 보드를 공유합니다. 나중에 풀 모드를 종료하면 이전 선택으로 복원됩니다.",
+    "enableSubagentsWarning": "이 프로젝트에서 실행 중인 하위 에이전트 {count}개가 중지됩니다.",
+    "enableAction": "워커 풀 활성화",
+    "switchTitle": "‘{project}’을(를) ‘{workflow}’(으)로 전환할까요?",
+    "switchBody": "‘{project}’의 모든 대화가 ‘{current}’에서 ‘{workflow}’(으)로 전환됩니다.",
+    "switchRunningWarning": "실행 중인 풀 워커 {count}개가 중지됩니다.",
+    "switchAction": "워크플로 전환",
+    "leaveTitle": "‘{project}’의 워커 풀을 종료할까요?",
+    "leaveBodyWithInitiating": "이 대화는 ‘{choice}’(으)로 전환되며, ‘{project}’의 다른 모든 대화는 이전 워크플로로 돌아갑니다.",
+    "leaveBodyAll": "‘{project}’의 모든 대화가 이전 워크플로로 돌아갑니다.",
+    "leaveRunningWarning": "실행 중인 풀 워커 {count}개가 중지됩니다.",
+    "leaveAction": "풀 모드 종료"
   },
   "layout": {
     "sidebarWidth": "사이드바 너비",

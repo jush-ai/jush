@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use jush_agent_session::AskedTurnEnd;
+use jush_agent_session::AskedEnd;
 use jush_core::Core;
 use jush_core::starter::Starter;
 use jush_core_device_access::keeper::DeviceKeeper;
@@ -137,6 +137,7 @@ impl CallerPage for ProgramPage {
 /// devices when they declared that they do, and keep no record in the process
 /// of what the core holds.
 pub(crate) struct ProgramStarter {
+    pub(super) control: Rc<jush_plugin_subagents::Runtime>,
     pub(crate) user: UserId,
     /// Where the programs serve the calls from outside.
     pub(super) addresses: Arc<Addresses>,
@@ -144,6 +145,14 @@ pub(crate) struct ProgramStarter {
 }
 
 impl Starter for ProgramStarter {
+    fn control(&self) -> Rc<dyn jush_core::control::Control> { self.control.clone() }
+
+    fn metadata<'a>(
+        &'a self, id: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<jush_core::starter::HostMetadata, StorageError>> {
+        Box::pin(self.control.metadata(id))
+    }
+
     fn keeper(&self) -> Option<Rc<dyn DeviceKeeper>> {
         Some(self.keeper.clone())
     }
@@ -178,7 +187,7 @@ impl Starter for ProgramStarter {
     }
 
     /// A program's clients are the program's own: each end is news to it.
-    fn unshown(&self, _: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd> {
+    fn unshown(&self, _: &ConversationId, ends: Vec<AskedEnd>) -> Option<AskedEnd> {
         ends.into_iter().last()
     }
 

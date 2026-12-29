@@ -319,6 +319,16 @@ the command's run on the device, the page's connection.
     with `service: true` it returns once the command's output is quiet; with
     `device: 'name'` it runs on that device of `jush device list`.
   - `{ wait }` is a pause of so many milliseconds.
+  - `{ stop }` ends the reply for that reason, such as `'refusal'` or
+    `'max_tokens'`.
+  - `{ fail, type, message, headers }` refuses the request with that HTTP
+    status in place of a reply, such as
+    `{ fail: 529, type: 'overloaded_error', message: 'Overloaded' }`. The
+    backend tries an overload, a rate limit and a network failure four times,
+    and each try takes an answer.
+  - `{ to }` keeps the answer for a request whose JSON holds that text, such as
+    a word of its conversation's first message, when several conversations or
+    agents ask at once.
 - **A turn's request that finds no answer queued** gets one line of text, so a
   turn always ends. The queue lives as long as the tool's server, which starts
   again when the tool's code changes.

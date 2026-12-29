@@ -6,13 +6,34 @@
 use jush_conversation_lane_protocol::CacheMiss;
 use jush_conversation_list_protocol::encode;
 use jush_plugin_interface::{EndedTurn, PluginPort, PortFailure};
-use jush_shared_types::{Currency, Timestamp};
+use jush_shared_types::{AgentMessage, BlockId, Currency, InputGuard, Labels, NodeId, SourceFacts, Timestamp, TurnId};
 use jush_web_api_protocol::conversations::{ConversationStatus, CostWindow};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use jush_web_api_protocol::usage::CallSum;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+/// The server supplies the plugin identity and the time, and carries
+/// attachments from the actual author to the actual recipient.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Post {
+    pub from: ConversationId,
+    pub to: ConversationId,
+    pub id: TurnId,
+    pub text: String,
+    pub lead: String,
+    pub facts: SourceFacts,
+    pub labels: Labels,
+    pub assignment: Option<TurnId>,
+}
+
+/// A lost answer is neither of these.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Posted {
+    Rejected(String),
+    Delivered { waits_until: Option<Timestamp> },
+}
 
 /// What the plugin asks of the server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,16 +44,29 @@ use serde::{Deserialize, Serialize};
     deny_unknown_fields
 )]
 pub enum ToServer {
+    Author { conversation: ConversationId },
+    Numbered { conversation: ConversationId, number: u64 },
+    Post { post: Box<Post> },
+    Register { job: String, wake: Box<crate::wakes::Wake> },
+    Waiting { sender: ConversationId, guard: Option<InputGuard> },
+    Prepare { from: ConversationId, to: ConversationId, text: String },
+    /// A prepared notice from a release that did not keep its timestamp.
+    PreparedAt { to: ConversationId, id: BlockId },
+    Reply { sender: ConversationId, guard: Option<InputGuard>, message: Box<AgentMessage> },
     /// A page of the user's conversations, those `query` finds as the app's
     /// Search does, or every one without it; answered with a
     /// [`ListedPage`].
     List {
         query: Option<String>,
+        /// A single page for this project, with active and archived roots listed separately.
+        project: Option<ProjectId>,
         /// Only the archived ones, last archived first.
         archived: bool,
         /// From 1.
         page: u64,
     },
+    /// The other roots in an active pool's project, or null outside a pool.
+    Peers { conversation: ConversationId },
     /// The user's projects, answered as a list of [`ProjectRow`].
     Projects {},
     /// Titles `conversation`; answered with null.
@@ -66,7 +100,15 @@ pub enum ToServer {
         conversation: ConversationId,
         running: bool,
         last_turn: Option<EndedTurn>,
-        asked_turn: Option<EndedTurn>,
+        asked_turn: Option<(EndedTurn, u64)>,
+    },
+    /// The result of this message and end in one saved path. A former
+    /// child node can still be named by a wake left during an upgrade.
+    MessageResult {
+        conversation: ConversationId,
+        child: Option<NodeId>,
+        message: BlockId,
+        end: Option<BlockId>,
     },
     /// `conversation` was made, before anyone hears of it: the list puts it
     /// in the project of the directory it works in. Answered with null.
@@ -96,7 +138,17 @@ pub struct Created {
     pub title: Option<String>,
 }
 
-/// A page of conversations, twenty at most.
+/// Only the newest peers fit in the prompt of a large project. The
+/// command lists the whole project regardless of this display limit.
+pub const INLINE_PEERS: usize = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectPeers {
+    pub titles: Vec<(ConversationId, Option<String>)>,
+    pub more: usize,
+}
+
+/// One page of conversations.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListedPage {

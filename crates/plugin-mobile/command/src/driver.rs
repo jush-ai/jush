@@ -9,16 +9,19 @@
 //! Every coordinate here is a point of the screen turned upright, as the
 //! picture shows it. The commands map them to screenshot pixels.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use tokio::sync::watch;
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 use jush_command_package_mobile_protocol::{
     live::LiveCorners,
-    mobile::{Appearance, FoldDisplay, Orientation, MobilePlatform, Posture, PowerState},
+    mobile::{Appearance, DefaultName, DeviceKind, FoldDisplay, Orientation, MobilePlatform, PhoneLink, Posture, PowerState},
 };
 use jush_live_view::stream::CaptureEvent;
 use jush_shared_recording::Sink;
@@ -47,9 +50,14 @@ pub struct Simulator {
     /// The `simctl` id or AVD name.
     pub native_id: String,
     pub name: String,
+    /// What `name` is made of, for a virtual display opened without a name.
+    pub default_name: Option<DefaultName>,
+    pub kind: DeviceKind,
     pub model: String,
     pub os: String,
     pub state: PowerState,
+    /// How adb reaches it, for a phone's own screen.
+    pub link: Option<PhoneLink>,
     /// The mark of its current boot, which a later boot changes, such as
     /// when the boot began in seconds; none while it is shut down
     /// (`crates/plugin-mobile/command/src/devices.rs`).
@@ -271,6 +279,15 @@ pub enum Button {
     Back,
 }
 
+/// How the finger of a swipe lifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifts {
+    /// As it moves: the screen glides on, as after a person's flick.
+    Moving,
+    /// Once it rested where it ended: the screen stays there.
+    Rested,
+}
+
 /// A key of a hardware keyboard, by its USB HID usage, with the modifiers
 /// held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -368,6 +385,9 @@ pub trait DeviceCapture: Send + 'static {
     /// Codes the screen as it is once more, as a delta frame
     /// (`jush_live_view::stream::Capture::repeat`).
     fn repeat(&self);
+    /// Codes the screen as it is once more, and says `mark` in that picture
+    /// and in every one after it (`jush_live_view::stream::Capture::mark`).
+    fn mark(&self, mark: u32);
 }
 
 /// What a driver tells of a boot it starts, which the device table records
@@ -392,6 +412,22 @@ pub trait Driver: Send + Sync + 'static {
     /// hears that it was.
     fn boot<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>>;
     fn shutdown<'a>(&'a self, native_id: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// A new virtual display of the phone `native_id` names, called `name`
+    /// or after the phone, which its own screen does not show, shut down
+    /// until it is booted; shutting it down removes it.
+    fn new_virtual<'a>(&'a self, native_id: &'a str, name: Option<&'a str>) -> BoxFuture<'a, Result<Simulator>> {
+        let _ = name;
+        Box::pin(async move { Err(DriverError::Failed(format!("{native_id} shows no virtual display; an Android phone does"))) })
+    }
+    /// The phones this driver connects; none for a platform without them.
+    fn phones(&self) -> Option<Arc<crate::android::phone::Phones>> {
+        None
+    }
+    /// Fails, saying why, for a device [`Self::erase`] cannot bring back.
+    fn erasable(&self, native_id: &str) -> Result<()> {
+        let _ = native_id;
+        Ok(())
+    }
     /// Erases a shut-down simulator to its factory state and boots it, as
     /// [`Self::boot`] does.
     fn erase<'a>(&'a self, native_id: &'a str, booting: &'a dyn Booting) -> BoxFuture<'a, Result<()>>;
@@ -405,6 +441,33 @@ pub trait Driver: Send + Sync + 'static {
         log: Arc<Log>,
     ) -> BoxFuture<'a, Result<Arc<dyn Device>>>;
 }
+
+/// How often a finger that swipes says where it is.
+pub const SWIPE_STEP: Duration = Duration::from_millis(16);
+
+/// A finger's way from `from` to `to`, a [`SWIPE_STEP`] apart, as a person's
+/// swipe reports it: an app takes one that jumps for no swipe.
+pub fn swiped(from: Points, to: Points) -> impl Iterator<Item = Points> {
+    const STEPS: u32 = 12;
+    (1..=STEPS).map(move |step| {
+        let progress = f64::from(step) / f64::from(STEPS);
+        Points {
+            x: from.x + (to.x - from.x) * progress,
+            y: from.y + (to.y - from.y) * progress,
+        }
+    })
+}
+
+/// The longest a system takes for a long press as it is delivered: iOS takes
+/// 0.5 s, and Android 0.4 s or 0.5 s by its version.
+pub const LONG_PRESS: Duration = Duration::from_millis(500);
+
+/// How long a screen draws nothing once its app has taken its input: Chrome
+/// on Android misplaced characters typed up to 0.05 s after a tap.
+const TAKEN: Duration = Duration::from_millis(100);
+/// The longest an app that never stops drawing, such as one that plays a
+/// video, may take with each input: Chrome took 11 ms with a character.
+const TAKES: Duration = Duration::from_millis(30);
 
 /// An open device: what the commands and the live view do with it.
 pub trait Device: Send + Sync + 'static {
@@ -426,7 +489,11 @@ pub trait Device: Send + Sync + 'static {
     fn tree(&self) -> BoxFuture<'_, Result<Vec<RawElement>>>;
     fn touch(&self, phase: TouchPhase, at: Points) -> BoxFuture<'_, Result<()>>;
     fn tap(&self, at: Points, seconds: f64) -> BoxFuture<'_, Result<()>>;
-    fn swipe(&self, from: Points, to: Points) -> BoxFuture<'_, Result<()>>;
+    fn swipe(&self, from: Points, to: Points, lifts: Lifts) -> BoxFuture<'_, Result<()>>;
+    /// How long a finger stays down for the system to take a long press.
+    fn long_press(&self) -> BoxFuture<'_, Result<Duration>> {
+        Box::pin(async { Ok(LONG_PRESS) })
+    }
     fn press(&self, button: Button) -> BoxFuture<'_, Result<()>>;
     fn key(&self, key: KeyPress) -> BoxFuture<'_, Result<()>>;
     /// Turns the screen on, and never off.
@@ -439,6 +506,19 @@ pub trait Device: Send + Sync + 'static {
     /// (`crates/plugin-mobile/command/src/operations.rs`); returns once
     /// the app took it.
     fn insert<'a>(&'a self, text: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// Waits until the app in front has taken the last `inputs` keys or
+    /// touches. An app takes keys slower than they go in, and neither platform
+    /// says when it has. Input of another kind given before then goes wrong:
+    /// on Android a touch or a Tab overtakes the typed text, which goes
+    /// through the input method, and iOS drops keys. The app draws as it takes
+    /// them, so it is done once the screen rests.
+    fn settled(&self, inputs: usize) -> BoxFuture<'_, ()> {
+        let mut drawn = self.drawn();
+        let latest = Instant::now() + TAKEN + TAKES * u32::try_from(inputs).unwrap_or(u32::MAX);
+        Box::pin(async move {
+            while Instant::now() < latest && matches!(timeout(TAKEN, drawn.changed()).await, Ok(Ok(()))) {}
+        })
+    }
     /// Sets the text of the field at `at` at once.
     fn set_value<'a>(&'a self, at: Points, text: &'a str) -> BoxFuture<'a, Result<()>>;
     /// Turns the device to `orientation`; returns once the screen took the
@@ -510,9 +590,14 @@ pub trait Device: Send + Sync + 'static {
     /// Lets go of the device, restoring what attaching changed, and stops
     /// following its log.
     fn detach(&self) -> BoxFuture<'_, Result<()>>;
-    /// The `adb` serial of an open Android emulator, which the agent's own
-    /// `adb` commands take; none for a platform without one.
+    /// The `adb` serial of an open Android emulator or phone, which the
+    /// agent's own `adb` commands take; none for a platform without one.
     fn serial(&self) -> Option<String> {
+        None
+    }
+    /// Android's number of the virtual display the device is, which `am start
+    /// --display` takes; none for a device's own screen.
+    fn virtual_display(&self) -> Option<u32> {
         None
     }
 }

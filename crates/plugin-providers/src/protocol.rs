@@ -2,7 +2,7 @@
 //! and what the server answers. A refusal is in the words the agent reads.
 
 use jush_plugin_interface::{PluginPort, PortFailure};
-use jush_shared_types::{FileExtension, NodeId, ThinkingForm};
+use jush_shared_types::{FileExtension, NodeId, QuotaKind, QuotaScope, QuotaUnit, QuotaWindow, ThinkingForm, Timestamp};
 use jush_web_api_protocol::ids::ConversationId;
 use jush_web_api_protocol::providers::{Availability, ConfiguredModel, CredentialKind, ModelKind, ProviderDto};
 use schemars::JsonSchema;
@@ -52,9 +52,9 @@ pub enum ToServer {
         model: String,
         limit: Option<u32>,
     },
-    /// The accounts of a subscription entry; answered with
-    /// [`EntryAccounts`], as are the two after it.
-    Accounts { entry: String },
+    /// The named subscriptions, or all visible ones. The three account
+    /// commands answer with an [`AccountList`]. Only this one reads limits.
+    Accounts { entries: Option<Vec<String>> },
     /// Makes `account`, by its id or label, the one the entry infers with.
     ActivateAccount { entry: String, account: String },
     /// Puts the entry's accounts, each named by its id or label, in this order.
@@ -210,29 +210,86 @@ pub struct ModelContext {
     pub limit: Option<u32>,
 }
 
-/// A subscription entry's accounts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Limits read for one listing all refer to the same moment, after the
+/// last probe. A change of account doesn't probe.
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EntryAccounts {
-    /// The entry's name.
-    pub entry: String,
-    /// In their order; none for a user who only infers with the entry, who
-    /// sees no account, as in Settings.
-    pub accounts: Option<Vec<ListedAccount>>,
+pub struct AccountList {
+    pub accounts: Vec<ListedAccount>,
+    pub limits_at: Option<Timestamp>,
+    pub notes: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
-/// An account as `accounts list` lists it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// An account as the `accounts` commands list it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListedAccount {
     pub id: String,
     pub label: String,
+    pub entry_id: String,
+    /// The entry's name in Settings.
+    pub entry: String,
     /// Whether the entry infers with it now.
     pub active: bool,
+    /// Whether the vendor signed it out; its limits are left out then.
+    pub signed_out: bool,
     /// For an account whose CLI runs on the server's machines, what it
     /// connects through.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connects_through: Option<ConnectsThrough>,
+    /// Its plan, when the vendor names it.
+    pub plan: Option<String>,
+    /// Its limits as the vendor reports them; absent from the answers of
+    /// `activate` and `order`, which read none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Vec<AccountLimit>>,
+}
+
+/// One limit of an account, with what is left of it now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountLimit {
+    pub kind: QuotaKind,
+    /// How long one period lasts, in seconds; null when unknown.
+    pub period_seconds: Option<u64>,
+    /// What the limit is for when that is not the whole account.
+    pub scope: Option<QuotaScope>,
+    /// The share left, from 0 to 100; null when unknown.
+    pub left_percent: Option<u8>,
+    /// The amount left, in `unit`; null when the vendor reports none.
+    pub left: Option<f64>,
+    /// The whole amount, in `unit`; null when the vendor reports none.
+    pub limit: Option<f64>,
+    pub unit: Option<QuotaUnit>,
+    /// When it resets, or when it did if that has passed since the report;
+    /// null when unknown.
+    pub resets_at: Option<Timestamp>,
+    /// When the vendor reported it; null when unknown.
+    pub read_at: Option<Timestamp>,
+}
+
+impl AccountLimit {
+    /// `window` as it stands at `now`.
+    pub fn at(window: &QuotaWindow, now: Timestamp) -> Self {
+        // What a vendor does not say is as unknown after a reset.
+        let since_reset = |used: f64| if window.has_reset(now) { 0.0 } else { used };
+        let used_percent = window.used_percent.map(since_reset);
+        let used = window.used.map(since_reset);
+        Self {
+            kind: window.kind,
+            period_seconds: window.period_seconds,
+            scope: window.scope.clone(),
+            // Settings rounds the share used down, once it drops what floats
+            // add: 0.29 of a limit is 28.999999999999996 percent.
+            left_percent: used_percent.map(|used| 100 - ((used * 1e9).round() / 1e9).clamp(0.0, 100.0).floor() as u8),
+            left: window.limit.zip(used).map(|(limit, used)| ((limit - used).max(0.0) * 100.0).round() / 100.0),
+            limit: window.limit,
+            unit: window.limit.and(window.unit),
+            resets_at: window.resets_at,
+            read_at: window.requested_at,
+        }
+    }
 }
 
 /// What an account connects through: the server, or a proxy by its name.

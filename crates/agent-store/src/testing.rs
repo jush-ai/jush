@@ -19,8 +19,9 @@ use jush_conversation_lane_protocol::Versions;
 
 use crate::{
     AgentTreeStore, Checkpoint, CheckpointState, CheckpointUpdate, EarlierRows, Kind, NodeClose,
-    NodeRecord, NodeSetup, Placement, Reprofile, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, StoredSubagent, Switched, SwitchedBefore,
+    NodeRecord, Rows, RunningCommand, SessionStore, StoreError, StoredCommand, StoredPrefix, Switched, SwitchedBefore, Work,
     media::BlobStore,
+    turn_of, work_of,
     versions::{Sibling, version_rows, versions_of},
 };
 
@@ -128,6 +129,18 @@ impl StoredNode {
         rows.last_input = last(Kind::Input);
         rows.last_user_input = last(Kind::UserInput);
         rows.last_work = last(Kind::Work);
+        let mut turn: Option<TurnId> = None;
+        for block in self.blocks(0..end) {
+            let Some(input) = turn_of(&block) else {
+                continue;
+            };
+            match work_of(&block) {
+                Some(Work::Is(asked)) => rows.asked = asked,
+                Some(Work::OthersIfOpening) if turn.as_ref() != Some(input) => rows.asked = false,
+                _ => {}
+            }
+            turn = Some(input.clone());
+        }
         rows.last_record = last(Kind::Record);
         rows
     }
@@ -406,6 +419,16 @@ impl SessionStore for MemorySessionStore {
         })
     }
 
+    fn received_input<'a>(&'a self, id: &'a BlockId) -> LocalBoxFuture<'a, Result<Option<Block>, StoreError>> {
+        Box::pin(async move {
+            let stored = self.stored.borrow();
+            let node = node(&stored, &self.id)?;
+            Ok(node.rows.iter().map(|row| row.block.as_ref()).find(|block| {
+                block.id() == id || matches!(block, Block::User(user) if user.turn_id.as_str() == id.as_str())
+            }).cloned())
+        })
+    }
+
     fn position<'a>(&'a self, id: &'a BlockId) -> LocalBoxFuture<'a, Result<Option<usize>, StoreError>> {
         Box::pin(async move {
             let stored = self.stored.borrow();
@@ -538,50 +561,6 @@ impl AgentTreeStore for MemoryTreeStore {
         id: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<Option<NodeRecord>, StoreError>> {
         Box::pin(async move { Ok(self.record(id)) })
-    }
-
-    fn children<'a>(
-        &'a self,
-        parent: &'a NodeId,
-    ) -> LocalBoxFuture<'a, Result<Vec<NodeRecord>, StoreError>> {
-        Box::pin(async move {
-            let stored = self.stored.borrow();
-            let mut children: Vec<&StoredNode> = stored
-                .nodes
-                .values()
-                .filter(|node| node.record.parent.as_ref() == Some(parent) && node.record.side.is_none())
-                .collect();
-            children.sort_by_key(|node| node.record.number);
-            Ok(children
-                .into_iter()
-                .map(|node| node.record.clone())
-                .collect())
-        })
-    }
-
-    fn subagents(&self) -> LocalBoxFuture<'_, Result<Vec<StoredSubagent>, StoreError>> {
-        Box::pin(async move {
-            let stored = self.stored.borrow();
-            let started_on_path = |record: &NodeRecord| {
-                let (Some(call), Some(parent)) = (&record.started_by, &record.parent) else {
-                    return true;
-                };
-                stored.nodes.get(parent).is_none_or(|parent| {
-                    parent.path.iter().any(|row| parent.row(*row).block.id() == call)
-                })
-            };
-            let mut subagents: Vec<StoredSubagent> = stored
-                .nodes
-                .values()
-                .filter(|node| node.record.parent.is_some() && node.record.side.is_none())
-                .map(|node| StoredSubagent {
-                    record: node.record.clone(),
-                    started_on_path: started_on_path(&node.record),
-                })
-                .collect();
-            subagents.sort_by_key(|subagent| subagent.record.number);
-            Ok(subagents)
-        })
     }
 
     fn saved_versions(&self) -> LocalBoxFuture<'_, Result<crate::SavedVersions, StoreError>> {
@@ -718,67 +697,16 @@ impl AgentTreeStore for MemoryTreeStore {
         round: u64,
         started_at: Timestamp,
         message: Option<QueuedMessage>,
-        reprofile: Option<Reprofile>,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut stored = self.stored.borrow_mut();
             let node = stored.nodes.get_mut(id).ok_or_else(|| missing(id))?;
-            if let Some(reprofile) = reprofile {
-                node.record.profile = reprofile.profile;
-                node.record.take_setup(reprofile.setup);
-            }
             node.record.closed = None;
             node.record.delivered = false;
             node.record.round = round;
             node.record.started_at = started_at;
             if let Some(message) = message {
                 node.state.queue = vec![message];
-            }
-            Ok(())
-        })
-    }
-
-    fn set_setup<'a>(
-        &'a self,
-        id: &'a NodeId,
-        setup: &'a NodeSetup,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let mut stored = self.stored.borrow_mut();
-            // A subagent's alone, as the database's.
-            let node = stored
-                .nodes
-                .get_mut(id)
-                .filter(|node| node.record.parent.is_some() && node.record.side.is_none())
-                .ok_or_else(|| missing(id))?;
-            node.record.take_setup(setup.clone());
-            Ok(())
-        })
-    }
-
-    fn set_placement<'a>(
-        &'a self,
-        id: &'a NodeId,
-        placement: &'a Placement,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let mut stored = self.stored.borrow_mut();
-            let node = stored.nodes.get_mut(id).ok_or_else(|| missing(id))?;
-            node.record.placement = Some(placement.clone());
-            Ok(())
-        })
-    }
-
-    fn mark_delivered<'a>(
-        &'a self,
-        id: &'a NodeId,
-        round: u64,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let mut stored = self.stored.borrow_mut();
-            let node = stored.nodes.get_mut(id).ok_or_else(|| missing(id))?;
-            if node.record.round == round {
-                node.record.delivered = true;
             }
             Ok(())
         })

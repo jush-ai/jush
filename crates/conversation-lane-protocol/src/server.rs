@@ -108,7 +108,12 @@ pub struct AttachmentSourceDto {
 pub enum ServerFrame {
     /// The connection is attached and follows what its `open` named. It
     /// carries no data of the conversation.
-    Opened,
+    Opened {
+        /// The client can ask for a save confirmation when it stops work.
+        #[serde(default)]
+        #[garde(skip)]
+        confirms_stops: bool,
+    },
     /// What the page holds of `value` cannot be brought current by what the
     /// server keeps: the value's version is of another epoch, or past the
     /// recent changes the server holds. The server ended the follow of
@@ -271,10 +276,18 @@ pub enum ServerFrame {
         #[garde(dive)]
         at: Option<Version>,
     },
-    /// Answers `abort`, in request order.
+    /// Answers `abort` in request order, without waiting for the closing save.
     AbortResult {
         #[garde(dive)]
         result: AbortResult,
+    },
+    /// Answers the save check that `abort` requested, after `abort_result`
+    /// named a target. A later save can still succeed if this one failed.
+    AbortSave {
+        #[garde(length(min = 1))]
+        save_id: String,
+        #[garde(skip)]
+        confirmed: bool,
     },
     /// A command's live view (`crates/agent-server/src/server/tree/live.rs`): the same for
     /// every page, whatever any page or the model read.
@@ -284,6 +297,20 @@ pub enum ServerFrame {
         node: NodeId,
         #[garde(dive)]
         status: Box<ShellStatus>,
+    },
+    /// A view relative to the last one on this follow. The state itself
+    /// replaces the previous state, including any optional fields.
+    ShellProgress {
+        #[garde(skip)]
+        node: NodeId,
+        #[garde(dive)]
+        status: Box<ShellStatus<CommandProgress>>,
+    },
+    /// The end of an unfollowed node's command views, after every frame
+    /// already on its way. A new follow starts from complete views.
+    ShellReset {
+        #[garde(skip)]
+        node: NodeId,
     },
     /// A transient provider failure is being retried after `delayMs`.
     RetryScheduled {
@@ -450,6 +477,9 @@ pub enum AgentCode {
     /// A `compact` of a context that is not full enough yet, below
     /// `thresholdPercent` of its window with `usedPercent` used.
     CompactionUnavailable,
+    /// A `compact` of a context the vendor's harness keeps, and compacts
+    /// itself.
+    CompactedByVendor,
     /// The session is closed.
     SessionClosed,
     /// A message edit is being prepared.
@@ -573,11 +603,12 @@ serde_plain::derive_fromstr_from_deserialize!(JobPhase);
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
-pub enum ShellStatus {
+#[schemars(rename = "{C}Status")]
+pub enum ShellStatus<C: garde::Validate<Context = ()> = CommandView> {
     Running {
         #[serde(flatten)]
         #[garde(dive)]
-        command: CommandView,
+        command: C,
         /// A stop waits for its runner to say that it ended (`crates/runner-shell/src/job.rs`): the pages tag it *Stopping…*.
         /// Present only then.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -593,20 +624,20 @@ pub enum ShellStatus {
     Exited {
         #[serde(flatten)]
         #[garde(dive)]
-        command: CommandView,
+        command: C,
         #[garde(skip)]
         exit_code: i32,
     },
     Aborted {
         #[serde(flatten)]
         #[garde(dive)]
-        command: CommandView,
+        command: C,
     },
     /// Its runner lost it (`crates/agent-session/src/reports.rs`).
     Lost {
         #[serde(flatten)]
         #[garde(dive)]
-        command: CommandView,
+        command: C,
         #[garde(skip)]
         reason: String,
     },
@@ -665,10 +696,31 @@ pub struct TurnSpeed {
     pub streamed_ms: u64,
 }
 
+/// The changing part of a command's view. `chars` counts code points,
+/// independently of how much of the last tail the next one can reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandProgress {
+    #[garde(skip)]
+    pub command_id: CommandId,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub chars: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub running_ms: u64,
+    /// How many trailing UTF-16 code units of the previous tail to keep,
+    /// for a string slice in the browser. Never splits a surrogate pair.
+    #[garde(skip)]
+    pub keep: u32,
+    #[garde(skip)]
+    pub append: String,
+}
+
 /// A command as the pages see it, whatever its status
 /// (`crates/agent-server/src/server/tree/live.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
+// Keep the public schema name `ShellStatus` for the complete view.
+#[schemars(rename = "Shell")]
 pub struct CommandView {
     #[garde(skip)]
     pub command_id: CommandId,

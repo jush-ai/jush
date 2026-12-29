@@ -33,11 +33,11 @@ use bytes::Bytes;
 use jush_runner_client::{
     Pipe, PipeReader, PipeWriter, ResidentCallError, ResidentRequest, ResidentStream,
 };
-use jush_core_devices::command_context::command_context;
+use jush_core_devices::command_context::{command_context, device_context};
 use jush_core_devices::packages::Packages;
 use jush_command_declarations::NativeOperation;
 use jush_command_protocol::CommandCaller;
-use jush_device_interface::DeviceErrorKind;
+use jush_device_interface::{Device as _, DeviceError, DeviceErrorKind};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -276,6 +276,39 @@ impl dyn DeviceCore + '_ {
             )
             .await??;
         Ok(answer)
+    }
+
+    /// Runs a one-shot call of the user's on their device `device`,
+    /// outside any conversation, and returns its JSON answer. The device is
+    /// their own and runs by itself, so there is nothing to wake; one that is
+    /// not connected is refused as offline.
+    pub async fn device_call(
+        &self,
+        device: &DeviceId,
+        call: &ResidentCall,
+        cancel: &CancellationToken,
+    ) -> Result<Bytes, UserCallError> {
+        let record = self.command_device(device).await.map_err(DeviceAccessError::from)?;
+        let Some(record) = record else {
+            return Err(DeviceAccessError::Refused(Refusal::DeviceGone).into());
+        };
+        let Some(remote) = self.devices().device_access(device).await else {
+            let offline = DeviceError::new(DeviceErrorKind::Offline, format!("{} is offline", record.name));
+            return Err(DeviceAccessError::Device(offline).into());
+        };
+        let request = ResidentRequest {
+            context: device_context(self.store(), device).await.map_err(DeviceAccessError::from)?,
+            package: call.binding.package.clone(),
+            operation: call.binding.operation.clone(),
+            args: Some(call.args.clone()),
+            json: Some(true),
+            cwd: remote.identity().home_dir.clone(),
+            resolver: self.packages().resolver(),
+        };
+        tokio::select! {
+            answer = remote.call_resident(request, call.input.clone(), call.max_bytes) => Ok(answer?),
+            () = cancel.cancelled() => Err(DeviceAccessError::Cancelled.into()),
+        }
     }
 
     /// Runs `operation`, a look of the user's at the conversation's primary

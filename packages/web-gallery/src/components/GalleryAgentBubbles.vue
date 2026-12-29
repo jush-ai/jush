@@ -65,7 +65,7 @@ provideMessageAgents(() => ({
       activeId.value = next.activeId
     }
   },
-  stop: (number) => abortAgent(agents.find((agent) => agent.number === number)?.id ?? ''),
+  stop: abortAgent,
 }))
 
 /** Stop Agent: a running agent stops; these have all finished, so it is said. */

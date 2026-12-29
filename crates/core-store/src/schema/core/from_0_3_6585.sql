@@ -1,0 +1,530 @@
+-- A core's own records (`crates/core-store/src/store.rs`): those of the one
+-- principal the core serves, the user of the server whose directory it is,
+-- or the program that started it. No row names its principal: the file
+-- does.
+
+CREATE TABLE user_preferences (
+  id     INTEGER PRIMARY KEY CHECK (id = 1),
+  preferences TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE user_subagents (
+  id             INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled             INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  max_live            INTEGER NOT NULL CHECK (max_live >= 1),
+  max_live_unlimited  INTEGER NOT NULL CHECK (max_live_unlimited IN (0, 1)),
+  max_depth           INTEGER NOT NULL CHECK (max_depth >= 1),
+  max_depth_unlimited INTEGER NOT NULL CHECK (max_depth_unlimited IN (0, 1))
+) STRICT;
+
+CREATE TABLE subagent_profiles (
+  id           TEXT PRIMARY KEY,
+  name         TEXT NOT NULL,
+  description  TEXT NOT NULL,
+  model        TEXT,
+  instructions TEXT,
+  can_spawn    INTEGER NOT NULL CHECK (can_spawn IN (0, 1)),
+  enabled      INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  -- The profile's own Context in tokens, its model's full window or a
+  -- limit; null for the user's limit, and always without a model.
+  context_limit INTEGER CHECK (context_limit >= 1),
+  web_search   INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
+  UNIQUE (name)
+) STRICT;
+
+CREATE TABLE devices (
+  id           TEXT PRIMARY KEY,
+  -- What its agents and its user call it; its id until its program names it.
+  name         TEXT NOT NULL,
+  -- What its program says about it beside its system, which the agents that
+  -- work there read; none for nothing.
+  about        TEXT,
+  -- How bytes between it and another device or a page may go.
+  route        TEXT NOT NULL DEFAULT 'automatic' CHECK (route IN ('automatic', 'direct', 'server')),
+  added_at     INTEGER NOT NULL,
+  last_seen_at INTEGER,
+  -- The platform and the home its runner last reported, or that whoever added
+  -- it knows it has; Linux and none before.
+  platform     TEXT NOT NULL,
+  home         TEXT,
+  installed    TEXT NOT NULL DEFAULT '[]',
+  -- What its runner last reported as it connected, JSON, `RunnerReport`; none
+  -- before its runner first connected.
+  report       TEXT,
+  -- Whether the backend's last shutdown ended its runner's connection; the
+  -- next start reads it and clears it.
+  ended_by_shutdown INTEGER NOT NULL DEFAULT 0 CHECK (ended_by_shutdown IN (0, 1)),
+  -- The SHA-256 of its runner's token, in lowercase hexadecimal, when the
+  -- core finds the device of a runner that dials it, as a program's process
+  -- does; none when a server's control database finds it, or a channel
+  -- names it.
+  token_hash   TEXT,
+  -- Whether it runs the CLIs of subscription accounts alone, as whoever added
+  -- it said: no list, conversation or agent reaches it.
+  accounts_only INTEGER NOT NULL DEFAULT 0 CHECK (accounts_only IN (0, 1))
+) STRICT;
+
+CREATE UNIQUE INDEX devices_token_hash ON devices (token_hash) WHERE token_hash IS NOT NULL;
+
+CREATE TABLE user_plugins (
+  plugin  TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  PRIMARY KEY (plugin)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE user_plugin_features (
+  plugin  TEXT NOT NULL,
+  feature TEXT NOT NULL,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  PRIMARY KEY (plugin, feature)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE plugin_values (
+  plugin   TEXT NOT NULL,
+  key      TEXT NOT NULL,
+  document TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  blobs    TEXT NOT NULL,
+  PRIMARY KEY (plugin, key)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE plugin_directories (
+  plugin       TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  digest       TEXT NOT NULL,
+  files        TEXT NOT NULL,
+  -- Whose devices receive it, a name of the core's starter, such as a
+  -- workspace's id; null for every device.
+  scope        TEXT,
+  PRIMARY KEY (plugin, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE plugin_secrets (
+  plugin   TEXT NOT NULL,
+  name     TEXT NOT NULL,
+  sealed   BLOB NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (plugin, name)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE plugin_oauth_clients (
+  plugin       TEXT NOT NULL,
+  issuer       TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  client_id    TEXT NOT NULL,
+  PRIMARY KEY (plugin, issuer)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE conversations (
+  id                  TEXT PRIMARY KEY COLLATE NOCASE,
+  -- target: where it runs (`crates/core-store/src/selection.rs`): a device,
+  -- also one that was removed since, and a directory there; null for the
+  -- device's home.
+  target_device_id    TEXT NOT NULL,
+  target_path         TEXT CHECK (target_path <> ''),
+  -- last_switch: the latest target switch, TargetSwitch as JSON, with the
+  -- execution-context revision it made; both null before the first.
+  last_switch         TEXT,
+  last_switch_revision INTEGER,
+  context_version     INTEGER NOT NULL,
+  model               TEXT,
+  created_at          INTEGER NOT NULL,
+  updated_at          INTEGER NOT NULL,
+  -- Whether its devices hold nothing of it: released, and not used since.
+  released            INTEGER NOT NULL DEFAULT 0 CHECK (released IN (0, 1)),
+  -- The browser profile it names, whose Chrome its browser shares with every
+  -- conversation that names it on the device; null for a profile of its own.
+  -- How many times that changed, which tells a command of a job that saw an
+  -- earlier one from a later one's.
+  browser_profile     TEXT,
+  browser_profile_revision INTEGER NOT NULL DEFAULT 0 CHECK (browser_profile_revision >= 0),
+  -- The system prompt its agents read in place of Jush's; null for Jush's.
+  system_prompt       TEXT,
+  -- The commands its agents have, a JSON array of their paths without
+  -- `jush`; null for every command.
+  commands            TEXT,
+  -- The versions it names of the program's plugins, a JSON object of each
+  -- version by its plugin's id; null for none, each plugin on its current
+  -- version.
+  plugin_versions     TEXT,
+  -- The tokens of the context window its agents use; null for the limit the
+  -- user set on their model.
+  context_limit       INTEGER CHECK (context_limit >= 1),
+  CHECK ((last_switch IS NULL) = (last_switch_revision IS NULL))
+) STRICT;
+
+CREATE INDEX conversations_by_use ON conversations (updated_at);
+
+CREATE INDEX conversations_directory ON conversations (target_device_id, target_path);
+
+CREATE TABLE running_jobs (
+  job_id          TEXT PRIMARY KEY,
+  device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1))
+) STRICT;
+
+CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
+
+-- The devices beside its primary one where a conversation left something,
+-- such as a command, a browser or scratch files, which it lets go of as it is
+-- released or deleted.
+CREATE TABLE conversation_devices (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id),
+  device_id       TEXT NOT NULL REFERENCES devices (id),
+  reached_at      INTEGER NOT NULL,
+  PRIMARY KEY (conversation_id, device_id)
+) STRICT;
+
+CREATE INDEX conversation_devices_device ON conversation_devices (device_id);
+
+-- What the program told the agents of a conversation about a device it
+-- reaches, each text once: under the id of the notice that told it last, and
+-- the execution-context revision that notice made.
+CREATE TABLE device_notices (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+  text            TEXT NOT NULL,
+  id              TEXT NOT NULL,
+  revision        INTEGER NOT NULL CHECK (revision >= 1),
+  PRIMARY KEY (conversation_id, device_id, text)
+) STRICT, WITHOUT ROWID;
+
+-- A conversation's work: its tabs, the ids it ever had and its windows' layout, one JSON
+-- document, with the revision that counts its changes. The tabs of a live kind, such as a
+-- browser page's, are the ones their device lists, which its plugin writes, each naming
+-- its device.
+CREATE TABLE conversation_work (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  revision        INTEGER NOT NULL CHECK (revision >= 1),
+  document        TEXT NOT NULL,
+  updated_at      INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE plugin_reports (
+  plugin_id       TEXT NOT NULL,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
+  revision        INTEGER NOT NULL CHECK (revision >= 0),
+  value           TEXT NOT NULL,
+  reported_at     INTEGER NOT NULL,
+  PRIMARY KEY (plugin_id, conversation_id, device_id)
+) STRICT;
+
+-- What a plugin's call waits for the user for, by the plugin and the call
+-- (`crates/core-store/src/waits.rs`): the conversation, the plugin's title
+-- and when it said so.
+CREATE TABLE waits_for_user (
+  plugin          TEXT NOT NULL,
+  call            TEXT NOT NULL,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  title           TEXT NOT NULL,
+  said_at         INTEGER NOT NULL,
+  PRIMARY KEY (plugin, call)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX waits_for_user_of_conversation ON waits_for_user (conversation_id, said_at);
+
+CREATE TABLE interrupted_turns (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  root INTEGER NOT NULL DEFAULT 1 CHECK (root IN (0, 1))
+) STRICT;
+
+CREATE TABLE idle_compactions (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  due_at          INTEGER NOT NULL,
+  lifetime_ms     INTEGER NOT NULL CHECK (lifetime_ms > 0),
+  carried         INTEGER NOT NULL CHECK (carried > 0)
+) STRICT;
+
+CREATE TABLE conversation_deletions (
+  id         TEXT PRIMARY KEY COLLATE NOCASE,
+  deleted_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE conversation_fork_operations (
+  id          TEXT PRIMARY KEY COLLATE NOCASE,
+  source_id   TEXT NOT NULL,
+  -- Where the history ends, one of the two: through the completed text
+  -- `block_id`, or before the turn `before_turn`, by the id of the message
+  -- that started it.
+  block_id    TEXT,
+  before_turn TEXT,
+  metadata    TEXT NOT NULL,
+  CHECK ((block_id IS NULL) != (before_turn IS NULL))
+) STRICT;
+
+-- Each creation of a conversation with a history that is under way: its id
+-- is kept while the history is stored in the conversation's database, until
+-- the conversation's record publishes it
+-- (`crates/core/src/conversation/earlier_history.rs`). A row without a
+-- record at a start is a creation a crash cut short, which the start
+-- discards with its database.
+CREATE TABLE conversation_history_creations (
+  id TEXT PRIMARY KEY COLLATE NOCASE
+) STRICT;
+
+CREATE TABLE providers (
+  id                   TEXT PRIMARY KEY,
+  provider_type        TEXT NOT NULL,
+  credential_kind      TEXT NOT NULL CHECK (credential_kind IN ('api_key', 'subscription')),
+  label                TEXT NOT NULL,
+  config               BLOB,
+  active_credential_id TEXT,
+  created_at           INTEGER NOT NULL,
+  -- Which account each agent uses (providers.md § Account rotation); an
+  -- API-key entry's is always manual.
+  rotation             TEXT NOT NULL DEFAULT 'manual'
+    CHECK (rotation IN ('manual', 'in_order', 'smart')
+      AND (credential_kind = 'subscription' OR rotation = 'manual')),
+  -- Whether the entry makes images when its provider can (providers.md
+  -- § Provider management); on from the start.
+  image_generation     INTEGER NOT NULL DEFAULT 1 CHECK (image_generation IN (0, 1)),
+  -- The entry's place in its owner's list of Settings › Providers, which
+  -- generated media try entries in (media.md § Which entry makes a call).
+  position             INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+  -- Whether the entry makes videos when its provider can (providers.md
+  -- § Provider management); on from the start.
+  video_generation     INTEGER NOT NULL DEFAULT 1 CHECK (video_generation IN (0, 1)),
+  -- Whether the entry makes audio when its provider can; on from the
+  -- start.
+  audio_generation     INTEGER NOT NULL DEFAULT 1 CHECK (audio_generation IN (0, 1)),
+  -- The prompt cache lifetime its requests ask for, whole minutes or hours
+  -- such as '5m' or '1h'; null asks for none.
+  cache_ttl            TEXT,
+  -- Whether the entry's models use its vendor's own web search and X search
+  -- when the vendor has them; on from the start.
+  web_search           INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
+  x_search             INTEGER NOT NULL DEFAULT 1 CHECK (x_search IN (0, 1)),
+  -- Whether those searches look at the images and watch the videos they
+  -- find, when the vendor's can; on from the start.
+  search_images        INTEGER NOT NULL DEFAULT 1 CHECK (search_images IN (0, 1)),
+  search_videos        INTEGER NOT NULL DEFAULT 1 CHECK (search_videos IN (0, 1)),
+  -- The owner's device the entry's requests go out from
+  -- (crates/core/src/device_requests.rs); null for the
+  -- server. It names no row, so a device removed leaves it, and the entry's
+  -- requests fail until another is chosen. Which families may name one is
+  -- theirs to say (crates/provider-registry/src/families.rs).
+  through_device_id    TEXT,
+  -- Whether the entry's models read its CLI's own system prompt before
+  -- Jush's, when its family has the choice; off from the start.
+  cli_system_prompt    INTEGER NOT NULL DEFAULT 0 CHECK (cli_system_prompt IN (0, 1)),
+  CHECK ((credential_kind = 'api_key') = (config IS NOT NULL)),
+  CHECK (credential_kind = 'subscription' OR active_credential_id IS NULL)
+) STRICT;
+
+CREATE INDEX providers_order ON providers (position);
+
+CREATE UNIQUE INDEX providers_one_subscription ON providers (provider_type)
+  WHERE credential_kind = 'subscription';
+
+CREATE TABLE provider_credentials (
+  provider_id  TEXT NOT NULL REFERENCES providers (id) ON DELETE CASCADE,
+  id           TEXT NOT NULL,
+  identity_key TEXT,
+  label        TEXT NOT NULL,
+  detail       TEXT,
+  source       TEXT NOT NULL,
+  -- The sealed secret document; none for a Claude Code account, whose
+  -- sign-in its CLI keeps (providers.md § Subscription secrets).
+  secret       BLOB,
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  -- A quota snapshot, format 2, whose windows have a kind (format 1 named
+  -- each window in English).
+  quota        TEXT,
+  updated_at   INTEGER NOT NULL,
+  -- The account's place in its entry's list, which In Order follows.
+  position     INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+  -- The vendor refused the account's sign-in; a login of it clears this.
+  signed_out   INTEGER NOT NULL DEFAULT 0 CHECK (signed_out IN (0, 1)),
+  -- The device its sign-in is on, which its CLI runs on and a sign-in sets
+  -- as it stores the account; none for one whose secret the core keeps. The
+  -- device may be another core's, as one a server keeps for every user.
+  device_id    TEXT,
+  PRIMARY KEY (provider_id, id)
+) STRICT;
+
+CREATE UNIQUE INDEX provider_credentials_identity ON provider_credentials (provider_id, identity_key)
+  WHERE identity_key IS NOT NULL;
+
+CREATE TABLE model_catalogs (
+  provider_id TEXT PRIMARY KEY REFERENCES providers (id) ON DELETE CASCADE,
+  record      TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE retired_models (
+  provider_id TEXT NOT NULL REFERENCES providers (id) ON DELETE CASCADE,
+  key_digest  TEXT NOT NULL,
+  model_id    TEXT NOT NULL,
+  answered_by TEXT,
+  retired_at  INTEGER NOT NULL,
+  PRIMARY KEY (provider_id, key_digest, model_id)
+) STRICT;
+
+CREATE TABLE usage_ledger (
+  id                    TEXT PRIMARY KEY,
+  conversation_id       TEXT NOT NULL,
+  -- Null for a request outside a session, such as a title.
+  agent                 INTEGER CHECK (agent >= 0),
+  turn_id               TEXT,
+  -- What the call was for: a session's 'turn' or 'compaction'; the name a
+  -- request beside a conversation gives, such as 'title'; or what a media
+  -- call made, 'image', 'video' or 'audio'.
+  purpose               TEXT,
+  provider_id           TEXT NOT NULL,
+  -- Null for an API key.
+  account_id            TEXT,
+  model_id              TEXT NOT NULL,
+  request_id            TEXT,
+  vendor_id             TEXT,
+  input_tokens          INTEGER,
+  output_tokens         INTEGER,
+  cache_read_tokens     INTEGER,
+  cache_write_tokens    INTEGER,
+  cache_write_1h_tokens INTEGER,
+  -- 'answered', 'cancelled' or the failure code of a refused call.
+  outcome               TEXT,
+  quota                 TEXT,
+  started_at            INTEGER,
+  ended_at              INTEGER NOT NULL,
+  -- The seconds of video or audio the call made, as its file states them;
+  -- null for any other call or when nothing was made.
+  media_seconds         REAL CHECK (media_seconds >= 0),
+  -- What the vendor said the call cost, in the currency it names, never
+  -- converted; null when it said nothing in a documented unit.
+  cost                  REAL CHECK (cost >= 0),
+  cost_currency         TEXT CHECK (cost_currency IN ('usd', 'cny')),
+  -- What each kind of the call's tokens would cost on the vendor's API, in
+  -- dollars, fixed as the row is written; all four null when the model has
+  -- no price for a kind the call used. Their reader refuses a row that
+  -- sets some of them only, since a migration adds no table CHECK.
+  api_price_input       REAL CHECK (api_price_input >= 0),
+  api_price_cache_write REAL CHECK (api_price_cache_write >= 0),
+  api_price_cache_read  REAL CHECK (api_price_cache_read >= 0),
+  api_price_output      REAL CHECK (api_price_output >= 0),
+  -- Hashes of the system prompt and of the tool definitions the request
+  -- sent; null for a request outside a session.
+  system_hash           TEXT,
+  tools_hash            TEXT,
+  -- A turn call's number among its agent's turn calls, from 1, whether its
+  -- agent answered a compaction since its previous one, and why it missed
+  -- the cache, judged as it is written by how much less of the cache it
+  -- read than its previous call; null for every other row.
+  call_number           INTEGER CHECK (call_number >= 1),
+  after_compaction      INTEGER CHECK (after_compaction IN (0, 1)),
+  miss                  TEXT CHECK (miss IN ('model_changed', 'tools_changed', 'system_prompt_changed', 'cache_expired', 'not_cached')),
+  -- The SHA-256 of the video a video call made, in hex; null for any other
+  -- call, and for a video call written before the ledger kept it.
+  media_digest          TEXT,
+  -- The labels of the call's agent's work, a JSON object of the program's
+  -- keys and values; null when none were given, for a call outside a
+  -- session, and for a row written before the ledger kept them.
+  labels                TEXT,
+  -- The assignment the call's agent worked in, by the id of the message
+  -- that opened it; null for a call outside a session, and for a row
+  -- written before the ledger kept it.
+  assignment_id         TEXT,
+  CHECK ((cost IS NULL) = (cost_currency IS NULL))
+) STRICT;
+
+CREATE INDEX usage_ledger_time ON usage_ledger (ended_at);
+
+CREATE INDEX usage_ledger_media_digest ON usage_ledger (media_digest) WHERE media_digest IS NOT NULL;
+
+CREATE INDEX usage_ledger_conversation ON usage_ledger (conversation_id, ended_at);
+
+CREATE INDEX usage_ledger_agent ON usage_ledger (conversation_id, agent);
+
+CREATE INDEX usage_ledger_cache_writes ON usage_ledger (conversation_id, agent, model_id)
+  WHERE call_number IS NOT NULL AND cache_write_tokens > 0;
+
+CREATE INDEX usage_ledger_turn ON usage_ledger (conversation_id, turn_id)
+  WHERE turn_id IS NOT NULL;
+
+-- Each command an agent's shell call started, written as it ends, and each
+-- such call that started none, which a program reads in the order written
+-- (crates/core-store/src/command_history.rs): the call's conversation; its
+-- agent's number, 0 for the main agent and null for a side question's; the
+-- command's id and device, null for a call that started none; the call's
+-- turn, and the labels, a JSON object of the program's keys and values, and
+-- the assignment of its work; its title and script; when the command
+-- started, null for a call that started none and a command whose start was
+-- no longer recorded, and when it ended; and how: its exit code, stopped,
+-- lost or not started, with the reason a loss or the call's error gave. The
+-- ids never repeat, even after a conversation's deletion removed its rows
+-- and with them the newest, since a reader's cursor is one.
+CREATE TABLE command_history (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  conversation_id TEXT NOT NULL,
+  agent           INTEGER CHECK (agent >= 0),
+  command_id      TEXT,
+  device_id       TEXT,
+  turn_id         TEXT,
+  labels          TEXT,
+  assignment_id   TEXT,
+  title           TEXT NOT NULL,
+  script          TEXT NOT NULL,
+  started_at      INTEGER,
+  ended_at        INTEGER NOT NULL,
+  ending          TEXT NOT NULL CHECK (ending IN ('exited', 'stopped', 'lost', 'not_started')),
+  exit_code       INTEGER,
+  reason          TEXT,
+  CHECK ((ending = 'exited') = (exit_code IS NOT NULL)),
+  CHECK ((ending IN ('lost', 'not_started')) = (reason IS NOT NULL)),
+  CHECK ((ending = 'not_started') = (command_id IS NULL)),
+  CHECK ((command_id IS NULL) = (device_id IS NULL))
+) STRICT;
+
+-- A command's row once, also when its end is recorded again; and a
+-- conversation's rows, which its deletion removes.
+CREATE UNIQUE INDEX command_history_command ON command_history (conversation_id, command_id);
+
+CREATE INDEX command_history_time ON command_history (ended_at);
+
+CREATE TABLE usage_costs (
+  conversation_id    TEXT NOT NULL,
+  agent              INTEGER CHECK (agent >= 0),
+  input_tokens       INTEGER NOT NULL CHECK (input_tokens >= 0),
+  cache_write_tokens INTEGER NOT NULL CHECK (cache_write_tokens >= 0),
+  cache_read_tokens  INTEGER NOT NULL CHECK (cache_read_tokens >= 0),
+  output_tokens      INTEGER NOT NULL CHECK (output_tokens >= 0),
+  price_total        REAL CHECK (price_total >= 0),
+  price_input        REAL CHECK (price_input >= 0),
+  price_cache_write  REAL CHECK (price_cache_write >= 0),
+  price_cache_read   REAL CHECK (price_cache_read >= 0),
+  price_output       REAL CHECK (price_output >= 0),
+  calls              INTEGER NOT NULL CHECK (calls >= 0)
+) STRICT;
+
+CREATE UNIQUE INDEX usage_costs_by_agent ON usage_costs (conversation_id, ifnull(agent, -1));
+
+CREATE TABLE media_jobs (
+  call_id         TEXT NOT NULL,
+  ordinal         INTEGER NOT NULL CHECK (ordinal >= 0),
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  kind            TEXT NOT NULL CHECK (kind IN ('image', 'video', 'audio')),
+  vendor_job      TEXT NOT NULL,
+  asked_at        INTEGER NOT NULL,
+  usage           TEXT NOT NULL,
+  follow          TEXT NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('running', 'made', 'failed', 'cancelled')),
+  blob            TEXT,
+  made            TEXT,
+  refusal         TEXT,
+  PRIMARY KEY (call_id, ordinal),
+  CHECK ((status = 'made') = (blob IS NOT NULL AND made IS NOT NULL)),
+  CHECK ((status = 'failed') = (refusal IS NOT NULL))
+) STRICT;
+
+CREATE INDEX media_jobs_of_conversation ON media_jobs (conversation_id);
+
+CREATE INDEX media_jobs_running ON media_jobs (status) WHERE status = 'running';
+
+CREATE TABLE attachments (
+  id         TEXT PRIMARY KEY,
+  media_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  sha256     TEXT NOT NULL,
+  snippet    TEXT,
+  created_at INTEGER NOT NULL
+) STRICT;

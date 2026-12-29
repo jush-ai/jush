@@ -164,7 +164,7 @@ impl ProductStore {
             presented.push(comment.with_content::<Draft>(DraftMessage { text, files }));
         }
         let version = Version { comments: presented, ..version };
-        self.call(move |connection, now| {
+        self.placed(Some(&conversation.clone()), move |connection, now| {
             let transaction = connection.transaction()?;
             match archived(&transaction, &conversation)? {
                 None => return Ok(Err(DraftRefusal::NotFound)),

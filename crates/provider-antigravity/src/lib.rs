@@ -1,6 +1,6 @@
-//! The Antigravity provider: an `antigravity` subscription entry's Google
-//! account, signed in by Google's `agy` on the device the account names, whose
-//! every request is `agy`'s own.
+//! The Antigravity provider: an `antigravity` or `antigravity-compat`
+//! subscription entry's Google account, signed in by Google's `agy` on the
+//! device the account names, whose every request is `agy`'s own.
 //!
 //! - Jush's own copy of `agy` runs there as `agy acp`, an Agent Client
 //!   Protocol server (`acp.rs`), or as `agy --print /usage` for a usage read,
@@ -17,7 +17,9 @@
 //!   `live.rs`), which runs Jush's agent with the request's system prompt,
 //!   records `agy`'s own steps on Jush's transcript blocks (`record.rs`), and
 //!   loads the conversation's history written back into a fresh database
-//!   (`history.rs`). The model's tool calls reach the agent over an MCP
+//!   (`history.rs`). In an `antigravity-compat` entry ([`Sessions::Kept`])
+//!   `agy` keeps the sessions and compacts them, and the blocks only say where
+//!   they stand in one (`kept.rs`). The model's tool calls reach the agent over an MCP
 //!   channel through a companion process (`tools.rs`), and `agy`'s reported
 //!   failures are read from its text (`failure.rs`).
 //!
@@ -40,6 +42,7 @@ mod account;
 mod acp;
 mod failure;
 mod history;
+mod kept;
 mod live;
 mod login;
 mod models;
@@ -88,6 +91,16 @@ pub(crate) const RECORD_OWNER: &str = "antigravity:";
 /// search is enabled for a request.
 pub(crate) const WEB_SEARCH: &str = "search_web";
 
+/// Who keeps the sessions of an entry's conversations; its family says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sessions {
+    /// Jush: each new process gets one written from the transcript's blocks
+    /// (`history.rs`, `record.rs`).
+    Written,
+    /// `agy`: a new process opens the one it kept (`kept.rs`).
+    Kept,
+}
+
 /// The configuration of an `antigravity` entry's provider for one account.
 #[derive(Clone)]
 pub struct AntigravityConfig {
@@ -103,6 +116,7 @@ pub struct AntigravityConfig {
     pub devices: Option<Arc<dyn AccountDevices>>,
     /// The vendor searches this entry turns on.
     pub searches: Searches,
+    pub sessions: Sessions,
 }
 
 /// An `antigravity` entry's provider for one account, shared by every user
@@ -122,6 +136,7 @@ struct Shared {
     clock: Arc<dyn Clock>,
     entry: String,
     searches: Searches,
+    sessions: Sessions,
     auth: Arc<AgyAuth>,
     quota: ProviderQuota,
     /// The accounts as settings see them; signing in needs the devices
@@ -161,6 +176,7 @@ impl AntigravityProvider {
                 clock: clock.clone(),
                 entry: config.id.clone(),
                 searches: config.searches,
+                sessions: config.sessions,
                 prober: prober(),
                 auth,
                 quota: ProviderQuota::new(Box::new(source), snapshots, clock.clone()),
@@ -231,7 +247,7 @@ impl Provider for AntigravityProvider {
                 .refreshed()
                 .await
                 .map_err(|error| CatalogError::Unavailable(error.to_string()))?;
-            models::catalog(&session, &snapshot)
+            models::catalog(&session, &snapshot, self.shared.sessions)
         })
     }
 

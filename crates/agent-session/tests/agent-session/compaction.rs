@@ -15,7 +15,7 @@
 //!   several passes.
 
 use jush_agent_session::{
-    TranscriptSnapshot, compaction_refusal, testing::COMPACTION_SUMMARY_INSTRUCTION,
+    Notice, TranscriptSnapshot, compaction_refusal, testing::COMPACTION_SUMMARY_INSTRUCTION,
 };
 use jush_agent_store::{
     media::{BlobStore, ModelView},
@@ -671,7 +671,7 @@ async fn a_compact_stopped_after_a_finished_turn_holds_neither_a_later_message_n
 
     // A message that comes after the stop wakes the session as usual.
     session
-        .accept_agent_message(agent_message("news"))
+        .accept_agent_message(Notice::Message, agent_message("news"))
         .await
         .unwrap();
     session.settled().await;
@@ -1743,7 +1743,7 @@ async fn a_message_that_came_during_the_compact_action_opens_the_next_turn() {
     let again = session.compact().unwrap();
     until(|| provider.requests().len() == 6).await;
     session
-        .accept_agent_message(agent_message("m1"))
+        .accept_agent_message(Notice::Message, agent_message("m1"))
         .await
         .unwrap();
     let _ = second_release.send(());
@@ -3031,6 +3031,7 @@ fn taking(images: Option<u32>, body_bytes: Option<u64>) -> RequestLimits {
         audio: None,
         messages: jush_provider_common::MediaKinds::ALL,
         tool_results: jush_provider_common::MediaKinds::ALL,
+        webp: false,
         tool_result_bytes: None,
     }
 }
@@ -3580,7 +3581,7 @@ async fn a_pass_keeps_the_users_newest_words_within_their_budget_beside_its_summ
     steer.push(screenshot());
     session.steer(steer, BlockId::try_from("s1").unwrap()).unwrap();
     session
-        .accept_agent_message(agent_message("m1"))
+        .accept_agent_message(Notice::Message, agent_message("m1"))
         .await
         .unwrap();
     let _ = releases.borrow_mut().remove(0).send(());
@@ -6055,4 +6056,41 @@ fn reasoning_replay_matches_shared_vendor_tag_across_entries_and_excludes_non_re
         ));
     assert!(cc_req.has_active_signed_reasoning(std::slice::from_ref(&cc_thought)));
     assert!(!cc_req.has_active_signed_reasoning(std::slice::from_ref(&thought)));
+}
+
+// One session of five scripted requests: a few milliseconds.
+#[tokio::test(flavor = "local")]
+async fn a_users_turn_that_a_schedule_joined_stays_theirs_after_a_compaction_and_a_retry() {
+    let (held, release) = gated_turn(vec![event::tool_call("c1", "work", json!({})), event::response(200, 0)]);
+    let provider = ScriptedRuntime::new([
+        held,
+        Turn::Events(vec![event::tool_call("c2", "work", json!({})), event::response(900, 0)]),
+        answer("the summary"),
+        Turn::Events(vec![
+            event::tool_call("c3", "work", json!({})),
+            event::error("overloaded", Some(ErrorCode::Overloaded)),
+        ]),
+        Turn::Events(vec![event::text("done"), event::response(200, 0)]),
+    ]);
+    let store = MemoryTreeStore::new();
+    let work = tool("work", |_| Box::pin(async { Ok(output("ok")) }));
+    let config = SessionConfig {
+        retry: jush_agent_session::RetryPolicy {
+            max_failing: std::time::Duration::from_secs(3),
+            base_delay: std::time::Duration::ZERO,
+            max_delay: std::time::Duration::from_secs(1),
+        },
+        ..SessionConfig::default()
+    };
+    let session = start(&provider, vec![work], &store, config).await;
+    session.update_model(ModelSwitch { model: Box::new(small_model()), runtime: None }).unwrap();
+    let running = session.send(long_message(), turn("t1")).unwrap();
+    until(|| provider.requests().len() == 1).await;
+    session.steer_message(scheduled_message("run1")).unwrap();
+    let _ = release.send(());
+    running.await.unwrap();
+    session.settled().await;
+
+    assert_eq!(provider.remaining(), 0);
+    assert_asked_answer(&session, &store, "done");
 }

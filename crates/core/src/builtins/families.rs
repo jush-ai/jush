@@ -14,7 +14,7 @@ use jush_provider_registry::families::{
 };
 use jush_provider_anthropic_api::{AnthropicConfig, AnthropicProvider};
 use crate::conversation::subscription_cli::CliDevicesSlot;
-use jush_provider_antigravity::{AntigravityConfig, AntigravityProvider};
+use jush_provider_antigravity::{AntigravityConfig, AntigravityProvider, Sessions};
 use jush_provider_claude_code::{ClaudeCodeConfig, ClaudeCodeProvider, FamilyState};
 use jush_provider_subscription_cli::{Cli, Placement};
 use jush_provider_codex::{CodexConfig, CodexProvider, CodexReleases};
@@ -52,14 +52,27 @@ pub fn families_with_claude_code_entrypoint(
             jush_provider_openai_api::compatible_audio(args.name, args.key, &args.base, args.models, args.clock)
         }))
         .with("anthropic", AnthropicFamily)
-        .with("antigravity", AntigravityFamily(devices.clone()))
+        .with(
+            "antigravity",
+            AntigravityFamily {
+                devices: devices.clone(),
+                sessions: Sessions::Written,
+            },
+        )
         .with(
             "claude-code",
-            ClaudeCodeFamily::new(devices, claude_code_entrypoint),
+            ClaudeCodeFamily::new(devices.clone(), claude_code_entrypoint),
         )
         .with("codex", CodexFamily::default())
         .with("google", GoogleFamily)
         .with("grok-build", GrokBuildFamily::new())
+        .with(
+            "antigravity-compat",
+            AntigravityFamily {
+                devices,
+                sessions: Sessions::Kept,
+            },
+        )
         .with(MEDIA_FAMILY, MediaFamily)
         .with("openai", OpenAiFamily)
 }
@@ -610,9 +623,15 @@ impl ProviderFamily for ClaudeCodeFamily {
 }
 
 /// The `antigravity` family: Google accounts signed in by `agy`'s own login,
-/// whose requests run `agy` on the device each account names. It holds the
-/// devices a sign-in and a probe run on, once the backend's shards started.
-pub struct AntigravityFamily(CliDevicesSlot);
+/// whose requests run `agy` on each account's device.
+///
+/// `antigravity-compat` is the same with sessions `agy` keeps, a use of `agy`
+/// its terms name as permitted, so Settings warns of nothing before an account
+/// is added.
+pub struct AntigravityFamily {
+    devices: CliDevicesSlot,
+    sessions: Sessions,
+}
 
 impl AntigravityFamily {
     fn build(&self, args: FamilyArgs) -> Result<AntigravityProvider, FamilyError> {
@@ -624,8 +643,9 @@ impl AntigravityFamily {
             id: args.entry_id,
             display_name: args.label,
             account,
-            devices: self.0.account_devices(),
+            devices: self.devices.account_devices(),
             searches: args.searches,
+            sessions: self.sessions,
         };
         Ok(AntigravityProvider::new(
             config,
@@ -658,13 +678,21 @@ impl ProviderFamily for AntigravityFamily {
     /// Antigravity's terms call using it through third-party software a
     /// breach that may suspend the account.
     fn forbids_third_party(&self) -> bool {
-        true
+        self.sessions == Sessions::Written
+    }
+
+    fn keeps_sessions(&self) -> bool {
+        self.sessions == Sessions::Kept
     }
 
     /// `agy` also signs in with a refresh token another Antigravity app
-    /// holds (`crates/provider-antigravity/src/login.rs`).
+    /// holds (`crates/provider-antigravity/src/login.rs`), which is no way of
+    /// its own.
     fn login_methods(&self) -> &'static [LoginMethod] {
-        &[LoginMethod::Browser, LoginMethod::RefreshToken]
+        match self.sessions {
+            Sessions::Written => &[LoginMethod::Browser, LoginMethod::RefreshToken],
+            Sessions::Kept => &[LoginMethod::Browser],
+        }
     }
 
     fn cli(&self) -> Option<&'static Cli> {
@@ -685,7 +713,7 @@ impl ProviderFamily for AntigravityFamily {
         &self,
         args: FamilyArgs,
     ) -> Option<Result<Box<dyn SubscriptionAccounts>, FamilyError>> {
-        let devices = self.0.account_devices()?;
+        let devices = self.devices.account_devices()?;
         Some(
             self.build(args)
                 .map(|provider| provider.login_accounts(devices)),

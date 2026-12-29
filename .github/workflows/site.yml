@@ -29,6 +29,9 @@ jobs:
   publish:
     name: Build and publish
     runs-on: ubuntu-26.04
+    env:
+      # All the Rust the job needs (`scripts/xtask.ts`).
+      JUSH_XTASK_FEATURES: contracts
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2

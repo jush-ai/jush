@@ -25,6 +25,7 @@
     "changeWorkflow": "Não foi possível alterar o fluxo de trabalho",
     "pauseSchedule": "Não foi possível alterar o agendamento",
     "deleteSchedule": "Não foi possível excluir o agendamento",
+    "sortBoard": "Não foi possível ordenar o quadro de tarefas",
     "clearDraft": "Não foi possível limpar o rascunho",
     "recallMessage": "Não foi possível recuperar a mensagem",
     "connectionLost": "Conexão perdida",
@@ -36,7 +37,6 @@
     "askSideQuestion": "Não foi possível perguntar",
     "sendFollowUp": "Não foi possível enviar a pergunta de acompanhamento",
     "retrySideQuestion": "Não foi possível tentar novamente",
-    "stopSideQuestion": "Não foi possível parar",
     "deleteSideQuestion": "Não foi possível excluir",
     "foldSideQuestion": "Não foi possível alterar a pergunta paralela"
   },

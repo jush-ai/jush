@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use jush_command_package_mobile_protocol::mobile::{ElementRef, FoldDisplay};
 
-use crate::driver::{RawElement, Rect};
+use crate::driver::{Points, RawElement, Rect};
 
 /// What a reference names: the element as its inspect listed it.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,9 +21,32 @@ pub struct Listed {
     pub identifier: Option<String>,
     /// In points of the upright screen.
     pub frame: Rect,
+    /// The frames of the elements inside it, texts aside, that its middle is
+    /// not on, such as a row's switch: a tap on it is not for them.
+    pub controls: Vec<Rect>,
 }
 
 impl Listed {
+    /// `element` as a command names it.
+    pub fn of(element: &RawElement) -> Self {
+        fn inside(element: &RawElement, centre: &Points, into: &mut Vec<Rect>) {
+            for child in &element.children {
+                if child.role != "text" && !child.frame.contains(centre) {
+                    into.push(child.frame);
+                }
+                inside(child, centre, into);
+            }
+        }
+        let mut controls = Vec::new();
+        inside(element, &element.frame.centre(), &mut controls);
+        Self {
+            role: element.role.clone(),
+            label: element.label.clone(),
+            identifier: element.identifier.clone(),
+            frame: element.frame,
+            controls,
+        }
+    }
     /// Whether `element` is the same element, as a later read finds it: its
     /// role, label and identifier.
     pub fn matches(&self, element: &RawElement) -> bool {

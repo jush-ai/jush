@@ -81,6 +81,9 @@ impl Core {
         let mut held = Vec::new();
         for (record, tree) in trees {
             let hold = access.hold_for_transition(&record.id, tree).await?;
+            if self.control().waiting(&record.id).await.map_err(ChangeRefusal::from)? {
+                return Err(ChangeRefusal::TurnInFlight.into());
+            }
             held.push((record, hold));
         }
         let changed = change.await?;
@@ -174,6 +177,7 @@ impl Core {
             ConversationChange::Record(RecordChange::Released(true)) => {
                 let tree = self.reserve_idle_tree(&record.id)?;
                 let _hold = access.hold_for_transition(&record.id, tree).await?;
+                if self.control().waiting(&record.id).await? { return Err(ChangeRefusal::TurnInFlight) }
                 access.release(&record).await?;
                 self.stop_idle(&record.id);
                 Ok(None)
@@ -184,11 +188,14 @@ impl Core {
                 // come from.
                 let renews_commands = matches!(change, RecordChange::Commands(_) | RecordChange::PluginVersions(_));
                 let limits_context = matches!(change, RecordChange::ContextLimit(_));
-                if let RecordChange::PluginVersions(versions) = &change {
+                let offers_changed = if let RecordChange::PluginVersions(versions) = &change {
                     self.plugins()
                         .check_versions(versions)
                         .map_err(|error| ChangeRefusal::PluginVersions(error.to_string()))?;
-                }
+                    record.plugin_versions.keys().chain(versions.keys()).any(|plugin| {
+                        record.plugin_versions.get(plugin) != versions.get(plugin) && self.plugins().contributes_offers(plugin)
+                    })
+                } else { false };
                 {
                     // A field update waits while a transition holds the
                     // conversation, and applies as if it arrived afterwards.
@@ -210,6 +217,9 @@ impl Core {
                 let root = root_of(&record.id);
                 if limits_context {
                     self.agent().context_limit_changed(&root).await;
+                }
+                if offers_changed {
+                    self.control().offers_changed(Some(std::slice::from_ref(&record.id))).await;
                 }
                 // A list of commands, or the versions they come from, change
                 // the guide's sentences and the index too.
@@ -340,18 +350,7 @@ impl Core {
             self.fail_waiting_for(record, device).await?;
         }
         self.switched(&record.id).await;
-        if let Err(error) = self
-            .agent()
-            .adopt_tree_commands(&jush_core_device_access::root_of(&record.id))
-            .await
-        {
-            tracing::error!(
-                event = "subagent_commands.target_switch_failed",
-                conversation = %record.id,
-                %error,
-                "the open conversation could not refresh its commands after a target move"
-            );
-        }
+        self.refresh_offers(std::slice::from_ref(&record.id)).await;
         let TargetSwitch { from, to } = &switched.switch;
         if from.device != to.device {
             self.release_departed(&record.id, from.device.clone());
@@ -416,6 +415,7 @@ impl Core {
     /// conversation without a live tree runs nothing; one whose tree works
     /// refuses the transition.
     fn reserve_idle_tree(&self, id: &ConversationId) -> Result<Option<Reservation>, ChangeRefusal> {
+        if self.control().retain(&root_of(id)) { return Err(ChangeRefusal::TurnInFlight) }
         let Some(tree) = self.agent().tree(&root_of(id)) else {
             return Ok(None);
         };

@@ -1,0 +1,27 @@
+[package]
+name = "jush-plugin-registry"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+# No doc examples.
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-built-in-plugins = { path = "../built-in-plugins" }
+jush-plugin-conversations = { path = "../plugin-conversations" }
+jush-plugin-credentials = { path = "../plugin-credentials/plugin" }
+jush-plugin-devices = { path = "../plugin-devices/plugin" }
+jush-plugin-file-browser = { path = "../plugin-file-browser/plugin" }
+jush-plugin-instructions = { path = "../plugin-instructions/plugin" }
+jush-plugin-interface = { path = "../plugin-interface" }
+jush-plugin-notifications = { path = "../plugin-notifications/plugin" }
+jush-plugin-persistent-mode = { path = "../plugin-persistent-mode" }
+jush-plugin-pins = { path = "../plugin-pins/plugin" }
+jush-plugin-providers = { path = "../plugin-providers" }
+jush-plugin-schedules = { path = "../plugin-schedules/plugin" }
+jush-plugin-workflows = { path = "../plugin-workflows/plugin" }

@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "entrée,nouvelle ligne,saut de ligne,clavier,téléphone,mobile,enter",
       "restartKeywords": "redémarrage,mise à jour,continuer",
       "retryKeywords": "limite d’utilisation,quota,réinitialisation",
+      "shareLocalTimeKeywords": "fuseau horaire,date,horloge,confidentialité",
       "compactIdleKeywords": "compactage,compacter,cache de prompt,inactif,résumé",
       "idleLifetimeKeywords": "cache de prompt,durée de vie,TTL",
       "idleContextKeywords": "contexte,tokens,seuil,minimum"
@@ -960,6 +961,8 @@
       "active": "Actif",
       "limitReached": "Limite atteinte",
       "signInAgain": "Se reconnecter",
+      "signInAgainTitle": "Se reconnecter à {account} ?",
+      "signInLosesSessions": "Le compte reçoit une nouvelle machine, et {name} garde ses conversations sur l’ancienne. Elles restent lisibles, mais ne peuvent continuer qu’avec le modèle d’un autre fournisseur.",
       "activate": "Activer",
       "refreshUsage": "Actualiser l’utilisation",
       "test": "Tester la connexion",
@@ -1007,6 +1010,7 @@
       "throughDevice": "Les requêtes partent de {device}, qui atteint le point de terminaison sur son propre réseau.",
       "throughDeviceSubscription": "Les requêtes partent de {device}.",
       "throughOffline": "{device} est hors ligne : les requêtes échouent jusqu’à sa connexion.",
+      "throughRestricted": "{device} est restreint et ne peut pas acheminer les requêtes. Choisissez un autre appareil ou le serveur.",
       "throughRemoved": "Appareil supprimé",
       "throughRemovedDescription": "L’appareil a été supprimé : les requêtes échouent jusqu’à ce que vous en choisissiez un autre.",
       "throughProxyIncomplete": "Proxy incomplet"

@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, rc::Rc, sync::Arc};
 
 use jush_conversation_lane_protocol::{TranscriptPatch, Version, Versions};
 use jush_provider_common::{AccountSwitch, OpaqueStep, ToolCall};
-use jush_shared_types::{SentBy, CodeFile, SourceFacts, MessageComment, PictureCopy, ReplyPicture, 
+use jush_shared_types::{SentBy, CodeFile, SourceFacts, MessageComment, PictureCopy, ReplyPicture,
     AbortBlock, AccountSwitchBlock, Labels, AgentMessage, AgentMessageBlock, Block, BlockId, ClearBlock, Clock, CompactionBoundaryBlock,
     CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, ContextBlockKind, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
     OpaqueBlock, OpaqueStatus, ResponseBlock, ResumeBlock, SteerBlock, TextBlock, ThinkingBlock,
@@ -22,24 +22,26 @@ use serde_json::Value;
 
 use super::{
     PatchBatch, is_interruption, reply_markdown::named_pictures,
-    cut::{ended_turn_answer, turn_of},
     earlier::Earlier,
     journal::{DirtyRows, Journal, patch_index},
 };
+use jush_agent_store::turn_of;
 use crate::IdSource;
 
 /// A tool call the provider requested that has no result yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCall {
+    pub id: BlockId,
+    /// Registration can outlive the call even if the command already ended.
+    pub command: Option<jush_shared_types::CommandId>,
     pub tool_use_id: String,
     pub tool_name: String,
     /// The call's input as the JSON text the provider supplied.
     pub input: String,
 }
 
-/// The end of a turn the user asked for, as it ended: the request it
-/// answers, the block that ended it, the error it failed with, and the
-/// Markdown of its last text that is not blank.
+/// Which request an execution answered, so a client that showed the end
+/// can suppress a second notification. The answer stays in the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedEnd {
     /// The turn of the latest `user` block before the end, which a turn that
@@ -47,10 +49,6 @@ pub struct AskedEnd {
     /// answers too.
     pub request: Option<TurnId>,
     pub id: BlockId,
-    pub at: Timestamp,
-    /// None for a turn that ended with an answer.
-    pub error: Option<ErrorBlock>,
-    pub answer: Option<String>,
 }
 
 pub struct TranscriptLog {
@@ -71,11 +69,11 @@ pub struct TranscriptLog {
     epoch: String,
     ids: Rc<dyn IdSource>,
     clock: Arc<dyn Clock>,
-    /// The turn the latest input opened or joined, and whether the user
-    /// asked for it ([`TranscriptLog::take_asked_ends`]), decided as its
-    /// inputs arrive; none before an input arrived in this log.
+    /// The turn the latest input opened or joined, and whether it is the
+    /// user's to hear of ([`TranscriptLog::take_asked_ends`]), decided as its
+    /// inputs arrive; none until an input or an end arrived in this log.
     asking: Option<(TurnId, bool)>,
-    /// The ends of turns the user asked for since the last take, in order.
+    /// The ends of turns the user is to hear of since the last take, in order.
     asked_ends: Vec<AskedEnd>,
 }
 
@@ -323,7 +321,7 @@ impl TranscriptLog {
         id
     }
 
-    /// A human steer, under the steer's id.
+    /// A steer from the user or a plugin, under its own ID.
     pub fn push_steer(
         &mut self,
         id: BlockId,
@@ -331,6 +329,7 @@ impl TranscriptLog {
         model: &ModelSelection,
         content: Vec<UserContentBlock>,
         comments: Vec<MessageComment>,
+        sent_by: Option<SentBy>,
         labels: Labels,
     ) {
         // The steer joins the assignment of the turn that reads it.
@@ -344,6 +343,7 @@ impl TranscriptLog {
             model: model.clone(),
             content,
             comments,
+            sent_by,
             labels,
             assignment_id,
             entries: Vec::new(),
@@ -611,15 +611,16 @@ impl TranscriptLog {
     }
 
     /// The stopped marker a Stop leaves.
-    pub fn push_abort(&mut self, model: &ModelSelection) {
+    pub fn push_abort(&mut self, model: &ModelSelection) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Abort(AbortBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
             is_resumed: false,
         }));
+        id
     }
 
     pub fn push_error(
@@ -630,10 +631,10 @@ impl TranscriptLog {
         diagnostics: Option<ProviderErrorDiagnostics>,
         outside_turn: bool,
         account: Option<String>,
-    ) {
+    ) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Error(ErrorBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
@@ -644,6 +645,7 @@ impl TranscriptLog {
             device: None,
             account,
         }));
+        id
     }
 
     /// Whether a `user` block of the turn `turn` exists: the turn began.
@@ -933,7 +935,7 @@ impl TranscriptLog {
 
     /// Ends a request with the usage its provider reported, at the times
     /// it left and its first output came.
-    pub fn push_response(&mut self, model: &ModelSelection, usage: Option<TokenUsage>, times: RequestTimes) {
+    pub fn push_response(&mut self, model: &ModelSelection, usage: Option<TokenUsage>, times: RequestTimes) -> BlockId {
         let RequestTimes {
             sent_at,
             first_sent_at,
@@ -941,7 +943,7 @@ impl TranscriptLog {
         } = times;
         let (id, created_at) = self.stamp();
         self.append(Block::Response(ResponseBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
@@ -950,6 +952,7 @@ impl TranscriptLog {
             first_output_at,
             usage,
         }));
+        id
     }
 
     /// Every call still executing, in order.
@@ -959,6 +962,11 @@ impl TranscriptLog {
             .filter_map(|block| match block {
                 Block::ToolCall(call) if call.status == ToolCallStatus::Executing => {
                     Some(PendingCall {
+                        id: call.id.clone(),
+                        command: match &call.view {
+                            Some(ToolView::Shell(view)) => Some(view.command_id.clone()),
+                            _ => None,
+                        },
                         tool_use_id: call.tool_use_id.clone(),
                         tool_name: call.tool_name.clone(),
                         input: call.input.clone(),
@@ -1112,61 +1120,34 @@ impl TranscriptLog {
         let index = self.len();
         self.journal.add(index, &block, self.versions.get(&index).copied());
         self.blocks.push(block);
-        self.note_end();
     }
 
-    /// Decides, as an input of a turn arrives, whether the user asked for its
-    /// turn ([`opens_asked`]); a steer of the user joins it to the user's.
+    /// Decides, as an input of a turn arrives, whether the turn is the user's
+    /// to hear of ([`crate::earlier::asked`]).
     fn note_input(&mut self, block: &Block) {
         let Some(turn) = turn_of(block) else {
             return;
         };
-        let same = self.asking.as_ref().is_some_and(|(current, _)| current == turn);
-        let asked = match block {
-            Block::Steer(_) => true,
-            _ if same => return,
-            _ => opens_asked(block, || matches!(self.user_input(), Some(None))),
-        };
-        self.asking = Some((turn.clone(), asked));
+        let before = self.asking.take().or_else(|| self.held_turn());
+        self.asking = Some(asking(before.as_ref(), turn, block));
     }
 
-    /// The last turn the held blocks have an input of, and whether the user
-    /// asked for it, as [`note_input`](Self::note_input) would have decided
-    /// it from its inputs in order; none when they hold no input.
+    /// The last turn of the path, and whether it is the user's to hear of, as
+    /// [`note_input`](Self::note_input) decided it from the inputs in order;
+    /// none when the path has no input.
     fn held_turn(&self) -> Option<(TurnId, bool)> {
-        let last = self.blocks.iter().rposition(|block| turn_of(block).is_some())?;
-        let turn = turn_of(&self.blocks[last])?.clone();
-        let mut opener = last;
-        let mut steered = false;
-        for (index, block) in self.blocks[..=last].iter().enumerate().rev() {
-            match turn_of(block) {
-                Some(input) if *input == turn => {
-                    opener = index;
-                    steered |= matches!(block, Block::Steer(_));
-                }
-                Some(_) => break,
-                None => {}
-            }
-        }
-        let before = &self.blocks[..opener];
-        let asked = steered
-            || opens_asked(&self.blocks[opener], || {
-                let input = before.iter().rev().find_map(crate::user_input).or_else(|| self.earlier.user_input().cloned());
-                matches!(input, Some(None))
-            });
-        Some((turn, asked))
+        let earlier = self.earlier.last_turn().map(|turn| (turn.clone(), self.earlier.asked()));
+        self.blocks.iter().fold(earlier, |before, block| match turn_of(block) {
+            Some(turn) => Some(asking(before.as_ref(), turn, block)),
+            None => before,
+        })
     }
 
-    /// Keeps the end of a turn the user asked for, as it just arrived.
-    fn note_end(&mut self) {
-        let Some(end) = self.blocks.last() else {
-            return;
-        };
-        let error = match end {
-            Block::Response(_) => None,
-            Block::Error(error) if Kind::TurnEnd.holds(end) => Some(error.clone()),
-            _ => return,
-        };
+    /// Only the execution knows which response was its final one. A Stop
+    /// can settle other work but never announces an answer to the user.
+    pub fn note_end(&mut self, id: &BlockId) {
+        let Some(end) = self.find(id) else { return };
+        if !matches!(end, Block::Response(_) | Block::Error(_)) || !Kind::TurnEnd.holds(end) { return }
         // A log restored within a turn decides by what it holds.
         if self.asking.is_none() {
             self.asking = self.held_turn();
@@ -1174,18 +1155,11 @@ impl TranscriptLog {
         if !self.asking.as_ref().is_some_and(|(_, asked)| *asked) {
             return;
         }
-        let answer = ended_turn_answer(&self.blocks).and_then(|(_, text)| text).map(|text| text.text.clone());
         let request = crate::earlier::last_request(&self.blocks).or(self.earlier.last_request()).cloned();
-        self.asked_ends.push(AskedEnd {
-            request,
-            id: end.id().clone(),
-            at: end.created_at(),
-            error,
-            answer,
-        });
+        self.asked_ends.push(AskedEnd { request, id: id.clone() });
     }
 
-    /// Takes the ends of turns the user asked for since the last take, in
+    /// Takes the ends of turns the user is to hear of since the last take, in
     /// order; none when no such turn ended.
     pub fn take_asked_ends(&mut self) -> Vec<AskedEnd> {
         std::mem::take(&mut self.asked_ends)
@@ -1210,21 +1184,10 @@ pub fn kept(old: &[Block], new: &[Block]) -> usize {
     old.iter().zip(new).take_while(|(old, new)| old == new).count()
 }
 
-/// Whether the user asked for the turn `block`, its first input, opens: the
-/// user's own message or steer did, a plugin's message did not, and any other
-/// input, a command's report, a subagent's message, a plugin's notice that
-/// something the work waited for ended, a resume, opens a turn of the work it
-/// continues, which `continues_users` tells: whether the latest message of
-/// the user or a plugin before it is the user's.
-fn opens_asked(block: &Block, continues_users: impl FnOnce() -> bool) -> bool {
-    match block {
-        Block::Steer(_) => true,
-        Block::User(user) => user.sent_by.is_none(),
-        Block::AgentMessage(message)
-            if matches!(message.message.event, jush_shared_types::AgentMessageEvent::Plugin { continues: false, .. }) =>
-        {
-            false
-        }
-        _ => continues_users(),
-    }
+/// The turn `turn` once `block`, of its input, arrived after the turn
+/// `before`, with whether it is the user's to hear of.
+fn asking(before: Option<&(TurnId, bool)>, turn: &TurnId, block: &Block) -> (TurnId, bool) {
+    let joins = before.is_some_and(|(current, _)| current == turn);
+    let was = before.is_some_and(|(_, asked)| *asked);
+    (turn.clone(), crate::earlier::asked(block, joins, was))
 }

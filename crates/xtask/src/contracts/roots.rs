@@ -101,6 +101,8 @@ pub fn protocol() -> Vec<Root> {
         receives::<core::WireApi>(),
         receives::<core::PreviewType>(),
         receives::<core::ContextLimitStep>(),
+        sends::<api::attachments::BlobPreview>(),
+        receives::<api::attachments::AudioWaveform>(),
         // The live view's own messages, which every source's protocol
         // carries (`crates/plugin-mobile/page/src/index.ts`).
         sends::<live::LiveHello>(),
@@ -336,6 +338,9 @@ pub fn web() -> Vec<Root> {
         sends::<projects::CreateProject>(),
         sends::<projects::ChangeProject>(),
         sends::<projects::SavedScopeSwitch>(),
+        sends::<jush_plugin_workflows::protocol::SetProjectPool>(),
+        receives::<projects::PoolHistory>(),
+        receives::<projects::PoolStopAllAnswer>(),
         receives::<projects::ProjectAnswer>(),
         receives::<workspaces::Workspaces>(),
         sends::<workspaces::CreateWorkspace>(),

@@ -216,7 +216,8 @@ pub async fn read_core_part(core: &Core, part: &Part) -> Result<Option<SyncEvent
             devices: core.device_list().await?,
         },
         Part::Subagents => {
-            let subagents = store.subagent_settings().await?;
+            let Some(plugin) = jush_plugin_subagents::Runtime::of(core) else { return Ok(None) };
+            let subagents = plugin.index.subagent_settings().await?;
             SyncEvent::Subagents {
                 etag: etag_of(&subagents),
                 subagents,

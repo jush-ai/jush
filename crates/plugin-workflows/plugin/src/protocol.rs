@@ -8,11 +8,11 @@ use garde::Validate;
 use jush_shared_types::{Nullable, Timestamp};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::AbsolutePath;
-use jush_web_api_protocol::ids::ProjectId;
+use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::board::{BoardSchema, ConversationBoard};
+use crate::board::{BoardSchema, BoardSort, ConversationBoard};
 
 /// A conversation's choice in its Workflow menu: what its subagents spawn
 /// with.
@@ -44,6 +44,35 @@ fn file_stem(id: &str, _: &()) -> garde::Result {
         return Err(garde::Error::new("is not the name of a workflow file"));
     }
     Ok(())
+}
+
+/// Optional workflow choice applied to the initiating conversation when leaving
+/// project pool mode via its Workflow menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InitiatingWorkflowChoice {
+    #[garde(skip)]
+    pub conversation_id: ConversationId,
+    #[garde(dive)]
+    pub choice: WorkflowChoice,
+}
+
+/// `PUT /projects/:id/pool`: enable, switch, or leave a project-wide worker
+/// pool after user confirmation.
+#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetProjectPool {
+    /// Target pool workflow id; explicit `null` leaves project pool mode.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<String>")]
+    #[garde(inner(length(chars, min = 1, max = 255), custom(file_stem)))]
+    pub workflow_id: Option<String>,
+    /// When leaving pool mode from one conversation's Workflow menu, the
+    /// non-pool workflow to apply to that conversation while every other
+    /// conversation in the project restores its pre-pool choice.
+    #[serde(default)]
+    #[garde(dive)]
+    pub initiating: Option<InitiatingWorkflowChoice>,
 }
 
 /// What a new conversation says to the plugin: `pluginOptions.workflows`.
@@ -141,6 +170,9 @@ pub struct MenuWorkflow {
     /// these, which the cost part follows too; false for a file that does
     /// not read.
     pub user_profiles: bool,
+    /// Only the user can turn on sharing for the whole project.
+    #[serde(default)]
+    pub pool: bool,
     /// The workflow's enabled task board schema, if any.
     #[serde(
         default,
@@ -157,6 +189,19 @@ pub struct MenuWorkflow {
 #[serde(deny_unknown_fields)]
 pub struct ChooseWorkflow {
     pub choice: WorkflowChoice,
+}
+
+/// `sort`: the board the page was showing when its user clicked a header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct SortBoard {
+    #[garde(dive)]
+    pub choice: WorkflowChoice,
+    /// Null restores the order in which the rows were added.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<BoardSort>")]
+    #[garde(dive)]
+    pub sort: Option<BoardSort>,
 }
 
 /// `remember`: the user picks the workflow of a new conversation before its
@@ -176,6 +221,9 @@ pub struct RememberWorkflow {
 #[serde(deny_unknown_fields)]
 pub struct ListWorkflows {
     pub directory: AbsolutePath,
+    /// A pool switch checks the current file, not the cached menu.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refresh: bool,
     /// The id of the workflow the new conversation chose, if it chose one.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
     #[schemars(with = "String")]

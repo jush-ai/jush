@@ -14,7 +14,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
-use jush_agent_session::AskedTurnEnd;
+use jush_agent_session::AskedEnd;
 use jush_core_device_access::keeper::DeviceKeeper;
 use jush_core_store::StorageError;
 use jush_provider_registry::entry::ProviderEntry;
@@ -26,8 +26,35 @@ use jush_web_api_protocol::storage::{DeviceStorageReport, StorageRules};
 use futures_util::future::LocalBoxFuture;
 use url::Url;
 
+/// A host may show the costs of other ledgers alongside this one's. Use
+/// those same ledgers to find the start of the displayed time range.
+#[derive(Default)]
+pub struct HostMetadata {
+    pub extensions: jush_web_api_protocol::conversations::ConversationExtensions,
+    pub ledgers: Vec<ConversationId>,
+}
+
 /// What the core asks of whoever runs it.
 pub trait Starter {
+    /// A native owner, bound to this core's thread. A process with no
+    /// owner runs each conversation on its own.
+    fn control(&self) -> Rc<dyn crate::control::Control> { Rc::new(()) }
+
+    /// Check the recipient while its file gate is held. A host that can
+    /// archive it with another conversation holds that gate too.
+    fn hold_for_delivery<'a>(
+        &'a self, _id: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<Option<jush_shared_gates::GateLease>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Metadata a host supplies beyond this conversation's own records.
+    fn metadata<'a>(
+        &'a self, _id: &'a ConversationId,
+    ) -> LocalBoxFuture<'a, Result<HostMetadata, StorageError>> {
+        Box::pin(async { Ok(Default::default()) })
+    }
+
     /// The core started: whoever runs it gives it what it keeps for it, such
     /// as the port forwards that run.
     fn opened(&self) -> LocalBoxFuture<'_, ()> {
@@ -125,7 +152,7 @@ pub trait Starter {
     /// The latest of `ends`, the ends of turns the user asked for that came to
     /// rest in `conversation`, that the user has yet to see; none when a client
     /// the starter serves showed them all, as an editor does.
-    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedTurnEnd>) -> Option<AskedTurnEnd>;
+    fn unshown(&self, conversation: &ConversationId, ends: Vec<AskedEnd>) -> Option<AskedEnd>;
 
     /// The provider entry `entry` was deleted.
     fn provider_deleted<'a>(&'a self, entry: &'a ProviderEntry) -> LocalBoxFuture<'a, Result<(), StorageError>>;

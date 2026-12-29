@@ -7,7 +7,8 @@
 //! web app's defaults.
 
 use garde::Validate;
-use jush_command_protocol::{COMMAND_LOCALE_LANGUAGES, CommandLocale};
+use jush_command_protocol::COMMAND_LOCALE_LANGUAGES;
+use crate::settings::SavedLocale;
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
@@ -438,7 +439,7 @@ pub enum EnterOnPhone {
 
 /// The time zone and languages the user's browser last reported, and the
 /// language its page resolved for *System*. A command receives the browser's
-/// facts alone, as a [`CommandLocale`], whose contract with the runners stays
+/// facts alone, as a [`SavedLocale`], whose contract with the runners stays
 /// as it is: the page's language is the page's and the backend's mail's, not a
 /// command's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
@@ -463,8 +464,8 @@ pub struct BrowserLocale {
 
 impl BrowserLocale {
     /// The browser's facts a command receives.
-    pub fn command_locale(self) -> CommandLocale {
-        CommandLocale {
+    pub fn command_locale(self) -> SavedLocale {
+        SavedLocale {
             time_zone: self.time_zone,
             languages: self.languages,
         }

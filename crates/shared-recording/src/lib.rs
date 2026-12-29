@@ -51,7 +51,7 @@ mod stored;
 mod video;
 
 pub use export::{Crop, Export, Exported};
-pub use changed::changed;
+pub use changed::{alike, changed};
 pub use held::{Held, Settled};
 pub use library::{Library, Listing, Stored};
 pub use operate::{Answer, Reading, started};

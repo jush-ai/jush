@@ -161,13 +161,12 @@ pub struct ListedConversation {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     pub status: ConversationStatus,
-    /// The output revision: it advances with each saved change of output,
-    /// never with the user's input alone.
+    /// The revision a read acknowledges: saved output changes and explicit
+    /// notifications, never the user's input alone.
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub revision: u64,
-    /// How the latest turn the user asked for ended, while the user has not
-    /// read it; null otherwise. A turn another conversation or a plugin
-    /// started marks nothing.
+    /// What makes the conversation unread, until the user reads it.
+    /// Another conversation or a quiet schedule marks nothing.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<UnreadEnd>")]
     pub unread: Option<UnreadEnd>,
@@ -186,10 +185,16 @@ pub struct ListedConversation {
     /// as the conversation is listed.
     #[garde(dive)]
     pub work: Work,
+    /// Pool membership when this conversation belongs to its project's active
+    /// worker pool; absent for top-level conversations and non-pool subagents.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "crate::projects::PoolMemberSummary")]
+    #[garde(skip)]
+    pub pool: Option<crate::projects::PoolMemberSummary>,
 }
 
-/// How a turn the user asked for and has not read ended: the sidebar's dot
-/// is green for an answer and red for an error.
+/// The end of a turn the user is to hear of, or a notification the agent
+/// sent. The sidebar's dot is green for an answer and red for an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UnreadEnd {

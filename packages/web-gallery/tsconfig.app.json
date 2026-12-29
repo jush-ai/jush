@@ -13,6 +13,7 @@
       "@jush-agent/plugin-changes/*": ["../../crates/plugin-changes/page/src/*"],
       "@jush-agent/plugin-file-browser/*": ["../../crates/plugin-file-browser/page/src/*"],
       "@jush-agent/plugin-skills/*": ["../../crates/plugin-skills/page/src/*"],
+      "@jush-agent/plugin-skydive/*": ["../../crates/plugin-skydive/page/src/*"],
       "@jush-agent/plugin-web/*": ["../../crates/plugin-web/page/src/*"],
       "@jush-agent/*": ["../*/src/index.ts", "../../crates/*/page/src/index.ts"]
     }

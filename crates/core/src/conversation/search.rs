@@ -61,6 +61,9 @@ use crate::Core;
 pub(crate) struct SearchIndexer {
     watch: Registration,
     turns: KeyedSerialGate<ConversationId>,
+    /// Whole transcripts share a read budget. Always acquire after the
+    /// conversation's turn so a queued save can never invert the order.
+    whole: tokio::sync::Mutex<()>,
     /// Each conversation being looked at or waiting out its interval, with
     /// whether it was marked again meanwhile.
     marked: RefCell<HashMap<ConversationId, Rc<Cell<bool>>>>,
@@ -84,6 +87,7 @@ impl SearchIndexer {
         Self {
             watch: services.sync.watch(user),
             turns: KeyedSerialGate::new(),
+            whole: tokio::sync::Mutex::default(),
             marked: RefCell::default(),
             saves: RefCell::default(),
             catching_up: Cell::new(CatchUp::Idle),
@@ -174,14 +178,7 @@ impl Core {
         let interval = self.services().conversation_tuning.search_interval;
         self.tasks().spawn_local(async move {
             loop {
-                let record = core.store().conversation(id.clone()).await;
-                let indexed = match record {
-                    Ok(record) => {
-                        let _turn = core.search_indexer().turns.acquire(id.clone()).await;
-                        core.catch_up(&id, record, false).await
-                    }
-                    Err(error) => Err(error),
-                };
+                let indexed = core.index_current(&id, false).await;
                 report_catch_up(&id, indexed);
                 tokio::select! {
                     () = tokio::time::sleep(interval) => {}
@@ -193,6 +190,14 @@ impl Core {
             }
             core.search_indexer().marked.borrow_mut().remove(&id);
         });
+    }
+
+    /// Even an absence can go stale between listing and taking this
+    /// turn: a concurrent creation may already have been indexed.
+    async fn index_current(&self, id: &ConversationId, versions: bool) -> Result<(), StorageError> {
+        let _turn = self.search_indexer().turns.acquire(id.clone()).await;
+        let record = self.store().conversation(id.clone()).await?;
+        self.catch_up(id, record, versions).await
     }
 
     /// Brings the index's rows of the conversation `id` in step with `record`, its
@@ -223,6 +228,7 @@ impl Core {
                 return Ok(());
             }
         }
+        let _whole = self.search_indexer().whole.lock().await;
         // The saves waiting so far committed before the read below, which
         // holds them; one that commits later is applied after it.
         if let Some(waiting) = self.search_indexer().saves.borrow_mut().get_mut(&record.id) {
@@ -275,15 +281,13 @@ impl Core {
             if self.is_closing() {
                 return Ok(());
             }
-            let id = record.id.clone();
-            let _turn = self.search_indexer().turns.acquire(id.clone()).await;
-            let caught_up = self.catch_up(&id, Some(record), true).await;
+            let id = record.id;
+            let caught_up = self.index_current(&id, true).await;
             report_catch_up(&id, caught_up);
         }
         for id in self.store().search().conversations().await? {
             if !present.contains(&id) {
-                let _turn = self.search_indexer().turns.acquire(id.clone()).await;
-                let caught_up = self.catch_up(&id, None, true).await;
+                let caught_up = self.index_current(&id, true).await;
                 report_catch_up(&id, caught_up);
             }
         }

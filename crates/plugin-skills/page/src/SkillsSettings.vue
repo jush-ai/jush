@@ -80,7 +80,7 @@ function fetcherOf(source: SourceState): SettingsSkillFetcher {
   }
   const device = devices.value.find((each) => each.id === source.fetcher)
   return device
-    ? { kind: 'device', id: device.id, name: device.name, online: device.state === 'online' }
+    ? { kind: 'device', id: device.id, name: device.name, online: device.state === 'online', restricted: Boolean(device.restricted) }
     : { kind: 'removed', id: source.fetcher }
 }
 
@@ -168,6 +168,7 @@ const ORIGIN_REFUSALS = new Map<string, (draft: SettingsSkillDraft) => string>([
   ['ssh_needs_device', () => t('refusals.ssh_needs_device')],
   ['fetcher_offline', (draft) => t('refusals.fetcher_offline', { name: chosenName(draft) })],
   ['fetcher_not_found', () => t('refusals.fetcher_not_found')],
+  ['restricted_device', (draft) => t('refusals.restricted_device', { name: chosenName(draft) })],
 ])
 
 async function add(draft: SettingsSkillDraft, workspace: string | null): Promise<AddSourceAnswer> {

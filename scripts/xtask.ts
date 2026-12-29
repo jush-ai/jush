@@ -1,6 +1,8 @@
-// `bun xtask <command>` (`crates/xtask/src/native/build.rs`): builds the one
-// Cargo selection, which holds xtask, and runs target/debug/xtask with the
-// arguments given. xtask runs detached: it ends by itself when this program
+// `bun xtask <command>` (`crates/xtask/src/main.rs`): builds the one Cargo
+// selection, which holds xtask, and runs target/debug/xtask with the arguments
+// given. JUSH_XTASK_FEATURES names xtask's features instead, and then xtask is
+// built alone with those: a workflow's job that builds nothing else in Rust
+// sets it. xtask runs detached: it ends by itself when this program
 // ends, and `xtask dev` then stops the backend and removes its data directory,
 // which a SIGKILL to this program's process group would leave behind.
 import { delimiter, dirname, resolve } from 'node:path'
@@ -20,10 +22,12 @@ try {
 // one directory: with that directory on PATH, xtask finds the ones found here.
 process.env.PATH = [dirname(cargo), process.env.PATH].filter(Boolean).join(delimiter)
 
+const features = process.env.JUSH_XTASK_FEATURES
+const selection = features
+  ? ['--package', 'xtask', '--no-default-features', '--features', features]
+  : ['--workspace', '--all-targets']
+
 await runSteps([
-  {
-    command: [cargo, 'build', '--workspace', '--all-targets'],
-    cwd: repository,
-  },
+  { command: [cargo, 'build', ...selection], cwd: repository },
   { command: [resolve(repository, 'target/debug/xtask'), ...Bun.argv.slice(2)], cwd: repository, detached: true },
 ])

@@ -72,6 +72,7 @@ pub fn migrate_control_to(
         sql: to,
         initial: CONTROL.initial,
         history: &CONTROL.history[..end],
+        alternatives: &[],
     };
     schema.apply(connection, std::path::Path::new("test"), seals.unwrap_or(&NoSeals))
 }

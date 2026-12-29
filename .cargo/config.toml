@@ -9,3 +9,12 @@
 # calls sqlite3_release_memory or reads sqlite3_memory_used, the two things
 # they serve.
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0"
+# How many arenas jemalloc, the backend's allocator in a Linux release, shares
+# the threads among. It makes four for each core unless told, and each keeps
+# free memory of its own: with 20 conversations at work on 14 cores the backend
+# held a third more, and used no less CPU.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas:4"
+# The largest page an arm64 kernel has, 64 KiB, as a power of two. jemalloc
+# fixes the page size as it compiles, 4 KiB unless told, and stops a program
+# that starts on a kernel with a larger one.
+AARCH64_UNKNOWN_LINUX_MUSL_JEMALLOC_SYS_WITH_LG_PAGE = "16"

@@ -79,8 +79,8 @@ pub(crate) struct LiveOutput {
 /// A command whose new output waits: its view is read when it is sent.
 struct Waiting {
     command: CommandId,
-    /// The subagent that runs it; none for the root.
-    subagent: Option<NodeId>,
+    /// The side that runs it; none for the root.
+    side: Option<NodeId>,
     record: Rc<RefCell<CommandRecord>>,
 }
 
@@ -101,10 +101,18 @@ impl LiveOutput {
         !self.running.borrow().is_empty()
     }
 
-    /// Whether a command runs that is not a service, whose end the agent
-    /// waits for.
-    pub(crate) fn awaits_commands(&self) -> bool {
-        self.running.borrow().values().any(|service| !service)
+    /// The commands that run.
+    pub(crate) fn running(&self) -> impl Iterator<Item = CommandId> + use<> {
+        self.running.borrow().keys().cloned().collect::<Vec<_>>().into_iter()
+    }
+
+    /// Whether a command runs whose end the agent waits for: one that is no
+    /// service and not among `ending`, which end with work that has ended.
+    pub(crate) fn awaits_commands(&self, ending: &[CommandId]) -> bool {
+        self.running
+            .borrow()
+            .iter()
+            .any(|(command, service)| !service && !ending.contains(command))
     }
 
     /// Whether `command`, the root's, ran and has ended.
@@ -117,24 +125,24 @@ impl LiveOutput {
         self.running.subscribe()
     }
 
-    /// The feed of a node: the subagent `subagent`, or the root when none.
+    /// The feed of a node: the side `side`, or the root when none.
     /// It does not keep the tree alive.
-    pub(crate) fn feed(self: &Rc<Self>, subagent: Option<NodeId>) -> Rc<dyn PageFeed> {
+    pub(crate) fn feed(self: &Rc<Self>, side: Option<NodeId>) -> Rc<dyn PageFeed> {
         Rc::new(NodeFeed {
             live: Rc::downgrade(self),
-            subagent,
+            side,
         })
     }
 
     /// A command's view changed: new output waits for the next send, and an
     /// end goes at once, with nothing of the command after it. Without an
     /// attached connection nothing is sent or kept.
-    fn changed(&self, subagent: &Option<NodeId>, record: &Rc<RefCell<CommandRecord>>) {
+    fn changed(&self, side: &Option<NodeId>, record: &Rc<RefCell<CommandRecord>>) {
         let (command, running, service) = {
             let record = record.borrow();
             (record.command_id().clone(), record.is_running(), record.is_service())
         };
-        if subagent.is_none() {
+        if side.is_none() {
             if running {
                 self.ended.borrow_mut().remove(&command);
             } else {
@@ -157,7 +165,7 @@ impl LiveOutput {
             if known.is_none() {
                 waiting.push(Waiting {
                     command,
-                    subagent: subagent.clone(),
+                    side: side.clone(),
                     record: record.clone(),
                 });
                 self.wake.notify_one();
@@ -169,13 +177,13 @@ impl LiveOutput {
         }
         drop(waiting);
         let view = record.borrow().page_view();
-        self.emit(subagent.clone(), view);
+        self.emit(side.clone(), view);
     }
 
-    /// Sends `view`, of a command of the node `subagent`, the root when
+    /// Sends `view`, of a command of the node `side`, the root when
     /// none, to the connections that follow the node.
-    fn emit(&self, subagent: Option<NodeId>, view: jush_device_interface::PageView) {
-        let node = subagent.unwrap_or_else(|| self.root.clone());
+    fn emit(&self, side: Option<NodeId>, view: jush_device_interface::PageView) {
+        let node = side.unwrap_or_else(|| self.root.clone());
         self.sink.emit_to(&node, shell_output(node.clone(), view));
     }
 
@@ -196,11 +204,11 @@ impl LiveOutput {
         let waiting = std::mem::take(&mut *self.waiting.borrow_mut());
         self.sent.set(Some(Instant::now()));
         for Waiting {
-            subagent, record, ..
+            side, record, ..
         } in waiting
         {
             let view = record.borrow().page_view();
-            self.emit(subagent, view);
+            self.emit(side, view);
         }
     }
 }
@@ -233,13 +241,13 @@ pub(crate) async fn send_changes(live: Rc<LiveOutput>) {
 /// A node's feed of its tree's live output.
 struct NodeFeed {
     live: Weak<LiveOutput>,
-    subagent: Option<NodeId>,
+    side: Option<NodeId>,
 }
 
 impl PageFeed for NodeFeed {
     fn changed(&self, record: &Rc<RefCell<CommandRecord>>) {
         if let Some(live) = self.live.upgrade() {
-            live.changed(&self.subagent, record);
+            live.changed(&self.side, record);
         }
     }
 

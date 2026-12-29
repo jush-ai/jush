@@ -4,6 +4,8 @@ import type { SidebarConversation, SidebarProject } from './types'
 export interface ProjectGroup {
   project: SidebarProject
   items: SidebarConversation[]
+  /** Active pool workers (plus the currently open finished pool worker, if any) owned by this project. */
+  poolItems: SidebarConversation[]
 }
 
 /**
@@ -68,17 +70,16 @@ export function plainConversations(
   sort: SidebarSort,
 ): SidebarConversation[] {
   return sortConversations(
-    conversations.filter((conversation) => conversation.projectId === null),
+    conversations.filter((conversation) => conversation.projectId === null && !conversation.pool),
     sort,
   )
 }
 
 /**
- * The projects that hold a listed conversation, in the supplied project
- * order, which no sort changes: the user finds a project where it was put.
- * A project with none has nothing to show, so it is not listed; the open
- * conversation is always listed, so a new conversation's project shows from
- * the moment it opens.
+ * The projects that hold a listed conversation or an active worker pool, in the
+ * supplied project order, which no sort changes: the user finds a project where
+ * it was put. Pool workers stay under their owning project's pool folder even if
+ * they move execution target temporarily.
  */
 export function projectGroups(
   projects: readonly SidebarProject[],
@@ -87,7 +88,17 @@ export function projectGroups(
 ): ProjectGroup[] {
   // A read receipt can refresh the list. Scan it once, not once per project.
   const byProject = new Map<string, SidebarConversation[]>()
+  const poolByProject = new Map<string, SidebarConversation[]>()
   for (const conversation of conversations) {
+    if (conversation.pool) {
+      const owner = conversation.pool.projectId
+      const existing = poolByProject.get(owner)
+      if (existing)
+        existing.push(conversation)
+      else
+        poolByProject.set(owner, [conversation])
+      continue
+    }
     const { projectId } = conversation
     if (projectId === null)
       continue
@@ -98,7 +109,12 @@ export function projectGroups(
       byProject.set(projectId, [conversation])
   }
   return projects.flatMap((project) => {
-    const items = byProject.get(project.id)
-    return items ? [{ project, items: sortConversations(items, sort) }] : []
+    const items = byProject.get(project.id) ?? []
+    const poolItems = (poolByProject.get(project.id) ?? []).toSorted(
+      (a, b) => (b.pool?.number ?? 0) - (a.pool?.number ?? 0),
+    )
+    if (items.length === 0 && poolItems.length === 0 && !project.pool)
+      return []
+    return [{ project, items: sortConversations(items, sort), poolItems }]
   })
 }

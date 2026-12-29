@@ -31,6 +31,7 @@ pub(crate) fn encode(request: &InferenceRequest, searches: Searches) -> Vec<u8> 
         tool_media: ToolMedia::Inline,
         searches: Some(searches),
         reasoning_updates: None,
+        files: None,
     };
     let hosted = HostedTool::of(searches);
     let has_tools = !request.tools.is_empty() || !hosted.is_empty();

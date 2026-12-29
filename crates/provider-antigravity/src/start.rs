@@ -21,6 +21,9 @@
 //!   allows only its own MCP tools and, when enabled, `search_web`
 //!   (`live.rs`): the account's device holds its sign-in, which no model
 //!   may read.
+//! - Where `agy` keeps the sessions (`kept.rs`), the agent's prompt follows
+//!   `agy`'s own parts instead of replacing them, and the sessions'
+//!   directories are the account's, linked into each process's.
 //! - A usage read runs `agy --print /usage`, which prints the account's usage
 //!   and ends (`quota.rs`).
 //! - No API key in the machine's environment reaches `agy`, so the account
@@ -29,6 +32,9 @@
 //!   that executable is the copy Jush installed and verified
 //!   (`releases.rs`). `AGY_CLI_DISABLE_AUTO_UPDATE` is the switch Google's
 //!   troubleshooting guide documents.
+//! - `agy` retries no request: it would send 9 in two minutes for each attempt
+//!   of the session's own retries (`crates/agent-session/src/retry.rs`). The
+//!   variable is in no document of Google's.
 //! - `agy` leads a process group of its own, so that what it starts ends with
 //!   it.
 //!
@@ -38,7 +44,8 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 use jush_device_interface::{SpawnEnv, SpawnRequest};
-use jush_provider_subscription_cli::{CliSite, CliStart};
+use jush_provider_subscription_cli::{CliSite, CliStart, SESSIONS_OF};
+use jush_shared_types::BlobRef;
 
 use crate::account::SIGN_IN;
 use crate::tools;
@@ -51,6 +58,26 @@ const AGENT_FILE: &str = ".agents/agents/jush.md";
 
 /// Where `agy` keeps its sessions' databases in its `HOME`.
 pub(crate) const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
+
+/// Where `agy` keeps each session's artifacts and transcript in its `HOME`.
+pub(crate) const BRAIN: &str = ".gemini/antigravity-cli/brain";
+
+/// The link, in a process's directory, to the ids of the sessions its
+/// conversation made.
+pub(crate) const MADE: &str = "made-sessions";
+
+/// The session a turn's process opens, as far as its start goes.
+pub(crate) enum Session<'a> {
+    /// One of the process's own.
+    New,
+    /// The database of the session of this id, with its history, which the
+    /// process loads.
+    Written(&'a str, Bytes),
+    /// One `agy` keeps, among the account's; of this conversation, and none
+    /// for a session no later process opens.
+    Kept(Option<&'a str>),
+}
+
 /// The request that starts `agy`'s own sign-in at `site`, in its new
 /// directory. It prints the link to sign in at and reads the code Google's
 /// page gives from its input.
@@ -69,6 +96,7 @@ pub(crate) fn login(site: &CliSite) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -112,6 +140,7 @@ pub(crate) fn refresh_token_login(site: &CliSite) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -137,27 +166,35 @@ pub(crate) fn maker(site: &CliSite, system_prompt: &str, web_search: bool) -> Cl
     let mut start = acp(site, agent_args(), false);
     start
         .files
-        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search)));
+        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search, false)));
     start
 }
 
 /// The request that starts a session's process at `site`, kept between its
-/// turns, with Jush's agent and its tools; `session` is a session's database
-/// with its history, by its id, which the process loads.
+/// turns, with Jush's agent and its tools, for `session`.
 pub(crate) fn turn(
     site: &CliSite,
     system_prompt: &str,
     web_search: bool,
-    session: Option<(&str, Bytes)>,
+    session: Session<'_>,
 ) -> CliStart {
     let home = home(site);
     let mut start = acp(site, agent_args(), true);
+    let own_parts = matches!(session, Session::Kept(_));
     start
         .files
-        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search)));
+        .push((AGENT_FILE.to_owned(), agent(system_prompt, web_search, own_parts)));
     start.files.push((tools::CONFIG.to_owned(), tools::config(&home)));
-    if let Some((id, database)) = session {
-        start.files.push((format!("{CONVERSATIONS}/{id}.db"), database));
+    match session {
+        Session::Written(id, database) => start.files.push((format!("{CONVERSATIONS}/{id}.db"), database)),
+        Session::Kept(Some(conversation)) => {
+            start.kept = vec![
+                (CONVERSATIONS.to_owned(), "conversations".to_owned()),
+                (BRAIN.to_owned(), "brain".to_owned()),
+                (MADE.to_owned(), format!("{SESSIONS_OF}/{conversation}")),
+            ];
+        }
+        Session::New | Session::Kept(None) => {}
     }
     start.companion = Some(tools::companion(&home));
     start
@@ -198,12 +235,18 @@ fn process(site: &CliSite, args: Vec<String>, retained: bool) -> CliStart {
         companion: None,
         files: Vec::new(),
         links: vec![(SIGN_IN.to_owned(), format!("{}/{SIGN_IN}", site.config_dir))],
+        kept: Vec::new(),
     }
 }
 
 /// The arguments that run Jush's agent.
 fn agent_args() -> Vec<String> {
     ["--agent", AGENT].map(String::from).to_vec()
+}
+
+/// The hash of the agent a session `agy` keeps is made with.
+pub(crate) fn kept_agent_hash(system_prompt: &str, web_search: bool) -> String {
+    BlobRef::of(&agent(system_prompt, web_search, true)).as_str().to_owned()
 }
 
 /// Jush's agent: Jush's MCP server and only `search_web` when `web_search` is
@@ -219,16 +262,18 @@ fn agent_args() -> Vec<String> {
 /// `excludeDefaultComponents` leaves out the parts `agy` adds to every
 /// agent's prompt, about 2,100 tokens a request (measured): its workspace,
 /// artifact, messaging and link-style instructions, which name `agy`'s own
-/// directories and ways and contradict Jush's prompt.
-fn agent(system_prompt: &str, web_search: bool) -> Bytes {
+/// directories and ways and contradict Jush's prompt. A session `agy` keeps
+/// has them (`own_parts`): it runs Google's harness as it is.
+fn agent(system_prompt: &str, web_search: bool, own_parts: bool) -> Bytes {
     let tools = if web_search {
         format!("[{WEB_SEARCH}]")
     } else {
         "[]".to_owned()
     };
     let header = format!(
-        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: {tools}\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: true\n---\n",
-        tools::SERVER
+        "---\nname: {AGENT}\ndescription: Jush's agent.\ntools: {tools}\nmcpServers:\n  - name: {}\nmainAgent: true\nsubagent: false\nexcludeDefaultComponents: {}\n---\n",
+        tools::SERVER,
+        !own_parts,
     );
     Bytes::from(format!("{header}{system_prompt}\n"))
 }
@@ -245,5 +290,6 @@ fn environment(home: &str) -> BTreeMap<String, Option<String>> {
         ("GEMINI_API_KEY".to_owned(), None),
         ("GOOGLE_API_KEY".to_owned(), None),
         ("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), Some("true".to_owned())),
+        ("AGY_CLI_MODEL_API_MAX_RETRIES".to_owned(), Some("0".to_owned())),
     ])
 }

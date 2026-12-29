@@ -69,6 +69,10 @@ impl stream::Capture for Capture {
     fn repeat(&self) {
         Capture::repeat(self);
     }
+
+    fn mark(&self, mark: u32) {
+        Capture::mark(self, mark);
+    }
 }
 
 impl stream::Source for TabSource {

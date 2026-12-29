@@ -82,36 +82,12 @@ use jush_plugin_interface::PluginFactory;
 use jush_provider_common::media_catalog;
 use jush_provider_common::models_dev::ModelsDevClient;
 
-use jush_built_in_plugins::Skills;
 use jush_core::pool::ShardPlacement;
 use jush_core_api::connection::PageTuning;
 use jush_backend_user_shard::devices::PairingTuning;
 use jush_core::tuning::{ConversationTuning, LifecycleTuning, MediaTuning, RunnerTuning};
 
 use self::secret::InstanceSecret;
-
-/// The plugins the server registers, whose data is under `data_dir`: every
-/// built-in one, then the server's own, which a program's process leaves to
-/// its program, such as the Files window, the user's instructions and
-/// credentials.
-/// The context sources among them are asked in this order, the devices first,
-/// so their block follows the core's about the agent's device.
-pub fn server_plugins(data_dir: &Path) -> Vec<Box<dyn PluginFactory>> {
-    let skills = Skills::new(data_dir.join("tmp/skill-fetches")).with_workspaces();
-    let mut plugins: Vec<Box<dyn PluginFactory>> = vec![Box::new(jush_plugin_devices::Devices::new())];
-    plugins.extend(jush_built_in_plugins::plugins(skills));
-    plugins.push(Box::new(jush_plugin_file_browser::FileBrowser::new()));
-    plugins.push(Box::new(jush_plugin_conversations::Conversations::new()));
-    plugins.push(Box::new(jush_plugin_providers::Providers::new()));
-    plugins.push(Box::new(jush_plugin_instructions::Instructions::new()));
-    plugins.push(Box::new(jush_plugin_pins::Pins::new()));
-    plugins.push(Box::new(jush_plugin_workflows::Workflows::new()));
-    plugins.push(Box::new(jush_plugin_persistent_mode::PersistentMode::new()));
-    plugins.push(Box::new(jush_plugin_credentials::Credentials::new()));
-    plugins.push(Box::new(jush_plugin_schedules::Schedules::new()));
-    plugins.push(Box::new(jush_plugin_notifications::Notifications::new()));
-    plugins
-}
 
 /// The STUN server a backend names when its configuration names none:
 /// Cloudflare's public one.
@@ -163,7 +139,7 @@ impl std::str::FromStr for ClaudeCodeEntrypoint {
 #[derive(clap::Parser)]
 #[command(
     name = "jush-backend",
-    version = jush_shared_artifacts::BUILD_VERSION,
+    version = jush_shared_artifacts::build_version(),
     about = "The Jush product server"
 )]
 pub struct Config {
@@ -618,7 +594,7 @@ impl BackendConfig {
         claude_code_entrypoint: Option<String>,
     ) -> Self {
         let cli_devices = CliDevicesSlot::default();
-        let plugins = server_plugins(&data_dir);
+        let plugins = jush_plugin_registry::builtin(&data_dir);
         Self {
             log: ServerLog::detached(&data_dir),
             data_dir,

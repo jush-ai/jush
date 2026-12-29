@@ -68,6 +68,7 @@ pub(crate) async fn update(
         name: name.map(Trimmed::into_string),
         about,
         route,
+        ..DeviceChange::default()
     };
     let changed = state
         .shards
@@ -221,7 +222,7 @@ pub(crate) async fn exec(
                 cwd: exec.cwd.or_else(|| reached.home.clone()),
                 env: exec.env,
                 stdin: Some(Bytes::from(exec.stdin)),
-                context: device_context(core.store()).await?,
+                context: device_context(core.store(), &device.id).await?,
                 caller: JobCaller {
                     node: NodeId::try_from("program").expect("a name is not empty"),
                     tool_use_id: "exec".into(),

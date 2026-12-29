@@ -7,22 +7,25 @@ use std::borrow::Cow;
 use jush_provider_common::{
     InferenceRequest, json_body,
     openai_request::{
-        AssistantReplay, ChatMessage, ChatTool, InputItem, Reasoning,
+        AssistantReplay, ChatMessage, ChatTool, Reasoning,
         ReasoningReplay, ResponsesDialect, ResponsesTool, SummaryOff, ToolMedia, chat_messages,
         PromptCacheOptions, prompt_cache_key, reasoning_effort, responses_input, responses_reasoning,
     },
+    files::Named,
+    responses_socket::Encoded,
 };
 use jush_shared_types::is_blank;
 use serde::Serialize;
 
-/// The JSON body of a Responses request.
+/// The body of a Responses request, for HTTP or a WebSocket.
 /// `signature_tag` names the entry's vendor, whose reasoning alone is
 /// replayed.
 pub(crate) fn responses(
     request: &InferenceRequest,
     signature_tag: &str,
     cache_ttl: Option<&str>,
-) -> Vec<u8> {
+    files: Option<&Named>,
+) -> Encoded {
     let dialect = ResponsesDialect {
         signature_tag,
         assistant: AssistantReplay::Minimal,
@@ -30,6 +33,7 @@ pub(crate) fn responses(
         tool_media: ToolMedia::FollowUp,
         searches: None,
         reasoning_updates: None,
+        files,
     };
     let has_tools = !request.tools.is_empty();
     // The key routes a session's requests together, and the vendor caches by
@@ -45,8 +49,6 @@ pub(crate) fn responses(
     // ids.
     let body = ResponsesBody {
         model: &request.model_id,
-        input: responses_input(&request.items, &dialect),
-        stream: true,
         store: false,
         include: ["reasoning.encrypted_content"],
         prompt_cache_key: prompt_cache_key(request.cache_session()),
@@ -63,15 +65,16 @@ pub(crate) fn responses(
         reasoning: responses_reasoning(request.thinking.as_ref(), SummaryOff::Omitted),
         service_tier: request.service_tier_id.as_deref(),
     };
-    json_body(&body)
+    // A socket's messages always stream, and take no field that says so.
+    Encoded::new(&body, responses_input(&request.items, &dialect), "\"stream\":true")
 }
 
+/// Every field of a Responses request but `input`.
 #[derive(Serialize)]
 struct ResponsesBody<'a> {
     model: &'a str,
-    input: Vec<InputItem<'a>>,
-    stream: bool,
-    /// Stateless: every request carries its whole transcript.
+    /// The vendor keeps no response: what a request does not carry, only its
+    /// socket's memory holds.
     store: bool,
     include: [&'static str; 1],
     prompt_cache_key: Cow<'a, str>,
@@ -102,10 +105,11 @@ pub(crate) fn chat_completions<'a>(
     request: &'a InferenceRequest,
     interleaved_thinking: bool,
     cache_ttl: Option<&'a str>,
+    files: &Named,
 ) -> Vec<u8> {
     let body = ChatBody {
         model: &request.model_id,
-        messages: chat_messages(&request.system_prompt, &request.items, &request.model_id, interleaved_thinking),
+        messages: chat_messages(&request.system_prompt, &request.items, &request.model_id, interleaved_thinking, Some(files)),
         stream: true,
         tools: request.tools.iter().map(ChatTool::from).collect(),
         tool_choice: (!request.tools.is_empty()).then_some("auto"),

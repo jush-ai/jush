@@ -19,7 +19,7 @@ ARG CHANNEL=canary
 # (crates/server/src/setup.rs), and the roots TLS trusts.
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates e2fsprogs xfsprogs libarchive-tools nftables \
+      ca-certificates e2fsprogs xfsprogs libarchive-tools nftables ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 # The users setup makes, with ids of their own, since the volume's files keep

@@ -146,7 +146,41 @@
     "move": {
       "one": "無法移動{name}",
       "many": "無法移動 {count} 個對話"
-    }
+    },
+    "poolSwitch": "無法切換工作池",
+    "poolStop": "無法停止工作池成員"
+  },
+  "pool": {
+    "title": "工作池",
+    "history": "工作池歷史",
+    "searchHistory": "搜尋工作池歷史",
+    "noHistory": "尚無已完成的工作池對話",
+    "loadingHistory": "正在載入工作池歷史…",
+    "failedHistory": "無法載入工作池歷史",
+    "retryHistory": "重試",
+    "expand": "展開",
+    "collapse": "摺疊",
+    "stop": "停止",
+    "stopAll": "停止全部執行中",
+    "leave": "結束工作池模式…",
+    "running": "{count} 個執行中",
+    "outcomeError": "失敗",
+    "outcomeAborted": "已停止"
+  },
+  "poolSwitch": {
+    "enableTitle": "為「{project}」啟用工作池？",
+    "enableBody": "「{project}」中的所有對話將切換至「{workflow}」，並共用專案級工作池與看板。之後結束工作池模式時，各對話將還原先前的設定。",
+    "enableSubagentsWarning": "將停止此專案中 {count} 個執行中的子代理。",
+    "enableAction": "啟用工作池",
+    "switchTitle": "將「{project}」切換至「{workflow}」？",
+    "switchBody": "「{project}」中的所有對話將從「{current}」切換至「{workflow}」。",
+    "switchRunningWarning": "將中斷工作池中 {count} 個執行中的成員。",
+    "switchAction": "切換工作流",
+    "leaveTitle": "結束「{project}」的工作池？",
+    "leaveBodyWithInitiating": "目前對話將切換至「{choice}」，「{project}」中的其餘對話將還原進入工作池前的選擇。",
+    "leaveBodyAll": "「{project}」中的所有對話將還原進入工作池前的選擇。",
+    "leaveRunningWarning": "將中斷工作池中 {count} 個執行中的成員。",
+    "leaveAction": "結束工作池模式"
   },
   "layout": {
     "sidebarWidth": "側邊欄寬度",

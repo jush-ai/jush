@@ -36,8 +36,8 @@
 //! - Every message type is serializable and has a JSON Schema (serde and
 //!   schemars), so a type that could not cross a wire does not compile into the
 //!   contract, and a program's side of it is generated (`bun run contracts`).
-//! - A plugin crate depends on this crate and on contract crates, never on a
-//!   backend crate, so it cannot reach past the port.
+//! - A plugin that runs over a port depends only on contracts. A built-in
+//!   plugin's native hooks are separate and never travel over this port.
 //! - A service joins the port when a plugin needs it, as devices did, and never
 //!   as an operation shaped for one plugin among the others.
 //!
@@ -46,12 +46,15 @@
 //! This crate must not implement a plugin or a transport to a process, depend
 //! on the agent's crates, or carry a live object in any message.
 
+mod conversation_sender;
 mod conversations;
 mod manifest;
 mod plugin;
 mod port;
 mod providers;
+mod realtime;
 mod request;
+mod stops;
 mod subagents;
 mod web;
 pub mod wire;
@@ -65,14 +68,15 @@ pub use web::{
     SecretName, SecretNameError, StoredSecret, WebFailure, WebHeader, WebMethod, WebRequest,
     WebResponse,
 };
+pub use conversation_sender::{ConversationSender, conversation_notice_lead};
 pub use conversations::{
-    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, ScratchFile, TranscriptAt,
+    AgentFacts, AncestorAgent, CallingAgent, CommandRun, ConversationFacts, Delivery, EndedTurn, Reach, SavedRest, ScratchFile, TranscriptAt,
     TurnError, TurnStanding,
-    conversation_name, first_bytes, turn_end_words,
+    conversation_name, delivered, first_bytes, turn_end_words,
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled, decode_args};
 pub use port::{
-    CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
+    COMMAND_SETTINGS, CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
     CoreDevice, DeviceFacts, GitEntry, GitFile, GitRefusal, GitTree, Machine, MachineGpu, MachineUsage,
     DeviceReport, StoredReport, StoredValue,
 };
@@ -83,7 +87,9 @@ pub use providers::{
     MadeVideo, MediaListing, MediaModel, MediaPrice, MediaRefusal, MediaUnlisted, ModelEntry, PriceRate, Unable,
     SentSource, VideoAsk, VideoChange, VideoFacts, VideoResolution, VideoSourceAsk, VideoStep,
 };
+pub use realtime::{RealtimeAsk, RealtimeRefusal, RealtimeSession};
 pub use request::{PluginError, Reply, Request, RunAction, RunMessage, ShellDevice, SourceBlock, WatchSubject};
+pub use stops::{Stops, Tidied};
 pub use subagents::{OfferedModel, OfferedProfile, SubagentOffer};
 /// What a project or home search names to watch (`Reply::Search`).
 pub use jush_web_api_protocol::files::SubscriptionKind;

@@ -74,7 +74,7 @@ opção.
 - **Programação**: edite repositórios, rode builds e testes, revise cada mudança como diff.
 - **Pesquisa**: busque na web e leia páginas, PDFs e documentos.
 - **Navegador de verdade**: o Jush controla o Chrome. Acompanhe e assuma quando quiser.
-- **Apps de celular**: instale e teste apps em simuladores iOS e emuladores Android.
+- **Apps de celular**: instale e teste apps em simuladores iOS, emuladores Android e celulares Android via adb.
 - **Arquivos e dados**: documentos, planilhas e imagens, devolvidos como anexos.
 - **Imagens, vídeo e áudio**: feitos pelos provedores de modelos que você adicionar.
 - **Comentários e perguntas**: selecione palavras de uma resposta para perguntar sobre elas.

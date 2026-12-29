@@ -15,7 +15,7 @@ export function reorderPeers(
   if (source.kind === 'project')
     return projects.map((project) => project.id)
   const item = conversations.find((conversation) => conversation.id === source.id)
-  if (!item)
+  if (!item || item.pool)
     return []
   const sort = sorts[item.projectId === null ? 'conversations' : 'projects'] ?? 'manual'
   if (sort !== 'manual' && !item.pinned)
@@ -23,7 +23,7 @@ export function reorderPeers(
   return conversations
     .filter(
       (conversation) =>
-        conversation.projectId === item.projectId && conversation.pinned === item.pinned,
+        !conversation.pool && conversation.projectId === item.projectId && conversation.pinned === item.pinned,
     )
     .map((conversation) => conversation.id)
 }

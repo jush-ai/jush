@@ -156,7 +156,7 @@ fn prepare(
     let backend = settings.backend_data()?;
     notices.start(UpgradeStepKind::CheckDatabases);
     let data = if to < from {
-        if data::snapshot(&backend, to).exists() { Data::Restore } else { Data::Keep }
+        if data::snapshot(&backend, to).try_exists()? { Data::Restore } else { Data::Keep }
     } else {
         let migrating = data::migrating(&backend)?;
         if migrating.is_empty() {
@@ -258,10 +258,12 @@ pub fn carry_out(
         config: layout.config(),
         record: notices.record_path(),
     };
-    // A move taken again after its stop finds no backend: the screen
-    // answers the pages until the new one starts.
+    // A move taken again after its stop finds no backend, or, after the
+    // machine restarted, one its unit started, which stops before its
+    // databases move: the screen answers the pages until the new one starts.
     let mut stopped = journal.step > Step::Stopping;
     if stopped {
+        services.stop(BACKEND)?;
         screen.up(services);
     }
     let taken = take_steps(layout, services, &mut journal, notices, &settings, &backend, &screen, &mut stopped);

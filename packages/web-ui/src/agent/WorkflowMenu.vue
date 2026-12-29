@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { t } from './locales/text'
 import { computed } from 'vue'
-import { Network, TriangleAlert, UserRoundX, Workflow } from '@lucide/vue'
+import { Layers, Network, TriangleAlert, UserRoundX, Workflow } from '@lucide/vue'
 import { appOverlayStore } from '../overlay/appOverlay'
 import Dropdown from '../ui/Dropdown.vue'
 import Menu from '../ui/Menu.vue'
 import MenuDivider from '../ui/MenuDivider.vue'
 import MenuGroup from '../ui/MenuGroup.vue'
 import MenuItem from '../ui/MenuItem.vue'
+import Tag from '../ui/Tag.vue'
 import Tooltip from '../ui/Tooltip.vue'
 import { useIconPx } from '../ui/icon-metrics'
 import { workflowRows, workflowShown, type WorkflowChoice, type WorkflowList, type WorkflowRow } from './workflow-menu'
@@ -21,17 +22,21 @@ import { workflowRows, workflowShown, type WorkflowChoice, type WorkflowList, ty
  * row has no room (`compact`), it keeps its mark alone, and its tip reads the
  * choice.
  */
-const props = defineProps<{
-  choice: WorkflowChoice
-  list: WorkflowList
-  compact?: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    choice: WorkflowChoice
+    list: WorkflowList
+    compact?: boolean
+    canEnablePool?: boolean
+  }>(),
+  { canEnablePool: true },
+)
 
 const emit = defineEmits<{ change: [choice: WorkflowChoice] }>()
 
 const icons = useIconPx()
 const shown = computed(() => workflowShown(props.choice, props.list))
-const rows = computed(() => workflowRows(props.choice, props.list))
+const rows = computed(() => workflowRows(props.choice, props.list, props.canEnablePool))
 const tip = computed(() => shown.value.unavailable ?? (props.compact ? t('workflows.labelTip', { name: shown.value.label }) : null))
 
 function loading(row: WorkflowRow): boolean {
@@ -55,7 +60,7 @@ function choose(choice: WorkflowChoice | null, close: () => void) {
     <template #trigger="{ isOpen }">
       <Tooltip :content="tip ?? ''" :disabled="!tip">
         <span class="relative inline-flex items-center overflow-hidden">
-          <Network :size="icons.chip" class="mr-1 shrink-0" />
+          <component :is="shown.pool ? Layers : Network" :size="icons.chip" class="mr-1 shrink-0" />
           <span
             v-if="!compact"
             class="whitespace-nowrap"
@@ -86,7 +91,7 @@ function choose(choice: WorkflowChoice | null, close: () => void) {
             <MenuItem
               v-for="row in group.rows"
               :key="row.key"
-              :icon="Workflow"
+              :icon="row.pool ? Layers : Workflow"
               :label="row.label"
               choice
               :is-selected="row.selected"
@@ -94,7 +99,12 @@ function choose(choice: WorkflowChoice | null, close: () => void) {
               :disabled="row.unavailable !== null || row.choice === null"
               :disabled-reason="row.unavailable ?? undefined"
               @select="choose(row.choice, close)"
-            />
+            >
+              <span class="flex min-w-0 items-center gap-1.5">
+                <span class="min-w-0 truncate">{{ row.label }}</span>
+                <Tag v-if="row.pool" class="shrink-0">{{ t('workflows.poolTag') }}</Tag>
+              </span>
+            </MenuItem>
           </component>
         </template>
       </Menu>

@@ -561,7 +561,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // future of every simple command, not just this rare case.
     fn execute_via_builtin_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         builtin: builtins::Registration<SE>,
         command_name: String,
         args: Vec<CommandArg>,
@@ -574,11 +574,12 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone: it's reported on the stage's
             // standard error and becomes the stage's status.
-            let stderr = params.try_stderr(&shell);
+            shell.adopt_files(&mut params);
+            let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
             let result = execute_builtin_command(&builtin, cmd_context, args).await;
-            let result = shell.end_subshell(result, || stderr);
+            let result = shell.exit_subshell(result, &own_params).await;
 
             // Update $_ after command execution.
             shell.update_last_arg_variable(last_arg);
@@ -647,7 +648,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
     // case never arises there.
     fn execute_via_function_in_owned_shell(
         mut shell: Shell<SE>,
-        params: ExecutionParameters,
+        mut params: ExecutionParameters,
         func_registration: functions::Registration,
         command_name: String,
         args: Vec<CommandArg>,
@@ -657,7 +658,8 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
         let task = spawner.spawn_blocking(async move {
             // The stage runs in a shell of its own, as a subshell does, so an
             // error ends the stage alone.
-            let stderr = params.try_stderr(&shell);
+            shell.adopt_files(&mut params);
+            let own_params = params.clone();
             let cmd_context = ExecutionContext::new(&mut shell, command_name, params);
 
             let spawn_result =
@@ -680,7 +682,7 @@ impl<'a, SE: extensions::ShellExtensions> SimpleCommand<'a, SE> {
                     );
                 }
             };
-            Ok(shell.end_subshell(result, || stderr))
+            Ok(shell.exit_subshell(result, &own_params).await)
         });
 
         async move { ExecutionSpawnResult::StartedTask(task.await) }
@@ -1001,6 +1003,7 @@ pub(crate) async fn invoke_command_in_subshell_and_get_output(
 ) -> Result<String, error::Error> {
     // Instantiate a subshell to run the command in.
     let mut subshell = shell.clone();
+    subshell.jobs_mut().list_jobs_of(shell.jobs_mut());
 
     // Command substitutions don't inherit errexit by default. Only inherit it when
     // command_subst_inherits_errexit is enabled, otherwise disable errexit in the subshell.
@@ -1072,11 +1075,13 @@ async fn run_substitution_command(
 
     // TODO(source-info): review this
     let source_info = crate::SourceInfo::from("main");
+    shell.adopt_files(&mut params);
 
     // Handle the parse result using default shell behavior.
-    shell
+    let result = shell
         .run_parsed_result(parse_result, &source_info, &params)
-        .await
+        .await;
+    Ok(shell.exit_subshell(result, &params).await)
 }
 
 // Detects a subshell command that consists solely of a single input redirection

@@ -28,7 +28,7 @@ import { galleryBrowser } from '../fixtures/live-browser'
 import { galleryPasskeyOffer } from '../fixtures/passkey-offer'
 import { galleryPasswordChoice } from '../fixtures/password-choice'
 import { provideFrameFiles } from '../fixtures/message-files'
-import { galleryPageHost, openExaSignIn, skillsPlugin, webPlugin } from '../fixtures/plugins'
+import { galleryPageHost, openExaSignIn, skillsPlugin, simulatorsPlugin, webPlugin } from '../fixtures/plugins'
 import { createSettingsState } from '../fixtures/settings'
 import { gallerySchedules, switched } from '../fixtures/schedules'
 import { gallerySubagents } from '../fixtures/subagents'
@@ -151,7 +151,7 @@ function leaveShown(would: TitleText): void {
 const settings = createSettingsState()
 providePageHost(
   galleryPageHost(
-    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web) },
+    { skills: skillsPlugin(settings.skills), web: webPlugin(settings.web), mobile: simulatorsPlugin(settings.simulators) },
     { openLink: openExaSignIn },
   ),
 )

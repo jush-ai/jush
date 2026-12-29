@@ -11,11 +11,9 @@
 //! never by a key path.
 //!
 //! Nothing about a node depends on a device: a device executes, the store
-//! remembers, so a node is readable while its target is offline. A child's
-//! record holds its profile's name and the setup it last took of it (its
-//! model, the instructions the profile added, its Context, the spawn
-//! restriction), which a restore or reopen brings current when it can
-//! (`crates/agent-server/src/server/tree/setups.rs`).
+//! remembers, so a node is readable while its target is offline. A tree has a
+//! conversation and its side questions. Older trees can contain agent records
+//! that an owner imports as separate conversations.
 //!
 //! What the commits guarantee:
 //!
@@ -59,8 +57,8 @@ use std::{
     rc::Rc,
 };
 
-use jush_conversation_lane_protocol::{JobModel, JobPhase, Subagent, TurnSpeed, Versions};
-use jush_device_interface::{CommandMedium, Seen, UnsentStart, WholeOutput};
+use jush_conversation_lane_protocol::{JobPhase, TurnSpeed, Versions};
+use jush_device_interface::{CommandMedium, Seen, WholeOutput};
 use jush_shared_types::{
     AgentAccount, AgentMessage, AgentMessageEvent, Block, BlockId, Labels, CommandEnd, CommandId, CommandReport, CompletionId, ModelSelection, NodeId,
     OperationId, QueuedMessage, Sequence, SessionPhase, Timestamp, TurnId, UserContentBlock,
@@ -93,6 +91,10 @@ pub trait SessionStore {
     /// It is what a session reads of the blocks before its window when its work
     /// needs them.
     fn blocks(&self, range: Range<usize>) -> LocalBoxFuture<'_, Result<Rows, StoreError>>;
+
+    /// The first block that took this input, even on a replaced path. An
+    /// input keeps its receipt when an edit removes it from the result.
+    fn received_input<'a>(&'a self, id: &'a BlockId) -> LocalBoxFuture<'a, Result<Option<Block>, StoreError>>;
 
     /// The position of the block `id` on the current path; none when the
     /// path does not hold it.
@@ -151,21 +153,6 @@ pub trait AgentTreeStore {
         id: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<Option<NodeRecord>, StoreError>>;
 
-    /// A node's direct children in spawn order, which is the order of their
-    /// numbers, live and archived alike; a side question is no child.
-    fn children<'a>(
-        &'a self,
-        parent: &'a NodeId,
-    ) -> LocalBoxFuture<'a, Result<Vec<NodeRecord>, StoreError>>;
-
-    /// Every subagent of the tree, at any depth, live and closed, in the order
-    /// of their numbers.
-    ///
-    /// It is what a tree that opens keeps of its children
-    /// (`crates/agent-server/src/server/tree.rs`). A side question is no
-    /// subagent.
-    fn subagents(&self) -> LocalBoxFuture<'_, Result<Vec<StoredSubagent>, StoreError>>;
-
     /// Every side question of the tree, live and closed, in the order they were
     /// asked.
     fn sides(&self) -> LocalBoxFuture<'_, Result<Vec<NodeRecord>, StoreError>>;
@@ -221,41 +208,13 @@ pub trait AgentTreeStore {
 
     /// Makes a closed node live again in one commit: a new round, which
     /// starts at `started_at`, and the reopening message, if any, queued in
-    /// its checkpoint; a side question's Retry reopens it with none. A
-    /// `reprofile` replaces the profile, and the setup it gives, that the
-    /// node runs on from this round on.
+    /// its checkpoint; a side question's Retry reopens it with none.
     fn reopen_node<'a>(
         &'a self,
         id: &'a NodeId,
         round: u64,
         started_at: Timestamp,
         message: Option<QueuedMessage>,
-        reprofile: Option<Reprofile>,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
-
-    /// Changes the child `id`'s setup to `setup`, which its profile or its
-    /// parent gives it now (`crates/agent-server/src/server/tree/setups.rs`).
-    fn set_setup<'a>(
-        &'a self,
-        id: &'a NodeId,
-        setup: &'a NodeSetup,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
-
-    /// Changes the child `id`'s placement to `placement`, as `jush agent cwd` asks
-    /// (`crates/agent-server/src/node/mod.rs`).
-    fn set_placement<'a>(
-        &'a self,
-        id: &'a NodeId,
-        placement: &'a Placement,
-    ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
-
-    /// Marks the completion of the node's round `round` delivered, when it
-    /// reached its parent by a path the parent's checkpoint cannot show, or
-    /// the parent needs none. A completion of an earlier round marks nothing.
-    fn mark_delivered<'a>(
-        &'a self,
-        id: &'a NodeId,
-        round: u64,
     ) -> LocalBoxFuture<'a, Result<(), StoreError>>;
 
     /// The conversation's next number of `sequence`. The store records the
@@ -315,6 +274,27 @@ pub trait AgentTreeStore {
     ) -> LocalBoxFuture<'a, Result<Option<Seen>, StoreError>>;
 }
 
+/// Which commands a member still waits for. Job ownership wins even
+/// when two rounds started in the same millisecond. Commands without a
+/// surviving index entry have only their original start time.
+#[derive(Debug, Clone)]
+pub struct CommandScope {
+    pub since: Timestamp,
+    pub jobs: BTreeMap<String, (bool, Option<CommandId>)>,
+}
+
+impl CommandScope {
+    pub fn includes(&self, job: &str, started: Timestamp) -> bool {
+        self.jobs.get(job).map_or(started >= self.since, |(included, _)| *included)
+    }
+
+    /// A result can replace its running command before the watch that
+    /// needs it is saved. The index still knows the assignment then.
+    pub fn previous(&self) -> impl Iterator<Item = &CommandId> {
+        self.jobs.values().filter_map(|(included, command)| command.as_ref().filter(|_| !included))
+    }
+}
+
 /// A command the conversation records running.
 ///
 /// It holds its job on its device, the `shell` call that started it, that call's
@@ -345,9 +325,6 @@ pub struct RunningCommand {
     pub service: bool,
     pub started: Timestamp,
     pub place: Seen,
-    /// What it starts once its device is back, while its start waits for it
-    /// and was never sent (`crates/core-device-access/src/access.rs`).
-    pub unsent: Option<UnsentStart>,
 }
 
 /// What a conversation holds of an ended command: the title of the call
@@ -417,8 +394,7 @@ pub struct NodeRecord {
     /// parent's own when it inherits, as the node last took them.
     ///
     /// None when none were added. The profile or the parent owns them; the
-    /// record keeps what the node runs on while it cannot follow them
-    /// (`crates/agent-server/src/server/tree/setups.rs`).
+    /// record keeps what the node runs on while it cannot follow them.
     pub instructions: Option<String>,
     /// The Context its profile chose, in tokens.
     ///
@@ -470,25 +446,6 @@ pub struct NodeRecord {
     pub side: Option<SideOf>,
 }
 
-/// What a child runs on: the fields of its record its profile chooses, or
-/// its parent gives one that inherits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeSetup {
-    pub model: ModelSelection,
-    pub instructions: Option<String>,
-    pub context_limit: Option<u32>,
-    pub can_spawn_subagents: bool,
-    pub web_search: bool,
-}
-
-/// The profile a reopen moves a node to, none for its parent's, with the
-/// setup it gives now.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reprofile {
-    pub profile: Option<String>,
-    pub setup: NodeSetup,
-}
-
 /// What a side question asks about.
 ///
 /// It holds:
@@ -523,79 +480,10 @@ pub struct Placement {
 }
 
 impl NodeRecord {
-    /// What a child runs on; none for the root and a side question, which
-    /// take their model from elsewhere.
-    pub fn setup(&self) -> Option<NodeSetup> {
-        Some(NodeSetup {
-            model: self.model.clone()?,
-            instructions: self.instructions.clone(),
-            context_limit: self.context_limit,
-            can_spawn_subagents: self.can_spawn_subagents,
-            web_search: self.web_search,
-        })
-    }
-
-    /// The child runs on `setup` from now on.
-    pub fn take_setup(&mut self, setup: NodeSetup) {
-        self.model = Some(setup.model);
-        self.instructions = setup.instructions;
-        self.context_limit = setup.context_limit;
-        self.can_spawn_subagents = setup.can_spawn_subagents;
-        self.web_search = setup.web_search;
-    }
-
     /// Its agent, by its number, as the usage ledger and the command history
     /// count its work: none for a side question, which is no agent.
     pub fn agent(&self) -> Option<u64> {
         self.side.is_none().then_some(self.number)
-    }
-
-    /// A child as the conversation's agents describe it
-    /// (`crates/agent-server/src/server/tree.rs`).
-    ///
-    /// It runs on `model` while it is live, else as it closed, at its own
-    /// placement, whose device it names when that is not the device of `conversation`,
-    /// where the conversation works; with `conversation` unknown, it names
-    /// none. The root, which no node spawned, has none.
-    pub fn child(&self, model: JobModel, conversation: Option<&Placement>, on_path: bool) -> Option<Subagent> {
-        let parent = self.parent.clone()?;
-        Some(Subagent {
-            number: self.number,
-            parent,
-            description: self.description.clone(),
-            profile: self.profile.clone(),
-            profile_unavailable: false,
-            model,
-            round: self.round,
-            forked_from: self.forked_from,
-            state: self
-                .closed
-                .as_ref()
-                .map_or(JobPhase::Running, |close| close.phase.job_phase()),
-            started_at: self.started_at,
-            ended_at: self.closed.as_ref().map(|close| close.at),
-            cwd: self.own_placement().directory.clone(),
-            device: self.elsewhere(conversation).map(str::to_owned),
-            on_path,
-        })
-    }
-
-    /// A child's own placement.
-    ///
-    /// # Panics
-    ///
-    /// For the root and a side question, which have none.
-    pub fn own_placement(&self) -> &Placement {
-        self.placement.as_ref().expect("a child's record names its placement")
-    }
-
-    /// The device of a child's device when it is not the device of
-    /// `conversation`, where the conversation works; none when it is, for
-    /// `conversation` unknown, and for a node that has no place of its own.
-    pub fn elsewhere(&self, conversation: Option<&Placement>) -> Option<&str> {
-        let own = self.placement.as_ref()?.device.as_deref()?;
-        let conversation = conversation?;
-        (conversation.device.as_deref() != Some(own)).then_some(own)
     }
 
     /// The record of a conversation's root, whose id is the conversation's:
@@ -653,6 +541,9 @@ impl ClosePhase {
     }
 }
 
+/// An error with this code records an unfinished turn, not a model result.
+pub const INTERRUPTED_CODE: &str = "interrupted";
+
 /// The state row of a node's checkpoint: everything the session saves
 /// beside its transcript rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
@@ -662,6 +553,10 @@ pub struct CheckpointState {
     /// under a running turn.
     #[garde(skip)]
     pub phase: SessionPhase,
+    /// An older checkpoint can't prove which opening wrote an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(dive)]
+    pub progress: Option<ExecutionProgress>,
     /// The queued messages, in the order they run.
     #[garde(dive)]
     pub queue: Vec<QueuedMessage>,
@@ -705,6 +600,7 @@ impl CheckpointState {
     pub fn idle(model: ModelSelection) -> Self {
         Self {
             phase: SessionPhase::Idle,
+            progress: None,
             queue: Vec::new(),
             agent_inputs: Vec::new(),
             reports: Vec::new(),
@@ -721,6 +617,7 @@ impl CheckpointState {
     /// a node a seed starts is.
     pub fn is_fresh(&self) -> bool {
         self.phase == SessionPhase::Idle
+            && self.progress.is_none()
             && self.queue.is_empty()
             && self.agent_inputs.is_empty()
             && self.reports.is_empty()
@@ -764,6 +661,71 @@ impl Watch {
     }
 }
 
+pub use jush_shared_types::InputGuard;
+
+/// What an execution's owner recorded before the session took the input.
+/// A required message must itself run. A planned opening can yield to
+/// another queued input if it was never written before a crash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionInput {
+    Required(TurnId),
+    Planned(TurnId),
+}
+
+impl ExecutionInput {
+    pub fn id(&self) -> &TurnId {
+        match self { Self::Required(id) | Self::Planned(id) => id }
+    }
+}
+
+/// The opening an owner admitted. Its first request can yield without
+/// an end. A later result must still include the work done before it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExecutionProgress {
+    #[garde(dive)]
+    pub guard: InputGuard,
+    #[garde(skip)]
+    pub first: TurnId,
+    #[garde(skip)]
+    pub step: ExecutionStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum ExecutionStep {
+    Request,
+    End(BlockId),
+    /// A timer had fired when this queue was saved. It gives the queue
+    /// no permission to run, but the old failure can't take it on restore.
+    QueueAfterRetry(BlockId),
+}
+
+impl ExecutionProgress {
+    pub fn end(&self) -> Option<&BlockId> {
+        match &self.step {
+            ExecutionStep::Request => None,
+            ExecutionStep::End(id) | ExecutionStep::QueueAfterRetry(id) => Some(id),
+        }
+    }
+}
+
+/// The kind checked at admission. An ordinary letter and a requested reply
+/// can have the same wire event. A restart must not infer one from the other.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InputPurpose {
+    #[default]
+    Message,
+    Requested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(dive)]
+        guard: Option<InputGuard>,
+    },
+    Append,
+    Report,
+}
+
 /// An agent message the session admitted and has not yet written into its
 /// transcript (`crates/agent-session/src/input.rs`). Its id and
 /// body live only in the message.
@@ -778,6 +740,9 @@ pub struct PendingAgentInput {
     pub model: ModelSelection,
     #[garde(dive)]
     pub message: AgentMessage,
+    #[serde(default)]
+    #[garde(dive)]
+    pub purpose: InputPurpose,
 }
 
 /// The receipt of an accepted edit.
@@ -843,8 +808,53 @@ pub struct EarlierRows {
     pub last_user_input: Option<Block>,
     /// The last of [`Kind::Work`].
     pub last_work: Option<Block>,
+    /// Whether the last turn is the user's to hear of, as the last block that
+    /// decides it says ([`work_of`]).
+    pub asked: bool,
     /// The last of [`Kind::Record`].
     pub last_record: Option<Block>,
+}
+
+/// The turn a block of a turn's input belongs to.
+pub fn turn_of(block: &Block) -> Option<&TurnId> {
+    match block {
+        Block::User(block) => Some(&block.turn_id),
+        Block::Context(block) => Some(&block.turn_id),
+        Block::ReasoningUpdate(block) => Some(&block.turn_id),
+        Block::Wakeup(block) => Some(&block.turn_id),
+        Block::Steer(block) => Some(&block.turn_id),
+        Block::AgentMessage(block) => Some(&block.turn_id),
+        Block::Resume(block) => Some(&block.turn_id),
+        _ => None,
+    }
+}
+
+/// What a block of a turn's input says of whose work the turn does, which
+/// decides whether the turn's end marks the conversation unread and notifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Work {
+    /// The turn the block opens or joins is the user's to hear of, or is not:
+    /// the user's own message or steer makes it so, and a schedule's message
+    /// as the schedule says.
+    Is(bool),
+    /// The turn is not when the block, another conversation's message or its
+    /// notice that it finished, opens it; a turn it joins stays whose it was.
+    OthersIfOpening,
+}
+
+/// What `block` says of whose work its turn does. None for one that leaves
+/// it: a command's report, a subagent's message or a resume goes on with the
+/// work of the turn before it, and a schedule's message that marks nothing
+/// leaves the turn it joins.
+pub fn work_of(block: &Block) -> Option<Work> {
+    match block {
+        Block::User(user) => Some(Work::Is(user.sent_by.as_ref().is_none_or(|sender| sender.unread))),
+        Block::Steer(steer) => steer.sent_by.as_ref().is_none_or(|sender| sender.unread).then_some(Work::Is(true)),
+        Block::AgentMessage(message) if matches!(message.message.event, AgentMessageEvent::Plugin { continues: false, .. }) => {
+            Some(Work::OthersIfOpening)
+        }
+        _ => None,
+    }
 }
 
 /// A node's first blocks as rows a new node starts with
@@ -877,6 +887,9 @@ pub enum Kind {
     /// `agent_message` that is an explicit message or a notice of an end
     /// that opened its turn, or a `wakeup` that opened its turn.
     Work,
+    /// A block that may say whose work its turn does ([`work_of`]): a `user`
+    /// block, a `steer` or an `agent_message`.
+    Asking,
     /// A `user` block, where a request begins.
     User,
     /// A `tool_call` block.
@@ -887,6 +900,8 @@ pub enum Kind {
     Text,
     /// A completed `text`, one a Fork may end at.
     CompletedText,
+    /// An `error` block, including a failure outside a turn.
+    Error,
     /// A block that ended a turn: a `response`, an `error` inside one, or an
     /// `abort` no Resume continued. A failed `compact` ends no turn, and a
     /// stop that a Resume continued ended the turn only until the Resume.
@@ -907,9 +922,11 @@ impl Kind {
             Self::Input => &["user", "context", "wakeup", "steer", "agent_message", "resume"],
             Self::UserInput => &["user", "steer", "agent_message"],
             Self::Work => &["user", "steer", "agent_message", "wakeup"],
+            Self::Asking => &["user", "steer", "agent_message"],
             Self::User => &["user"],
             Self::ToolCall | Self::ExecutingCall => &["tool_call"],
             Self::Text | Self::CompletedText => &["text"],
+            Self::Error => &["error"],
             Self::TurnEnd => &["response", "error", "abort"],
             Self::Record => &[
                 "user", "context", "wakeup", "steer", "resume", "abort", "thinking", "opaque", "text",
@@ -943,6 +960,7 @@ impl Kind {
                 _ => false,
             },
             Self::Work => block.labels().is_some(),
+            Self::Asking => matches!(block, Block::User(_) | Block::Steer(_) | Block::AgentMessage(_)),
             Self::User => matches!(block, Block::User(_)),
             Self::ToolCall => matches!(block, Block::ToolCall(_)),
             Self::ExecutingCall => {
@@ -950,6 +968,7 @@ impl Kind {
             }
             Self::Text => matches!(block, Block::Text(_)),
             Self::CompletedText => matches!(block, Block::Text(text) if text.forkable),
+            Self::Error => matches!(block, Block::Error(_)),
             Self::TurnEnd => match block {
                 Block::Response(_) => true,
                 Block::Error(error) => !error.outside_turn,
@@ -975,6 +994,9 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointUpdate {
     pub state: CheckpointState,
+    /// A waiting schedule message can disappear without leaving a block.
+    /// Keep its receipt with the removal, outside the session's live state.
+    pub withdrawn_schedules: Vec<TurnId>,
     /// The changed blocks by position, ascending.
     pub changed_blocks: Vec<(usize, Block)>,
     /// How many blocks the path has.
@@ -987,26 +1009,6 @@ pub struct CheckpointUpdate {
     /// edit or Regenerate makes; otherwise it stands in for what it
     /// replaces.
     pub version: bool,
-}
-
-/// A subagent as the store holds it (`crates/agent-server/src/server/tree.rs`).
-///
-/// It holds its record and whether the call that started it is on its
-/// parent's current path, which a child no call started is.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoredSubagent {
-    pub record: NodeRecord,
-    pub started_on_path: bool,
-}
-
-impl StoredSubagent {
-    /// What the subagent runs on, its record's selection.
-    pub fn model(&self) -> &ModelSelection {
-        self.record
-            .model
-            .as_ref()
-            .expect("a stored subagent is a child, whose record names its model")
-    }
 }
 
 /// What a switch of versions made current: the path from `from`, the place

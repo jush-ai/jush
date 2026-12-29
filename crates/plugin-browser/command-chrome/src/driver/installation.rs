@@ -17,8 +17,7 @@
 //! libraries and fonts Chrome needs.
 //!
 //! - Shipping the libraries means no package manager and no root, only glibc
-//!   2.28 or newer. A device below it fails the installation saying what it has
-//!   and needs.
+//!   2.28 or newer, which this program needs to start as well.
 //! - Chrome finds the runtime through its own environment alone (`launch`). Set
 //!   for the runner or a shell, its libraries would load into the device's own
 //!   programs.
@@ -40,13 +39,9 @@ use jush_command_protocol::{
 use jush_command_sdk::Artifacts;
 use tokio::sync::{mpsc, watch};
 
-use crate::driver::glibc::{self, GlibcVersion};
 use crate::driver::launch::Runtime;
 use crate::driver::operation::{BrowserError, Result};
 use crate::driver::text;
-
-/// Reads the device's glibc version, none on a device without glibc.
-type GlibcReader = dyn Fn() -> std::io::Result<Option<GlibcVersion>> + Send + Sync;
 
 /// The Chrome a resident starts, through the runner that installs it.
 /// Cloning shares the one source.
@@ -58,7 +53,6 @@ pub struct Chrome {
     swept: Arc<watch::Sender<bool>>,
     /// The target whose archives the device takes: this program's own.
     target: &'static str,
-    glibc: Arc<GlibcReader>,
 }
 
 impl Default for Chrome {
@@ -67,7 +61,6 @@ impl Default for Chrome {
             artifacts: Arc::new(watch::Sender::new(None)),
             swept: Arc::new(watch::Sender::new(false)),
             target: host_target(),
-            glibc: Arc::new(glibc::device),
         }
     }
 }
@@ -91,9 +84,8 @@ impl Chrome {
     }
 
     /// Installs the pinned release for `invocation`, and on Linux the
-    /// pinned runtime, unless the device has them; a Linux device with too old
-    /// a glibc installs nothing. The lines that say how the downloads go
-    /// reach `lines`.
+    /// pinned runtime, unless the device has them. The lines that say how the
+    /// downloads go reach `lines`.
     pub async fn install(
         &self,
         invocation: &str,
@@ -102,9 +94,6 @@ impl Chrome {
         let release = release()?;
         let platform = platform(&release, self.target)?;
         let runtime = release.runtime_archives(self.target);
-        if runtime.is_some() {
-            self.check_glibc().await?;
-        }
         let source = self.source()?;
         let title = release.title();
         let chrome = ArtifactInstall {
@@ -131,21 +120,6 @@ impl Chrome {
             browser: title,
             path: path.to_string_lossy().into_owned(),
         })
-    }
-
-    /// Fails unless the device's glibc is one the runtime runs on, read on
-    /// the blocking pool: the check reads the loader.
-    async fn check_glibc(&self) -> Result<()> {
-        let glibc = self.glibc.clone();
-        let found = tokio::task::spawn_blocking(move || glibc()).await??;
-        if found.is_some_and(|found| found >= glibc::OLDEST) {
-            return Ok(());
-        }
-        let found = found.map_or_else(|| "none".to_owned(), |found| found.to_string());
-        Err(BrowserError::Installation(format!(
-            "Chrome on Linux needs glibc {} or newer; this device has {found}",
-            glibc::OLDEST
-        )))
     }
 
     /// The pinned release to start, and on Linux the pinned runtime, when

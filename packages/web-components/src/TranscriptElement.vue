@@ -37,7 +37,7 @@ const props = defineProps<{
 
 const host = useHost() as JushTranscript
 const { shown: transcript } = host
-const { state, subagents, subagent, phase, activity, resuming } = transcript
+const { state, subagent, phase, activity, resuming } = transcript
 
 const shown = computed(() => shownWindow(state.history, null))
 const edges = computed(() => windowEdges(state.history, shown.value))
@@ -87,9 +87,9 @@ function chooseAgent(node: string): void {
   host.dispatchEvent(new CustomEvent('agent', { detail: { node } }))
 }
 provideMessageAgents(() => ({
-  find: (number) => findAgent(subagents.value, number),
+  find: (number) => findAgent(state.subagents, number),
   open: (number) => {
-    const agent = subagents.value.find((candidate) => candidate.number === number)
+    const agent = state.subagents.find((candidate) => candidate.number === number)
     if (agent) {
       chooseAgent(agent.id)
     }

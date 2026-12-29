@@ -1,6 +1,38 @@
 {
   "window": { "name": "Simuladores" },
-  "open": { "listFailed": "Não foi possível carregar os simuladores", "loading": "Carregando simuladores…", "none": "Nenhum simulador", "here": "Aberto", "running": "Em execução", "elsewhere": "Outra conversa está com ele aberto.", "unavailable": "Indisponível", "opening": "Abrindo {name}…", "booting": "Iniciando {name}…" },
+  "open": { "listFailed": "Não foi possível carregar os simuladores", "loading": "Carregando simuladores…", "none": "Nenhum simulador", "here": "Aberto", "running": "Em execução", "elsewhere": "Outra conversa está com ele aberto.", "unavailable": "Indisponível", "opening": "Abrindo {name}…", "booting": "Iniciando {name}…", "phoneScreen": "Tela do celular", "newVirtualDisplay": "Nova tela virtual" },
+  "virtualDisplay": { "name": "{phone} · Tela virtual {number}", "new": "{phone} · Tela virtual" },
+  "settings": {
+    "keywords": "simulador, emulador, celular, Android, iPhone, entrada humana, tocar, deslizar, digitar, human input",
+    "humanInput": "Entrada humana",
+    "humanInputDescription": "O agente e o Skydive tocam, deslizam e digitam no ritmo e com os movimentos de uma pessoa. Vale para os dispositivos abertos a partir de agora.",
+    "connectPhone": "Conectar um celular…",
+    "phonesOn": "Celulares em {device}",
+    "loadingPhones": "Carregando celulares…",
+    "phonesFailed": "Não foi possível carregar os celulares",
+    "noPhones": "Nenhum celular",
+    "disconnect": "Desconectar",
+    "trouble": { "unauthorized": "Permita a depuração no celular", "offline": "Offline", "not-answering": "Não responde" }
+  },
+  "connect": {
+    "title": "Conectar um celular a {device}",
+    "way": "Forma de conexão",
+    "qrCode": "QR Code",
+    "pairingCode": "Código de pareamento",
+    "address": "Endereço",
+    "qrCodeHint": "No celular, abra “Opções do desenvolvedor › Depuração por Wi-Fi › Parear o dispositivo com um QR code”. O celular e {device} precisam estar na mesma rede.",
+    "waiting": "Aguardando o celular…",
+    "scanFailed": "Não foi possível parear o celular. Tente novamente e escaneie o novo QR Code.",
+    "pairingCodeHint": "No celular, abra “Opções do desenvolvedor › Depuração por Wi-Fi › Parear o dispositivo com um código de pareamento” e digite o que aparece.",
+    "addressHint": "Para um celular já pareado. Digite o endereço IP e a porta que aparecem em “Depuração por Wi-Fi”.",
+    "pairedHint": "O celular está pareado, mas {device} não o encontrou na rede. Digite o endereço IP e a porta que aparecem em “Depuração por Wi-Fi”.",
+    "addressField": "Endereço IP e porta",
+    "badAddress": "Digite o endereço IP e a porta como aparecem no celular.",
+    "badCode": "Digite os seis dígitos que aparecem no celular.",
+    "cancel": "Cancelar",
+    "retry": "Tentar novamente",
+    "connect": "Conectar"
+  },
   "platforms": { "ios": "iOS", "android": "Android" },
   "toolbar": {
     "rotateLeft": "Girar para a esquerda",
@@ -45,7 +77,9 @@
     "control": "O simulador não conseguiu fazer isso",
     "open": "Não foi possível abrir o simulador",
     "save": "Não foi possível salvar o arquivo",
-    "deviceFilesUnreachable": "Os arquivos do dispositivo não estão acessíveis agora."
+    "deviceFilesUnreachable": "Os arquivos do dispositivo não estão acessíveis agora.",
+    "setHumanInput": "Não foi possível alterar a entrada humana",
+    "disconnectPhone": "Não foi possível desconectar o celular"
   },
   "reasons": {
     "invalid_input": "O simulador não aceita isso.",
@@ -62,6 +96,9 @@
     "io_error": "Não foi possível gravar o arquivo no dispositivo.",
     "driver_error": "O simulador não conseguiu fazer isso.",
     "device_lost": "O simulador parou.",
+    "adb_missing": "Este dispositivo não tem adb.",
+    "pairing_failed": "O celular não aceitou o código. Gere um novo no celular e tente novamente.",
+    "phone_unreachable": "O dispositivo não consegue acessar esse celular. Verifique se os dois estão na mesma rede e se o celular permite depuração.",
     "cancelled": "A solicitação foi cancelada.",
     "mobile_unavailable": "Os simuladores não conseguiram iniciar neste dispositivo.",
     "capture_failed": "Não foi possível mostrar a tela do simulador.",

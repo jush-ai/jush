@@ -59,5 +59,5 @@
     "timedOut": "La commande a duré plus de 60 secondes",
     "commandFailed": "La commande a échoué : {message}"
   },
-  "mark": "Des planifications réveillent cette conversation"
+  "mark": "Contient des planifications"
 }

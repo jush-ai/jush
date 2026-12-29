@@ -5,11 +5,13 @@
 //! The core stores none, so the server gives it the whole list as it opens
 //! and at each change ([`give`]).
 
+use std::collections::BTreeSet;
+
 use jush_backend_cloud::user_core::CloudOfCore as _;
 use jush_backend_product_store::port_forwards::{PortForwardRecord, PortForwardRefusal};
 use jush_core::Core;
 use jush_core_store::StorageError;
-use jush_web_api_protocol::ids::PortForwardId;
+use jush_web_api_protocol::ids::{DeviceId, PortForwardId};
 use jush_web_api_protocol::port_forwards::{PortForward, PortForwardDto, PortForwardPatch, PortForwardState};
 
 use crate::list::ConversationList;
@@ -33,21 +35,39 @@ pub async fn port_forwards(core: &Core) -> Result<Vec<PortForwardDto>, StorageEr
 }
 
 /// Makes a forward from its defaults with `patch` over them, listening by
-/// default on the user's first paired device, or else on the Cloud.
+/// default on the user's first paired device that is not restricted, or else
+/// on the Cloud.
 pub async fn create(core: &Core, patch: PortForwardPatch) -> Result<PortForwardDto, PortForwardError> {
     let store = ConversationList::of(core).store();
+    let restricted = restricted_devices(core).await?;
     // The paired devices come first.
-    let first = match store.devices().await?.into_iter().next() {
+    let first = match store.devices().await?.into_iter().find(|device| !restricted.contains(&device.id)) {
         Some(device) => device.id,
         None => core.cloud_core().cloud_device().await?.id,
     };
-    let stored = store.create_port_forward(first, patch).await??;
+    let stored = store.create_port_forward(first, patch, restricted).await??;
     changed(core, stored).await
 }
 
 pub async fn change(core: &Core, id: PortForwardId, patch: PortForwardPatch) -> Result<PortForwardDto, PortForwardError> {
-    let stored = ConversationList::of(core).store().change_port_forward(id, patch).await??;
+    let restricted = restricted_devices(core).await?;
+    let stored = ConversationList::of(core).store().change_port_forward(id, patch, restricted).await??;
     changed(core, stored).await
+}
+
+/// The devices that open no connection to another one, as the core has them.
+async fn restricted_devices(core: &Core) -> Result<BTreeSet<DeviceId>, StorageError> {
+    let devices = core.store().devices().await?;
+    Ok(devices.into_iter().filter(|device| device.restricted).map(|device| device.id).collect())
+}
+
+/// `device` was restricted: the forwards it listens for, which no longer run,
+/// are turned off.
+pub(crate) async fn restricted(core: &Core, device: &DeviceId) -> Result<(), StorageError> {
+    if ConversationList::of(core).store().turn_off_port_forwards(device.clone()).await? {
+        give(core).await?;
+    }
+    Ok(())
 }
 
 /// Removes a forward: its listener closes and its connections end.

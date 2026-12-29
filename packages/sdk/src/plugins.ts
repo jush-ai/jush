@@ -9,14 +9,27 @@
  * const jush = await Jush.start({ plugins: [browser, file, web, chat] })
  * ```
  *
- * Each is its id alone: the process runs its code
+ * Each registers by id: the process runs its code
  * (`crates/built-in-plugins/src/lib.rs`), and the SDK's package holds its
  * programs for devices.
  */
+import { routesOfCore, type Core } from './core'
+import { subagentSettings, type Subagents } from './settings'
+import { team, type Team } from './subagents'
 import { routesOf, type Conversation } from './conversation'
 import { conversationChanges, type ConversationChanges } from './files'
 import { conversationWidgets, type ConversationWidgets } from './widgets'
 import type { BuiltInPlugin } from './plugin'
+
+/** `jush agent`: an agent can delegate work and receive reports. */
+export const subagents: BuiltInPlugin & {
+  settings(core: Core): Subagents
+  of(conversation: Conversation): Team
+} = {
+  builtIn: 'subagents',
+  settings: (core) => subagentSettings(routesOfCore(core)),
+  of: team,
+}
 
 /** `jush file edit` and `jush file view`: agents change files and look at media. */
 export const file: BuiltInPlugin = { builtIn: 'file' }
@@ -29,6 +42,9 @@ export const browser: BuiltInPlugin = { builtIn: 'browser' }
 
 /** `jush mobile`: agents drive iOS simulators and Android emulators. */
 export const mobile: BuiltInPlugin = { builtIn: 'mobile' }
+
+/** `jush skydive`: agents hand a screen task to a real-time operator. */
+export const skydive: BuiltInPlugin = { builtIn: 'skydive' }
 
 /** `jush image`: agents make images with the core's providers. */
 export const image: BuiltInPlugin = { builtIn: 'image' }

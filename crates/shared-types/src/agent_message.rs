@@ -12,7 +12,9 @@
 //!   asked the same way;
 //! - the user's move of the conversation, which the user tells the root of;
 //! - Jush's notice that a move the agent asked for failed
-//!   (`crates/core-device-access/src/transition.rs`).
+//!   (`crates/core-device-access/src/transition.rs`);
+//! - a plugin's notice of what happened in it without the agent
+//!   (`PluginPort::tell_agent` in `crates/plugin-interface/src/port.rs`).
 //!
 //! It is structured input, neither a human message nor the receiving agent's
 //! output. The supervisor supplies the sender from the invoking node, so a
@@ -44,7 +46,7 @@ pub struct AgentMessage {
     /// one the plugin gave it; a permission decision's is
     /// `permission:<request id>`; a move the user told of `moved:<revision>`,
     /// the execution-context revision the move made; a failed move's
-    /// `move-failed:<move id>`.
+    /// `move-failed:<move id>`; a plugin notice's `plugin:<plugin id>:<notice id>`.
     #[garde(custom(names_completed_round(&self.sender, &self.event)))]
     pub id: BlockId,
     /// The agent that sent it; none for a plugin's message, the user's
@@ -87,6 +89,21 @@ pub struct AgentMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub assignment_id: Option<TurnId>,
+}
+
+const APPEND_PREFIX: &str = "agent:";
+
+impl AgentMessage {
+    pub fn append_id(job: &str, invocation: &str) -> BlockId {
+        BlockId::try_from(format!("{APPEND_PREFIX}{job}:{invocation}")).expect("an append ID is not empty")
+    }
+
+    /// The checkpoint format identifies a message to an existing
+    /// assignment by the same prefix that `append_id` writes.
+    pub fn is_append(&self) -> bool {
+        matches!(self.event, AgentMessageEvent::Message {} | AgentMessageEvent::Plugin { .. })
+            && self.id.as_str().starts_with(APPEND_PREFIX)
+    }
 }
 
 /// Who sent an agent message.
@@ -195,14 +212,30 @@ pub enum AgentMessageEvent {
         #[garde(skip)]
         code: Option<String>,
     },
+    /// A plugin's notice of what happened in it without the agent, such as
+    /// a task the user went on with in its window; the receipt row says that
+    /// it is from `plugin`, and names `subject`.
+    PluginNotice {
+        /// The plugin's name as Settings shows it: `Skydive`.
+        #[garde(length(min = 1))]
+        plugin: String,
+        /// What the notice is about, by the name the user knows it by:
+        /// `Browser t1`.
+        #[garde(length(min = 1))]
+        subject: String,
+    },
 }
 
 impl AgentMessageEvent {
     /// Whether the user or Jush sends it rather than an agent: a permission
-    /// decision, a move the user told of or a failed move, which wake the
-    /// recipient while it is idle even after the user stopped its last turn.
+    /// decision, a move the user told of, a failed move or a plugin's notice,
+    /// which wake the recipient while it is idle even after the user stopped
+    /// its last turn.
     pub fn is_from_product(&self) -> bool {
-        matches!(self, Self::Permission { .. } | Self::Moved { .. } | Self::MoveFailed { .. })
+        matches!(
+            self,
+            Self::Permission { .. } | Self::Moved { .. } | Self::MoveFailed { .. } | Self::PluginNotice { .. }
+        )
     }
 }
 

@@ -6,9 +6,8 @@
 //!   and the user's own stays.
 //! - An archived conversation changes in nothing but its restore and its
 //!   deletion.
-//! - A conversation is unread while the latest turn the user asked for ended
-//!   after the output the user last acknowledged, and it needs the user while
-//!   a call waits that the user has not read.
+//! - A conversation is unread until the user acknowledges its latest
+//!   answer, failure or notification. Calls that wait have their own mark.
 
 use std::collections::BTreeSet;
 
@@ -17,6 +16,7 @@ use jush_core_store::columns::decode;
 use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::{ConversationId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::listed::UnreadEnd;
+use jush_web_api_protocol::projects::PoolMemberSummary;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::places::join;
@@ -28,6 +28,12 @@ const TABLE: &str = "conversations";
 /// A conversation as the list keeps it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedRecord {
+    pub member: bool,
+    pub listed: bool,
+    /// A private member is archived with its root and marks that root
+    /// unread. A shared worker has no such root, even while on loan.
+    pub private_root: Option<ConversationId>,
+    pub pool: Option<PoolMemberSummary>,
     pub id: ConversationId,
     /// The workspace it is in.
     pub workspace: WorkspaceId,
@@ -40,12 +46,12 @@ pub struct ListedRecord {
     /// The project it is in (`places.rs`), deleted or not; none outside
     /// projects.
     pub project: Option<ConversationProject>,
-    /// The output revision the user last acknowledged; it only moves
-    /// forward.
+    /// The last revision the user acknowledged, notifications included.
     pub read_revision: u64,
-    /// The latest end of a turn the user asked for, which alone marks the
-    /// conversation unread, while it is above `read_revision`.
-    pub asked_end: AskedEnd,
+    /// The latest answer, failure or explicit notification.
+    pub unread_revision: u64,
+    pub unread_failed: bool,
+    notified: u64,
     /// When the newest wait for the user that the user has read was said.
     pub waits_read_at: Option<Timestamp>,
     /// The revision of the conversation's draft, 0 before its first save.
@@ -62,10 +68,20 @@ impl ListedRecord {
         self.archived_at.is_some()
     }
 
-    /// How a turn the user asked for and has not read ended.
+    /// A notification can follow an acknowledgement of the latest output.
+    pub fn revision(&self, output: u64) -> u64 {
+        output + self.notified
+    }
+
+    fn notification_owner(self) -> Option<ConversationId> {
+        if self.member { self.private_root } else { Some(self.id) }
+    }
+
+    /// What the user has not read yet.
     pub fn unread(&self) -> Option<UnreadEnd> {
-        let end = if self.asked_end.failed { UnreadEnd::Failed } else { UnreadEnd::Answered };
-        (self.asked_end.revision > self.read_revision).then_some(end)
+        if self.member { return None }
+        let end = if self.unread_failed { UnreadEnd::Failed } else { UnreadEnd::Answered };
+        (self.unread_revision > self.read_revision).then_some(end)
     }
 
     /// How many of `waits`, when each was said, the user has not read.
@@ -75,6 +91,13 @@ impl ListedRecord {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    Advanced,
+    Unchanged,
+    BeyondCurrent,
+}
+
 /// The project a conversation is in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationProject {
@@ -82,16 +105,6 @@ pub struct ConversationProject {
     /// The name git gave the linked worktree of the project's repository it
     /// works in; none in the project's own directory.
     pub worktree: Option<String>,
-}
-
-/// The end of a turn the user asked for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct AskedEnd {
-    /// The conversation's output revision at the rest after it; 0 before
-    /// the first.
-    pub revision: u64,
-    /// Whether it ended with an error rather than an answer.
-    pub failed: bool,
 }
 
 /// What a new row holds.
@@ -130,8 +143,8 @@ pub enum RowOutcome {
 const ORDER: &str = "archived_at DESC, pinned DESC, sort_order, id";
 
 const COLUMNS: &str = "conversation.id AS id, conversation.workspace_id AS workspace_id, title,
-     archived_at, pinned, sort_order, read_revision, asked_end_revision, asked_end_failed, waits_read_at,
-     member.project_id AS project_id,
+     archived_at, pinned, sort_order, read_revision, unread_revision, unread_failed, notified, waits_read_at,
+     is_member, listed, root_id, pool, coalesce(conversation.home, member.project_id) AS project_id,
      (SELECT worktree.name FROM directory_worktrees worktree JOIN projects project ON project.id = member.project_id
       WHERE worktree.device_id = member.device_id AND worktree.path = project.path
         AND worktree.worktree_path = member.path AND project.path <> member.path
@@ -140,23 +153,32 @@ const COLUMNS: &str = "conversation.id AS id, conversation.workspace_id AS works
      COALESCE((SELECT saved_revision FROM conversation_drafts WHERE conversation_id = conversation.id), 0) AS saved_revision,
      (SELECT count(*) FROM saved_messages
       WHERE conversation_id = conversation.id
-         OR project_id = (SELECT id FROM projects WHERE id = member.project_id AND saved_scope = 'project')) AS saved";
+         OR project_id = (SELECT id FROM projects WHERE id = coalesce(conversation.home, member.project_id) AND saved_scope = 'project')) AS saved";
 
-const FROM: &str = "conversations conversation LEFT JOIN members member ON member.conversation_id = conversation.id";
+const FROM: &str = "entries conversation LEFT JOIN members member ON member.conversation_id = conversation.id";
 
 impl ProductStore {
     /// The conversations: archived (`Some(true)`), active (`Some(false)`), or
     /// both in one snapshot (`None`), the active ones first, in their order:
     /// the sidebar's, or last archived first.
     pub async fn conversations(&self, archived: Option<bool>) -> Result<Vec<ListedRecord>, StorageError> {
+        self.rows(archived, false).await
+    }
+
+    /// The roots and live pool workers, in the order of `conversation_order`.
+    pub async fn sidebar(&self, archived: Option<bool>) -> Result<Vec<ListedRecord>, StorageError> {
+        self.rows(archived, true).await
+    }
+
+    async fn rows(&self, archived: Option<bool>, workers: bool) -> Result<Vec<ListedRecord>, StorageError> {
         self.placed(None, move |connection, _| {
             connection
                 .prepare_cached(&format!(
                     "SELECT * FROM (SELECT {COLUMNS} FROM {FROM})
-                     WHERE ?1 IS NULL OR (archived_at IS NOT NULL) = ?1
+                     WHERE listed AND (?2 OR NOT is_member) AND (?1 IS NULL OR (archived_at IS NOT NULL) = ?1)
                      ORDER BY archived_at IS NOT NULL, {ORDER}"
                 ))?
-                .query_map([archived], |row| Ok(listed_row(row)))?
+                .query_map(params![archived, workers], |row| Ok(listed_row(row)))?
                 .map(|row| row?)
                 .collect()
         })
@@ -172,9 +194,9 @@ impl ProductStore {
     /// them: the active ones in the sidebar's order, then the archived ones,
     /// the last archived first.
     pub async fn conversation_order(&self) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(|connection, _| {
+        self.placed(None, |connection, _| {
             connection
-                .prepare_cached(&format!("SELECT id FROM conversations ORDER BY archived_at IS NOT NULL, {ORDER}"))?
+                .prepare_cached(&format!("SELECT id FROM entries WHERE listed ORDER BY archived_at IS NOT NULL, {ORDER}"))?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .map(|id| decode(TABLE, "id", ConversationId::try_from(id?)))
                 .collect()
@@ -186,7 +208,7 @@ impl ProductStore {
     /// the core makes the conversation; one that is there stays as it is,
     /// whatever `row` says.
     pub async fn add_conversation(&self, id: ConversationId, row: NewRow) -> Result<RowMade, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(Some(&id.clone()), move |connection, _| {
             let transaction = connection.transaction()?;
             if archived(&transaction, &id)?.is_some() {
                 return Ok(RowMade::Exists);
@@ -206,10 +228,10 @@ impl ProductStore {
     /// title with " (Fork)", or none where the source has none. Answers
     /// whether it did; a row that is there stays.
     pub async fn add_fork(&self, fork: ConversationId, source: ConversationId) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(Some(&source.clone()), move |connection, _| {
             let transaction = connection.transaction()?;
             let of: Option<(String, String)> = transaction
-                .query_row("SELECT workspace_id, title FROM conversations WHERE id = ?1", [source.as_str()], |row| {
+                .query_row("SELECT workspace_id, title FROM entries WHERE id = ?1", [source.as_str()], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })
                 .optional()?;
@@ -231,7 +253,7 @@ impl ProductStore {
     /// Removes the row of the conversation `id`, with its draft, what it
     /// saved for later and its suggested replies.
     pub async fn remove_conversation(&self, id: ConversationId) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
+        self.changing(move |connection, _| {
             connection.execute("DELETE FROM conversations WHERE id = ?1", [id.as_str()])?;
             Ok(())
         })
@@ -242,7 +264,7 @@ impl ProductStore {
     /// works in is in the sidebar, made or brought back when it was not.
     /// Answers whether it was.
     pub async fn conversation_made(&self, id: ConversationId) -> Result<bool, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let made = join(&transaction, &id, now)?;
             transaction.commit()?;
@@ -255,7 +277,7 @@ impl ProductStore {
     /// project there, made or brought back when the sidebar had none, with
     /// what it saved for later where that project keeps such messages.
     pub async fn conversation_moved(&self, id: ConversationId) -> Result<ProjectsChanged, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
             let projects = archived(&transaction, &id)? == Some(false) && join(&transaction, &id, now)?;
             let mut changed = crate::saved::moved(&transaction, &id, now)?;
@@ -291,7 +313,7 @@ impl ProductStore {
         id: ConversationId,
         change: impl FnOnce(&Connection, &ConversationId) -> rusqlite::Result<usize> + Send + 'static,
     ) -> Result<RowOutcome, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(Some(&id.clone()), move |connection, _| {
             let transaction = connection.transaction()?;
             Ok(match archived(&transaction, &id)? {
                 None => RowOutcome::Missing,
@@ -306,14 +328,21 @@ impl ProductStore {
         .await
     }
 
-    /// Archives those of the conversations `ids` that are not archived, all
-    /// at one moment; answers them.
-    pub async fn archive_conversations(&self, ids: Vec<ConversationId>) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(move |connection, now| {
+    /// The conversations the core must hold before it archives these roots.
+    /// Active pools are independent, including their past workers.
+    pub async fn archive_group(&self, roots: Vec<ConversationId>) -> Result<Vec<ConversationId>, StorageError> {
+        self.placed(None, move |db, _| archive_group(db, roots)).await
+    }
+
+    /// A new private member or a change in sharing invalidates the holds.
+    /// Only the root records the archive.
+    pub async fn archive_conversation(&self, id: ConversationId, held: Vec<ConversationId>) -> Result<bool, StorageError> {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
-            let archived = archive(&transaction, ids, now)?;
+            if archive_group(&transaction, vec![id.clone()])? != held { return Ok(false) }
+            if archive(&transaction, vec![id], now)?.is_empty() { return Ok(false) }
             transaction.commit()?;
-            Ok(archived)
+            Ok(true)
         })
         .await
     }
@@ -323,9 +352,9 @@ impl ProductStore {
     /// the project or brought it back; none when the list has no such
     /// conversation.
     pub async fn restore_conversation(&self, id: ConversationId) -> Result<Option<bool>, StorageError> {
-        self.placed(None, move |connection, now| {
+        self.changing(move |connection, now| {
             let transaction = connection.transaction()?;
-            let found = transaction.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1", [id.as_str()])?;
+            let found = transaction.execute("UPDATE conversations SET archived_at = NULL WHERE id = ?1 AND id NOT IN (SELECT id FROM guests)", [id.as_str()])?;
             if found == 0 {
                 return Ok(None);
             }
@@ -339,7 +368,7 @@ impl ProductStore {
     /// Whether the conversation `id` is archived; none when the list has no
     /// such conversation.
     pub async fn archived(&self, id: ConversationId) -> Result<Option<bool>, StorageError> {
-        self.call(move |connection, _| archived(connection, &id)).await
+        self.placed(Some(&id.clone()), move |connection, _| archived(connection, &id)).await
     }
 
     /// Makes `title`, from the first message, the conversation's while its
@@ -369,17 +398,20 @@ impl ProductStore {
         .await
     }
 
-    /// Acknowledges the output up to `revision`, and the waits for the user
-    /// said up to `waits`; an acknowledgement never moves back. Answers
-    /// whether anything changed.
+    /// A delayed acknowledgement must not clear a notification that
+    /// arrived after the page read the output, or advance past both.
     pub async fn mark_conversation_read(
         &self,
         id: ConversationId,
+        output: u64,
         revision: u64,
         waits: Option<Timestamp>,
-    ) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
+    ) -> Result<ReadStatus, StorageError> {
+        self.placed(Some(&id.clone()), move |connection, _| {
             let transaction = connection.transaction()?;
+            if revision > output && conversation_by_id(&transaction, &id)?.is_none_or(|row| revision > row.revision(output)) {
+                return Ok(ReadStatus::BeyondCurrent);
+            }
             let read = transaction.execute(
                 "UPDATE conversations SET read_revision = ?2 WHERE id = ?1 AND read_revision < ?2",
                 params![id.as_str(), revision_column(revision)],
@@ -389,21 +421,45 @@ impl ProductStore {
                 params![id.as_str(), waits.map(|said| said.as_millisecond())],
             )?;
             transaction.commit()?;
-            Ok(read + waits > 0)
+            Ok(if read + waits > 0 { ReadStatus::Advanced } else { ReadStatus::Unchanged })
         })
         .await
     }
 
-    /// Keeps `end` as the conversation's latest end of a turn the user asked
-    /// for, unless it keeps a later one. Answers whether it changed.
-    pub async fn keep_asked_end(&self, id: ConversationId, end: AskedEnd) -> Result<bool, StorageError> {
-        self.call(move |connection, _| {
+    /// Makes the conversation unread for the end of a turn its output revision
+    /// `output` holds, unless something later did. Answers whether it changed.
+    pub async fn mark_ended(&self, id: ConversationId, output: u64, failed: bool) -> Result<bool, StorageError> {
+        self.placed(Some(&id.clone()), move |connection, _| {
             Ok(connection.execute(
-                "UPDATE conversations SET asked_end_revision = ?2, asked_end_failed = ?3
-                 WHERE id = ?1
-                   AND (asked_end_revision < ?2 OR (asked_end_revision = ?2 AND asked_end_failed <> ?3))",
-                params![id.as_str(), revision_column(end.revision), end.failed],
+                "UPDATE conversations SET unread_revision = ?2 + notified, unread_failed = ?3
+                 WHERE id = ?1 AND id NOT IN (SELECT id FROM guests)
+                   AND (unread_revision < ?2 + notified OR (unread_revision = ?2 + notified AND unread_failed <> ?3))",
+                params![id.as_str(), revision_column(output), failed],
             )? > 0)
+        })
+        .await
+    }
+
+    /// A private member notifies from its own conversation but marks the
+    /// one the user sees in the sidebar. Don't apply its output revision
+    /// to another conversation if a pool switch changed that association.
+    pub async fn mark_notified(&self, from: ConversationId) -> Result<Option<ConversationId>, StorageError> {
+        let Some(shown) = self.conversation(from.clone()).await?.and_then(ListedRecord::notification_owner) else {
+            return Ok(None);
+        };
+        let output = self.core().databases().read(&shown, jush_core_store::tree::output_revision).await?.unwrap_or_default();
+        self.placed(Some(&from.clone()), move |connection, _| {
+            if conversation_by_id(connection, &from)?.and_then(ListedRecord::notification_owner).as_ref() != Some(&shown) {
+                return Ok(None);
+            }
+            let marked = connection.execute(
+                "UPDATE conversations SET notified = notified + 1,
+                   unread_revision = max(unread_revision, ?2 + notified) + 1,
+                   unread_failed = unread_failed AND unread_revision > read_revision
+                 WHERE id = ?1",
+                params![shown.as_str(), revision_column(output)],
+            )?;
+            Ok((marked > 0).then_some(shown))
         })
         .await
     }
@@ -411,9 +467,9 @@ impl ProductStore {
     /// The workspaces of those of the conversations `ids` that are not
     /// archived, each once.
     pub async fn workspaces_of(&self, ids: Vec<ConversationId>) -> Result<Vec<WorkspaceId>, StorageError> {
-        self.call(move |connection, _| {
+        self.placed(None, move |connection, _| {
             let mut statement =
-                connection.prepare_cached("SELECT workspace_id FROM conversations WHERE id = ?1 AND archived_at IS NULL")?;
+                connection.prepare_cached("SELECT workspace_id FROM entries WHERE id = ?1 AND archived_at IS NULL")?;
             let mut workspaces = BTreeSet::new();
             for id in &ids {
                 if let Some(workspace) = statement.query_row([id.as_str()], |row| row.get::<_, String>(0)).optional()? {
@@ -432,10 +488,18 @@ fn revision_column(revision: u64) -> i64 {
     i64::try_from(revision).unwrap_or(i64::MAX)
 }
 
+pub(crate) fn archive_group(db: &Connection, mut roots: Vec<ConversationId>) -> Result<Vec<ConversationId>, StorageError> {
+    let mut members = db.prepare_cached(
+        "SELECT id FROM guests WHERE root_id COLLATE NOCASE IN (SELECT value FROM json_each(?1)) ORDER BY id")?;
+    let ids = members.query_map([jush_core_store::columns::to_json(&roots)], |row| row.get::<_, String>(0))?;
+    for id in ids { roots.push(decode("guests", "id", ConversationId::try_from(id?))?); }
+    Ok(roots)
+}
+
 /// Archives those of `ids` that are not archived at `now`; answers them.
 pub(crate) fn archive(connection: &Connection, ids: Vec<ConversationId>, now: Timestamp) -> Result<Vec<ConversationId>, StorageError> {
     let mut statement =
-        connection.prepare_cached("UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL")?;
+        connection.prepare_cached("UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL AND id NOT IN (SELECT id FROM guests)")?;
     let mut archived = Vec::new();
     for id in ids {
         if statement.execute(params![id.as_str(), now.as_millisecond()])? > 0 {
@@ -448,7 +512,7 @@ pub(crate) fn archive(connection: &Connection, ids: Vec<ConversationId>, now: Ti
 /// The archived conversations.
 pub(crate) fn archived_ones(connection: &Connection) -> Result<Vec<ConversationId>, StorageError> {
     connection
-        .prepare("SELECT id FROM conversations WHERE archived_at IS NOT NULL")?
+        .prepare("SELECT id FROM entries WHERE archived_at IS NOT NULL")?
         .query_map([], |row| row.get::<_, String>(0))?
         .map(|id| decode(TABLE, "id", ConversationId::try_from(id?)))
         .collect()
@@ -457,7 +521,7 @@ pub(crate) fn archived_ones(connection: &Connection) -> Result<Vec<ConversationI
 /// Whether the conversation is archived; none when the list has none.
 pub(crate) fn archived(connection: &Connection, id: &ConversationId) -> Result<Option<bool>, StorageError> {
     Ok(connection
-        .prepare_cached("SELECT archived_at IS NOT NULL FROM conversations WHERE id = ?1")?
+        .prepare_cached("SELECT archived_at IS NOT NULL FROM entries WHERE id = ?1")?
         .query_row([id.as_str()], |row| row.get(0))
         .optional()?)
 }
@@ -515,7 +579,7 @@ pub(crate) fn settle(
         }
     }
     let active: Vec<ConversationId> = connection
-        .prepare("SELECT id FROM conversations WHERE archived_at IS NULL")?
+        .prepare("SELECT id FROM roots WHERE archived_at IS NULL")?
         .query_map([], |row| row.get::<_, String>(0))?
         .map(|id| decode(TABLE, "id", ConversationId::try_from(id?)))
         .collect::<Result<_, _>>()?;
@@ -541,6 +605,12 @@ fn listed_row(row: &Row<'_>) -> Result<ListedRecord, StorageError> {
     let worktree = row.get::<_, Option<String>>("worktree")?;
     let title: String = row.get("title")?;
     Ok(ListedRecord {
+        member: row.get("is_member")?,
+        listed: row.get("listed")?,
+        private_root: row.get::<_, Option<String>>("root_id")?
+            .map(|id| decode("guests", "root_id", ConversationId::try_from(id))).transpose()?,
+        pool: row.get::<_, Option<String>>("pool")?
+            .map(|text| decode("guests", "pool", serde_json::from_str(&text))).transpose()?,
         id: decode(TABLE, "id", ConversationId::try_from(row.get::<_, String>("id")?))?,
         workspace: decode(TABLE, "workspace_id", WorkspaceId::try_from(row.get::<_, String>("workspace_id")?))?,
         title: (!title.is_empty()).then_some(title),
@@ -548,10 +618,9 @@ fn listed_row(row: &Row<'_>) -> Result<ListedRecord, StorageError> {
         pinned: row.get("pinned")?,
         project: project.map(|id| ConversationProject { id, worktree }),
         read_revision: count("read_revision")?,
-        asked_end: AskedEnd {
-            revision: count("asked_end_revision")?,
-            failed: row.get("asked_end_failed")?,
-        },
+        unread_revision: count("unread_revision")?,
+        unread_failed: row.get("unread_failed")?,
+        notified: count("notified")?,
         waits_read_at: moment("waits_read_at")?,
         draft_revision: count("draft_revision")?,
         saved: count("saved")?,

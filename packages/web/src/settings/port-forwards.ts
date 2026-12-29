@@ -40,7 +40,14 @@ const usePortForwardStore = defineStore('port-forward-settings', () => {
     return known
       .map((device): ForwardDevice => {
         const kind = targetKindOf(device)
-        return { id: device.id, name: deviceLabel(kind, device), kind, state: device.state, mark: deviceMarkOf(device, known) }
+        return {
+          id: device.id,
+          name: deviceLabel(kind, device),
+          kind,
+          state: device.state,
+          restricted: device.restricted ?? false,
+          mark: deviceMarkOf(device, known),
+        }
       })
       .sort((a, b) => Number(b.kind === 'cloud') - Number(a.kind === 'cloud'))
   })

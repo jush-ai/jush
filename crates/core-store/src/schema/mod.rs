@@ -38,7 +38,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
 use bytes::Bytes;
@@ -59,6 +59,21 @@ pub struct Schema<C: ?Sized + 'static> {
     /// on an empty file.
     pub initial: &'static str,
     pub history: &'static [Shipped<C>],
+    pub alternatives: &'static [Alternative<C>],
+}
+
+/// Another release line joins the same history by its recorded digest.
+pub enum Alternative<C: ?Sized + 'static> {
+    /// Start at the same step. The step accepts either representation.
+    Also { sql: &'static str, from: &'static str },
+    /// The snapshots took consecutive steps starting at `after`, but not
+    /// `missing`. Only a database opened at one of those snapshots still
+    /// needs the missing steps. One passing through already took them.
+    Branch {
+        missing: &'static [Shipped<C>],
+        after: &'static str,
+        snapshots: &'static [&'static str],
+    },
 }
 
 /// A schema a server may hold, one that `main` held before a change to it,
@@ -99,6 +114,7 @@ pub const CORE: Schema<()> = Schema {
     initial: "",
     sql: include_str!("core.sql"),
     history: core::HISTORY,
+    alternatives: &[],
 };
 
 /// Each conversation's database's schema: its nodes, the records of its
@@ -112,6 +128,7 @@ pub const CONVERSATION: Schema<dyn ReadBlob> = Schema {
     initial: "PRAGMA auto_vacuum = INCREMENTAL;",
     sql: include_str!("conversation.sql"),
     history: conversation::HISTORY,
+    alternatives: conversation::ALTERNATIVES,
 };
 
 /// Turns a stored error into the migration's failure, which leaves the
@@ -183,19 +200,36 @@ impl<C: ?Sized> Schema<C> {
         version_of(self.sql)
     }
 
-    /// The text of each schema in the history, oldest first.
+    /// Every supported source schema, including other release lines.
     pub fn history_sql(&self) -> impl Iterator<Item = &'static str> {
-        self.history.iter().map(|shipped| shipped.sql)
+        self.history.iter().map(|shipped| shipped.sql).chain(self.alternatives.iter().filter_map(|other| {
+            match other {
+                Alternative::Also { sql, .. } => Some(*sql),
+                // Earlier snapshots also name steps in the shared history.
+                Alternative::Branch { snapshots, .. } => snapshots.last().copied(),
+            }
+        }))
     }
 
-    /// The migrations that bring a database of `recorded`'s schema to this
-    /// one, in order; none for a version the history does not hold.
-    fn migrations(&self, recorded: i32) -> Option<&'static [Shipped<C>]> {
-        let from = self
-            .history
-            .iter()
-            .position(|shipped| version_of(shipped.sql) == recorded)?;
-        Some(&self.history[from..])
+    fn migrations(&self, recorded: i32) -> Option<Vec<&'static Shipped<C>>> {
+        for other in self.alternatives {
+            match other {
+                Alternative::Also { sql, from } if version_of(sql) == recorded => {
+                    let start = self.history.iter().position(|step| step.sql == *from)?;
+                    return Some(self.history[start..].iter().collect());
+                }
+                Alternative::Branch { missing, after, snapshots } => {
+                    if let Some(index) = snapshots.iter().position(|sql| version_of(sql) == recorded) {
+                        let start = self.history.iter().position(|step| step.sql == *after)?;
+                        let remaining = self.history.get(start + index + 1..)?;
+                        return Some(missing.iter().chain(remaining).collect());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let from = self.history.iter().position(|step| version_of(step.sql) == recorded)?;
+        Some(self.history[from..].iter().collect())
     }
 
     /// Gives a file that holds no database yet what it takes before its
@@ -239,19 +273,7 @@ impl<C: ?Sized> Schema<C> {
         let database = path.file_name().map(|name| name.to_string_lossy().into_owned());
         tracing::info!(event = "schema.migration_started", database, from, to, steps = migrations.len(), "a database's schema migration starts");
         let started = std::time::Instant::now();
-        let migrated = migrations
-            .iter()
-            .try_for_each(|shipped| {
-                match shipped.migration {
-                    Migration::Sql(sql) => transaction.execute_batch(sql),
-                    Migration::Code(migrate) => migrate(&transaction, context),
-                }
-                .map_err(|source| StorageError::Migration {
-                    path: path.to_owned(),
-                    from: version_of(shipped.sql),
-                    source,
-                })
-            })
+        let migrated = Self::steps(&transaction, path, migrations, context)
             .and_then(|()| Ok(transaction.pragma_update(None, "user_version", to)?))
             .and_then(|()| Ok(transaction.commit()?));
         match &migrated {
@@ -274,6 +296,48 @@ impl<C: ?Sized> Schema<C> {
             ),
         }
         migrated
+    }
+
+    fn steps(
+        transaction: &Transaction<'_>, path: &Path, migrations: Vec<&'static Shipped<C>>, context: &C,
+    ) -> Result<(), StorageError> {
+        migrations
+            .into_iter()
+            .try_for_each(|shipped| {
+                match shipped.migration {
+                    Migration::Sql(sql) => transaction.execute_batch(sql),
+                    Migration::Code(migrate) => migrate(transaction, context),
+                }
+                .map_err(|source| StorageError::Migration {
+                    path: path.to_owned(),
+                    from: version_of(shipped.sql),
+                    source,
+                })
+            })
+    }
+
+    /// Install a trusted plugin's tables in the caller's index transaction.
+    /// They use their own version, never the database's `user_version`.
+    pub fn install(
+        &self, transaction: &Transaction<'_>, path: &Path, plugin: &str, context: &C,
+    ) -> Result<(), StorageError> {
+        let recorded: Option<i32> = transaction.query_row(
+            "SELECT version FROM plugin_schemas WHERE plugin = ?1", [plugin], |row| row.get(0),
+        ).optional()?;
+        match recorded {
+            None => transaction.execute_batch(self.sql)?,
+            Some(version) if version == self.version() => return Ok(()),
+            Some(version) => {
+                let steps = self.migrations(version).ok_or_else(|| StorageError::OtherSchema { path: path.to_owned() })?;
+                Self::steps(transaction, path, steps, context)?;
+            }
+        }
+        transaction.execute(
+            "INSERT INTO plugin_schemas (plugin, version) VALUES (?1, ?2)
+             ON CONFLICT (plugin) DO UPDATE SET version = excluded.version",
+            rusqlite::params![plugin, self.version()],
+        )?;
+        Ok(())
     }
 
     /// Whether a database that records `recorded` opens as it is, or must be

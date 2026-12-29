@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "enter,return,new line,line break,keyboard,phone,mobile",
       "restartKeywords": "restart,update,continue",
       "retryKeywords": "usage limit,quota,reset",
+      "shareLocalTimeKeywords": "time zone,timezone,date,clock,privacy",
       "compactIdleKeywords": "compaction,compact,prompt cache,idle,summary",
       "idleLifetimeKeywords": "prompt cache,lifetime,TTL",
       "idleContextKeywords": "context,tokens,threshold,minimum"
@@ -960,6 +961,8 @@
       "active": "Active",
       "limitReached": "Limit reached",
       "signInAgain": "Sign In Again",
+      "signInAgainTitle": "Sign in to {account} again?",
+      "signInLosesSessions": "The account gets a new machine, and {name} keeps its conversations on the old one. They stay readable, but can go on only with another provider’s model.",
       "activate": "Activate",
       "refreshUsage": "Refresh usage",
       "test": "Test connection",
@@ -1007,6 +1010,7 @@
       "throughDevice": "Requests go out from {device}, which reaches the endpoint on its own network.",
       "throughDeviceSubscription": "Requests go out from {device}.",
       "throughOffline": "{device} is offline: requests fail until it connects.",
+      "throughRestricted": "{device} is restricted and can’t route requests. Choose another device or the server.",
       "throughRemoved": "Removed Device",
       "throughRemovedDescription": "The device was removed: requests fail until you choose another.",
       "throughProxyIncomplete": "Incomplete Proxy"

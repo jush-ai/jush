@@ -1,8 +1,8 @@
 //! The `conversations` plugin: an agent's reach beyond its own conversation.
 //! Jush's server registers it; a program's process does not.
 //!
-//! Every conversation of a core belongs to its user, who sees each in the
-//! sidebar, so the agents list them, read their histories, send them messages,
+//! Every conversation of a core belongs to one user. Agents can list the
+//! roots, read histories, send messages to a root or a member,
 //! start new ones and read what each cost.
 //!
 //! ```text
@@ -15,12 +15,12 @@
 //!        |  making, work about to start, a turn's end, another directory
 //!  jush conversation send, new
 //!        |
-//!        +--> PortMessage::Send --> the other conversation's agent
+//!        +--> Post --> the other conversation's agent
 //!                                        |
 //!               --wake-when-done         v
 //!        wake (wakes.rs) <-- ConversationRunning: it stopped
 //!          |
-//!          +--> PortMessage::Send --> the agent that sent the message
+//!          +--> Reply --> the work that requested it
 //! ```
 //!
 //! The plugin holds:
@@ -38,19 +38,19 @@
 mod commands;
 mod cost;
 mod message;
+mod peers;
 pub mod protocol;
 pub mod wakes;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use futures_util::future::LocalBoxFuture;
 use jush_plugin_interface::{
-    CommandPlugin, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, RunAction, UserId,
+    CommandPlugin, ContextBlockKind, Manifest, Plugin, PluginError, PluginFactory, PluginId, PluginPort, Reply, Request, RunAction, UserId,
 };
 use jush_web_api_protocol::ids::ConversationId;
-use tokio::sync::{Mutex, watch as signal};
+use jush_shared_gates::KeyedSerialGate;
 
 use crate::protocol::ToServer;
 
@@ -71,6 +71,7 @@ impl Conversations {
             "Lets an agent list the user's conversations, read, message and start others, and see what each cost.",
         );
         manifest.commands = commands::commands().manifest_commands();
+        manifest.context = Some(ContextBlockKind::default());
         manifest.fixed = true;
         manifest.opened = true;
         manifest.conversations = true;
@@ -96,9 +97,9 @@ impl PluginFactory for Conversations {
         Rc::new(Instance(Rc::new_cyclic(|this| State {
             commands: commands::commands(),
             this: this.clone(),
-            opened: signal::Sender::new(None),
-            settling: RefCell::default(),
-            delivering: Mutex::new(()),
+            opened: RefCell::default(),
+            settling: KeyedSerialGate::new(),
+            delivering: KeyedSerialGate::new(),
         })))
     }
 }
@@ -112,43 +113,18 @@ pub(crate) struct State {
     this: Weak<State>,
     /// The port of the request that says the core opened, while the core is
     /// open: a wake settles and is delivered through it.
-    opened: signal::Sender<Option<PluginPort>>,
-    /// By the conversation a message went to: held while the message is on
-    /// its way with its wake, and while the conversation's wakes settle, so a
-    /// stop that comes as the message is sent finds the wake once it is.
-    settling: RefCell<HashMap<ConversationId, Weak<Mutex<()>>>>,
-    /// Held while the notices that are due go out, so each goes once.
-    delivering: Mutex<()>,
+    opened: RefCell<Option<PluginPort>>,
+    settling: KeyedSerialGate<ConversationId>,
+    delivering: KeyedSerialGate<String>,
 }
 
 impl State {
-    /// The port of the open core, once it opened. The value is let go of
-    /// before the caller goes on: the core's close writes it.
-    async fn port(&self) -> PluginPort {
-        let mut opened = self.opened.subscribe();
-        let port = opened.wait_for(Option::is_some).await.expect("the state holds the sender");
-        port.clone().expect("the port is there")
-    }
-
-    /// Runs `work` in a task of its own, through the port of the open core.
+    /// A handoff outlives the command. Anything left before `Opened`, or
+    /// after shutdown, is picked up by the opening scan.
     fn spawn(&self, work: impl AsyncFnOnce(Rc<State>, PluginPort) + 'static) {
+        let Some(port) = self.opened.borrow().clone() else { return };
         let state = self.this.upgrade().expect("the state lives while it is used");
-        tokio::task::spawn_local(async move {
-            let port = state.port().await;
-            work(state, port).await;
-        });
-    }
-
-    /// The lock of the wakes that wait for `conversation`.
-    fn settling(&self, conversation: &ConversationId) -> Rc<Mutex<()>> {
-        let mut settling = self.settling.borrow_mut();
-        settling.retain(|_, held| held.strong_count() > 0);
-        if let Some(held) = settling.get(conversation).and_then(Weak::upgrade) {
-            return held;
-        }
-        let lock = Rc::new(Mutex::new(()));
-        settling.insert(conversation.clone(), Rc::downgrade(&lock));
-        lock
+        tokio::task::spawn_local(async move { work(state, port).await });
     }
 }
 
@@ -158,10 +134,10 @@ impl Plugin for Instance {
             let state = &*self.0;
             match request {
                 Request::Opened { .. } => {
-                    state.opened.send_replace(Some(port.clone()));
+                    state.opened.replace(Some(port.clone()));
                     state.settle_left(&port).await;
                     port.cancelled().await;
-                    state.opened.send_replace(None);
+                    state.opened.replace(None);
                     Ok(Reply::Done)
                 }
                 Request::Command { invocation, .. } => {
@@ -172,17 +148,15 @@ impl Plugin for Instance {
                 // Every conversation of the core is its user's.
                 Request::ReadableHistory { .. } => Ok(Reply::ReadableHistory { readable: true }),
                 Request::ShellDevice { .. } => Err(PluginError::undeclared("shell device")),
-                Request::ConversationRunning { conversation, running, last_turn, asked_turn, .. } => {
+                Request::ConversationRunning { conversation, running, last_turn, asked_turn, saved, .. } => {
+                    if let Some(rest) = &saved {
+                        state.bind(&port, &conversation, &rest.end).await;
+                    }
                     let told = ToServer::Running {
-                        conversation: conversation.clone(),
-                        running,
-                        last_turn: last_turn.clone(),
-                        asked_turn,
+                        conversation, running, last_turn,
+                        asked_turn: asked_turn.zip(saved.map(|rest| rest.revision)),
                     };
                     let () = protocol::ask(&port, told).await?;
-                    if !running {
-                        state.spawn(async move |state, port| state.stopped(&port, &conversation, last_turn).await);
-                    }
                     Ok(Reply::Done)
                 }
                 Request::BeforeRun { conversation, action, agent, message, .. } => {
@@ -211,7 +185,10 @@ impl Plugin for Instance {
                 Request::ConversationForked { .. } => Ok(Reply::Done),
                 Request::BeforeCommand { .. } => Err(PluginError::undeclared("before command")),
                 Request::Subagents { .. } => Err(PluginError::undeclared("subagents")),
-                Request::Context { .. } => Err(PluginError::undeclared("context source")),
+                Request::Context { conversation, seen, .. } => {
+                    let peers: Option<protocol::ProjectPeers> = protocol::ask(&port, ToServer::Peers { conversation }).await?;
+                    Ok(Reply::Context { text: peers.and_then(|peers| peers::context(peers, &seen)), facts: None })
+                }
                 Request::ProjectSearch { .. } => Err(PluginError::undeclared("project search")),
                 Request::WorkingDirectorySearch { .. } => Err(PluginError::undeclared("working directory search")),
                 Request::HomeSearch { .. } => Err(PluginError::undeclared("home search")),

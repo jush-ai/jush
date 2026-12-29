@@ -9,7 +9,8 @@
 //!   `Content-Length` gives.
 //! - Each archive is a `tar.gz` that holds the executable `antigravity`, but
 //!   Windows's, which is the executable itself.
-//! - Android has no Jush runner, and its manifest is not read.
+//! - Google builds `agy` for glibc Linux only, so a musl machine has no build.
+//!   Android has no Jush runner, and its manifest is not read.
 
 use std::collections::BTreeMap;
 
@@ -23,14 +24,13 @@ use url::Url;
 pub const DEFAULT_RELEASES_URL: &str =
     "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
 
-/// Google's name of each platform Jush runs on, and Jush's.
-const PLATFORMS: [(&str, &str); 8] = [
+/// Google's name of each platform that it builds `agy` for and Jush runs on,
+/// and Jush's.
+const PLATFORMS: [(&str, &str); 6] = [
     ("darwin_arm64", "darwin-arm64"),
     ("darwin_amd64", "darwin-x64"),
     ("linux_amd64", "linux-x64"),
     ("linux_arm64", "linux-arm64"),
-    ("linux_amd64_musl", "linux-x64-musl"),
-    ("linux_arm64_musl", "linux-arm64-musl"),
     ("windows_amd64", "win32-x64"),
     ("windows_arm64", "win32-arm64"),
 ];
@@ -64,7 +64,10 @@ impl AgyDistribution {
 
     /// The manifest of Google's platform `platform`.
     async fn manifest(&self, fetch: &Fetch, platform: &str) -> Result<Manifest, String> {
-        let text = fetch.text(format!("{}/{platform}.json", self.base)).await?;
+        let text = fetch
+            .text(format!("{}/{platform}.json", self.base))
+            .await
+            .map_err(|reason| format!("the {platform} manifest: {reason}"))?;
         serde_json::from_str(&text).map_err(|error| format!("the {platform} manifest: {error}"))
     }
 
@@ -86,8 +89,12 @@ impl AgyDistribution {
         } else {
             return Err(format!("the {platform} manifest names a file of no known form"));
         };
+        let size = fetch
+            .size(manifest.url.clone())
+            .await
+            .map_err(|reason| format!("the {platform} archive: {reason}"))?;
         Ok(Artifact {
-            size: fetch.size(manifest.url.clone()).await?,
+            size,
             url: manifest.url,
             hash: ArtifactHash::Sha512(manifest.sha512),
             form,

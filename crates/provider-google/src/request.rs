@@ -7,6 +7,7 @@ use std::{borrow::Cow, collections::HashMap};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use jush_provider_common::{
     InferenceItem, InferenceRequest, MediaBytes, Medium, ResultPart, ToolDefinition, UserPart,
+    files::Named,
     json_body, openai_request::tool_arguments, thinking::effort_budget,
 };
 use jush_shared_types::{ThinkingConfig, ThinkingForm, is_blank};
@@ -17,9 +18,9 @@ use crate::SIGNATURE_TAG;
 /// The JSON body of `request`. It makes no explicit cache: Gemini caches by
 /// prefix on its own, and an explicit cache is a stored resource with a storage
 /// price, a second copy of the history.
-pub(crate) fn encode(request: &InferenceRequest, form: ThinkingForm) -> Vec<u8> {
+pub(crate) fn encode(request: &InferenceRequest, form: ThinkingForm, files: &Named) -> Vec<u8> {
     let body = Body {
-        contents: contents(&request.items),
+        contents: contents(&request.items, files),
         system_instruction: (!is_blank(&request.system_prompt)).then(|| SystemInstruction {
             parts: [TextPart {
                 text: &request.system_prompt,
@@ -188,7 +189,7 @@ struct Blob {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FileUri<'a> {
-    file_uri: &'a str,
+    file_uri: Cow<'a, str>,
 }
 
 #[derive(Serialize)]
@@ -221,7 +222,7 @@ struct ToolOutput {
 /// A tool use without a signature of this provider's, typically history from
 /// another provider, is replayed as text, and so is its result, because Gemini
 /// refuses a function call without a signature.
-fn contents(items: &[InferenceItem]) -> Vec<Content<'_>> {
+fn contents<'a>(items: &'a [InferenceItem], files: &Named) -> Vec<Content<'a>> {
     let mut contents: Vec<Content<'_>> = Vec::new();
     // A function response names its tool, which only the tool use carries.
     let mut tool_names: HashMap<&str, &str> = HashMap::new();
@@ -231,7 +232,7 @@ fn contents(items: &[InferenceItem]) -> Vec<Content<'_>> {
         let (role, parts) = match item {
             InferenceItem::UserMessage { content } | InferenceItem::UserSteer { content } => {
                 pending_signature = None;
-                (Role::User, user_parts(content))
+                (Role::User, user_parts(content, files))
             }
             InferenceItem::DeveloperContext { text } => {
                 pending_signature = None;
@@ -308,7 +309,7 @@ fn contents(items: &[InferenceItem]) -> Vec<Content<'_>> {
                         text: Cow::Owned(text),
                     }]
                 } else {
-                    function_response(tool_use_id, name, output)
+                    function_response(tool_use_id, name, output, files)
                 };
                 (Role::User, parts)
             }
@@ -332,9 +333,9 @@ fn own_signature(tagged: &str) -> Option<&str> {
 }
 
 /// A message's content: text as text; images, videos, recordings and PDFs
-/// as inline data, a video with its audio track; an image or video by URL as
-/// file data.
-fn user_parts(content: &[UserPart]) -> Vec<Part<'_>> {
+/// as inline data or the files Google holds, a video with its audio track; an
+/// image or video by URL as file data.
+fn user_parts<'a>(content: &'a [UserPart], files: &Named) -> Vec<Part<'a>> {
     content
         .iter()
         .map(|part| match part {
@@ -344,32 +345,39 @@ fn user_parts(content: &[UserPart]) -> Vec<Part<'_>> {
             UserPart::Document { bytes, .. }
             | UserPart::Image(Medium::Bytes(bytes))
             | UserPart::Video(Medium::Bytes(bytes))
-            | UserPart::Audio(bytes) => inline(bytes),
+            | UserPart::Audio(bytes) => medium(bytes, files),
             UserPart::Image(Medium::Url(url)) | UserPart::Video(Medium::Url(url)) => {
                 Part::FileData {
-                    file_data: FileUri { file_uri: url },
+                    file_data: FileUri { file_uri: Cow::Borrowed(url) },
                 }
             }
         })
         .collect()
 }
 
-fn inline<'a>(bytes: &MediaBytes) -> Part<'a> {
-    Part::InlineData {
-        inline_data: Blob {
-            mime_type: bytes.media_type.clone(),
-            data: STANDARD.encode(&bytes.data),
+/// A medium's bytes as inline data, or the file Google holds of them.
+fn medium<'a>(bytes: &MediaBytes, files: &Named) -> Part<'a> {
+    match files.id(bytes) {
+        Some(uri) => Part::FileData {
+            file_data: FileUri { file_uri: Cow::Owned(uri) },
+        },
+        None => Part::InlineData {
+            inline_data: Blob {
+                mime_type: bytes.media_type.clone(),
+                data: STANDARD.encode(&bytes.data),
+            },
         },
     }
 }
 
 /// A tool's result: its text in the function response, which holds JSON
-/// only, and the media it returned as inline parts
-/// beside it, so the model sees what a command showed.
+/// only, and the media it returned as parts beside it, so the model sees what
+/// a command showed.
 fn function_response<'a>(
     tool_use_id: &'a str,
     name: &'a str,
     output: &'a [ResultPart],
+    files: &Named,
 ) -> Vec<Part<'a>> {
     let text = output
         .iter()
@@ -394,7 +402,7 @@ fn function_response<'a>(
             ResultPart::Image(bytes)
             | ResultPart::Video(bytes)
             | ResultPart::Audio(bytes)
-            | ResultPart::Document { bytes, .. } => parts.push(inline(bytes)),
+            | ResultPart::Document { bytes, .. } => parts.push(medium(bytes, files)),
             ResultPart::Text(_) => {}
         }
     }

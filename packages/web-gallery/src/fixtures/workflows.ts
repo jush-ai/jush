@@ -14,6 +14,7 @@ export const projectWorkflows: WorkflowList = {
       userProfiles: false,
     },
     { id: 'review', name: 'Review Team', path: '/Users/alex/app/.jush/workflows/review.yaml', unavailable: null, profiles: ['explore', 'reviewer'], userProfiles: true },
+    { id: 'build-pool', name: 'Build Pool', path: '/Users/alex/app/.jush/workflows/build-pool.yaml', unavailable: null, profiles: ['implementer', 'reviewer'], userProfiles: true, pool: true },
   ],
 }
 
@@ -30,6 +31,7 @@ export const worktreeWorkflows: WorkflowList = {
   workflows: [
     { id: 'parallel', name: 'Parallel Development', path: '/Users/alex/app/.jush/workflows/parallel.yaml', unavailable: null, profiles: ['builder', 'reviewer'], userProfiles: true },
     { id: 'review', name: 'Review Team', path: '/Users/alex/app/.jush/workflows/review.yaml', unavailable: null, profiles: ['explore', 'reviewer'], userProfiles: true },
+    { id: 'build-pool', name: 'Build Pool', path: '/Users/alex/app/.jush/workflows/build-pool.yaml', unavailable: null, profiles: ['implementer', 'reviewer'], userProfiles: true, pool: true },
   ],
   worktree: {
     project: 'app',
@@ -38,6 +40,7 @@ export const worktreeWorkflows: WorkflowList = {
       state: 'read',
       workflows: [
         { id: 'parallel', name: 'Parallel Development', path: '/Users/alex/app-worktrees/2/.jush/workflows/parallel.yaml', unavailable: null, profiles: ['builder'], userProfiles: true },
+        { id: 'build-pool', name: 'Build Pool', path: '/Users/alex/app-worktrees/2/.jush/workflows/build-pool.yaml', unavailable: null, profiles: ['implementer'], userProfiles: true, pool: true },
       ],
     },
   },

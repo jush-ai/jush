@@ -51,6 +51,7 @@
       "fromAgent": "Nachricht von einem Agenten",
       "fromConversation": "Nachricht aus einem Chat",
       "fromPlugin": "Nachricht von einem Plug-in",
+      "pluginNotice": "Nachricht von {plugin}",
       "finished": "Agent fertig",
       "failed": "Agent fehlgeschlagen",
       "stopped": "Agent gestoppt",
@@ -212,6 +213,11 @@
     "sendToConversation": "An Chat senden",
     "sendToNew": "Neuer Chat",
     "sendFailed": "Senden an Chat nicht möglich"
+  },
+  "stopFailed": "Stoppen nicht möglich",
+  "stopSave": {
+    "title": "Speichern nicht bestätigt",
+    "message": "Die Aufgabe in „{title}“ wurde gestoppt. Nach einem Neustart von Jush wird sie möglicherweise ausgeführt."
   },
   "subagents": {
     "mainAgent": "Hauptagent",
@@ -386,7 +392,9 @@
     "failed": "Workflows konnten nicht gelesen werden",
     "unavailable": "Workflows nicht verfügbar",
     "gone": "Dieser Workflow ist nicht mehr im Projekt. Wähle einen anderen.",
-    "worktree": "Worktree {name}"
+    "worktree": "Worktree {name}",
+    "poolTag": "Pool",
+    "poolProjectOnly": "Worker-Pool-Workflows können nur aus dem Hauptverzeichnis des Projekts aktiviert werden."
   },
   "context": {
     "window": "Kontextfenster",
@@ -398,6 +406,7 @@
     "untilCompaction": "{tokens} bis zur Komprimierung",
     "afterTurn": "Nach Ende der Runde verfügbar",
     "availableFrom": "Verfügbar ab {from} Kontext (jetzt {now})",
+    "compactedByProvider": "Der Anbieter komprimiert automatisch",
     "nothingToClear": "Nichts zu leeren",
     "usageLimits": "Nutzungslimits",
     "refreshUsage": "Nutzung aktualisieren",

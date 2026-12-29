@@ -17,7 +17,9 @@ import type { SavedScope, SidebarReorder, SidebarUpdate } from '@jush-agent/web-
 import { keptComputed } from '@jush-agent/web-ui/infra/keep-same'
 import { updateOffered } from '@jush-agent/web-ui/settings/server-upgrade'
 import AppSidebar from '@jush-agent/web-ui/sidebar/AppSidebar.vue'
+import PoolSwitchDialog from '@jush-agent/web-ui/sidebar/PoolSwitchDialog.vue'
 import { followTabAttention } from '@jush-agent/web-ui/sidebar/tab-attention'
+import { usePoolSwitch } from './state/pool-switch'
 import { conversationTitle } from '@jush-agent/web-ui/agent/conversation-title'
 import ToastHost from '@jush-agent/web-ui/ui/ToastHost.vue'
 import ContextMenu from '@jush-agent/web-ui/ui/ContextMenu.vue'
@@ -88,6 +90,19 @@ const passkeyOffer = usePasskeyOffer()
  * starts or ends, draws its row alone again.
  */
 const workspaces = useWorkspaces()
+const poolSwitch = usePoolSwitch()
+function askLeavePool(projectId: string): void {
+  const project = resources.projects.find((candidate) => candidate.id === projectId)
+  if (!project?.pool) return
+  poolSwitch.open({
+    mode: 'leave',
+    projectId: project.id,
+    projectName: project.name,
+    currentWorkflowName: project.pool.workflowName ?? project.pool.workflowId,
+    targetWorkflowId: null,
+    runningPoolCount: project.pool.runningCount,
+  })
+}
 const sidebarConversations = keptComputed(() =>
   conversations.listed
     .filter((conversation) => conversation.workspaceId === workspaces.current)
@@ -411,6 +426,10 @@ useAppShortcuts(
           :workspace-id="workspaces.current"
           :workspace-dots="workspaces.dots"
           :workspace-shortcuts="workspaceShortcuts"
+          :load-pool-history="resources.loadPoolHistory"
+          @stop-pool-worker="(projectId, conversationId, round) => void resources.stopPoolWorker(projectId, conversationId, round)"
+          @stop-all-pool="(projectId) => void resources.stopAllPoolWorkers(projectId)"
+          @leave-pool="askLeavePool"
           @switch-workspace="switchWorkspace"
           @create-workspace="createWorkspace"
           @move-to-workspace="moveToWorkspace"
@@ -465,6 +484,20 @@ useAppShortcuts(
           @answered="passkeyOffer.answered"
           @close="passkeyOffer.close"
         />
+        <PoolSwitchDialog
+          :is-open="poolSwitch.request !== null"
+          :overlay-store="appOverlayStore"
+          :mode="poolSwitch.request?.mode ?? 'enable'"
+          :project-name="poolSwitch.request?.projectName ?? ''"
+          :current-workflow-name="poolSwitch.request?.currentWorkflowName"
+          :target-workflow-name="poolSwitch.request?.targetWorkflowName"
+          :initiating-choice-label="poolSwitch.request?.initiating?.label"
+          :running-subagent-count="poolSwitch.request?.runningSubagentCount"
+          :running-pool-count="poolSwitch.request?.runningPoolCount"
+          :busy="poolSwitch.busy"
+          @close="poolSwitch.close()"
+          @confirm="void poolSwitch.confirm()"
+        />
         <SearchDialog
           :is-open="searchOpen"
           :overlay-store="appOverlayStore"
@@ -482,6 +515,7 @@ useAppShortcuts(
           :overlay-store="appOverlayStore"
           :install-commands="installCommands"
           :phase="pairing.phase.value"
+          :allow-restricted="resources.pairingRequest?.allowRestricted ?? true"
           @close="resources.pairingRequest = null"
           @next="pairing.phase.value = { kind: 'code' }"
           @back="pairing.phase.value = { kind: 'setup' }"

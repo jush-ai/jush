@@ -28,7 +28,7 @@ export type TranscriptPageOptions =
   | { around: string }
 
 export interface ConversationHistory {
-  /** A page of the transcript of the agent whose node is `node`: the conversation's id for the root, a subagent's node id for one of its. */
+  /** A page of the transcript of the agent whose node is `node`: the conversation's id for the root, a side question's id for its answer. */
   transcript(node: string, page: TranscriptPageOptions): Promise<TranscriptPage>
   /** The block `block` of the transcript of the agent whose node is `node`, whole. */
   block(node: string, block: string): Promise<WholeBlock>

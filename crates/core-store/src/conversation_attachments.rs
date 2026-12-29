@@ -16,16 +16,18 @@
 //!   in the copy's place while the page can read it; none for a file the user
 //!   sent, and never in a share's snapshot, which shows only the copy.
 //!
-//! A row is written once, or copied into a Fork's destination, and never
-//! changes.
+//! A row is written once, or copied into a Fork's destination or, under a
+//! number of its own there, into the conversation of an agent that a message
+//! names it to, and never changes.
 //!
 //! An attachment belongs to the conversation: a reply of any of its agents shows
 //! any attachment it has, whoever stored it, as [`read_all`] reads them. The node
 //! only records who stored one, which also decides which rows [`uploaded_after`]
 //! announces: an agent's upload, never a file the user sent.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Range;
 use std::str::FromStr;
 
 use jush_conversation_lane_protocol::{AttachmentSourceDto, ConversationAttachment};
@@ -68,6 +70,104 @@ impl FromStr for AttachmentNumber {
         }
         let number: i64 = digits.parse().map_err(|_| refused())?;
         u64::try_from(number).map(Self).map_err(|_| refused())
+    }
+}
+
+/// The attachment tags of one outgoing message. Choose the files and
+/// rewrite their numbers from the same, nonoverlapping spans.
+pub struct Tagged<'a> {
+    text: &'a str,
+    tags: Vec<Tag>,
+}
+
+struct Tag {
+    span: Range<usize>,
+    /// Repeated IDs and overlapping tags have no single reference.
+    id: Option<(Range<usize>, AttachmentNumber)>,
+}
+
+/// A reply shows fewer tags (`shares::named_attachments`): a message to
+/// another agent can name a file within a sentence, with other attributes
+/// or even in code.
+pub fn tagged(text: &str) -> Tagged<'_> {
+    let mut tags: Vec<Tag> = Vec::new();
+    for (start, opening) in text.rmatch_indices("<attachment") {
+        let at = start + opening.len();
+        // Replacing a tag inside a quoted attribute can turn a malformed
+        // outer tag into a valid reference. Read from the right so we can
+        // also recognize that outer span with each inner tag opaque.
+        let Some(mut tag) = tag_at(text, start, at, &[]).or_else(|| {
+            tags.last()?;
+            tag_at(text, start, at, &tags)
+        }) else { continue };
+        while let Some(inner) = tags.last() && inner.span.start < tag.span.end {
+            tag.span.end = tag.span.end.max(inner.span.end);
+            tag.id = None;
+            tags.pop();
+        }
+        tags.push(tag);
+    }
+    Tagged { text, tags }
+}
+
+impl Tagged<'_> {
+    /// The distinct files to look up in the sending conversation.
+    pub fn numbers(&self) -> BTreeSet<AttachmentNumber> {
+        self.tags.iter().filter_map(|tag| tag.id.as_ref().map(|(_, number)| *number)).collect()
+    }
+
+    /// A number not carried could name a different file at the destination,
+    /// even one uploaded later, so replace the whole tag on a miss.
+    pub fn renumbered(self, numbers: &BTreeMap<AttachmentNumber, AttachmentNumber>) -> String {
+        let mut written = String::with_capacity(self.text.len());
+        let mut copied = 0;
+        for tag in self.tags.into_iter().rev() {
+            if let Some((place, number)) = tag.id && let Some(number) = numbers.get(&number) {
+                written.push_str(&self.text[copied..place.start]);
+                written.push_str(&number.to_string());
+                copied = place.end;
+            } else {
+                written.push_str(&self.text[copied..tag.span.start]);
+                written.push_str("[Attachment unavailable]");
+                copied = tag.span.end;
+            }
+        }
+        written.push_str(&self.text[copied..]);
+        written
+    }
+}
+
+/// A message that must go on without any files.
+pub fn without_files(text: &str) -> String {
+    tagged(text).renumbered(&BTreeMap::new())
+}
+
+fn tag_at(text: &str, start: usize, mut at: usize, mut nested: &[Tag]) -> Option<Tag> {
+    let mut id = None;
+    let mut repeated = false;
+    loop {
+        let rest = text[at..].trim_start();
+        if let Some(after) = rest.strip_prefix("/>") {
+            return Some(Tag { span: start..text.len() - after.len(), id: (!repeated).then_some(id?) });
+        }
+        // White space sets each attribute off.
+        if rest.len() == text.len() - at {
+            return None;
+        }
+        let name_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))?;
+        let (name, rest) = rest.split_at(name_end);
+        let value = rest.strip_prefix("=\"")?;
+        let begin = text.len() - value.len();
+        let mut end = begin + value.find('"')?;
+        while let Some((inner, more)) = nested.split_last() && inner.span.start < end {
+            end = inner.span.end + text[inner.span.end..].find('"')?;
+            nested = more;
+        }
+        at = end + 1;
+        if name == "id" {
+            repeated = id.is_some();
+            id = Some((begin..end, text[begin..end].parse().ok()?));
+        }
     }
 }
 
@@ -128,7 +228,8 @@ pub struct StoredAttachment {
 }
 
 /// Writes `rows` in `transaction`, the caller's, which gives their numbers
-/// or copies them; a number that has a row keeps it.
+/// or copies them. A retried fork can meet its previous copy, but a number
+/// that doesn't name the expected blob isn't a successful write.
 pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Result<(), StorageError> {
     let mut insert = transaction.prepare_cached(
         "INSERT INTO attachments (number, name, media_type, size, width, height, blob, node_id, source_device, source_path)
@@ -136,7 +237,7 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
          ON CONFLICT (number) DO NOTHING",
     )?;
     for StoredAttachment { row, node } in rows {
-        insert.execute(params![
+        let written = insert.execute(params![
             column(row.number.0),
             row.name,
             row.media_type,
@@ -148,6 +249,13 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
             row.source.as_ref().map(|source| source.device.as_str()),
             row.source.as_ref().map(|source| source.path.as_str()),
         ])?;
+        if written == 0 && read(transaction, row.number)?.is_none_or(|stored| stored.blob != row.blob) {
+            return Err(StorageError::Corrupt {
+                table: TABLE,
+                column: "number",
+                reason: format!("{} does not name the file being stored", row.number),
+            });
+        }
     }
     Ok(())
 }

@@ -43,11 +43,11 @@ use jush_plugin_interface::{
     SmallAsk, SubagentOffer, TranscriptAt, TurnStanding,
     AskedVideo, AudioAsk, AudioVoices, Feature, Placement, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
     VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
-    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, Reply, ReplyBlock, Request, Scope, DeviceReport,
+    PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, RealtimeAsk, RealtimeSession, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, CoreDevice, DeviceFacts, GitTree, ShellDevice, SourceBlock,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
-use jush_shared_types::{Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
+use jush_shared_types::{AgentMessageEvent, Attribution, B64Bytes, BlobRef, BlockId, ContextBlockKind, SourceFacts, Labels, MediaKind, NodeId, SentBy, Timestamp, TurnId, opened_assignment};
 use jush_web_api_protocol::attachments::ConversationAttachment;
 use jush_web_api_protocol::conversations::{ConversationTarget, PluginRevision, TranscriptPage};
 use jush_web_api_protocol::error::ErrorCode;
@@ -106,6 +106,15 @@ impl MediaCall {
     }
 }
 
+/// What a plugin tells an agent, as the message the agent gets
+/// ([`PortMessage::TellAgent`]).
+pub struct AgentNotice {
+    pub id: BlockId,
+    pub at: Timestamp,
+    pub content: String,
+    pub event: AgentMessageEvent,
+}
+
 /// What the product does for the plugins' port: the operations that reach
 /// a conversation's devices through its device access, and the user's blobs.
 /// The user's core implements it.
@@ -121,6 +130,17 @@ pub trait ProductPort {
         args: Map<String, Value>,
         input: String,
         kind: CallKind,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
+
+    /// Runs `operation` once on the user's paired device `device`, outside any
+    /// conversation, while it is connected, and answers its JSON result.
+    fn device_call<'a>(
+        &'a self,
+        device: &'a DeviceId,
+        operation: &'a NativeOperation,
+        args: Map<String, Value>,
+        input: String,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Value, PortFailure>>;
 
@@ -268,6 +288,23 @@ pub trait ProductPort {
         search: Option<String>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<AudioVoices, PortFailure>>;
+
+    /// Opens the realtime session `ask` offers through a subscription of the
+    /// user's, for a program on `device` ([`PortMessage::StartRealtime`]).
+    fn start_realtime<'a>(
+        &'a self,
+        device: Option<&'a DeviceId>,
+        ask: RealtimeAsk,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<RealtimeSession, PortFailure>>;
+
+    /// Wakes the main agent of `conversation` with `notice`, once for each
+    /// id; nobody hears it in a conversation that is archived or gone.
+    fn tell_agent<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        notice: AgentNotice,
+    ) -> LocalBoxFuture<'a, Result<(), PortFailure>>;
 
     /// Stores `bytes` in the user's blob namespace.
     fn put_blob(&self, bytes: B64Bytes) -> LocalBoxFuture<'_, Result<BlobRef, PortFailure>>;
@@ -586,6 +623,9 @@ pub struct Adopted {
     /// The plugins declared, declared again or removed since the last
     /// adoption.
     pub changed: Vec<PluginId>,
+    /// A declaration that gave conversations an offer changed or went
+    /// away, or a new one can take precedence over a previous offer.
+    pub offers_changed: bool,
     /// The packages the removed plugins bound that no plugin on binds, whose
     /// residents stop.
     pub released: Vec<String>,
@@ -1129,24 +1169,44 @@ impl UserPlugins {
         }))
     }
 
-    /// Whether `conversation` runs now, which the shard says at each change
-    /// of its tree's status with the main agent's latest ended turn: each
-    /// plugin that follows it and that the user has on is told when it
-    /// changed (`Request::ConversationRunning`).
-    ///
-    /// What is told is read after the plugins are, so a start and a stop
-    /// close together never reach a plugin in the wrong order: the telling
-    /// that comes last finds nothing left to tell. A stop is told again when
-    /// a turn ended since the last stop told, so the end of a turn whose
-    /// start and stop came too close to tell apart still reaches it, and so
-    /// is every change that brings an `asked_turn`, whatever is told of the
-    /// conversation by then.
+    async fn running_receivers(&self) -> Vec<usize> {
+        self.receivers_of(|registered| {
+            let running = |declared: &Registered| declared.factory.manifest().running;
+            (registered.current && running(registered)) || registered.versions.values().any(running)
+        }).await
+    }
+
+    /// Live changes can coalesce. A saved end cannot: its caller orders
+    /// those handoffs per conversation and never substitutes a later turn.
+    pub async fn conversation_saved(
+        &self, conversation: &ConversationId, saved: jush_plugin_interface::SavedRest,
+        asked_turn: Option<EndedTurn>, closing: CancellationToken,
+    ) {
+        let plugins = self.running_receivers().await;
+        let running = self.0.running.borrow().contains(conversation);
+        let last_turn = self.0.last_turns.borrow().get(conversation).cloned();
+        let requests = plugins.into_iter().map(|plugin| {
+            let request = Request::ConversationRunning {
+                user: self.0.user.clone(), conversation: conversation.clone(), running,
+                last_turn: last_turn.clone(), asked_turn: asked_turn.clone(), saved: Some(saved.clone()),
+            };
+            let closing = closing.child_token();
+            async move {
+                if let Err(error) = self.0.request(plugin, request, Some(conversation.clone()), None, closing).await {
+                    tracing::warn!(event = "plugin_rest.failed", plugin = self.0.plugin_id(plugin), %conversation, %error);
+                }
+            }
+        });
+        futures_util::future::join_all(requests).await;
+    }
+
+    /// Read the state after reading subscriptions, so a fast start and
+    /// stop can't publish a stale start last.
     pub fn conversation_running(
         &self,
         conversation: &ConversationId,
         running: bool,
         last_turn: Option<EndedTurn>,
-        asked_turn: Option<EndedTurn>,
     ) {
         let changed = if running {
             self.0.running.borrow_mut().insert(conversation.clone())
@@ -1157,20 +1217,13 @@ impl UserPlugins {
             let id = turn.id.clone();
             self.0.last_turns.borrow_mut().insert(conversation.clone(), turn).map(|before| before.id) != Some(id)
         });
-        if !changed && !ended && asked_turn.is_none() {
+        if !changed && !ended {
             return;
         }
         let this = Self(self.0.clone());
         let conversation = conversation.clone();
         tokio::task::spawn_local(async move {
-            // A plugin that follows it in a version is told, as the version
-            // the conversation names is.
-            let plugins = this
-                .receivers_of(|registered| {
-                    let running = |declared: &Registered| declared.factory.manifest().running;
-                    (registered.current && running(registered)) || registered.versions.values().any(running)
-                })
-                .await;
+            let plugins = this.running_receivers().await;
             let running = this.0.running.borrow().contains(&conversation);
             let last_turn = this.0.last_turns.borrow().get(&conversation).cloned();
             let told = if running {
@@ -1182,7 +1235,7 @@ impl UserPlugins {
                 && last_turn
                     .as_ref()
                     .is_some_and(|turn| this.0.told_ends.borrow().get(&conversation) != Some(&turn.id));
-            if !told && !ended_untold && asked_turn.is_none() {
+            if !told && !ended_untold {
                 return;
             }
             if !running && let Some(turn) = &last_turn {
@@ -1194,7 +1247,8 @@ impl UserPlugins {
                     conversation: conversation.clone(),
                     running,
                     last_turn: last_turn.clone(),
-                    asked_turn: asked_turn.clone(),
+                    asked_turn: None,
+                    saved: None,
                 };
                 this.0.spawn_request(plugin, request, conversation.clone());
             }
@@ -1287,6 +1341,7 @@ impl UserPlugins {
             return Ok(None);
         }
         let mut changed = Vec::new();
+        let mut offers_changed = false;
         let mut removed = Vec::new();
         for (index, registered) in registry.plugins.iter().enumerate() {
             let held = before.plugins.get(index);
@@ -1298,6 +1353,7 @@ impl UserPlugins {
                 continue;
             }
             changed.push(registered.id().clone());
+            offers_changed |= registered.offers_subagents() || held.is_some_and(Registered::offers_subagents);
             self.0.end_lives(index, |version| registered.chosen(version).is_none());
             // Its tabs and packages are its current declaration's, which go
             // with it, whatever versions stay.
@@ -1321,7 +1377,7 @@ impl UserPlugins {
         for plugin in &changed {
             self.0.changes.plugin_changed(plugin.to_string());
         }
-        Ok(Some(Adopted { changed, released }))
+        Ok(Some(Adopted { changed, offers_changed, released }))
     }
 
     /// Turns `plugin` on or off for the user, and marks the plugin list and
@@ -1838,6 +1894,12 @@ impl UserPlugins {
         Ok(None)
     }
 
+    /// A change to this plugin can affect what an open conversation
+    /// offers, even when the plugin itself has no page.
+    pub fn contributes_offers(&self, plugin: &str) -> bool {
+        self.0.registry().declared_plugin(plugin).is_some_and(|(_, registered)| registered.offers_subagents())
+    }
+
     /// The subagents the plugins that give them have for `conversation`: the
     /// first offer in the order of the plugins; none when no plugin makes one.
     ///
@@ -1850,14 +1912,14 @@ impl UserPlugins {
     /// not have given.
     pub async fn subagents(&self, conversation: &ConversationId) -> Result<Option<SubagentOffer>, String> {
         let registry = self.0.registry();
-        if !registry.plugins.iter().any(|registered| registered.declares(|manifest| manifest.subagents)) {
+        if !registry.plugins.iter().any(Registered::offers_subagents) {
             return Ok(None);
         }
         let deadline = tokio::time::Instant::now() + DECISION_LIMIT;
         let versions = self.0.versions_of(conversation).await.map_err(|error| error.to_string())?;
         let enabled = self.enabled(&registry).await.map_err(|error| error.to_string())?;
         for (index, registered) in registry.plugins.iter().enumerate() {
-            if !enabled[index] || !registered.declares(|manifest| manifest.subagents) {
+            if !enabled[index] || !registered.offers_subagents() {
                 continue;
             }
             let id = registered.id().as_str();
@@ -3073,11 +3135,17 @@ impl RequestPort {
                     }
                     .into());
                 }
-                let conversation = self.conversation()?;
                 let device = device.or_else(|| self.device.clone());
-                let result = product
-                    .package_call(conversation, device.as_ref(), &operation, args, input, kind, &self.cancel)
-                    .await?;
+                let result = match (&self.conversation, &device) {
+                    (Some(conversation), device) => {
+                        product
+                            .package_call(conversation, device.as_ref(), &operation, args, input, kind, &self.cancel)
+                            .await?
+                    }
+                    // A paired device is not woken, so the kind tells nothing.
+                    (None, Some(device)) => product.device_call(device, &operation, args, input, &self.cancel).await?,
+                    (None, None) => return Err(PortFailure::Refused(PortRefusal::NoConversation)),
+                };
                 PortAnswer::Called { result }
             }
             PortMessage::ReadReport { device } => {
@@ -3252,7 +3320,7 @@ impl RequestPort {
                     assignment: opened_assignment(assignment, &id),
                     id,
                     text,
-                    sent_by: SentBy { plugin: shared.plugin_id(self.plugin), facts },
+                    sent_by: SentBy { plugin: shared.plugin_id(self.plugin), unread: delivery.unread(), facts },
                     labels,
                 };
                 PortAnswer::Sent {
@@ -3350,6 +3418,24 @@ impl RequestPort {
             PortMessage::AudioVoices { model, search } => PortAnswer::AudioVoices {
                 voices: product.audio_voices(self.conversation()?, model, search, &self.cancel).await?,
             },
+            PortMessage::StartRealtime { device, ask } => {
+                let device = self.device_of(device).await?;
+                PortAnswer::RealtimeStarted {
+                    session: product.start_realtime(device.as_ref(), ask, &self.cancel).await?,
+                }
+            }
+            PortMessage::TellAgent { id, at, subject, content } => {
+                let registry = shared.registry();
+                let manifest = registry.plugins[self.plugin].factory.manifest();
+                let notice = AgentNotice {
+                    id: BlockId::try_from(format!("plugin:{}:{id}", manifest.id)).expect("the id is not empty"),
+                    at,
+                    content,
+                    event: AgentMessageEvent::PluginNotice { plugin: manifest.name.clone(), subject },
+                };
+                product.tell_agent(self.conversation()?, notice).await?;
+                PortAnswer::Done
+            }
             PortMessage::VideoProgress => {
                 // Taken out for the wait, so no borrow is held across it.
                 let Some(mut job) = self.video.take() else {

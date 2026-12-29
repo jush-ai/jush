@@ -85,8 +85,9 @@ impl Core {
     /// What the conversation is doing: a turn of its tree, an operation
     /// holding its file gate, or a user stream someone has open.
     pub fn conversation_activity(&self, id: &ConversationId) -> Activity {
-        let slot = self.conversations().slot(id);
-        let device = Activity::of(&slot.file_gate().state()).and(Activity::of(&slot.streams.state()));
+        let device = self.conversations().existing(id).map_or_else(Activity::default, |slot| {
+            Activity::of(&slot.file_gate().state()).and(Activity::of(&slot.streams.state()))
+        });
         match self.agent().tree(&root_of(id)) {
             Some(tree) => device.and(Activity::of(&tree.admission().state())),
             None => device,
@@ -148,6 +149,12 @@ impl Core {
         self.idle_watches().watches.borrow_mut().remove(id);
     }
 
+    /// A deleted conversation no longer participates in a runner's hello.
+    pub(crate) fn forget_idle(&self, id: &ConversationId) {
+        self.stop_idle(id);
+        self.idle_watches().released.borrow_mut().remove(id);
+    }
+
     /// Ends every conversation's idle watch, for the core's close.
     pub(crate) fn stop_idle_watches(&self) {
         self.idle_watches().watches.borrow_mut().clear();
@@ -203,7 +210,14 @@ impl IdlePolicy for ConversationIdle {
                 .release_everywhere(&record)
                 .await
                 .map_err(|error| error.to_string())?;
-            core.idle_watches().released.borrow_mut().insert(id);
+            // Let the watch awaiting this retirement finish. A new device
+            // admission after the reservation drops needs a fresh watch,
+            // even if the old task hasn't returned yet.
+            let watches = core.idle_watches();
+            if let Some(watch) = watches.watches.borrow_mut().remove(&id) {
+                drop(watch.detach());
+                watches.released.borrow_mut().insert(id);
+            }
             Ok(())
         })))
     }
@@ -213,7 +227,7 @@ impl IdlePolicy for ConversationIdle {
             return std::future::pending().await;
         };
         let mut files = core.conversations().slot(&self.id).file_gate().subscribe();
-        // The slot keeps the gate's sender while the core lives.
+        // The subscription keeps this gate in the lookup table.
         let _ = files.changed().await;
     }
 }

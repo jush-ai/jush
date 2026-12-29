@@ -7,8 +7,8 @@
 
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{CommandPlugin, Placement, PluginError, PluginPort, PortHandled, decode_args};
-use jush_shared_types::output::{Cell, Fields, Table, note, warning};
-use jush_shared_types::{ContextChoice, FileExtension, ThinkingForm, WireApi, context_word};
+use jush_shared_types::output::{Cell, Fields, Table, instant, note, warning};
+use jush_shared_types::{ContextChoice, FileExtension, QuotaKind, ThinkingForm, Timestamp, WireApi, context_word, quota_is_old};
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
 use jush_web_api_protocol::providers::{ConfiguredModel, ModelKind, ModelMatch};
 use jush_web_api_protocol::text::EndpointUrl;
@@ -19,15 +19,15 @@ use serde_json::{Map, Value, json};
 
 use crate::patch::entry_patch;
 use crate::protocol::{
-    self, AddedModel, Caller, ConnectsThrough, EntryAccounts, ListedAccount, ModelContext, ModelFields, RemovedEntry, ServedEntry,
+    self, AddedModel, Caller, ConnectsThrough, AccountLimit, AccountList, ListedAccount, ModelContext, ModelFields, RemovedEntry, ServedEntry,
     ToServer, ask,
 };
 use crate::shown::{ListedEntry, ShownEntry, files_cell, kind_text, list_cell, state};
 
-const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; choose and order a subscription's accounts; and search models.dev to add models to an entry's list. A change reaches every conversation.";
+const SUMMARY: &str = "The user's provider entries and their models: list and show them; add, edit and remove entries; turn an entry or a model off and on in the model menu; list a subscription's accounts with what is left of their limits, choose and order them; and search models.dev to add models to an entry's list. A change reaches every conversation.";
 
 /// The group's entry in the model's capability index.
-const ENTRY: &str = "The user's model providers and their models.";
+const ENTRY: &str = "The user's model providers, their models and what is left of each account's limits.";
 
 const LIST_SUMMARY: &str = "List each provider entry: its id, its name in Settings, its kind, its count of models and its status (Ready, or what it still needs); jush providers show lists an entry's models. --all adds the entries and models the user turned off. A read.";
 
@@ -43,9 +43,11 @@ const HIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, of
 
 const UNHIDE_SUMMARY: &str = "Turn an entry, or with --model one of its models, back on in the user's model menu.";
 
-const ACCOUNTS_SUMMARY: &str = "A subscription entry's accounts: list them, choose the one it infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
+const ACCOUNTS_SUMMARY: &str = "The subscription entries' accounts: list them with what is left of their limits, choose the one an entry infers with, and put them in the order In Order takes them. Signing in to an account is the user's, in Settings > Providers.";
 
-const ACCOUNTS_LIST_SUMMARY: &str = "List a subscription entry's accounts in their order: each one's id, label, whether the entry infers with it now and, for an account whose CLI runs on the server's machines, whether it connects through the server or a proxy, which only Settings changes. A read.";
+const ACCOUNTS_ENTRIES: &str = "The subscription entries, by name or id; without it, every one not turned off.";
+
+const ACCOUNTS_LIST_SUMMARY: &str = "List the accounts of the subscription entries named, or of every one not turned off, in their order: each one's id, entry, label, whether the entry infers with it now, for an account whose CLI runs on the server's machines what it connects through, the server or a proxy, which only Settings changes, its plan and what is left of each of its limits, such as `5h 59%` of a five-hour limit, with when it resets. A report older than five minutes is read from the vendor again first, which can take some seconds. --json adds the amounts, the rates and the caps the vendor reports. A read.";
 
 const ACCOUNTS_ACTIVATE_SUMMARY: &str = "Make one of a subscription entry's accounts the one it infers with.";
 
@@ -123,6 +125,13 @@ struct EditArgs {
     /// The JSON merge patch, or with `--api-key-stdin` the key, read from
     /// stdin.
     patch: Option<String>,
+}
+
+/// The input of `accounts list`.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AccountsArgs {
+    entry: Option<Vec<String>>,
 }
 
 /// The input of `accounts activate`.
@@ -361,8 +370,8 @@ fn providers_group() -> GroupBuilder {
             GroupBuilder::new("accounts", ACCOUNTS_SUMMARY)
                 .leaf(
                     LeafBuilder::rpc("list", ACCOUNTS_LIST_SUMMARY)
-                        .input::<EntryArgs>()
-                        .describe("entry", ENTRY_ARG)
+                        .input::<AccountsArgs>()
+                        .describe("entry", ACCOUNTS_ENTRIES)
                         .positionals(["entry"])
                         .json_output::<Vec<ListedAccount>>()
                         .bind(PortHandled),
@@ -446,8 +455,8 @@ pub(crate) async fn run(invocation: RpcInvocation, port: &PluginPort) -> Result<
             command.print_model(command.ask(ToServer::RemoveModel { entry, model }).await?).await
         }
         ["accounts", "list"] => {
-            let EntryArgs { entry } = command.args()?;
-            command.accounts(ToServer::Accounts { entry }).await
+            let AccountsArgs { entry: entries } = command.args()?;
+            command.accounts(ToServer::Accounts { entries }).await
         }
         ["accounts", "activate"] => {
             let AccountArgs { entry, account } = command.args()?;
@@ -682,31 +691,77 @@ impl Command<'_> {
         self.out(fields.render()).await
     }
 
-    /// Asks `message` and prints the accounts it answers, the active one
-    /// marked.
     async fn accounts(&self, message: ToServer) -> Result<u8, PluginError> {
-        let EntryAccounts { entry, accounts } = self.ask(message).await?;
+        let AccountList { accounts, limits_at: limits, notes, warnings } = self.ask(message).await?;
+        for what in notes {
+            self.port.rpc().stderr(note(&self.name, &what)).await?;
+        }
+        for what in warnings {
+            self.port.rpc().stderr(warning(&self.name, &what)).await?;
+        }
         if self.invocation.json {
-            return self.json(&accounts.unwrap_or_default()).await;
+            return self.json(&accounts).await;
         }
-        let Some(accounts) = accounts else {
-            return self.out(format!("The accounts of {entry} are shown to the user who configures it.\n")).await;
-        };
-        if accounts.is_empty() {
-            return self.out(format!("{entry} has no account; the user signs in to one in Settings > Providers.\n")).await;
+        let columns = ["id", "entry", "account", "active", "connects through", "plan"];
+        let mut table = Table::new(columns.into_iter().chain(limits.map(|_| "left")));
+        for account in &accounts {
+            let through = account.connects_through.as_ref().map(|through| match through {
+                ConnectsThrough::Server => "server",
+                ConnectsThrough::Proxy { name } => name,
+            });
+            let left = limits.map(|now| match account.signed_out {
+                true => "signed out".to_owned(),
+                false => {
+                    let limits = account.limits.iter().flatten();
+                    limits.filter_map(|limit| limit.left_text(now)).collect::<Vec<_>>().join(", ")
+                }
+            });
+            let cells: [Cell; 6] = [
+                account.id.as_str().into(),
+                account.entry.as_str().into(),
+                account.label.as_str().into(),
+                account.active.into(),
+                through.into(),
+                account.plan.as_deref().into(),
+            ];
+            table.row(cells.into_iter().chain(left.map(Cell::from)));
         }
-        self.out(accounts.iter().map(account_line).collect()).await
+        self.out(table.render()).await
     }
 }
 
-fn account_line(account: &ListedAccount) -> String {
-    let mark = if account.active { " (active)" } else { "" };
-    let through = match &account.connects_through {
-        Some(ConnectsThrough::Server) => "  connects through the server".to_owned(),
-        Some(ConnectsThrough::Proxy { name }) => format!("  connects through {name}"),
-        None => String::new(),
-    };
-    format!("{}  {}{mark}{through}\n", account.id, account.label)
+impl AccountLimit {
+    /// What is left of it, such as `7d Fable 19% (resets 2026-03-09T08:00:00Z)`,
+    /// with when an old report was made. None for a rate and for a cap, of
+    /// which nothing is left over.
+    fn left_text(&self, now: Timestamp) -> Option<String> {
+        let credits = match self.kind {
+            QuotaKind::Limit => None,
+            QuotaKind::Credits => Some("credits".to_owned()),
+            QuotaKind::Requests | QuotaKind::Tokens | QuotaKind::Cap => return None,
+        };
+        let scope = self.scope.as_ref().map(|scope| scope.label.as_ref().unwrap_or(&scope.kind).clone());
+        let left = self.left_percent.map_or_else(|| "unknown".to_owned(), |percent| format!("{percent}%"));
+        let words = [self.period_seconds.map(period), scope, credits, Some(left)];
+        let reset = self.resets_at.filter(|reset| *reset <= now);
+        let notes = [
+            // A limit that reset since is whole, whatever the report said.
+            self.read_at.filter(|read| reset.is_none() && quota_is_old(*read, now)).map(|read| format!("as of {}", instant(read))),
+            self.resets_at.map(|at| format!("{} {}", if reset.is_some() { "reset" } else { "resets" }, instant(at))),
+        ];
+        let words = words.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        Some(if notes.is_empty() { words } else { format!("{words} ({notes})") })
+    }
+}
+
+/// A limit's period in the largest unit that divides it: `5h`, `7d`, `90m`.
+fn period(seconds: u64) -> String {
+    let (size, unit) = [(86_400, "d"), (3600, "h"), (60, "m")]
+        .into_iter()
+        .find(|(size, _)| seconds >= *size && seconds.is_multiple_of(*size))
+        .unwrap_or((1, "s"));
+    format!("{}{unit}", seconds / size)
 }
 
 /// The word that empties a field an option sets.

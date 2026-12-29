@@ -318,12 +318,16 @@ pub fn drawing(
     builder
 }
 
-/// Chrome's environment: the time zone every renderer uses, on Linux the
+/// Chrome's environment: the time zone every renderer uses, which is the
+/// device's own while the user does not share their local time, on Linux the
 /// locale that sets a page's default formats, and the runtime's variables.
 /// They are Chrome's alone: set for the runner, the runtime's libraries
 /// would load into the device's own programs.
 fn environment(locale: &CommandLocale, runtime: Option<&Runtime>) -> Vec<(String, String)> {
-    let mut environment = vec![("TZ".to_owned(), locale.time_zone.clone())];
+    let mut environment = Vec::new();
+    if locale.share_local_time {
+        environment.push(("TZ".to_owned(), locale.time_zone.clone()));
+    }
     if let Some(runtime) = runtime {
         environment.extend(runtime.environment());
     }

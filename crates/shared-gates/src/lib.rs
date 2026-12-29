@@ -31,3 +31,24 @@ mod serial;
 pub use activity::{ActivityGate, ActivityHub, GateLease, GateState, Purpose, Reservation};
 pub use rate::RateWindow;
 pub use serial::{KeyedPermit, KeyedSerialGate, SerialGate, SerialPermit};
+
+/// Retry only an idempotent handoff, never the action that produced it.
+/// Don't interrupt a write in flight. A minute bounds the delay after a
+/// long storage outage. The owner decides what to retry and when to quit.
+pub async fn retry_handoff<T, E, F: Future<Output = Result<T, E>>>(
+    closed: impl Future<Output = ()>, mut attempt: impl FnMut() -> F, failed: impl Fn(&E),
+) -> Option<T> {
+    use std::time::Duration;
+    tokio::pin!(closed);
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match attempt().await {
+            Ok(value) => return Some(value),
+            Err(error) => failed(&error),
+        }
+        tokio::select! {
+            _ = &mut closed => return None,
+            _ = tokio::time::sleep(delay) => delay = (delay * 2).min(Duration::from_secs(60)),
+        }
+    }
+}

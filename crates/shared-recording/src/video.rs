@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jush_shared_h264::Encoder as _;
+use jush_shared_h264::{Encoder as _, parameters::decodable};
 use jush_shared_openh264::Load;
 use jush_shared_recording_protocol::{Input, RecordingId, frame_label, text::seconds};
 use openh264::decoder::{Decoder, DecoderConfig};
@@ -29,7 +29,6 @@ use openh264::decoder::{Decoder, DecoderConfig};
 use crate::{
     Error,
     caption::{self, Caption},
-    export::decodable,
     library::Stored,
     mp4,
     overlay::Overlay,

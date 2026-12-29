@@ -60,12 +60,17 @@ pub(crate) enum BackgroundRead {
     Gone,
 }
 
-/// A rate in a chat response says nothing about a credit balance, and a
-/// usage probe cannot update an image window.
-fn covers(snapshot: Option<&QuotaSnapshot>, reported: impl Fn(&QuotaWindow) -> bool) -> bool {
-    let mut windows = snapshot.into_iter().flat_map(|snapshot| &snapshot.windows)
+/// The windows a usage probe reads, the plan's limits and credits: a rate in
+/// a chat response says nothing about a credit balance, and a probe cannot
+/// update an image window.
+pub(crate) fn probed_windows(snapshot: Option<&QuotaSnapshot>) -> impl Iterator<Item = &QuotaWindow> {
+    snapshot.into_iter().flat_map(|snapshot| &snapshot.windows)
         .filter(|window| !window.on_images() && matches!(window.kind, QuotaKind::Limit | QuotaKind::Credits))
-        .peekable();
+}
+
+/// Whether the snapshot's probed windows are all known and `reported`.
+fn covers(snapshot: Option<&QuotaSnapshot>, reported: impl Fn(&QuotaWindow) -> bool) -> bool {
+    let mut windows = probed_windows(snapshot).peekable();
     windows.peek().is_some() && windows.all(|window| window.used_percent.is_some() && reported(window))
 }
 

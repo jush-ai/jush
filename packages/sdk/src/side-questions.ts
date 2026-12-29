@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { sideQuestionAnswerSchema, type AskRequest, type SideQuestionAnswer } from '@jush-agent/protocol'
+import type { ConversationEvent } from './events'
 import { content, type Input, type MessageOptions } from './input'
 import { segment, type CoreRoutes } from './routes'
 
@@ -15,6 +16,8 @@ import { segment, type CoreRoutes } from './routes'
 export type SideQuestionAsk = Omit<AskRequest, 'id' | 'question'> & { id?: string; question: Input }
 
 export interface SideQuestions {
+  /** The transcript and live events of the question `side`. */
+  events(side: string): AsyncGenerator<ConversationEvent, void, undefined>
   ask(question: SideQuestionAsk): Promise<SideQuestionAnswer>
   /**
    * Asks the side question `side` more, which takes it once however often it
@@ -29,10 +32,11 @@ export interface SideQuestions {
   remove(side: string): Promise<void>
 }
 
-export function sideQuestions(routes: CoreRoutes, id: string): SideQuestions {
+export function sideQuestions(routes: CoreRoutes, id: string, events: SideQuestions['events']): SideQuestions {
   const base = `/conversations/${segment(id)}/side-questions`
   const one = (side: string) => `${base}/${segment(side)}`
   return {
+    events,
     ask: (question) => routes.json('POST', base, sideQuestionAnswerSchema, {
       ...question,
       id: question.id ?? randomUUID(),

@@ -481,6 +481,7 @@
       "enterOnPhoneKeywords": "Enter,改行,キーボード,スマートフォン,モバイル",
       "restartKeywords": "再起動,アップデート,続行",
       "retryKeywords": "使用量の上限,クォータ,リセット",
+      "shareLocalTimeKeywords": "タイムゾーン,時間帯,日付,時計,プライバシー",
       "compactIdleKeywords": "圧縮,プロンプトキャッシュ,アイドル,要約",
       "idleLifetimeKeywords": "プロンプトキャッシュ,保持期間,TTL",
       "idleContextKeywords": "コンテキスト,トークン,しきい値,最小"
@@ -960,6 +961,8 @@
       "active": "有効",
       "limitReached": "上限に達しました",
       "signInAgain": "もう一度サインイン",
+      "signInAgainTitle": "{account} にもう一度サインインしますか？",
+      "signInLosesSessions": "アカウントには新しいマシンが割り当てられますが、{name} の会話は以前のマシンに保存されています。会話は引き続き読めますが、続けるには別のプロバイダーのモデルが必要です。",
       "activate": "有効にする",
       "refreshUsage": "使用量を更新",
       "test": "接続をテスト",
@@ -1007,6 +1010,7 @@
       "throughDevice": "リクエストは {device} から送信され、そのネットワークからエンドポイントにアクセスします。",
       "throughDeviceSubscription": "リクエストは {device} から送信されます。",
       "throughOffline": "{device} はオフラインです。接続されるまでリクエストは失敗します。",
+      "throughRestricted": "{device} は制限モードのためリクエストを中継できません。別のデバイスかサーバーを選んでください。",
       "throughRemoved": "削除されたデバイス",
       "throughRemovedDescription": "デバイスは削除されました。別のデバイスを選ぶまでリクエストは失敗します。",
       "throughProxyIncomplete": "未完了のプロキシ"

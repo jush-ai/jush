@@ -58,12 +58,7 @@ import { servePlugin, type Plugin } from './plugin'
 import { portForwards, type CorePortForwards } from './port-forwards'
 import type { Process } from './process'
 import { CoreRoutes, JsonLines, query, segment } from './routes'
-import {
-  corePlugins,
-  subagents,
-  type CorePlugins,
-  type Subagents,
-} from './settings'
+import { corePlugins, type CorePlugins } from './settings'
 import { StreamSocket } from './socket'
 
 /** A file the program holds, as `core.upload` takes it. */
@@ -93,14 +88,20 @@ export interface CoreOpening {
   runner: () => string
 }
 
+/** Inside the package, built-ins use the same routes as the core. */
+export let routesOfCore: (core: Core) => CoreRoutes
+
 export class Core {
+  static {
+    routesOfCore = (core) => core.routes
+  }
+
   readonly id: string
   /** The directory the core's data is in. */
   readonly dir: string
   readonly conversations: Conversations
   readonly providers: Providers
   readonly devices: Devices
-  readonly subagents: Subagents
   readonly plugins: CorePlugins
   readonly models: Models
   readonly usage: Usage
@@ -137,7 +138,6 @@ export class Core {
       shown: (id, signal) => this.shown(id, signal),
       ended: this.ending.signal,
     })
-    this.subagents = subagents(this.routes)
     this.plugins = corePlugins(this.routes)
     this.models = models(this.routes)
     this.usage = usage(this.routes)

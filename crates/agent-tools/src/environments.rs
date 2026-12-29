@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
 };
 
-use jush_device_interface::{CommandSet, DeviceError, DeviceKey, PageState, PageView, Seen, ShellEnvironment};
+use jush_device_interface::{CommandSet, CommandWait, DeviceError, DeviceKey, PageState, PageView, Seen, ShellEnvironment};
 use jush_shared_types::CommandId;
 use futures_util::future::join_all;
 use tokio::sync::OnceCell;
@@ -91,7 +91,7 @@ impl Environments {
             .clone();
         if self.disposed.get() {
             // Made while the node was being disposed: it goes too.
-            environment.dispose_all().await;
+            environment.stop_jobs(CommandWait::Saved).await;
             return Err(DISPOSED.to_owned());
         }
         if let Handle::Command(command) = handle
@@ -139,18 +139,15 @@ impl Environments {
         }
     }
 
+    fn made(&self) -> Vec<Rc<dyn ShellEnvironment>> {
+        self.slots.borrow().iter().filter_map(|slot| slot.environment.get().cloned()).collect()
+    }
+
     /// Ends each command whose start still waits for its device, in every
     /// environment made so far, as the user's Stop does
     /// (`crates/core-device-access/src/access.rs`).
     pub async fn stop_waiting(&self) {
-        let made: Vec<Rc<dyn ShellEnvironment>> = self
-            .slots
-            .borrow()
-            .iter()
-            .filter_map(|slot| slot.environment.get())
-            .cloned()
-            .collect();
-        join_all(made.iter().map(|environment| environment.stop_waiting())).await;
+        join_all(self.made().iter().map(|environment| environment.stop_waiting())).await;
     }
 
     /// The pages' view of every command the environments made so far hold.
@@ -188,15 +185,26 @@ impl Environments {
             .cloned()
     }
 
-    /// Stops every command of every environment made so far and forgets them,
-    /// so the next call on a device makes a fresh environment there.
-    pub async fn end_all(&self) {
-        join_all(
-            self.forget_all()
-                .iter()
-                .map(|environment| environment.dispose_all()),
-        )
-        .await;
+    /// A reset needs fresh shells. A deletion keeps the owners of any
+    /// pending saves until it commits and disposes the tree.
+    pub async fn end_all(&self, until: CommandWait) {
+        let environments = match until {
+            CommandWait::Device => self.made(),
+            CommandWait::Saved => self.forget_all(),
+        };
+        join_all(environments.iter().map(|environment| environment.stop_jobs(until))).await;
+    }
+
+    /// Ends every command that runs in the environments made so far, and waits
+    /// for none: a runner gives a command that ignores the request seconds
+    /// before it kills it.
+    ///
+    /// The environments stay the node's, which learns each end from them. A
+    /// command on a device that is away ends as lost.
+    pub fn end_commands(&self) {
+        for environment in self.made() {
+            tokio::task::spawn_local(async move { environment.stop_jobs(CommandWait::Saved).await });
+        }
     }
 
     /// Asks every command of every environment made so far to stop, without
@@ -204,8 +212,7 @@ impl Environments {
     ///
     /// The node forgets them, as [`end_all`](Self::end_all) does, so its
     /// disposal lets none of their commands go. Each command reads as stopping
-    /// until its runner reports its end, which its environment then records
-    /// (`crates/agent-server/src/server/tree/supervisor.rs`).
+    /// until its runner reports its end, which its environment then records.
     pub async fn stop_all(&self) -> Vec<Rc<dyn ShellEnvironment>> {
         let environments = self.forget_all();
         for environment in &environments {
@@ -222,7 +229,7 @@ impl Environments {
 
     /// Forgets every environment made so far, so the next call on a device
     /// makes a fresh one there.
-    fn forget_all(&self) -> Vec<Rc<dyn ShellEnvironment>> {
+    pub fn forget_all(&self) -> Vec<Rc<dyn ShellEnvironment>> {
         self.slots
             .borrow_mut()
             .drain(..)
@@ -271,18 +278,7 @@ impl Environments {
     /// made from now on stops its commands.
     pub async fn dispose(&self) {
         self.disposed.set(true);
-        let environments: Vec<Rc<dyn ShellEnvironment>> = self
-            .slots
-            .borrow()
-            .iter()
-            .filter_map(|slot| slot.environment.get().cloned())
-            .collect();
-        join_all(
-            environments
-                .iter()
-                .map(|environment| environment.detach_all()),
-        )
-        .await;
+        join_all(self.made().iter().map(|environment| environment.detach_all())).await;
     }
 }
 

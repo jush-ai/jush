@@ -7,6 +7,9 @@ import DownloadButton from './DownloadButton.vue'
 import { t } from './locales/text'
 import { dropSource } from './preview'
 import { waveformOf } from './waveform'
+import { WAVEFORM_BARS as BARS } from '@jush-agent/protocol'
+import { usePreviewUrl } from '../agent/media-source'
+import { mediaReloads } from './media-reload'
 
 /**
  * An audio file played where it shows, as a voice message plays in
@@ -23,29 +26,44 @@ const props = defineProps<{
 const media = ref<HTMLAudioElement | null>(null)
 const playing = ref(false)
 const current = ref(0)
-/** Its length in seconds once the file's header is read; null before, or for one that does not say. */
+/** Playback gives the authoritative length; until then use the preview's. */
 const length = ref<number | null>(null)
+const previewUrl = usePreviewUrl()
 
-/** How many hairlines the waveform has, and how far apart they stand in its drawing's units. */
-const BARS = 80
+/** The spacing of the hairlines in the waveform's drawing units. */
 const STRIDE = 3
 const WIDTH = BARS * STRIDE
 /** The file's loudness along its length, flat until it is read. */
 const peaks = ref<number[] | null>(null)
 /** The reading this player waits for, given up when its file changes or the player goes. */
 let reading: AbortController | undefined
-watch(() => props.src, (src) => {
-  reading?.abort()
-  peaks.value = null
-  if (!src)
+function readPeaks(): void {
+  const src = props.src
+  if (!src || reading || peaks.value)
     return
   const mine = new AbortController()
   reading = mine
-  void waveformOf(src, BARS, mine.signal).then((read) => {
-    if (!mine.signal.aborted)
-      peaks.value = read
+  void waveformOf(src, previewUrl(src, 'waveform'), mine.signal).then((read) => {
+    if (mine.signal.aborted)
+      return
+    if (!read) {
+      reading = undefined
+      return
+    }
+    peaks.value = read.levels
+    length.value ??= read.seconds
   })
+}
+watch(() => props.src, () => {
+  reading?.abort()
+  reading = undefined
+  peaks.value = null
+  length.value = null
+  current.value = 0
+  playing.value = false
+  readPeaks()
 }, { immediate: true })
+watch(mediaReloads, readPeaks)
 /** Each hairline's height, as a share of the waveform's: a short one where nothing is read yet or nothing sounds. */
 const heights = computed(() => Array.from({ length: BARS }, (_, i) => Math.max(0.12, peaks.value?.[i] ?? 0)))
 /** How much of it has played, 0 to 1. */
@@ -63,7 +81,8 @@ const time = computed(() => {
 
 function measured(): void {
   const duration = media.value?.duration ?? Number.NaN
-  length.value = Number.isFinite(duration) ? duration : null
+  if (Number.isFinite(duration))
+    length.value = duration
 }
 
 function toggle(): void {
@@ -110,7 +129,7 @@ onBeforeUnmount(() => {
     <audio
       ref="media"
       :src="props.src"
-      preload="metadata"
+      preload="none"
       @loadedmetadata="measured"
       @durationchange="measured"
       @timeupdate="current = media?.currentTime ?? 0"

@@ -33,7 +33,7 @@ use std::time::Duration;
 use jush_backend_product_store::devices::{DeviceOrigin, ProductDevice};
 use jush_core::Core;
 use jush_core_store::StorageError;
-use jush_core_store::devices::DeviceRecord;
+use jush_core_store::devices::{DeviceChange, DeviceRecord};
 use jush_core_sync::Part;
 use jush_plugin_devices::server::ServerFacts;
 use jush_runner_protocol::installation::start_command;
@@ -133,6 +133,7 @@ fn listed(core: &Core, record: DeviceRecord, row: ProductDevice) -> ListedDevice
         .map(|report| (report.autostart_unavailable.clone(), report.elevation))
         .unwrap_or_default();
     let elevation_prompt = devices.link(&record.id).is_some_and(|link| *link.watch_elevation_prompt().borrow());
+    let restricted = record.restricted;
     let DeviceDto {
         id,
         name,
@@ -166,7 +167,19 @@ fn listed(core: &Core, record: DeviceRecord, row: ProductDevice) -> ListedDevice
         elevation,
         elevation_prompt,
         ephemeral: row.ephemeral,
+        restricted,
     }
+}
+
+/// Changes what the user says of their paired device `id`, and answers it as
+/// their pages list it; none once it is gone.
+pub async fn change_device(core: &Core, id: DeviceId, change: DeviceChange) -> Result<Option<ListedDevice>, StorageError> {
+    let restricts = change.restricted == Some(true);
+    core.change_device(id.clone(), change).await?;
+    if restricts {
+        port_forwards::restricted(core, &id).await?;
+    }
+    listed_device(core, &id).await
 }
 
 /// What the server knows of the user's devices that `jush device` tells the

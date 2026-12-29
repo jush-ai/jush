@@ -43,6 +43,24 @@ pub(crate) async fn core_target(
     })
 }
 
+/// Where the core runs a fork `id` of the conversation `source`: none for
+/// where the source works. A restricted device takes no new conversation, so
+/// the fork of one that works there gets its own directory on the Cloud.
+pub(super) async fn fork_target(
+    core: &Core,
+    source: &ConversationId,
+    id: &ConversationId,
+) -> Result<Option<ConversationTarget>, StorageError> {
+    let Some(source) = core.store().conversation(source.clone()).await? else {
+        return Ok(None);
+    };
+    let device = core.store().device(source.target.device).await?;
+    match device.is_some_and(|device| device.restricted) {
+        true => on_cloud(core, session_directory(id)).await.map(Some),
+        false => Ok(None),
+    }
+}
+
 /// The directory `path` on the user's Cloud.
 async fn on_cloud(core: &Core, path: String) -> Result<ConversationTarget, StorageError> {
     let cloud = core.cloud_core().cloud_device().await?;

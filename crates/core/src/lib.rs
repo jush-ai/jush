@@ -98,8 +98,10 @@
 //! Its own behavior is `impl Core` blocks, one per module. The crate serves no
 //! HTTP.
 
+mod accounts;
 mod adoption;
-pub mod agent_profiles;
+pub mod control;
+pub mod model_scope;
 pub mod builtins;
 pub mod conversation;
 pub mod cores;
@@ -125,7 +127,7 @@ pub mod settings;
 pub mod start_passes;
 pub mod starter;
 pub mod storage;
-pub mod subagents;
+mod realtime;
 pub mod tuning;
 pub mod uploads;
 pub mod usage;
@@ -133,6 +135,7 @@ mod worktrees;
 
 pub use self::adoption::{KeptJobs, PairedRunner};
 pub use self::device::ReachedDevice;
+pub use self::plugin_conversations::{DeliveryFailure, DeliveryReceipt};
 pub use self::plugins::web_client;
 pub use self::lane::{Lane, LaneClose, LaneEnd, LaneGone, LaneMessage, LaneReader};
 
@@ -153,9 +156,9 @@ use tokio_util::task::TaskTracker;
 
 use crate::conversation::subscription_cli::{CliDevices, SubscriptionCli};
 use crate::conversation::project_files::ProjectFiles;
-use crate::conversation::asked_ends::AskedEnds;
+use crate::conversation::rest::Rest;
 use crate::conversation::restart_resume::RestartResumes;
-use crate::conversation::retry_resume::RetryResumes;
+use crate::conversation::failure_waits::FailureWaits;
 use crate::conversation::idle_compaction::IdleCompactions;
 use crate::conversation::search::SearchIndexer;
 use crate::conversation::small_requests::SmallRequests;
@@ -181,6 +184,7 @@ pub struct Core {
     services: Arc<CoreServices>,
     /// What whoever runs the core gives it.
     starter: Rc<dyn Starter>,
+    control: Rc<dyn control::Control>,
     /// The HTTP client of the core's thread, which the runtimes built here
     /// send with: hyper ties a pooled connection to the runtime that made it.
     http: reqwest::Client,
@@ -214,6 +218,7 @@ pub struct Core {
     /// ends them before the agent shuts down, so no tree opens and no frame
     /// reaches one after.
     tree_openers: TaskTracker,
+    job_openings: adoption::JobOpenings,
     /// The creations of conversations, a Fork's and one with a history among
     /// them, one at a time per id in lowercase: each lasts until the plugins
     /// took the conversation or it is taken back.
@@ -248,15 +253,14 @@ pub struct Core {
     plugin_commands: plugin_conversations::PluginCommands,
     /// The conversations being deleted, whose work stops for it.
     deleting: std::cell::RefCell<std::collections::HashSet<ConversationId>>,
-    /// Each conversation's timer for the retry time of its root's failed
-    /// turn.
-    retry_resumes: RetryResumes,
+    /// The root failures waiting for their providers to take requests again.
+    failure_waits: FailureWaits,
     /// The conversations whose turn a restart interrupted that it resumes.
     restart_resumes: RestartResumes,
     idle_compactions: IdleCompactions,
     /// The turns a message asked for that its conversations' trees work on,
     /// whose ends are told.
-    pub(crate) asked_ends: AskedEnds,
+    pub(crate) rest: Rest,
     /// What whoever started the core keeps in it.
     extensions: Extensions,
     /// The media jobs the user's calls asked for, while they run.
@@ -271,6 +275,7 @@ impl Core {
     pub fn census(&self) -> Census {
         let mut census = Census {
             cores: 1,
+            conversation_slots: u64::try_from(self.conversations.slot_count()).unwrap_or(u64::MAX),
             runners_online: u64::try_from(self.devices.links().len()).unwrap_or(u64::MAX),
             ..Census::default()
         };
@@ -279,7 +284,11 @@ impl Core {
                 continue;
             };
             census.live_trees += 1;
-            census.live_sessions += u64::try_from(tree.nodes().len()).unwrap_or(u64::MAX);
+            for node in tree.nodes() {
+                census.live_sessions += 1;
+                let held = node.session().with_window(|log| log.blocks().len());
+                census.held_blocks += u64::try_from(held).unwrap_or(u64::MAX);
+            }
             census.running_turns += u64::from(tree.works());
             census.trees_running_commands += u64::from(tree.runs_commands());
         }
@@ -301,12 +310,14 @@ impl Core {
         let core = Rc::new_cyclic(|core| {
             Core::new(core.clone(), user, store, services, starter_of(core.clone()), extensions, http, web)
         });
+        core.control.started();
         // The search index follows the user's changes from the start until
         // the core closes.
         core.tasks.spawn_local(core.clone().follow_for_search());
         core.tasks.spawn_local(core.clone().follow_search_resets());
         // So does the pages' news of what a call cost.
         core.tasks.spawn_local(core.clone().follow_usage());
+        core.tasks.spawn_local(core.clone().follow_failure_waits());
         // So do the processes prepared ahead, the changes of
         // the accounts they were started with.
         let changes = core.services.vault.account_changes();
@@ -360,8 +371,10 @@ impl Core {
             Rc::new(services.sync.of(&user)),
         );
         let catalog = services.packages.catalog();
+        let control = starter.control();
         let ConversationParts { agent, titles, small_requests } = conversation::conversation_parts(
             core.clone(),
+            control.clone(),
             user.clone(),
             store.clone(),
             services.clone(),
@@ -375,6 +388,7 @@ impl Core {
             services.sync.of(&user),
         );
         let project_files = ProjectFiles::new(&core);
+        let conversations = Conversations::new(services.lifecycle.idle_window);
         Self {
             search: SearchIndexer::new(&services, &user),
             user,
@@ -382,8 +396,9 @@ impl Core {
             this: core,
             services,
             starter,
+            control,
             http,
-            conversations: Conversations::default(),
+            conversations,
             devices,
             pipes: Pipes::new(ARRIVAL),
             commands: CommandRouter::default(),
@@ -395,6 +410,7 @@ impl Core {
             titles,
             small_requests,
             tree_openers: TaskTracker::new(),
+            job_openings: adoption::JobOpenings::default(),
             creations: KeyedSerialGate::new(),
             lifecycle: SerialGate::new(),
             idle_watches: ConversationWatches::default(),
@@ -407,10 +423,10 @@ impl Core {
             worktrees: worktrees::WorktreesHeld::default(),
             plugin_commands: plugin_conversations::PluginCommands::default(),
             deleting: std::cell::RefCell::default(),
-            retry_resumes: RetryResumes::default(),
+            failure_waits: FailureWaits::default(),
             restart_resumes: RestartResumes::default(),
             idle_compactions: IdleCompactions::default(),
-            asked_ends: AskedEnds::default(),
+            rest: Rest::default(),
             extensions,
             media_jobs: media_jobs::MediaJobs::default(),
             device_gates: KeyedSerialGate::new(),
@@ -434,8 +450,8 @@ impl Core {
         &self.subscription_cli
     }
 
-    pub(crate) fn retry_resumes(&self) -> &RetryResumes {
-        &self.retry_resumes
+    pub(crate) fn failure_waits(&self) -> &FailureWaits {
+        &self.failure_waits
     }
 
     pub(crate) fn restart_resumes(&self) -> &RestartResumes {
@@ -465,6 +481,14 @@ impl Core {
     /// What whoever runs the core gives it.
     pub fn starter(&self) -> &dyn Starter {
         self.starter.as_ref()
+    }
+
+    pub fn control(&self) -> &Rc<dyn control::Control> { &self.control }
+
+    /// Count opening work before its first wait, never after close has
+    /// started waiting for the last opener.
+    pub fn use_trees(&self) -> Option<tokio_util::task::task_tracker::TaskTrackerToken> {
+        (!self.is_closing()).then(|| self.tree_openers.token())
     }
 
     /// The user's core store.
@@ -597,7 +621,7 @@ impl Core {
         closed("the starter's work ended", self.starter.closing()).await;
         self.services.sync.forget(self.user());
         self.stop_idle_watches();
-        self.retry_resumes.clear();
+        self.failure_waits.clear();
         self.idle_compactions.clear();
         let keeper = self.starter.keeper();
         if let Some(keeper) = &keeper {
@@ -609,6 +633,7 @@ impl Core {
         let _transfers_closed = closed("the transfers ended", self.conversations.end_transfers()).await;
         closed("the running roots were marked", self.mark_working_trees()).await;
         closed("the agents were disposed", self.agent.shutdown()).await;
+        self.conversations.finish_checkpoints();
         if let Some(keeper) = &keeper {
             closed("the starts and stops of devices ended", keeper.close()).await;
         }
@@ -638,6 +663,10 @@ pub struct Census {
     pub live_trees: u64,
     /// The agent sessions of those trees, the roots' and their children's.
     pub live_sessions: u64,
+    /// Transcript blocks in those sessions' windows, not their full paths.
+    pub held_blocks: u64,
+    /// Conversation slots retained by device access, in use or cached.
+    pub conversation_slots: u64,
     /// The trees that work: a turn runs or waits to run, or a child is live.
     pub running_turns: u64,
     /// The trees with a command running.
@@ -651,6 +680,8 @@ impl std::ops::AddAssign for Census {
         self.cores += other.cores;
         self.live_trees += other.live_trees;
         self.live_sessions += other.live_sessions;
+        self.held_blocks += other.held_blocks;
+        self.conversation_slots += other.conversation_slots;
         self.running_turns += other.running_turns;
         self.trees_running_commands += other.trees_running_commands;
         self.runners_online += other.runners_online;

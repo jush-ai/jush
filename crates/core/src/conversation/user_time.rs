@@ -25,7 +25,8 @@ const PERSISTENT_REFRESH_SECS: i64 = 10 * 60;
 
 /// The `user_time` context source: a block when the node's turn has none
 /// since it started or last resumed, so a compaction that drops it brings
-/// it again, and every ten minutes during an active persistent turn.
+/// it again, and every ten minutes during an active persistent turn; none
+/// while the user does not share their local time.
 pub(crate) struct UserTime {
     pub(crate) core: Weak<Core>,
 }
@@ -61,6 +62,9 @@ impl ContextSource for UserTime {
                 .preferences()
                 .await
                 .map_err(|error| format!("the user's time zone cannot be read: {error}"))?;
+            if !preferences.shares_local_time() {
+                return Ok(None);
+            }
             let zone = preferences.command_locale.map(|locale| locale.time_zone);
             Ok(Some(ContextAnswer::of(user_time(now, zone.as_deref()), ContextBlockKind::USER_TIME)))
         })

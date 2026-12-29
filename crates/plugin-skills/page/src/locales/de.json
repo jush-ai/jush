@@ -31,7 +31,9 @@
     "offline": "{name} ist offline.",
     "removed": "Entferntes Gerät",
     "removedLabel": "Gerät entfernt",
-    "removedDetail": "Das Gerät, das die Quelle abgerufen hat, ist nicht mehr gekoppelt. Wähle ein anderes zum Abrufen."
+    "removedDetail": "Das Gerät, das die Quelle abgerufen hat, ist nicht mehr gekoppelt. Wähle ein anderes zum Abrufen.",
+    "restrictedLabel": "Gerät eingeschränkt",
+    "restrictedDetail": "{name} ist eingeschränkt und kann keine Updates abrufen. Wähle ein anderes Gerät oder den Server."
   },
   "skill": {
     "warning": "Warnung",
@@ -84,6 +86,7 @@
     "workspace_not_found": "Dieser Arbeitsbereich existiert nicht mehr.",
     "ssh_needs_device": "Eine SSH-Adresse braucht eines deiner Geräte zum Abrufen.",
     "fetcher_offline": "{name} ist offline.",
-    "fetcher_not_found": "Dieses Gerät ist nicht mehr gekoppelt."
+    "fetcher_not_found": "Dieses Gerät ist nicht mehr gekoppelt.",
+    "restricted_device": "{name} ist eingeschränkt und kann keine Skills abrufen."
   }
 }

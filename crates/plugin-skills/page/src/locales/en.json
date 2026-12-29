@@ -31,7 +31,9 @@
     "offline": "{name} is offline.",
     "removed": "Removed Device",
     "removedLabel": "Device removed",
-    "removedDetail": "The device that fetched it is no longer paired. Choose another to fetch it."
+    "removedDetail": "The device that fetched it is no longer paired. Choose another to fetch it.",
+    "restrictedLabel": "Device restricted",
+    "restrictedDetail": "{name} is restricted and can’t fetch updates. Choose another device or the server."
   },
   "skill": {
     "warning": "Warning",
@@ -84,6 +86,7 @@
     "workspace_not_found": "This workspace no longer exists.",
     "ssh_needs_device": "An SSH address needs one of your devices to fetch it.",
     "fetcher_offline": "{name} is offline.",
-    "fetcher_not_found": "That device is no longer paired."
+    "fetcher_not_found": "That device is no longer paired.",
+    "restricted_device": "{name} is restricted and can’t fetch skills."
   }
 }

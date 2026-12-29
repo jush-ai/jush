@@ -163,12 +163,14 @@ pub struct HistorySearchQuery {
 }
 
 /// A kind of a block's searchable text. The product's search finds a
-/// root's messages and answers; a history search finds all three.
+/// root's messages and answers; a history search also finds incoming messages and command titles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchKind {
     /// A message or a steer of the user or of the agent's parent.
     Message,
+    /// An incoming message, completion report or product notice.
+    AgentMessage,
     /// A text of the agent.
     Answer,
     /// The title of a command a `shell` call of the agent ran.
@@ -180,6 +182,7 @@ impl SearchKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Message => "message",
+            Self::AgentMessage => "agent_message",
             Self::Answer => "answer",
             Self::Command => "command",
         }
@@ -187,7 +190,7 @@ impl SearchKind {
 
     /// The kind `name` names.
     pub fn named(name: &str) -> Option<Self> {
-        [Self::Message, Self::Answer, Self::Command].into_iter().find(|kind| kind.as_str() == name)
+        [Self::Message, Self::AgentMessage, Self::Answer, Self::Command].into_iter().find(|kind| kind.as_str() == name)
     }
 }
 

@@ -67,6 +67,7 @@ const offered = computed<MenuDevice[]>(() => [
     name: device.name,
     kind: 'device' as const,
     state: device.state,
+    restricted: device.restricted ?? false,
     mark: device.mark,
   })),
 ])
@@ -546,10 +547,15 @@ const loginMethods = computed<ProviderLoginMethod[]>(() =>
 const loginOpen = ref(false)
 let loginTimer = 0
 
+/** Whether the family's CLI is Google's `agy`. */
+function agy(family: string): boolean {
+  return family === 'antigravity' || family === 'antigravity-compat'
+}
+
 /** Whether the family's CLI runs on the server's machines, whose accounts connect through the server or a proxy. */
 function runsOnMachine(p: SettingsProviderEntry): boolean {
   const family = (p as MockProvider).family
-  return family === 'claude-code' || family === 'antigravity'
+  return family === 'claude-code' || agy(family)
 }
 
 /** A sign-in the page starts, through what the account connects through when it gives that. */
@@ -625,7 +631,7 @@ function walkLogin() {
       login.value.phase = {
         kind: 'code',
         url:
-          mock.family === 'antigravity'
+          agy(mock.family)
             ? 'https://accounts.google.com/o/oauth2/auth?access_type=offline'
             : 'https://claude.com/cai/oauth/authorize?code=true',
         expiresAt: Date.now() + 15 * 60_000,
@@ -683,7 +689,7 @@ function submitCode(code: string) {
       return
     }
     const family = (login.value.provider as MockProvider).family
-    if (family === 'antigravity' && !code.startsWith('4/') && !code.startsWith('https://')) {
+    if (agy(family) && !code.startsWith('4/') && !code.startsWith('https://')) {
       login.value.phase = {
         kind: 'failed',
         ...requestFailure('couldn’t log in: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."'),
@@ -705,7 +711,7 @@ function submitCode(code: string) {
     const again = (login.value.given && login.value.through?.kind === 'proxy'
       ? accounts.find((a) => a.place && !a.place.ownMachine)
       : undefined) ?? accounts.find((a) => a.signedOut)
-    const plan = family === 'antigravity' ? 'Google AI Pro' : 'max'
+    const plan = agy(family) ? 'Google AI Pro' : 'max'
     finishLogin(again ? `${again.label} · ${again.plan}` : `alex@example.com · ${plan}`)
   }, 1500)
 }

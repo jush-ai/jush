@@ -12,9 +12,8 @@ use jush_backend_database::testing::{current, history, migrate, migrate_control,
 use jush_web_api_protocol::ids::ProviderId;
 use rusqlite::Connection;
 
-/// The last control schema that held every user's records, which the tests
-/// of the steps before it read.
-const SHARED: &str = include_str!("../../src/schema/control/from_0_1_65_one_core_per_user.sql");
+/// The shared schema before the server gave each agent a conversation.
+const SHARED: &str = include_str!("../../src/schema/control/from_0_3_6503.sql");
 
 /// The schema of the core's database the split of `SHARED` writes.
 const CORE_AT_SPLIT: &str = include_str!("../../src/schema/control/core_at_one_core_per_user.sql");
@@ -49,50 +48,50 @@ fn the_histories_hold_the_schemas_the_split_writes() {
     }
 }
 
-#[test]
-fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_there() {
-    /// The data directory, and no vault: the split seals nothing again.
-    struct Directory(PathBuf);
+/// The data directory, and no vault: the split seals nothing again.
+struct Directory(PathBuf);
 
-    impl ControlSteps for Directory {
-        fn data_directory(&self) -> &Path {
-            &self.0
-        }
-
-        fn provider_config(&self, id: &ProviderId, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
-            Err(format!("entry {id} is read by no step here"))
-        }
-
-        fn schedule_secret(&self, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
-            Err(format!("schedule {id} is read by no step here"))
-        }
-
-        fn provider_endpoint_on_device(
-            &self,
-            id: &ProviderId,
-            _: &[u8],
-            _: &dyn Fn(&str) -> bool,
-        ) -> Result<Option<(String, Vec<u8>)>, String> {
-            Err(format!("entry {id} is read by no step here"))
-        }
-
-        fn provider_config_format_3(&self, id: &ProviderId, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
-            Err(format!("entry {id} is read by no step here"))
-        }
-
-        fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
-            Err(format!("credential {id} is read by no step here"))
-        }
-
-        fn schedule_plugin_secret(&self, _: &str, id: &str, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
-            Err(format!("schedule {id} is read by no step here"))
-        }
-
-        fn put_blob(&self, _: &str, _: Vec<u8>) -> Result<String, String> {
-            Err("no step here keeps a blob".to_owned())
-        }
+impl ControlSteps for Directory {
+    fn data_directory(&self) -> &Path {
+        &self.0
     }
 
+    fn provider_config(&self, id: &ProviderId, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("entry {id} is read by no step here"))
+    }
+
+    fn schedule_secret(&self, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("schedule {id} is read by no step here"))
+    }
+
+    fn provider_endpoint_on_device(
+        &self,
+        id: &ProviderId,
+        _: &[u8],
+        _: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<(String, Vec<u8>)>, String> {
+        Err(format!("entry {id} is read by no step here"))
+    }
+
+    fn provider_config_format_3(&self, id: &ProviderId, _: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        Err(format!("entry {id} is read by no step here"))
+    }
+
+    fn credential_values(&self, _: &str, _: &str, id: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("credential {id} is read by no step here"))
+    }
+
+    fn schedule_plugin_secret(&self, _: &str, id: &str, _: &str, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err(format!("schedule {id} is read by no step here"))
+    }
+
+    fn put_blob(&self, _: &str, _: Vec<u8>) -> Result<String, String> {
+        Err("no step here keeps a blob".to_owned())
+    }
+}
+
+#[test]
+fn the_split_gives_each_user_a_core_and_a_product_store_and_moves_their_files_there() {
     let data = tempfile::tempdir().unwrap();
     let databases = tempfile::tempdir().unwrap();
     let before = databases.path().join("before.sqlite");

@@ -1,7 +1,9 @@
-//! The requests the backend makes for the user from this device, such as a
-//! provider entry's that connects through it
+//! The requests and connections the backend makes for the user from this
+//! device, such as a provider entry's that connects through it
 //! (`crates/core/src/device_requests.rs`), for as long as
 //! its connection lasts.
+//!
+//! # Requests
 //!
 //! The runner makes each request to its URL with its own HTTP client, the
 //! method, headers and body as given, and reaches the URL's host as any
@@ -15,6 +17,13 @@
 //! request's: when the backend ends the pipe, its caller stopped waiting, and
 //! the runner abandons the request and closes its connection, before the
 //! answer's head or after.
+//!
+//! # Connections
+//!
+//! A connection is bytes each way, as a port forward's through the relay
+//! (`forward.rs`). What they say, TLS included, is between the backend and the
+//! address: the device cannot read it. Its pipes open once it is made, and
+//! either one's failure ends it.
 
 use std::collections::HashSet;
 use std::error::Error as _;
@@ -30,9 +39,12 @@ use jush_runner_protocol::device_requests::{CONNECT_TIMEOUT, HttpHeader, MAX_HEA
 use jush_runner_protocol::wire::{self, Inbound, Outbound, PipeRef};
 use futures_util::StreamExt as _;
 use reqwest::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+use crate::pairs::Backend;
 
 /// The headers that belong to one connection, not to the request, which
 /// the runner's own connection sets for itself; those a `Connection` header
@@ -69,6 +81,15 @@ struct Request {
     answer: PipeRef,
 }
 
+/// One `connect`.
+struct Connect {
+    id: String,
+    host: String,
+    port: u16,
+    input: PipeRef,
+    output: PipeRef,
+}
+
 impl DeviceRequests {
     pub fn new(pipes: PipeClient, control: mpsc::UnboundedSender<wire::Frame>, closed: CancellationToken) -> io::Result<Self> {
         // An address is reached as it is: no proxy, `localhost` is
@@ -93,37 +114,67 @@ impl DeviceRequests {
         })
     }
 
-    /// Takes the backend's `http_request`: whether it was one.
+    /// Takes the backend's `http_request` or `connect`: whether it was one.
     pub fn handle(&mut self, message: Inbound) -> Result<(), Inbound> {
-        let Inbound::HttpRequest {
-            id,
-            url,
-            method,
-            headers,
-            body,
-            answer,
-        } = message
-        else {
-            return Err(message);
-        };
         // Finished requests leave nothing to keep.
         while self.requests.try_join_next().is_some() {}
-        let request = Request {
-            id,
-            url,
-            method,
-            headers,
-            body,
-            answer,
-        };
         let serving = Serving {
             http: self.http.clone(),
             pipes: self.pipes.clone(),
             control: self.control.clone(),
             closed: self.closed.clone(),
         };
-        self.requests.spawn(serving.serve(request));
+        match message {
+            Inbound::HttpRequest {
+                id,
+                url,
+                method,
+                headers,
+                body,
+                answer,
+            } => {
+                let request = Request {
+                    id,
+                    url,
+                    method,
+                    headers,
+                    body,
+                    answer,
+                };
+                self.requests.spawn(serving.serve(request));
+            }
+            Inbound::Connect {
+                id,
+                host,
+                port,
+                input,
+                output,
+            } => {
+                let connect = Connect {
+                    id,
+                    host,
+                    port,
+                    input,
+                    output,
+                };
+                self.requests.spawn(serving.connect(connect));
+            }
+            message => return Err(message),
+        }
         Ok(())
+    }
+}
+
+/// Connects to `host` at `port` as a program on the device does, within
+/// [`CONNECT_TIMEOUT`]; why not, in words.
+async fn dial(host: &str, port: u16) -> Result<TcpStream, String> {
+    // `localhost` is 127.0.0.1 whatever the device resolves it to, as for a
+    // request.
+    let host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host };
+    match tokio::time::timeout(CONNECT_TIMEOUT, jush_shared_tcp::connect(host, port)).await {
+        Ok(Ok(tcp)) => Ok(tcp),
+        Ok(Err(error)) => Err(format!("The address could not be connected to: {error}")),
+        Err(_) => Err("The address did not accept the connection in time".to_owned()),
     }
 }
 
@@ -147,6 +198,49 @@ struct Serving {
 type Chunks = mpsc::Sender<io::Result<Bytes>>;
 
 impl Serving {
+    /// Makes the connection and carries it until it ends.
+    async fn connect(self, connect: Connect) {
+        let Connect {
+            id,
+            host,
+            port,
+            input,
+            output,
+        } = connect;
+        let ended = self.closed.child_token();
+        let began = std::time::Instant::now();
+        let dialed = tokio::select! {
+            () = ended.cancelled() => return,
+            dialed = dial(&host, port) => dialed,
+        };
+        let connect_ms = began.elapsed().as_millis() as u64;
+        let outcome = if dialed.is_ok() { "connected" } else { "failed" };
+        match dialed {
+            Ok(tcp) => {
+                if !self.send(&Outbound::Connected { id: id.clone() }) {
+                    return;
+                }
+                let backend = Backend {
+                    control: self.control.clone(),
+                    closed: self.closed.clone(),
+                };
+                crate::forward::relay(tcp, input, output, &self.pipes, &backend, &ended, None).await;
+            }
+            Err(message) => {
+                self.send(&Outbound::ConnectFailed { id: id.clone(), message });
+            }
+        }
+        tracing::info!(
+            event = "device_connection.ended",
+            id = id.as_str(),
+            host = host.as_str(),
+            outcome,
+            connect_ms,
+            ms = began.elapsed().as_millis() as u64,
+            "a connection the backend made from this device ended"
+        );
+    }
+
     async fn serve(self, request: Request) {
         let cancel = self.closed.child_token();
         let began = std::time::Instant::now();

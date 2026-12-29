@@ -24,7 +24,8 @@
 //! reports the turn's output.
 //!
 //! The model's context window is no larger than the limit at which `agy`
-//! compacts by itself (`models.rs`), so the agent compacts first. A
+//! compacts by itself (`models.rs`), so the agent compacts first, unless
+//! `agy` keeps the sessions (`kept.rs`) and compacts them. A
 //! compaction `agy` makes anyway fails the run as too long (`live.rs`); one
 //! the run does not see until the transcript's lines are read at its end is
 //! logged, so a limit that moved is seen.
@@ -36,14 +37,14 @@ use async_stream::stream;
 use futures_util::future::LocalBoxFuture;
 use futures_util::stream::Stream;
 use jush_provider_common::{
-    InferenceRequest, MediaKinds, ProviderEvent, ProviderRun, ProviderRuntime, RequestLimits,
+    ContextKeeper, InferenceRequest, MediaKinds, ProviderEvent, ProviderFailure, ProviderRun, ProviderRuntime, RequestLimits,
     Searches,
 };
 use jush_provider_subscription_cli::{Placement, ProcessSlot};
 use jush_shared_types::{Model, TokenUsage};
 
 use crate::live::{Live, Next, StepLine, TurnUsage};
-use crate::{CLI, Shared};
+use crate::{CLI, Sessions, Shared};
 
 /// A session's runtime.
 pub(crate) struct AgyRuntime {
@@ -51,6 +52,9 @@ pub(crate) struct AgyRuntime {
     placement: Rc<dyn Placement>,
     /// The process kept from the last run.
     slot: ProcessSlot<Live>,
+    /// Whether it asks a question about a conversation it is not of, such as
+    /// a compaction's.
+    copy: bool,
 }
 
 impl AgyRuntime {
@@ -59,6 +63,16 @@ impl AgyRuntime {
             shared,
             placement,
             slot: ProcessSlot::default(),
+            copy: false,
+        }
+    }
+
+    /// A new process for `request`, given its input; `use_recorded` as
+    /// [`Live::start`] takes it.
+    async fn start(&self, request: &InferenceRequest, use_recorded: bool) -> Result<Live, ProviderFailure> {
+        match self.shared.sessions {
+            Sessions::Written => Live::start(&self.shared, &*self.placement, request, use_recorded).await,
+            Sessions::Kept => Live::start_kept(&self.shared, &*self.placement, request, self.copy).await,
         }
     }
 }
@@ -71,6 +85,13 @@ impl ProviderRuntime for AgyRuntime {
 
     fn fresh(&self) -> Box<dyn ProviderRuntime> {
         Box::new(Self::new(self.shared.clone(), self.placement.clone()))
+    }
+
+    fn for_compaction(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(Self {
+            copy: true,
+            ..Self::new(self.shared.clone(), self.placement.clone())
+        })
     }
 
     fn close(&mut self) -> LocalBoxFuture<'_, ()> {
@@ -93,8 +114,16 @@ impl ProviderRuntime for AgyRuntime {
         RequestLimits {
             messages: MediaKinds::IMAGES,
             tool_results: MediaKinds::IMAGES,
+            webp: true,
             tool_result_bytes: Some(10_240),
             ..RequestLimits::default()
+        }
+    }
+
+    fn context_keeper(&self) -> ContextKeeper {
+        match self.shared.sessions {
+            Sessions::Written => ContextKeeper::Jush,
+            Sessions::Kept => ContextKeeper::Vendor,
         }
     }
 
@@ -145,7 +174,7 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                     );
                     previous.close().await;
                 }
-                let started = Live::start(&runtime.shared, &*runtime.placement, &request, true);
+                let started = runtime.start(&request, true);
                 match cancel.run_until_cancelled(started).await {
                     // Giving the start up drops what it started, which
                     // closes it.
@@ -158,6 +187,9 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                 }
             }
         };
+        for entry in live.given(&request) {
+            yield entry;
+        }
         // The tokens of the request before the run's, for a compaction `agy`
         // makes before the run's first request.
         let mut before = live.context();
@@ -200,7 +232,7 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                     let event = ProviderEvent::ToolCall(call);
                     live.observe(&event);
                     yield event;
-                    let entries = live.record_steps(&request, Some(&call_id)).await;
+                    let entries = live.record_run(&request, Some(&call_id)).await;
                     runtime.slot.keep(live);
                     for entry in entries {
                         yield entry;
@@ -214,7 +246,7 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                         Some(lines) => read_usage(&lines, &request, before),
                         None => usage(live.context(), live.turn()),
                     };
-                    let entries = live.record_steps(&request, None).await;
+                    let entries = live.record_run(&request, None).await;
                     runtime.slot.keep(live);
                     for entry in entries {
                         yield entry;
@@ -231,8 +263,7 @@ fn run(runtime: &mut AgyRuntime, request: InferenceRequest) -> impl Stream<Item 
                             "first model request on recorded steps failed; retrying once with synthesized steps"
                         );
                         live.close().await;
-                        let started =
-                            Live::start(&runtime.shared, &*runtime.placement, &request, false);
+                        let started = runtime.start(&request, false);
                         match cancel.run_until_cancelled(started).await {
                             None => return,
                             Some(Err(fallback_failure)) => {

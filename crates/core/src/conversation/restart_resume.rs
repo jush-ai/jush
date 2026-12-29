@@ -1,80 +1,46 @@
-//! A root's turn a graceful shutdown interrupted, or the subagents it
-//! interrupted while their root rested, resumed once the backend is back.
-//!
-//! The restart was Jush's doing, not the turn's, so the turn goes on by itself,
-//! as the user's Resume would, unless the user's `resumeAfterRestart`
-//! preference is off.
-//!
-//! # Marks
-//!
-//! Before the core's close aborts the agent's turns, it marks each live tree
-//! that works, its root's turn or a subagent's, in the core's database
-//! (`interrupted_turns`), so the next start finds them without opening a
-//! conversation's database.
-//!
-//! The mark and the turn's `interrupted` record live in two databases, so the
-//! mark comes first. A shutdown cut short, such as by a deployment that stops
-//! waiting, still leaves a mark for each root it began to interrupt, and the
-//! record is written when the conversation opens again.
-//!
-//! # Resuming
-//!
-//! - A marked root resumes when its last turn ended interrupted, whichever
-//!   record says so. One whose turn ended otherwise before the abort reached it
-//!   does not.
-//! - A crash marks nothing: its turn waits for the user, so a turn that brought
-//!   the backend down cannot bring it down again.
-//! - The start takes each mark before it acts on it, so a turn is resumed once
-//!   for each shutdown that interrupted it.
-//! - Its children come back with the tree, as a restored tree brings them,
-//!   and each one's interrupted turn goes on.
-//! - A conversation whose subagents the shutdown interrupted while its root
-//!   rested is marked as such. Its tree is restored, which brings the
-//!   subagents back, and its root stays as it was: an interrupted turn of the
-//!   root's, which an earlier crash left, still waits for the user. Its mark
-//!   is taken once the tree is open, and it is not `resuming`.
-//! - Until the resume settles, a runner's welcome names the conversation as
-//!   held, so its devices keep what they hold for it
-//!   (`crates/core/src/adoption.rs`).
-//!
-//! # The `resuming` status
-//!
-//! The restore may wait many seconds, such as for the runner of the
-//! conversation's device to come back and its running commands to be taken
-//! up. Meanwhile the conversation's status is `resuming`, from the moment its
-//! mark is taken with the preference on until its resume settles, so no page
-//! shows as failed a turn Jush is about to run. The core holds the set in
-//! memory alone, since it lasts no longer than the process.
+//! A graceful shutdown marks a running turn before stopping it. A mark
+//! for other work reopens the session without starting a model request.
+//! Recovery consults the owner before taking either mark. While a turn
+//! is waiting for a slot the page already shows it as resuming.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use jush_agent_transcript::INTERRUPTED_CODE;
+use jush_agent_session::AutomaticResume;
 use jush_core_device_access::{conversation_of, root_of};
 use jush_core_sync::Part;
-use jush_shared_types::{ErrorBlock, SessionPhase};
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
+use jush_shared_types::SessionPhase;
 use jush_web_api_protocol::ids::ConversationId;
-use futures_util::future::join_all;
+use tokio::sync::Semaphore;
 
 use crate::Core;
 
 /// What the resume tells the model.
 pub const RESTART_REASON: &str = "Jush resumed this turn after the backend restarted.";
 
+
 /// The conversations whose interrupted turn the core is resuming.
 #[derive(Default)]
-pub(crate) struct RestartResumes(RefCell<HashSet<ConversationId>>);
+pub(crate) struct RestartResumes {
+    opening: RefCell<HashSet<ConversationId>>,
+    /// Only marks a missing owner deferred. Never replay a mark whose
+    /// opening is already under way or which a user chose not to resume.
+    held: RefCell<HashSet<ConversationId>>,
+}
 
 impl RestartResumes {
     /// Whether the core is resuming `conversation`'s turn.
     pub(crate) fn contains(&self, conversation: &ConversationId) -> bool {
-        self.0.borrow().contains(conversation)
+        self.opening.borrow().contains(conversation)
     }
 
-    /// Every conversation the shard is resuming.
+    /// Every conversation the core is resuming.
     pub(crate) fn all(&self) -> Vec<ConversationId> {
-        self.0.borrow().iter().cloned().collect()
+        self.opening.borrow().iter().cloned().collect()
     }
 }
 
@@ -90,7 +56,7 @@ struct Resuming<'a> {
 
 impl<'a> Resuming<'a> {
     fn begin(core: &'a Core, conversation: &ConversationId) -> Self {
-        core.restart_resumes().0.borrow_mut().insert(conversation.clone());
+        core.restart_resumes().opening.borrow_mut().insert(conversation.clone());
         core.agent().resuming_changed(&root_of(conversation));
         core.mark(Part::Conversation(conversation.clone()));
         Self { core, conversation: conversation.clone(), started: false }
@@ -99,39 +65,55 @@ impl<'a> Resuming<'a> {
 
 impl Drop for Resuming<'_> {
     fn drop(&mut self) {
-        self.core.restart_resumes().0.borrow_mut().remove(&self.conversation);
+        self.core.restart_resumes().opening.borrow_mut().remove(&self.conversation);
         if !self.started {
             self.core.agent().resuming_changed(&root_of(&self.conversation));
         }
         self.core.mark(Part::Conversation(self.conversation.clone()));
+        self.core.control().recheck(&self.conversation);
     }
 }
 
 impl Core {
-    /// Marks each live tree whose agents work, before the shutdown aborts
-    /// them: its root's running turn, or only its subagents' while the root
-    /// rests. A mark not written leaves the root's turn to the user's
-    /// Resume, and the subagents to the conversation's next opening.
+    pub fn resuming(&self, conversation: &ConversationId) -> bool {
+        self.restart_resumes().contains(conversation)
+    }
+
     pub(crate) async fn mark_working_trees(&self) {
         let agent = self.agent();
-        let working: Vec<(ConversationId, SessionPhase)> = agent
+        let mut working: std::collections::HashMap<ConversationId, SessionPhase> = agent
             .live_roots()
             .into_iter()
             .filter_map(|root| {
                 let tree = agent.tree(&root)?;
-                let phase = tree.root().session().phase();
-                (phase != SessionPhase::Idle || tree.agents_work()).then(|| (conversation_of(&root), phase))
+                let session = tree.root().session();
+                let phase = session.phase();
+                let conv = conversation_of(&root);
+                let busy = phase != SessionPhase::Idle
+                    || tree.agents_work()
+                    || self.control().working(&conv);
+                // An idle root gets no resume mark. Leave its watches for
+                // restart before a late report can open an unmarked turn.
+                // A running turn, in contrast, must be marked before Stop.
+                if phase == SessionPhase::Idle { session.stop() }
+                busy.then_some((conv, phase))
             })
             .collect();
-        let store = self.store();
+        match self.control().outstanding().await {
+            Ok(ids) => for id in ids {
+                let phase = agent.tree(&root_of(&id)).map_or(SessionPhase::Idle, |tree| tree.root().session().phase());
+                working.entry(id).or_insert(phase);
+            },
+            Err(error) => tracing::error!(event = "recovery.work_read_failed", %error),
+        }
         for (conversation, phase) in working {
             let root = phase != SessionPhase::Idle;
-            match store.mark_interrupted_turn(conversation.clone(), root).await {
+            match self.store().mark_interrupted_turn(conversation.clone(), root).await {
                 Ok(_) => tracing::info!(
                     event = "recovery.candidate_chosen",
                     %conversation,
                     stage = "marked",
-                    reason = if root { "turn_running" } else { "subagents_working" },
+                    reason = if root { "turn_running" } else { "work_pending" },
                     turn_state_at_shutdown = ?phase,
                     "work the shutdown interrupts was marked"
                 ),
@@ -146,9 +128,23 @@ impl Core {
         }
     }
 
-    /// Takes up the user's turns a shutdown interrupted, each in its own
-    /// course, so that one slow to open holds up no other.
-    pub async fn resume_interrupted_turns(self: Rc<Self>) {
+    /// Takes up the user's turns a shutdown interrupted, each while it holds
+    /// one of `slots`.
+    pub(crate) async fn resume_interrupted_turns(self: Rc<Self>, slots: Arc<Semaphore>) {
+        self.resume_marks(slots, None).await;
+    }
+
+    /// An owner became available after the process opened this core.
+    pub fn restore_held(&self) {
+        self.tasks().spawn_local(self.this().arm_failure_waits());
+        let held = std::mem::take(&mut *self.restart_resumes().held.borrow_mut());
+        if !held.is_empty() {
+            self.tasks().spawn_local(self.this().resume_marks(crate::start_passes::restore_budget(), Some(held)));
+        }
+    }
+
+    async fn resume_marks(self: Rc<Self>, slots: Arc<Semaphore>, only: Option<HashSet<ConversationId>>) {
+        if self.is_closing() { return }
         let started = std::time::Instant::now();
         let marked = match self.store().interrupted_turns().await {
             Ok(marked) => marked,
@@ -165,16 +161,61 @@ impl Core {
                 return;
             }
         };
-        let candidates = marked.len();
-        let shard = &*self;
-        let settled = join_all(marked.into_iter().map(|mark| async move {
-            if mark.root {
-                shard.resume_interrupted_turn(mark.conversation, on).await
-            } else {
-                shard.restore_working_subagents(mark.conversation, on).await
+        let core = &*self;
+        // Each shows as resuming from now on, while it waits for its turn.
+        let waiting: Vec<_> = marked
+            .into_iter()
+            .filter(|mark| only.as_ref().is_none_or(|held| held.contains(&mark.conversation)))
+            .map(|mark| {
+                let resuming = (mark.root && on).then(|| Resuming::begin(core, &mark.conversation));
+                (mark, resuming)
+            })
+            .collect();
+        let candidates = waiting.len();
+        let mut preparing: FuturesUnordered<_> = waiting
+            .into_iter()
+            .enumerate()
+            .map(|(place, (mark, resuming))| async move {
+                let ready = core.control().before_restore(&mark.conversation).await;
+                if ready.is_err() {
+                    core.restart_resumes().held.borrow_mut().insert(mark.conversation.clone());
+                }
+                (place, (mark, resuming, ready))
+            })
+            .collect();
+        // Many are ready in the same moment, as when their device comes back:
+        // a slot goes to the first of them in the marks' order.
+        let mut ready = BTreeMap::new();
+        let mut opening = FuturesUnordered::new();
+        let mut settled = Vec::with_capacity(candidates);
+        loop {
+            tokio::select! {
+                biased;
+                Some((place, (mark, resuming, checked))) = preparing.next() => {
+                    if let Err(error) = checked {
+                        tracing::warn!(event = "recovery.held", conversation = %mark.conversation, %error);
+                        settled.push("deferred");
+                    } else {
+                        ready.insert(place, (mark, resuming));
+                    }
+                }
+                slot = slots.acquire(), if !ready.is_empty() => {
+                    let Some((_, (mark, resuming))) = ready.pop_first() else {
+                        continue;
+                    };
+                    opening.push(async move {
+                        let _held = slot;
+                        if mark.root {
+                            core.resume_interrupted_turn(mark.conversation, resuming).await
+                        } else {
+                            core.restore_waiting(mark.conversation, on).await
+                        }
+                    });
+                }
+                Some(outcome) = opening.next() => settled.push(outcome),
+                else => break,
             }
-        }))
-        .await;
+        }
         let count = |wanted: &str| settled.iter().filter(|outcome| **outcome == wanted).count();
         tracing::info!(
             event = "recovery.ended",
@@ -183,6 +224,7 @@ impl Core {
             resumed = count("resumed"),
             restored = count("restored"),
             held_by_preference = count("held"),
+            deferred = count("deferred"),
             skipped = count("skipped"),
             failed = count("failed"),
             ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -190,49 +232,38 @@ impl Core {
         );
     }
 
-    /// Restores the tree of a conversation whose subagents the shutdown
-    /// interrupted while its root rested, when `on`: each subagent goes on,
-    /// and the root, whose own turn the shutdown did not interrupt, stays as
-    /// it was, its status included. The mark is taken once the tree is open,
-    /// so until then a runner's welcome names the conversation as held. A
-    /// restore that runs twice brings back what one does. Answers how it
-    /// settled: `restored`, `held` for the user's preference, `skipped` or
-    /// `failed`.
-    async fn restore_working_subagents(&self, conversation: ConversationId, on: bool) -> &'static str {
-        let _opening = self.tree_openers().token();
-        if self.is_closing() {
-            return "skipped";
-        }
+    /// Keep the mark until the session has opened. A reconnect meanwhile
+    /// must still find the commands the session has yet to recover.
+    async fn restore_waiting(&self, conversation: ConversationId, on: bool) -> &'static str {
+        let Some(_opening) = self.use_trees() else { return "skipped" };
         let settled = if !on {
             "held"
         } else if let Err(why) = self.restore_tree(&conversation).await {
-            tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "the subagents the shutdown interrupted were not restored");
+            tracing::warn!(event = "interrupted_turn.settled", %conversation, outcome = "failed", %why, "interrupted work was not restored");
             "failed"
         } else {
-            tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "restored", "the subagents the shutdown interrupted went on");
+            tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "restored", "interrupted work was restored");
             "restored"
         };
-        match self.store().take_interrupted_turn(conversation.clone()).await {
+        let outcome = match self.store().take_interrupted_turn(conversation.clone()).await {
             Ok(true) => settled,
             Ok(false) => "skipped",
             Err(error) => {
-                tracing::warn!(event = "interrupted_turn.take_up_failed", %conversation, %error, "a mark of the subagents the shutdown interrupted was not taken");
+                tracing::warn!(event = "interrupted_turn.take_up_failed", %conversation, %error, "a mark of interrupted work was not taken");
                 "failed"
             }
-        }
+        };
+        self.control().recheck(&conversation);
+        outcome
     }
 
-    /// Takes the conversation's mark and, when `on`, resumes its root's turn
-    /// if that turn ended interrupted. Answers how it settled: `resumed`,
-    /// `held` for the user's preference, `skipped` or `failed`.
-    async fn resume_interrupted_turn(&self, conversation: ConversationId, on: bool) -> &'static str {
-        // Counted among the tree's openers, so the core's close waits for
-        // it before the agent shuts down; it opens nothing once the close
-        // began, and the mark stays for the next start.
-        let _opening = self.tree_openers().token();
-        if self.is_closing() {
-            return "skipped";
-        }
+    /// Takes the conversation's mark and resumes its root's turn if that turn
+    /// ended interrupted, unless `resuming` is none, as with the user's
+    /// preference off. Answers how it settled: `resumed`, `held` for that
+    /// preference, `skipped` or `failed`.
+    async fn resume_interrupted_turn(&self, conversation: ConversationId, resuming: Option<Resuming<'_>>) -> &'static str {
+        // Don't consume a restart mark unless we can finish the attempt.
+        let Some(_opening) = self.use_trees() else { return "skipped" };
         match self.store().take_interrupted_turn(conversation.clone()).await {
             Ok(true) => {}
             Ok(false) => return "skipped",
@@ -248,16 +279,12 @@ impl Core {
             reason = "mark_present",
             "a turn the shutdown interrupted was taken up"
         );
-        if !on {
+        let Some(mut resuming) = resuming else {
             tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "held", reason = "user_preference", "a turn the shutdown interrupted waits for the user");
+            self.control().recheck(&conversation);
             return "held";
-        }
-        let mut resuming = Resuming::begin(self, &conversation);
-        let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
-        match self
-            .resume_unfinished_turn(&conversation, interrupted, Some(RESTART_REASON))
-            .await
-        {
+        };
+        match self.resume_unfinished_turn(&conversation, AutomaticResume::AfterRestart(RESTART_REASON)).await {
             Ok(true) => {
                 resuming.started = true;
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "resumed", "a turn the shutdown interrupted resumed");
@@ -274,4 +301,3 @@ impl Core {
         }
     }
 }
-

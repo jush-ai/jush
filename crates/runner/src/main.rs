@@ -123,10 +123,10 @@ mod update;
 use jush_command_protocol::{LocalInvocation, host_target};
 use jush_runner_process::{
     command_client::{self, RAW, RawCommand, Stdio},
-    local_socket,
     stdio::{self, standard_file},
 };
 use jush_runner_process::backend::{Backend, CHANNEL_URL, Channel};
+use jush_shared_local_socket as local_socket;
 use jush_runner_protocol::{
     boot::{BACKEND_SOCKET, ManagedBoot, TEMPORARY_DIRECTORY},
     values::BackendUrl,
@@ -287,10 +287,28 @@ const PROGRAM: &str = "jush-runner";
 
 /// Runs this device as a Jush execution target.
 #[derive(clap::Parser)]
-#[command(name = PROGRAM, version = jush_shared_artifacts::BUILD_VERSION)]
+#[command(name = PROGRAM, version = own_release())]
 struct Cli {
     #[command(subcommand)]
     action: Action,
+}
+
+/// The release this runner was installed from: the one its launcher names, else
+/// the one its installation records beside it. A runner has no version: the
+/// release is the SHA-256 of what it consists of
+/// (`crates/runner-protocol/src/release.rs`). A developer's build has none.
+fn own_release() -> &'static str {
+    static RELEASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RELEASE.get_or_init(|| {
+        let recorded = || {
+            let release = std::fs::read_to_string(std::env::current_exe().ok()?.with_file_name("release-id")).ok()?;
+            Some(release.trim().to_owned())
+        };
+        std::env::var(jush_runner_protocol::release::RELEASE_ENV)
+            .ok()
+            .or_else(recorded)
+            .unwrap_or_else(|| "development".into())
+    })
 }
 
 #[derive(clap::Subcommand)]
@@ -668,7 +686,7 @@ async fn runner(cli: Cli) -> io::Result<u8> {
         os: machine::operating_system(kernel.as_ref()),
         version: installation
             .release
-            .unwrap_or_else(|| jush_shared_artifacts::BUILD_VERSION.into()),
+            .unwrap_or_else(|| own_release().into()),
         hardware: machine::hardware(&canonical_home),
         booted_at: machine::booted_at(),
         identity,
@@ -1067,7 +1085,7 @@ fn main() {
         action: Action::Shell { job },
     }) = cli
     {
-        jush_runner_shell::remote::serve(job, jush_shared_artifacts::BUILD_VERSION.to_owned())
+        jush_runner_shell::remote::serve(job, own_release().to_owned())
     } else if let Some(cli) = cli {
         // The control thread's state belongs to one registration, so it runs
         // alone; each job's shell runs in a process of its own.

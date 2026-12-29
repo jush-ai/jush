@@ -37,7 +37,7 @@ export interface JushTranscript extends HTMLElement {
   widgetUrl?: (id: string) => string
 }
 
-/** A click on a subagent: `node` is its id, as `conversation.events(node)` takes it. */
+/** A click on a subagent: `node` is its id, as `subagents.of(conversation).events(node)` takes it. */
 export type JushAgentEvent = CustomEvent<{ node: string }>
 
 declare global {

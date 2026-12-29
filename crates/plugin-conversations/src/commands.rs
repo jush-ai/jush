@@ -16,10 +16,10 @@
 use jush_conversation_list_protocol::listed;
 use jush_device_interface::{GroupBuilder, LeafBuilder, RpcInvocation};
 use jush_plugin_interface::{
-    AgentFacts, CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name, decode_args,
+    CommandPlugin, Placement, PluginError, PluginPort, PortHandled, conversation_name, decode_args,
 };
 use jush_shared_types::output::{self, Cell, Table, shell_word};
-use jush_shared_types::{Attribution, NodeId};
+use jush_shared_types::Attribution;
 use jush_web_api_protocol::conversations::ConversationStatus;
 use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 use jush_web_api_protocol::search::SearchText;
@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::message::Sender;
+use crate::wakes::SendError;
 use crate::protocol::{ConversationCost, ConversationRow, CostAnswer, Created, ListedPage, ProjectRow, ToServer, ask};
 use crate::{State, cost};
 
@@ -43,11 +44,11 @@ const RENAME_SUMMARY: &str = "Rename this conversation, as its title in the user
 
 const PROJECTS_SUMMARY: &str = "List the user's projects of every workspace: id, workspace, device, directory and name.";
 
-const LIST_SUMMARY: &str = "List the user's conversations of every workspace, active and archived, newest change first, twenty to a page: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle), when it was archived and the time of the last change. --archived lists only archived conversations, last archived first. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to `jush history --conversation` and `cost --conversation` to read it, and to `send` for an unarchived one; stderr names the next page.";
+const LIST_SUMMARY: &str = "List the user's conversations of every workspace, active and archived, newest change first, twenty to a page: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle), when it was archived and the time of the last change. --project lists the active top-level conversations in this project on one page; --project-id <id> does so for another project. --archived lists only archived conversations, last archived first. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to `jush history --conversation` and `cost --conversation` to read it, and to `send` for an unarchived one; stderr names the next page.";
 
-const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. A busy recipient takes it into its running turn; an idle one wakes. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
+const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. A busy recipient takes it into its running turn; an idle one wakes, at the latest when its provider's limit resets. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; use --wake-when-done to request its last answer when that work ends. Retry only a message reported not sent.";
 
-const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. It starts in this conversation's device and directory, or in --project's, with this conversation's model and subagents, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; with --wake-when-done, you wake when its first turn ends, with how it ended and its last answer.";
+const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. It starts in this conversation's device and directory, or in --project's, with this conversation's model and subagents, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; use --wake-when-done to request its last answer when that work ends.";
 
 /// The input of `jush conversation rename`.
 #[derive(Deserialize, JsonSchema)]
@@ -98,6 +99,11 @@ struct ListArgs {
     words: Option<Vec<String>>,
     /// List only archived conversations, last archived first
     archived: Option<bool>,
+    /// List all top-level conversations of the current project (non-archived unless --archived is also set)
+    project: Option<bool>,
+    /// List all top-level conversations of the named project id (see `jush conversation projects`)
+    #[serde(rename = "project-id", alias = "projectId")]
+    project_id: Option<ProjectId>,
     /// The page, from 1; twenty conversations to a page
     #[schemars(range(min = 1))]
     page: Option<u64>,
@@ -172,7 +178,7 @@ pub(crate) async fn run(state: &State, invocation: RpcInvocation, port: &PluginP
             let NoArgs {} = decode_args(&invocation)?;
             projects(&invocation, port).await
         }
-        "list" => list(&invocation, decode_args(&invocation)?, port).await,
+        "list" => list(&invocation, here, decode_args(&invocation)?, port).await,
         "send" => send(state, &invocation, here, decode_args(&invocation)?, port).await,
         "new" => new(state, &invocation, here, decode_args(&invocation)?, port).await,
         "cost" => print_cost(&invocation, here, decode_args(&invocation)?, port).await,
@@ -223,8 +229,16 @@ async fn projects(invocation: &RpcInvocation, port: &PluginPort) -> Result<u8, P
     out(port, table.render()).await
 }
 
-async fn list(invocation: &RpcInvocation, given: ListArgs, port: &PluginPort) -> Result<u8, PluginError> {
+async fn list(invocation: &RpcInvocation, here: ConversationId, given: ListArgs, port: &PluginPort) -> Result<u8, PluginError> {
     const COMMAND: &str = "jush conversation list";
+    let project = match given.project_id {
+        Some(id) => Some(id),
+        None if given.project == Some(true) => {
+            let row = listed(port, &here).await?.ok_or_else(|| PluginError::failed("this conversation is gone"))?;
+            Some(row.project.ok_or_else(|| PluginError::failed("this conversation is not in a project"))?.id)
+        }
+        None => None,
+    };
     let archived = given.archived == Some(true);
     let words = given.words.unwrap_or_default();
     let query = words.join(" ");
@@ -233,7 +247,7 @@ async fn list(invocation: &RpcInvocation, given: ListArgs, port: &PluginPort) ->
         _ => Some(SearchText::try_from(query).map(|_| words.join(" ")).map_err(refused)?),
     };
     let page = given.page.unwrap_or(1);
-    let ListedPage { conversations, pages, capped } = ask(port, ToServer::List { query, archived, page }).await?;
+    let ListedPage { conversations, pages, capped } = ask(port, ToServer::List { query, project, archived, page }).await?;
     if page > pages {
         return Err(PluginError::failed(format!("the list has {pages} pages")));
     }
@@ -309,56 +323,34 @@ async fn send(
     if text.is_empty() {
         return Err(refused("the message is empty"));
     }
-    let target = given.conversation;
-    let recipient = listed(port, &target)
-        .await?
-        .ok_or_else(|| PluginError::failed(format!("no conversation {target} (see `jush conversation list`)")))?;
-    if recipient.id == here {
-        return Err(PluginError::failed("this is the sending conversation; `jush agent send` reaches its agents"));
-    }
-    if recipient.archived {
-        return Err(PluginError::failed(format!("conversation {target} is archived, and only the user restores it")));
-    }
-    let sender = sender_of(invocation, here, port).await?;
-    let name = conversation_name(&recipient.id, recipient.title.as_deref());
-    let agents = port.agents(recipient.id.clone()).await?;
-    // The main agent is agent 0.
-    let asked = given.agent.filter(|number| *number != 0);
-    let to = match asked {
-        None => None,
-        Some(number) => Some(
-            agents
-                .iter()
-                .find(|agent| agent.number == number)
-                .map(|agent| agent.id.clone())
-                .ok_or_else(|| PluginError::failed(format!("{name} has no agent {number}")))?,
-        ),
-    };
-    let wakes = given.wake_when_done == Some(true);
-    let took = state
-        .send(port, &sender, attribution(invocation), &recipient.id, recipient.title.as_deref(), to.clone(), text, wakes)
-        .await
-        .map_err(PluginError::failed)?;
-    let shown = match asked {
-        None => name,
-        Some(number) if to.as_ref() == Some(&took) => format!("agent {number} of {name}"),
-        // The agent asked for could not go on, so the agent above it took
-        // the message.
-        Some(number) => {
-            let above = agent_name(&agents, &took);
-            format!("{above} of {name}: agent {number} cannot go on, so the agent above it took the message")
+    let address = async {
+        let target = given.conversation;
+        let recipient = listed(port, &target).await?
+            .ok_or_else(|| PluginError::failed(format!("no conversation {target} (see `jush conversation list`)")))?;
+        if recipient.id == here {
+            return Err(PluginError::failed("this is the sending conversation; `jush agent send` reaches its agents"));
         }
+        if recipient.archived { return Err(PluginError::failed(format!("conversation {target} is archived"))) }
+        let name = conversation_name(&recipient.id, recipient.title.as_deref());
+        let (recipient, shown) = if let Some(number) = given.agent.filter(|number| *number != 0) {
+            let member = ask::<Option<ConversationId>>(port, ToServer::Numbered { conversation: recipient.id, number }).await?
+                .ok_or_else(|| PluginError::failed(format!("{name} has no agent {number}")))?;
+            let member = listed(port, &member).await?.ok_or_else(|| PluginError::failed("the receiving agent is gone"))?;
+            (member, format!("agent {number} of {name}"))
+        } else { (recipient, name) };
+        let sender = sender_of(invocation, here, port).await?;
+        Ok((sender, recipient, shown))
+    }.await.map_err(|error| PluginError::failed(SendError::Rejected(error.to_string()).explain()))?;
+    let (sender, recipient, shown) = address;
+    let wakes = given.wake_when_done == Some(true);
+    let waits_until = state.send(port, &sender, attribution(invocation), &recipient.id, recipient.title.as_deref(), text, wakes)
+        .await.map_err(|error| PluginError::failed(error.explain()))?;
+    let note = woken(wakes, &sender);
+    let line = match waits_until {
+        Some(until) => format!("{}{note}\n", jush_plugin_interface::delivered(&shown, until)),
+        None => format!("Sent to {shown}.{note}\n"),
     };
-    out(port, format!("Sent to {shown}.{}\n", woken(wakes))).await
-}
-
-/// The agent `id` of `agents` as `send` names it.
-fn agent_name(agents: &[AgentFacts], id: &NodeId) -> String {
-    match agents.iter().find(|agent| agent.id == *id).map(|agent| agent.number) {
-        Some(0) => "the main agent".to_owned(),
-        Some(number) => format!("agent {number}"),
-        None => "another agent".to_owned(),
-    }
+    out(port, line).await
 }
 
 /// The labels and the assignment of the work of the call that ran the
@@ -378,18 +370,13 @@ async fn sender_of(invocation: &RpcInvocation, here: ConversationId, port: &Plug
         .await?
         .ok_or_else(|| PluginError::failed("the sending conversation is gone"))?
         .title;
-    let agent = port
-        .agents(here.clone())
-        .await?
-        .into_iter()
-        .find(|agent| agent.id == caller.node)
-        .ok_or_else(|| PluginError::failed("a side question cannot send messages to agents"))?;
+    if caller.node.as_str() != here.as_str() {
+        return Err(PluginError::failed("a side question cannot send messages to agents"));
+    }
+    let member: Option<(u64, String)> = ask(port, ToServer::Author { conversation: here.clone() }).await?;
+    let (number, description) = member.unwrap_or_default();
     Ok(Sender {
-        conversation: here,
-        title,
-        agent: agent.id,
-        number: agent.number,
-        description: agent.description,
+        job: invocation.job_id.clone(), conversation: here, title, agent: caller.node.clone(), number, description,
         call: invocation.call_block.clone(),
     })
 }
@@ -424,19 +411,24 @@ async fn new(
     .await?;
     let Created { conversation, title } = created;
     let wakes = given.wake_when_done == Some(true);
-    state
-        .send(port, &sender, attribution(invocation), &conversation, title.as_deref(), None, brief, wakes)
-        .await
-        .map_err(|reason| {
-            PluginError::failed(format!(
-                "started conversation {conversation}, but the brief was not delivered: {reason}; send it the brief with `jush conversation send {conversation}`"
-            ))
+    state.send(port, &sender, attribution(invocation), &conversation, title.as_deref(), brief, wakes)
+        .await.map_err(|error| {
+            let reason = match error {
+                SendError::Rejected(reason) => {
+                    let flag = if wakes { " --wake-when-done" } else { "" };
+                    format!("the brief was not delivered: {reason}; send it with `jush conversation send {conversation}{flag}`")
+                }
+                other => other.explain(),
+            };
+            PluginError::failed(format!("started conversation {conversation}; {reason}"))
         })?;
     let name = conversation_name(&conversation, title.as_deref());
-    out(port, format!("Started {name}.{}\n", woken(wakes))).await
+    out(port, format!("Started {name}.{}\n", woken(wakes, &sender))).await
 }
 
 /// What `send` and `new` add when the message wakes its sender.
-fn woken(wakes: bool) -> &'static str {
-    if wakes { " This agent wakes when the work the message starts there ends." } else { "" }
+fn woken(wakes: bool, sender: &Sender) -> &'static str {
+    if !wakes { return "" }
+    if sender.number != 0 { " This agent wakes when that work ends, unless stopped or reassigned." }
+    else { " This agent wakes when the work the message starts there ends." }
 }

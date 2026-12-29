@@ -26,9 +26,22 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+/// The memory allocator of a Linux release, for C code's `malloc` too.
+///
+/// The backend has hundreds of threads, a SQLite writer for each open
+/// conversation and a pool that reads and writes files, and much of what one
+/// allocates another frees. The allocator of the musl that Zig links never
+/// returns a small block's memory to the system, and looks for a freed block in
+/// only two of its lists, one for each core, before it maps more, so the backend
+/// grew for as long as conversations ran.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 fn main() -> ExitCode {
     // A panic leaves its report on standard error.
     jush_shared_cli::install_panic_hook();
+    jush_shared_artifacts::stamp!();
     // Every socket, database and stream shares one table of open files, and
     // systemd starts the backend with a soft limit of 1024 under a hard one
     // of 524288; the outcome is logged once the log is up.
@@ -197,7 +210,7 @@ async fn serve(
     };
     tracing::info!(
         event = "backend.started",
-        version = env!("CARGO_PKG_VERSION"),
+        version = jush_shared_artifacts::build_version(),
         mode = %backend.instance_mode(),
         address = %backend.local_addr(),
         data_dir = %data.display(),

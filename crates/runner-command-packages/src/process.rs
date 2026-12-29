@@ -89,7 +89,9 @@ impl ResidentProcess {
         let mut child = tokio::select! {
             biased;
             _ = stop.cancelled() => return Err(RuntimeError::Cancelled),
-            child = start(|| command.spawn()) => child?,
+            child = start(|| command.spawn()) => {
+                child.map_err(|error| start_error(error, executable, descriptor, cwd))?
+            }
         };
         let pid = child.id().expect("a new process has an ID");
         let input = child.stdin().take().expect("piped stdin");
@@ -180,6 +182,25 @@ impl ResidentProcess {
     /// Ends when the process does, on its own or after `stop`.
     pub async fn ended(self) -> Ended {
         self.owner.await.expect("the resident owner does not panic")
+    }
+}
+
+/// Why `executable` did not start. Linux says that a program is not found when
+/// the loader it names is missing, as glibc's is on Alpine.
+fn start_error(
+    error: std::io::Error,
+    executable: &Path,
+    descriptor: &PackageDescriptor,
+    cwd: &Path,
+) -> RuntimeError {
+    let missing_loader = cfg!(target_os = "linux")
+        && error.kind() == std::io::ErrorKind::NotFound
+        && executable.exists()
+        && cwd.exists();
+    if missing_loader {
+        RuntimeError::NoGlibc(descriptor.id.clone())
+    } else {
+        error.into()
     }
 }
 

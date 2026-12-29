@@ -100,8 +100,9 @@ pub type Subscribe =
 
 /// Tells the loaded conversations that use what is kept for `K` that a search
 /// found something else than the one before it, or found it first, or failed
-/// before any found something.
-pub type Announce<K> = Box<dyn Fn(&K, &BTreeSet<ConversationId>)>;
+/// before any found something. Only a new result can trigger another
+/// read: after a failure a read would start the search all over again.
+pub type Announce<K, T> = Box<dyn Fn(&K, &BTreeSet<ConversationId>, Option<&T>)>;
 
 /// One kind of search kept per device and directory.
 pub struct Kept<K, T>(Rc<Inner<K, T>>);
@@ -111,7 +112,7 @@ struct Inner<K, T> {
     what: &'static str,
     search: Search<K, T>,
     subscribe: Subscribe,
-    announce: Announce<K>,
+    announce: Announce<K, T>,
     entries: RefCell<HashMap<(DeviceId, K), Entry<T>>>,
 }
 
@@ -153,7 +154,7 @@ where
     K: Clone + Eq + Hash + 'static,
     T: Clone + PartialEq + 'static,
 {
-    pub fn new(what: &'static str, search: Search<K, T>, subscribe: Subscribe, announce: Announce<K>) -> Self {
+    pub fn new(what: &'static str, search: Search<K, T>, subscribe: Subscribe, announce: Announce<K, T>) -> Self {
         Self(Rc::new(Inner {
             what,
             search,
@@ -254,6 +255,25 @@ where
         }
     }
 
+    /// Lets go of what was found on `device`, and searches anew for the
+    /// conversations that use it: what a search finds from now on is another,
+    /// as once the device is restricted.
+    pub fn clear_device(&self, device: &DeviceId) {
+        let mut let_go = Vec::new();
+        self.0.entries.borrow_mut().retain(|(on, key), entry| {
+            if on != device {
+                return true;
+            }
+            let_go.push((key.clone(), entry.state.users.take()));
+            false
+        });
+        for (key, users) in let_go {
+            for conversation in users {
+                self.use_entry(&conversation, device, key.clone());
+            }
+        }
+    }
+
     /// Keeps nothing of the keys `forgotten` takes, on any device: their
     /// subscriptions end, and the next call searches again.
     pub fn forget(&self, forgotten: impl Fn(&K) -> bool) {
@@ -328,6 +348,9 @@ where
             pending.clear();
         }
         let Some(conversation) = state.users.borrow().first().cloned() else {
+            // Every one moved to another device: a call that still waits for
+            // the first search waits for none.
+            state.ended.send_modify(|count| *count += 1);
             return;
         };
         state.failed.set(false);
@@ -403,7 +426,7 @@ where
                     state.held.replace(Some(found.value));
                     state.refused.replace(None);
                     if changed && let Some(inner) = inner.upgrade() {
-                        (inner.announce)(&key, &state.users.borrow());
+                        (inner.announce)(&key, &state.users.borrow(), state.held.borrow().as_ref());
                     }
                 }
                 // The device stopped meanwhile: its coming online searches again.
@@ -437,7 +460,7 @@ where
                 && state.held.borrow().is_none()
                 && let Some(inner) = inner.upgrade()
             {
-                (inner.announce)(&key, &state.users.borrow());
+                (inner.announce)(&key, &state.users.borrow(), None);
             }
         }
         state.ended.send_modify(|count| *count += 1);

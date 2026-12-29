@@ -9,6 +9,7 @@
 import { readonly, ref } from 'vue'
 import { PageConnection, type Lane, type LaneTarget } from '@jush-agent/conversation-client'
 import { pageLog } from '../infra/log'
+import { PagePieces } from './page-pieces'
 import { openSocket, reconnectNow, waitForConnection, watchSilence } from './liveness'
 
 export { Lane, type LaneEventMap, type LaneRefusal, type LaneTarget } from '@jush-agent/conversation-client'
@@ -40,8 +41,10 @@ export const pageConnection = new PageConnection({
   open: () => {
     const url = new URL(options!.url(), globalThis.location?.href)
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+    url.searchParams.set('pieces', 'deflate')
     return openSocket(url, 'page connection')
   },
+  decoder: () => new PagePieces(),
   watch: (broken, ping) => watchSilence('page connection', broken, ping),
   wait: waitForConnection,
   // Every owner that waits to connect connects at once.

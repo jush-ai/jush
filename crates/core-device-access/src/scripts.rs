@@ -106,6 +106,7 @@ pub async fn run(
     let job_stop = CancellationToken::new();
     let started = device
         .start_job(JobStart {
+            invoking_job: None,
             id: RemoteDevice::job_id(),
             script,
             cwd,

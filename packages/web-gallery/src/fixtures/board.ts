@@ -1,5 +1,5 @@
 import { computed, reactive, ref } from 'vue'
-import type { BoardColumn, BoardRow, ConversationBoard } from '@jush-agent/web-ui/board/types'
+import type { BoardColumn, BoardRow, BoardSort, ConversationBoard } from '@jush-agent/web-ui/board/types'
 import { gallerySubagents } from './subagents'
 import { previewService, runningRunCommand } from './terminals'
 import { ago } from './time'
@@ -116,6 +116,7 @@ export function useGalleryBoardState() {
   const terminals = reactive([runningRunCommand(), previewService()])
   const rows = reactive<BoardRow[]>(galleryBoardRows())
   const enabled = ref(true)
+  const sort = ref<BoardSort | null>(null)
   let extraCount = 0
 
   const board = computed<ConversationBoard | null>(() =>
@@ -126,6 +127,7 @@ export function useGalleryBoardState() {
           title: 'Parallel Tasks',
           columns: GALLERY_BOARD_COLUMNS,
           rows,
+          sort: sort.value ?? undefined,
         },
   )
 
@@ -185,6 +187,7 @@ export function useGalleryBoardState() {
 
   function reset(): void {
     enabled.value = true
+    sort.value = null
     extraCount = 0
     agents.splice(0, agents.length, ...gallerySubagents())
     terminals.splice(0, terminals.length, runningRunCommand(), previewService())
@@ -218,6 +221,7 @@ export function useGalleryBoardState() {
     terminals,
     rows,
     enabled,
+    sort,
     board,
     simulateUpdate,
     addRow,

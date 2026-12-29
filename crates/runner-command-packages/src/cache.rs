@@ -208,6 +208,9 @@ pub struct ArtifactCache {
     holds: Holds,
     /// The installs in progress, by digest, which concurrent callers share.
     installs: Mutex<HashMap<String, InFlight>>,
+    // A download can serve two releases. Serialize just their record updates:
+    // Windows cannot replace an open record and the running release wins.
+    recording: tokio::sync::Mutex<()>,
     /// What the cache holds, which the connection reports to the backend.
     contents: watch::Sender<Vec<DeviceArtifact>>,
     /// The digests put here ahead of an update ([`Self::prefetch`]), which
@@ -400,6 +403,7 @@ impl ArtifactCache {
             backend,
             holds: Holds::default(),
             installs: Mutex::default(),
+            recording: tokio::sync::Mutex::default(),
             contents: watch::Sender::new(Vec::new()),
             ahead: Mutex::default(),
             installed: Mutex::default(),
@@ -444,7 +448,7 @@ impl ArtifactCache {
         cancel: &CancellationToken,
     ) -> Result<PathBuf, RuntimeError> {
         let path = self.place(wanted, resolver, progress, cancel).await?;
-        self.installed.lock().expect("the digests installed are intact").insert(wanted.key());
+        self.record(wanted, &path, false).await?;
         self.remove_older(wanted).await;
         self.publish_contents().await;
         Ok(path)
@@ -460,7 +464,7 @@ impl ArtifactCache {
         cancel: &CancellationToken,
     ) -> Result<PathBuf, RuntimeError> {
         let path = self.place(wanted, resolver, &|_| {}, cancel).await?;
-        self.ahead.lock().expect("the digests put here ahead are intact").insert(wanted.key());
+        self.record(wanted, &path, true).await?;
         self.publish_contents().await;
         Ok(path)
     }
@@ -499,7 +503,7 @@ impl ArtifactCache {
         self.publish_contents().await;
     }
 
-    /// Puts `wanted` in the cache and records it, without removing anything.
+    /// Puts `wanted` in the cache, without recording it or removing anything.
     async fn place(
         self: &Arc<Self>,
         wanted: &Wanted<'_>,
@@ -660,8 +664,7 @@ impl ArtifactCache {
 
     /// Waits for the install of `wanted` in progress, or starts it with
     /// `start` when none is, so concurrent callers share one download per
-    /// digest, and the record of it: Windows refuses to replace a file that
-    /// another writer has open.
+    /// digest, even when two releases use the same program.
     ///
     /// The install lives while any caller waits for it: one caller's
     /// cancellation only leaves it, and the last one's drops it, which cancels
@@ -706,15 +709,9 @@ impl ArtifactCache {
                     let token = CancellationToken::new();
                     let guard = token.clone().drop_guard();
                     let started = start(report, Arc::new(callers.clone()), token);
-                    let cache = self.clone();
-                    let recorded = key.clone();
-                    let line = wanted.line();
-                    let version = wanted.version.to_owned();
                     let install = async move {
                         let _cancel_when_dropped = guard;
-                        let path = started.await?;
-                        cache.record(&recorded, line, version, &path).await?;
-                        Ok::<_, RuntimeError>(path)
+                        started.await
                     }
                     .map_err(Arc::new)
                     .boxed()
@@ -769,28 +766,56 @@ impl ArtifactCache {
         self.installs.lock().expect("the installs in flight are intact")
     }
 
-    /// Records the artifact `key`, installed at `path`, in its `line`, unless
-    /// the cache records it already.
-    async fn record(
-        &self,
-        key: &str,
-        line: Line,
-        version: String,
-        path: &Path,
-    ) -> Result<(), RuntimeError> {
-        let file = self.line_record(key);
-        if tokio::fs::try_exists(&file).await? {
+    /// What the cache records of the entry `key`, if it does.
+    async fn recorded(&self, key: &str) -> Result<Option<LineRecord>, RuntimeError> {
+        match tokio::fs::read(self.line_record(key)).await {
+            // A record that does not decode is written anew.
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes).ok()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Records `wanted`, installed at `path`, in its line. The same artifact
+    /// under another version, as of a program a new release did not change,
+    /// takes that version and keeps when it was installed.
+    async fn record(&self, wanted: &Wanted<'_>, path: &Path, ahead: bool) -> Result<(), RuntimeError> {
+        let _writing = self.recording.lock().await;
+        let key = wanted.key();
+        if ahead && self.installed.lock().expect("the digests installed are intact").contains(&key) {
             return Ok(());
         }
-        let installed_at = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |since| {
-                u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
-            });
+        self.write_record(wanted, path).await?;
+        let mut prefetched = self.ahead.lock().expect("the digests put here ahead are intact");
+        if ahead {
+            prefetched.insert(key);
+        } else {
+            prefetched.remove(&key);
+            self.installed.lock().expect("the digests installed are intact").insert(key);
+        }
+        Ok(())
+    }
+
+    async fn write_record(&self, wanted: &Wanted<'_>, path: &Path) -> Result<(), RuntimeError> {
+        let file = self.line_record(&wanted.key());
+        let earlier = self.recorded(&wanted.key()).await?;
+        if earlier.as_ref().is_some_and(|earlier| earlier.version == wanted.version) {
+            return Ok(());
+        }
+        let installed_at = earlier.map_or_else(
+            || {
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |since| {
+                        u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+                    })
+            },
+            |earlier| earlier.installed_at,
+        );
         let record = LineRecord {
-            package: line.package,
-            name: line.name,
-            version,
+            package: wanted.package.to_owned(),
+            name: wanted.name.to_owned(),
+            version: wanted.version.to_owned(),
             path: path.to_owned(),
             installed_at,
         };
@@ -862,6 +887,9 @@ impl ArtifactCache {
             Ok(()) => tokio::fs::remove_file(self.line_record(key)).await,
             Err(error) => Err(error),
         };
+        if removed.is_ok() {
+            self.installed.lock().expect("the digests installed are intact").remove(key);
+        }
         if let Err(error) = removed {
             tracing::info!(
                 event = "artifact_cache.kept",

@@ -87,7 +87,7 @@ impl ProductStore {
 
     /// The user's Cloud, known without a read: none before its first use.
     pub fn cloud(&self) -> Option<DeviceId> {
-        self.cloud.get().cloned()
+        self.locations.cloud.get().cloned()
     }
 
     /// The user's Cloud, whose id is drawn on its first use: concurrent first
@@ -105,7 +105,7 @@ impl ProductStore {
                 Ok(cloud(connection)?.expect("the Cloud was just inserted, or was there"))
             })
             .await?;
-        Ok(self.cloud.get_or_init(|| cloud).clone())
+        Ok(self.locations.cloud.get_or_init(|| cloud).clone())
     }
 
     /// A runner was paired as `id`, a new device or the one whose runner it
@@ -125,7 +125,7 @@ impl ProductStore {
     /// The runner paired as the new device `id` went away before it held its
     /// token: the row goes.
     pub async fn unpair_device(&self, id: DeviceId) -> Result<(), StorageError> {
-        self.call(move |connection, _| {
+        self.changing(move |connection, _| {
             connection.execute("DELETE FROM devices WHERE id = ?1", [id.as_str()])?;
             Ok(())
         })

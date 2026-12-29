@@ -23,6 +23,7 @@
     "@jush-agent/plugin-schedules": "workspace:^",
     "@jush-agent/plugin-sdk": "workspace:^",
     "@jush-agent/plugin-skills": "workspace:^",
+    "@jush-agent/plugin-skydive": "workspace:^",
     "@jush-agent/plugin-web": "workspace:^",
     "@jush-agent/plugin-widget": "workspace:^",
     "@jush-agent/protocol": "workspace:^",

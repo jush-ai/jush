@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{io, time::Duration};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::local_socket::connect_returning;
+use jush_shared_local_socket::connect_returning;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 pub const ENDPOINT_ENV: &str = "JUSH_RUNNER_ENDPOINT";
@@ -164,7 +164,7 @@ pub struct Stdio<I, O, E> {
 /// Input is read only after an explicit pull. Output and connection processing
 /// continue while that read waits, including when nothing is ever written.
 /// A runner that is gone is waited for up to `patience`, as a job's command
-/// waits for one that starts again ([`crate::local_socket::RUNNER_RETURN`]),
+/// waits for one that starts again ([`jush_shared_local_socket::RUNNER_RETURN`]),
 /// and a call that outlives it goes on with the next ([`Resuming`]).
 pub async fn forward<I, O, E>(
     endpoint: &str,

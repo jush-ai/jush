@@ -42,10 +42,10 @@ use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::protocol::{RunCause, Trigger};
-use crate::runs::{Admit, Fired, Payload};
-use crate::scheduler::{archived, hold_back, limit_reached};
-use crate::store::{self, Delivery};
-use crate::{CallAnswer, HookCall, State, now};
+use crate::runs::{new_run_id, retry};
+use crate::scheduler::{hold_back, limit_reached};
+use crate::store::{self, Body, Delivery};
+use crate::{CallAnswer, HookCall, State, Target, now};
 
 /// The wait each call of a burst restarts.
 const BURST_WAIT: Duration = Duration::from_secs(30);
@@ -127,76 +127,39 @@ impl State {
     /// A call of the schedule `id`'s URL, which the server found to be the
     /// user's.
     pub(crate) async fn hook_call(&self, id: &ScheduleId, call: HookCall, port: &PluginPort) -> Result<CallAnswer, PluginError> {
-        let schedule = store::read(port, id)
-            .await?
-            .filter(|stored| matches!(stored.record.trigger, Trigger::Url {}));
-        let secret = match &schedule {
-            Some(_) => store::secret(port, id).await?,
-            None => None,
-        };
-        let (Some(schedule), Some(secret)) = (schedule, secret) else {
+        // Read the secret under the same lock that rotates it. A rename
+        // is no reason to refuse a delivery authenticated by this secret.
+        let _changing = self.changing.lock().await;
+        let Some(mut stored) = store::read(port, id).await?.filter(|s| matches!(s.record.trigger, Trigger::Url {})) else {
             return Ok(CallAnswer::Unknown);
         };
-        if !verified(&call, &secret) {
-            return Ok(CallAnswer::Secret);
-        }
+        let Some(secret) = store::secret(port, id).await? else { return Ok(CallAnswer::Unknown) };
+        if !verified(&call, &secret) { return Ok(CallAnswer::Secret) }
         let now = now();
-        let delivery = header(&call, "x-github-delivery")
-            .or_else(|| header(&call, "idempotency-key"))
-            .map(str::to_owned);
-        let archived = archived(port, &schedule.record.conversation).await?.unwrap_or(true);
+        let delivery = header(&call, "x-github-delivery").or_else(|| header(&call, "idempotency-key")).map(str::to_owned);
         let since = now.to_jiff().checked_sub(DELIVERY_MEMORY).map(Timestamp::truncate).unwrap_or(now);
-        let HookCall { method, headers, body } = call;
-        let headers = headers.into_iter().filter(|(name, _)| shown_header(name)).collect();
-        // Under the lock, the call is kept before its delivery ID: a
-        // delivery sent again while it is kept is answered as the first, and
-        // one whose keeping failed is taken when it is sent again.
-        let (limited, gather) = {
-            let _changing = self.changing.lock().await;
-            let Some(mut stored) = store::read(port, id)
-                .await?
-                .filter(|stored| matches!(stored.record.trigger, Trigger::Url {}))
-            else {
-                return Ok(CallAnswer::Unknown);
-            };
-            let record = &mut stored.record;
-            record.deliveries.retain(|delivery| delivery.at >= since);
-            if let Some(delivery) = &delivery
-                && record.deliveries.iter().any(|seen| seen.id == *delivery)
-            {
-                return Ok(CallAnswer::Taken);
-            }
-            // A paused schedule, one of an archived conversation, or one
-            // whose end came, starts nothing, as `jush schedule run` alone
-            // would; one at its daily limit counts the call in the day's
-            // skipped run.
-            let live = record.live(archived, now);
-            let limited = live && limit_reached(record, now).is_some();
-            if limited {
-                hold_back(record, now, 1);
-            }
-            let kept = live && !limited;
-            if kept {
-                store::keep_call(port, id, now, method, headers, body).await?;
-            }
-            if let Some(delivery) = delivery {
-                record.deliveries.push(Delivery { id: delivery, at: now });
-            }
-            store::write(port, id, record, Some(stored.revision)).await?;
-            // A call while a run works waits for its end, which gathers it:
-            // that end is recorded under this lock, before or after.
-            (limited, kept && !record.working())
-        };
-        if limited {
-            self.changed(port).await;
+        let record = &mut stored.record;
+        record.deliveries.retain(|delivery| delivery.at >= since);
+        if let Some(id) = delivery {
+            if record.deliveries.iter().any(|seen| seen.id == id) { return Ok(CallAnswer::Taken) }
+            record.deliveries.push(Delivery { id, at: now });
         }
-        if gather {
-            self.gather(id);
-        }
+        let live = record.live(false, now) && record.availability(port).await? == Target::Active;
+        let limited = live && limit_reached(record, now).is_some();
+        if limited { hold_back(record, now, 1); }
+        let gather = live && !limited && !record.working();
+        let calls = if live && !limited {
+            let HookCall { method, headers, body } = call;
+            let headers = headers.into_iter().filter(|(name, _)| shown_header(name)).collect();
+            vec![store::keep_call(port, &stored, now, method, headers, body).await?]
+        } else { vec![] };
+        store::commit(port, &stored, calls).await?;
+        if gather { self.gather(id) }
+        drop(_changing);
+        if limited { self.changed(port).await }
         Ok(CallAnswer::Taken)
     }
 
-    /// Starts the schedule's burst, or restarts its wait.
     fn gather(&self, id: &ScheduleId) {
         let mut pending = self.pending.borrow_mut();
         let entry = pending.entry(id.clone()).or_default();
@@ -225,43 +188,54 @@ impl State {
     /// A run of the schedule ended: the calls that came while it worked
     /// start the next burst.
     pub(crate) async fn run_ended(&self, port: &PluginPort, id: &ScheduleId) {
-        match store::has_calls(port, id).await {
-            Ok(true) => self.gather(id),
-            Ok(false) => {}
-            Err(error) => tracing::warn!(event = "schedule_calls.failed", schedule = %id, step = "run_ended", %error, "the calls waiting for a run were not read"),
+        if let Some(true) = retry(port, "read waiting calls", || store::has_calls(port, id)).await {
+            self.gather(id);
         }
     }
 
-    /// As the core opens: the calls kept waiting before it closed start
-    /// their bursts again, unless a run left working takes them at its end.
-    pub(crate) async fn resume_calls(&self, port: &PluginPort) {
-        let ids = match store::with_calls(port).await {
-            Ok(ids) => ids,
-            Err(error) => {
-                tracing::warn!(event = "schedule_calls.failed", step = "read_all", %error, "the calls waiting for runs were not read");
-                return;
-            }
-        };
-        for id in ids {
-            match store::read(port, &id).await {
-                Ok(Some(stored)) if stored.record.working() => {}
-                Ok(Some(_)) => self.gather(&id),
-                // Calls of a schedule that is gone go with it.
-                Ok(None) => {
-                    if let Err(error) = store::drop_calls(port, &id).await {
-                        tracing::warn!(event = "schedule_calls.failed", schedule = %id, step = "drop", %error, "the calls of a deleted schedule stay");
-                    }
-                }
-                Err(error) => tracing::warn!(event = "schedule_calls.failed", schedule = %id, step = "keep", %error, "the calls waiting for a run stay"),
+    pub(crate) async fn resume_calls(&self, port: &PluginPort) -> Result<(), PluginError> {
+        for id in store::with_calls(port).await? {
+            if let Some(stored) = store::read(port, &id).await? && !stored.record.working() {
+                self.gather(&id);
             }
         }
+        Ok(())
+    }
+
+    /// `None` drains the last calls at a schedule's end. Only waiting
+    /// calls are eligible, never those claimed by an outstanding input.
+    pub(crate) async fn burst(
+        &self, port: &PluginPort, id: &ScheduleId, generation: Option<u64>,
+    ) -> Result<bool, PluginError> {
+        let _changing = self.changing.lock().await;
+        if generation.is_some_and(|generation| !self.current(id, generation)) { return Ok(false) }
+        let Some(mut stored) = store::read(port, id).await? else { return Ok(false) };
+        let record = &mut stored.record;
+        let at = now();
+        if !matches!(record.trigger, Trigger::Url {}) || !record.on(false) || record.working()
+            || record.over(at) != generation.is_none() || record.availability(port).await? != Target::Active
+        { return Ok(false) }
+        let run = new_run_id();
+        let calls = if limit_reached(record, at).is_some() {
+            let calls = store::release(port, id, None).await?;
+            if calls.is_empty() { return Ok(false) }
+            hold_back(record, at, u32::try_from(calls.len()).unwrap_or(u32::MAX));
+            calls
+        } else {
+            let calls = store::claim(port, id, &run).await?;
+            if calls.is_empty() { return Ok(false) }
+            let body = Body::Calls { prompt: record.prompt.clone(), zone: record.time_zone.clone() };
+            record.start(run, RunCause::Url, at, None, body);
+            calls
+        };
+        store::commit(port, &stored, calls).await?;
+        drop(_changing);
+        if stored.record.working() { self.work(id) }
+        self.changed(port).await;
+        Ok(true)
     }
 }
 
-/// Waits until the burst of the schedule `id` is quiet for 30 seconds,
-/// or 2 minutes passed since its first call, and fires one run with every
-/// call waiting, unless the schedule was paused, its trigger changed or it
-/// was deleted since `generation`.
 async fn gather_until_quiet(
     state: std::rc::Weak<State>,
     id: ScheduleId,
@@ -294,32 +268,5 @@ async fn gather_until_quiet(
             drop(burst.timer.detach());
         }
     }
-    let live = match store::read(&port, &id).await {
-        Ok(Some(stored)) => {
-            let archived = archived(&port, &stored.record.conversation).await.ok().flatten().unwrap_or(true);
-            stored.record.live(archived, now()) && matches!(stored.record.trigger, Trigger::Url {})
-        }
-        Ok(None) => false,
-        Err(error) => {
-            tracing::warn!(event = "schedule_url_run.deferred", schedule = %id, step = "read_schedule", %error, "a URL's calls started no run yet");
-            return;
-        }
-    };
-    if !live {
-        return;
-    }
-    let calls = match store::take_calls(&port, &id).await {
-        Ok(calls) => calls,
-        Err(error) => {
-            tracing::warn!(event = "schedule_url_run.deferred", schedule = %id, step = "take_calls", %error, "a URL's calls started no run yet");
-            return;
-        }
-    };
-    // A pause or an edit while the calls were read drops them.
-    if calls.is_empty() || !state.current(&id, generation) {
-        return;
-    }
-    let fired = Fired { cause: RunCause::Url, task: None, at: now(), payload: Payload::Calls(calls) };
-    // A pause since drops the calls, as it drops a burst that still waits.
-    state.fire(&port, &id, fired, |fresh| Admit::when(!fresh.paused)).await;
+    retry(&port, "claim calls", || state.burst(&port, &id, Some(generation))).await;
 }

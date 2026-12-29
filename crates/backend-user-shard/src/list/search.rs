@@ -12,18 +12,27 @@ use jush_core::Core;
 use jush_core_store::StorageError;
 use jush_core_store::search::{FoundMessage, title_ranges};
 use jush_shared_types::Timestamp;
-use jush_web_api_protocol::ids::{ConversationId, WorkspaceId};
+use jush_web_api_protocol::ids::{ConversationId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchMatch, SearchResult, SearchText};
 
 use super::ConversationList;
 
-/// Which conversations a listing or a search covers, and how they order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ListScope {
-    /// Every conversation, archived or not, the one last active first.
-    All,
-    /// The archived ones alone, the last archived first.
-    Archived,
+/// An unscoped list includes archived conversations. A project list
+/// covers either the active roots or the archived ones, never both.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ListScope<'a> {
+    pub archived: bool,
+    pub project: Option<&'a ProjectId>,
+}
+
+impl ListScope<'_> {
+    fn sort(self, entries: &mut [Entry]) {
+        if self.archived {
+            entries.sort_by_cached_key(|entry| (Reverse(entry.row.archived_at), entry.row.id.clone()));
+        } else {
+            entries.sort_by_cached_key(|entry| (Reverse(entry.updated_at), entry.row.id.clone()));
+        }
+    }
 }
 
 /// A conversation of a scope: its row, and when it was last active.
@@ -33,25 +42,20 @@ pub(crate) struct Entry {
 }
 
 /// The user's conversations in `scope`, in its order.
-pub(crate) async fn entries(core: &Core, scope: ListScope) -> Result<Vec<Entry>, StorageError> {
-    let archived = match scope {
-        ListScope::All => None,
-        ListScope::Archived => Some(true),
-    };
+pub(crate) async fn entries(core: &Core, scope: ListScope<'_>) -> Result<Vec<Entry>, StorageError> {
+    let archived = (scope.archived || scope.project.is_some()).then_some(scope.archived);
     let rows = ConversationList::of(core).store().conversations(archived).await?;
     let active: HashMap<ConversationId, Timestamp> =
         core.store().conversations().await?.into_iter().map(|record| (record.id, record.updated_at)).collect();
     let mut entries: Vec<Entry> = rows
         .into_iter()
+        .filter(|row| scope.project.is_none_or(|id| row.project.as_ref().is_some_and(|p| &p.id == id)))
         .filter_map(|row| {
             let updated_at = *active.get(&row.id)?;
             Some(Entry { row, updated_at })
         })
         .collect();
-    match scope {
-        ListScope::All => entries.sort_by_cached_key(|entry| (Reverse(entry.updated_at), entry.row.id.clone())),
-        ListScope::Archived => entries.sort_by_cached_key(|entry| (Reverse(entry.row.archived_at), entry.row.id.clone())),
-    }
+    scope.sort(&mut entries);
     Ok(entries)
 }
 
@@ -72,7 +76,7 @@ async fn find(
     core: &Core,
     query: &SearchText,
     workspace: Option<&WorkspaceId>,
-    scope: ListScope,
+    scope: ListScope<'_>,
 ) -> Result<Vec<Found>, StorageError> {
     let words = query.words();
     let mut titled = Vec::new();
@@ -109,16 +113,18 @@ async fn find(
         .collect())
 }
 
-/// The user's conversations of `scope` that `query` finds, in the order of
-/// the app's Search, at most [`RESULTS_MAX`].
-pub(crate) async fn found_entries(core: &Core, query: &SearchText, scope: ListScope) -> Result<Vec<Entry>, StorageError> {
-    Ok(find(core, query, None, scope).await?.into_iter().map(|found| found.entry).collect())
+/// The app's search results, at most [`RESULTS_MAX`], in list order.
+pub(crate) async fn found_entries(core: &Core, query: &SearchText, scope: ListScope<'_>) -> Result<Vec<Entry>, StorageError> {
+    let mut entries: Vec<_> = find(core, query, None, scope).await?.into_iter().map(|found| found.entry).collect();
+    // The CLI keeps last-change order, not the app's title matches first.
+    scope.sort(&mut entries);
+    Ok(entries)
 }
 
 /// What the app's Search answers to `query`, in the user's workspace
 /// `workspace` if given.
 pub async fn search(core: &Core, query: &SearchText, workspace: Option<&WorkspaceId>) -> Result<Vec<SearchResult>, StorageError> {
-    let found = find(core, query, workspace, ListScope::All).await?;
+    let found = find(core, query, workspace, ListScope::default()).await?;
     Ok(found
         .into_iter()
         .map(|Found { entry: Entry { row, updated_at }, title, message }| SearchResult {

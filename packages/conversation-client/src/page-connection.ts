@@ -48,6 +48,7 @@ import {
   MORE_FLAG,
   OPENED_FRAME,
   OPEN_FRAME,
+  PIECE_CODING,
   REFUSED_FRAME,
   backendConnectionMessageSchema,
   laneRefusalSchema,
@@ -128,10 +129,17 @@ export interface ConnectionLog {
   warn(event: string, fields: Record<string, unknown>, conversation?: string): void
 }
 
+/** A host that requests compression supplies one decoder per lane. */
+interface PieceDecoder {
+  decode(flags: number, body: Uint8Array): Uint8Array<ArrayBuffer> | null
+  clear(): void
+}
+
 /** Where a connection runs: its socket, its liveness and its log. */
 export interface ConnectionHost {
   /** Opens the connection's socket. */
   open(): ConnectionSocket
+  decoder?(): PieceDecoder
   /**
    * Watches the open socket: `broken` once it has brought nothing for too
    * long, and `ping` to ask the core for a `pong` of the same id.
@@ -231,7 +239,12 @@ export class Lane extends EventTarget {
   sentAt = 0
   readonly priority: Priority
 
-  constructor(readonly connection: PageConnection, readonly target: LaneTarget, readonly name: string) {
+  constructor(
+    readonly connection: PageConnection,
+    readonly target: LaneTarget,
+    readonly name: string,
+    readonly decoder?: PieceDecoder,
+  ) {
     super()
     this.priority = target.kind === 'user_stream' ? 1 : 0
   }
@@ -348,7 +361,7 @@ export class PageConnection {
 
   /** Opens a lane that carries what `target` names, logged as `name`, such as "conversation lane". */
   openLane(target: LaneTarget, name: string): Lane {
-    const lane = new Lane(this, target, name)
+    const lane = new Lane(this, target, name, this.host.decoder?.())
     this.lanes.add(lane)
     if (this.socket !== null && this.socketOpen) {
       this.sendOpen(lane)
@@ -536,6 +549,7 @@ export class PageConnection {
     lane.early.length = 0
     lane.sending = null
     lane.assembling = null
+    lane.decoder?.clear()
     for (const turn of this.turns) {
       const at = turn.indexOf(lane)
       if (at !== -1) {
@@ -602,7 +616,14 @@ export class PageConnection {
           return false
         }
         if (lane?.readyState === Lane.OPEN) {
-          take(lane, bytes[5]!, bytes.slice(6))
+          const flags = bytes[5]!
+          const piece = lane.decoder
+            ? lane.decoder.decode(flags, bytes.subarray(6))
+            : (flags & PIECE_CODING) === 0 ? bytes.slice(6) : null
+          if (piece === null || (lane.assembling && lane.assembling.binary !== ((flags & BINARY_FLAG) !== 0))) {
+            return false
+          }
+          take(lane, flags, piece)
         }
         return true
       }

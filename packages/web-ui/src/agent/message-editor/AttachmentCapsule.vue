@@ -7,7 +7,7 @@ import { t as shared } from '../../locales/text'
 import { declaredSize, type PixelSize } from '../../files/thumbnail'
 import PicturePreview from '../../ui/PicturePreview.vue'
 import Tooltip from '../../ui/Tooltip.vue'
-import { useMediaUrl } from '../media-source'
+import { useMediaUrl, type MediaSource } from '../media-source'
 import type { MessageCapsule, MessageTransfer } from './capsules'
 
 /**
@@ -57,20 +57,36 @@ const radius = (RING - STROKE) / 2
 const circumference = 2 * Math.PI * radius
 
 const loaded = useMediaUrl(() => typeof props.capsule.image === 'object' ? props.capsule.image : undefined)
+const thumbSource = computed<MediaSource | undefined>(() => {
+  if (typeof props.capsule.image === 'object')
+    return props.capsule.image
+  if (
+    typeof props.capsule.image === 'string'
+    && !props.capsule.image.startsWith('blob:')
+    && props.capsule.reference?.type === 'stored'
+  ) {
+    return { type: 'ref', ref: props.capsule.reference.sha256, mediaType: props.capsule.reference.mediaType }
+  }
+  return undefined
+})
+const loadedThumb = useMediaUrl(() => thumbSource.value, 'sm')
 const image = computed(() => typeof props.capsule.image === 'string' ? props.capsule.image : loaded.value)
+const thumbImage = computed(() => thumbSource.value ? loadedThumb.value : image.value)
 const video = useMediaUrl(() => props.capsule.video)
 const pill = ref<HTMLElement | null>(null)
 /**
  * The picture's size from its media block, known before its bytes arrive, else
- * from the capsule's own thumbnail once loaded.
+ * from the capsule's own image when it is not a downscaled server thumbnail.
  */
 const thumbSize = ref<PixelSize | null>(null)
 const pictureSize = computed(() => {
   const source = props.capsule.image ?? props.capsule.video
   const declared = typeof source === 'object' && 'width' in source ? declaredSize(source) : null
-  return declared ?? thumbSize.value
+  return declared ?? (thumbImage.value === image.value ? thumbSize.value : null)
 })
 function onThumbLoad(event: Event): void {
+  if (thumbImage.value !== image.value)
+    return
   const thumb = event.target
   if (thumb instanceof HTMLImageElement && thumb.naturalWidth > 0)
     thumbSize.value = { width: thumb.naturalWidth, height: thumb.naturalHeight }
@@ -192,8 +208,9 @@ const preview = computed<
         class="mx-px shrink-0"
       />
       <img
-        v-else-if="image"
-        :src="image"
+        v-else-if="thumbImage"
+        :src="thumbImage"
+        :data-full-src="thumbImage !== image ? image : undefined"
         alt=""
         class="message-capsule-thumb aspect-square shrink-0 object-cover"
         @load="onThumbLoad"

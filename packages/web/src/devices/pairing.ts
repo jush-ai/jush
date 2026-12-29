@@ -18,7 +18,11 @@ export async function claimDevice(
   options?: PairingClaimOptions,
 ): Promise<PairingResult> {
   try {
-    const body: Claim = options?.replace ? { code, replace: options.replace } : { code }
+    const body: Claim = {
+      code,
+      ...(options?.replace ? { replace: options.replace } : {}),
+      ...(options?.restricted ? { restricted: true } : {}),
+    }
     const response = await apiRequest('/devices/claim', {
       method: 'POST',
       signal: options?.signal,

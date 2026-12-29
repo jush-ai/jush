@@ -493,7 +493,8 @@ pub enum MediaCredential {
     Key { refused: fn(StatusCode, &str) -> bool },
 }
 
-/// How a provider's media requests are sent and their failures read.
+/// How a provider's requests outside a turn, for a medium or a realtime
+/// session, are sent and their failures read.
 ///
 /// It holds the label its failure records carry, the reader that finds a moment
 /// in one, its reading of a used-up account or key, its clock, the account's

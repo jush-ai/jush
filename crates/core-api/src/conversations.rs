@@ -39,7 +39,7 @@ use crate::connection::Opened;
 use crate::error::ApiError;
 use crate::caller::{Caller, Principal};
 use jush_core::conversation::{AgentsError, ForkPoint, ForkRefusal};
-use jush_core::conversation::subagent_messages::SubagentMessageRefusal;
+use jush_plugin_subagents::SubagentMessageRefusal;
 use jush_shared_types::NodeId;
 use jush_core::services::CoreServices;
 use jush_core_sync::etag_of;
@@ -440,8 +440,11 @@ pub(crate) async fn message_subagent(
     let answered = state
         .shards
         .of(&user)
-        .call(move |core, _| async move { core.message_subagent(&record.id, &node, message).await })
-        .await?;
+        .call(move |core, _| async move {
+            let plugin = crate::subagents::installed(&core)?;
+            Ok::<_, ApiError>(plugin.message_subagent(&core, &record.id, &node, message).await)
+        })
+        .await??;
     let refusal = match answered {
         Ok(answer) => return Ok(Json(answer)),
         Err(refusal) => refusal,
@@ -455,8 +458,6 @@ pub(crate) async fn message_subagent(
         }
         SubagentMessageRefusal::Refused(reason) => ApiError::new(StatusCode::CONFLICT, ErrorCode::SendFailed, reason),
         SubagentMessageRefusal::RunRefused(reason) => ApiError::new(StatusCode::CONFLICT, ErrorCode::RunRefused, reason),
-        SubagentMessageRefusal::Conversation(ErrorCode::ConversationNotFound, _) => not_found(),
-        SubagentMessageRefusal::Conversation(code, message) => ApiError::new(StatusCode::CONFLICT, code, message),
         SubagentMessageRefusal::Failed(_) => {
             ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::InternalError, reason)
         }
@@ -483,7 +484,7 @@ pub(crate) async fn fork(
         .shards
         .of(&user)
         .call(move |core, _| async move {
-            let forked = core.fork(source, id, point).await?;
+            let forked = core.fork(source, id, point, None).await?;
             let conversation = core.conversation_summary(forked.record.clone()).await?;
             let metadata = core.conversation_metadata(forked.record.clone()).await?;
             Ok::<_, ForkRefusal>((forked, conversation, metadata))

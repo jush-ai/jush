@@ -62,6 +62,7 @@ use jush_core_store::tree;
 use jush_core_store::{command_outputs, conversation_attachments, sequences};
 use jush_core_sync::Part;
 use jush_agent_transcript::ForkEnd;
+use jush_web_api_protocol::conversations::ConversationTarget;
 use jush_web_api_protocol::ids::ConversationId;
 
 use crate::Core;
@@ -99,12 +100,14 @@ pub enum ForkRefusal {
 
 impl Core {
     /// Forks the user's conversation `source` into the conversation
-    /// `destination`, its history ending where `point` says.
+    /// `destination`, its history ending where `point` says. It works at
+    /// `target`, or where the source does when none is named.
     pub async fn fork(
         &self,
         source: ConversationId,
         destination: ConversationId,
         point: ForkPoint,
+        target: Option<ConversationTarget>,
     ) -> Result<Forked, ForkRefusal> {
         // Ids compare without case, so one destination takes one turn.
         let _turn = self
@@ -170,13 +173,17 @@ impl Core {
         let operation = match reserved {
             Some(operation) => operation,
             None => {
+                let switched_from = match &target {
+                    Some(target) if *target != source.target => Some(self.device_core().resolve_target(&source).await?),
+                    _ => None,
+                };
                 let operation = ForkOperation {
                     id: destination.clone(),
                     source: source.id.clone(),
                     end: point.clone(),
                     metadata: ForkMetadata {
-                        // The destination works where the source does.
-                        target: source.target.clone(),
+                        target: target.unwrap_or_else(|| source.target.clone()),
+                        switched_from,
                         // The destination inherits the source's model
                         // settings, the selection its record holds.
                         model: source.model.clone(),

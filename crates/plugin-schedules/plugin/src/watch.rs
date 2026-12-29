@@ -17,30 +17,25 @@
 
 use std::time::Duration;
 
-use jush_plugin_interface::{CommandRun, PluginPort};
+use jush_plugin_interface::{CommandRun, PluginError, PluginPort};
 use jush_shared_types::{B64Bytes, ScheduleId, Timestamp};
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::message::{CUT_BYTES, Output, last_bytes};
 use crate::protocol::{RunCause, RunNote, RunState, Trigger};
-use crate::runs::{self, Admit, Fired, Payload};
-use crate::scheduler::{archived, count_run, limit_reached};
-use crate::store::{self, WatchOutput};
-use crate::{State, now};
+use crate::runs::{self, retry};
+use crate::scheduler::{count_run, hold_back, limit_reached};
+use crate::store::{self, Run, Stored, WatchOutput};
+use crate::{State, Target, message, now};
 
 /// How long a watch's command may run.
 const COMMAND_TIME: Duration = Duration::from_secs(60);
 
-/// What a check's output was to the one before.
-enum Compared {
-    /// The first, or the same: recorded.
-    Recorded,
-    /// Changed while the day's limit was reached: the old one is kept, so
-    /// the change fires the next day.
-    Held,
-    /// Changed: recorded, and the one before, with when the schedule was
-    /// set as it was read (`Record::set_at`).
-    Changed(WatchOutput, (Timestamp, Timestamp)),
+/// The observation owns the timestamp. A failed registration never
+/// executes the command a second time or produces a manual run.
+enum Sample {
+    Output(WatchOutput),
+    Error(Run),
 }
 
 impl State {
@@ -56,14 +51,14 @@ impl State {
     /// Runs the watch's check in a task of its own, which a pause, an edit
     /// of the trigger or a deletion stops; the scheduler starts it again
     /// only after it ends.
-    pub(crate) fn start_watch(&self, id: &ScheduleId) {
+    pub(crate) fn start_watch(&self, id: &ScheduleId, since: Timestamp) {
         if self.checking(id) {
             return;
         }
         let generation = self.pending.borrow_mut().entry(id.clone()).or_default().generation;
         let watched = id.clone();
         let task = self.spawn(async move |state, port| {
-            state.check(&port, &watched, generation).await;
+            state.check(&port, &watched, generation, since).await;
             state.tried.borrow_mut().insert(watched.clone(), now());
             let done = state
                 .pending
@@ -83,125 +78,74 @@ impl State {
         }
     }
 
-    async fn check(&self, port: &PluginPort, id: &ScheduleId, generation: u64) {
-        let Ok(Some(stored)) = store::read(port, id).await else {
-            return;
+    async fn check(&self, port: &PluginPort, id: &ScheduleId, generation: u64, since: Timestamp) {
+        let Some(Some(stored)) = retry(port, "read watch", || store::read(port, id)).await else { return };
+        let record = &stored.record;
+        let Trigger::Change { command, .. } = &record.trigger else { return };
+        if record.since != since || !record.live(false, now()) || limit_reached(record, now()).is_some()
+            || !matches!(retry(port, "read watch target", || record.availability(port)).await, Some(Target::Active))
+            || !self.current(id, generation)
+        { return }
+        let ran = port.run_command(
+            record.target(), None, command.clone(), COMMAND_TIME, CUT_BYTES as u64,
+            record.labels.clone(), record.assignment.clone(),
+        ).await;
+        let at = now();
+        if !self.current(id, generation) { return }
+        let failed = |note| {
+            let mut run = runs::skipped(RunCause::Change, at, note);
+            run.state = RunState::Failed;
+            Sample::Error(run)
         };
-        let record = stored.record;
-        let Trigger::Change { command, .. } = &record.trigger else {
-            return;
+        let sample = match ran {
+            Ok(CommandRun::Exited { status, digest, tail }) => Sample::Output(WatchOutput {
+                stdout: B64Bytes::new(last_bytes(tail.as_bytes(), CUT_BYTES)), digest, exit: status, checked_at: at,
+            }),
+            Ok(CommandRun::Offline { device }) => Sample::Error(runs::skipped(RunCause::Change, at, RunNote::Offline { device })),
+            Ok(CommandRun::TimedOut) => failed(RunNote::CommandTimedOut),
+            Ok(CommandRun::Failed { message }) => failed(RunNote::CommandFailed { message }),
+            Err(error) => failed(RunNote::CommandFailed { message: error.to_string() }),
         };
-        // Paused, or at its end, since the scheduler read it.
-        if !record.live(false, now()) {
-            return;
-        }
-        // Its conversation is archived or gone, which keeps it from waking
-        // or deletes the schedule: nothing to record.
-        if !matches!(archived(port, &record.conversation).await, Ok(Some(false))) {
-            return;
-        }
-        let ran = port
-            .run_command(
-                record.conversation.clone(),
-                record.agent.clone(),
-                command.clone(),
-                COMMAND_TIME,
-                CUT_BYTES as u64,
-                record.labels.clone(),
-                record.assignment.clone(),
-            )
-            .await;
-        let now = now();
-        if !self.current(id, generation) {
-            return;
-        }
-        let (state, note) = match ran {
-            Ok(CommandRun::Exited { status, digest, tail }) => {
-                let output = Output { stdout: last_bytes(tail.as_bytes(), CUT_BYTES), exit: status };
-                if let Err(error) = self.compare(port, id, generation, output, digest, now).await {
-                    tracing::warn!(event = "schedule_watch.record_failed", schedule = %id, what = "output", %error, "a watch's output was not recorded");
-                }
-                return;
-            }
-            Ok(CommandRun::Offline { device }) => (RunState::Skipped, RunNote::Offline { device }),
-            Ok(CommandRun::TimedOut) => (RunState::Failed, RunNote::CommandTimedOut),
-            Ok(CommandRun::Failed { message }) => (RunState::Failed, RunNote::CommandFailed { message }),
-            Err(error) => (RunState::Failed, RunNote::CommandFailed { message: error.to_string() }),
-        };
-        let mut run = runs::skipped(RunCause::Change, now, note);
-        run.state = state;
-        let recorded = self
-            .change(port, id, |record| {
-                if run.state != RunState::Skipped {
-                    count_run(record, run.at, now);
-                }
-                record.push_run(run);
-                Some(())
-            })
-            .await;
-        match recorded {
-            Ok(_) => self.changed(port).await,
-            Err(error) => tracing::warn!(event = "schedule_watch.record_failed", schedule = %id, what = "run", %error, "a watch's run was not recorded"),
-        }
+        retry(port, "register sample", || self.register_sample(port, &stored, generation, &sample)).await;
     }
 
-    /// Compares a check's output with the last one recorded: the first only
-    /// records it, the same one moves its time, and a changed one fires a
-    /// run, unless the day's limit was reached, which keeps the old one so
-    /// the change fires the next day.
-    async fn compare(
-        &self,
-        port: &PluginPort,
-        id: &ScheduleId,
-        generation: u64,
-        output: Output,
-        digest: String,
-        now: Timestamp,
-    ) -> Result<(), jush_plugin_interface::PluginError> {
-        let checked = WatchOutput {
-            stdout: B64Bytes::new(output.stdout.clone()),
-            digest,
-            exit: output.exit,
-            checked_at: now,
-        };
-        let compared = self
-            .change(port, id, |record| {
-                let compared = match &record.watch {
-                    Some(before) if before.digest != checked.digest || before.exit != checked.exit => {
-                        if limit_reached(record, now).is_some() {
-                            return Some(Compared::Held);
-                        }
-                        // A check that outlasted the schedule's end fires
-                        // nothing after it.
-                        if record.over(crate::now()) {
-                            return None;
-                        }
-                        Compared::Changed(before.clone(), record.set_at())
+    async fn register_sample(
+        &self, port: &PluginPort, observed: &Stored, generation: u64, sample: &Sample,
+    ) -> Result<(), PluginError> {
+        let id = &observed.id;
+        let _changing = self.changing.lock().await;
+        let Some(mut stored) = store::read(port, id).await? else { return Ok(()) };
+        let record = &mut stored.record;
+        if record.since != observed.record.since || record.watch != observed.record.watch
+            || !record.live(false, now()) || record.availability(port).await? != Target::Active
+            || !self.current(id, generation)
+        { return Ok(()) }
+        match sample {
+            Sample::Error(run) => {
+                if record.runs.iter().any(|seen| seen.id == run.id) { return Ok(()) }
+                if run.state != RunState::Skipped { count_run(record, run.at, run.at) }
+                record.push_run(run.clone());
+            }
+            Sample::Output(checked) => {
+                let at = checked.checked_at;
+                let changed = record.watch.as_ref().filter(|old| old.digest != checked.digest || old.exit != checked.exit);
+                if let Some(before) = changed {
+                    if limit_reached(record, at).is_some() {
+                        // Compare with the same baseline when the limit lifts.
+                        hold_back(record, at, 1);
+                    } else {
+                        let output = |sample: &WatchOutput| Output { stdout: sample.stdout.as_bytes().to_vec(), exit: sample.exit };
+                        let extra = message::Extra::Change { before: output(before), now: output(checked) };
+                        record.start_text(RunCause::Change, at, None, extra);
+                        record.watch = Some(checked.clone());
                     }
-                    _ => Compared::Recorded,
-                };
-                record.watch = Some(checked);
-                Some(compared)
-            })
-            .await?;
-        match compared {
-            None | Some(Compared::Recorded) => {}
-            Some(Compared::Held) => self.count_held_back(port, id, 1).await?,
-            // A change since drops this check.
-            Some(Compared::Changed(..)) if !self.current(id, generation) => {}
-            Some(Compared::Changed(before, read)) => {
-                let fired = Fired {
-                    cause: RunCause::Change,
-                    task: None,
-                    at: now,
-                    payload: Payload::Change {
-                        before: Output { stdout: before.stdout.as_bytes().to_vec(), exit: before.exit },
-                        now: output,
-                    },
-                };
-                self.fire(port, id, fired, |fresh| Admit::when(fresh.set_at() == read)).await;
+                } else { record.watch = Some(checked.clone()) }
             }
         }
+        store::commit(port, &stored, vec![]).await?;
+        drop(_changing);
+        if stored.record.working() { self.work(id) }
+        self.changed(port).await;
         Ok(())
     }
 }

@@ -7,6 +7,7 @@
     "revokeFailed": "Não foi possível revogar o dispositivo",
     "renameFailed": "Não foi possível renomear o dispositivo",
     "routeFailed": "Não foi possível alterar a rota",
+    "accessFailed": "Não foi possível alterar o acesso",
     "elevateFailed": "Não foi possível solicitar permissões de administrador",
     "elevationUnavailable": "Nenhuma confirmação exibida",
     "elevationUnavailableMessage": "O Windows não pode mostrar uma confirmação em {device} agora.",

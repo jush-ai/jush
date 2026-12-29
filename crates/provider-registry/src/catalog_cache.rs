@@ -6,6 +6,8 @@
 //!   who stops waiting does not cancel.
 //! - A failed refresh keeps the last good record and holds off automatic
 //!   refreshes for a minute.
+//! - An entry that reaches its source another way now, such as through another
+//!   device, keeps its record, and the next read refreshes it.
 //! - A source answer marked stale, such as the models.dev copy returned after a
 //!   failed request, counts as a failed refresh.
 //! - A refresh that ends, with another catalog than the one held or with a
@@ -77,6 +79,9 @@ struct Entry {
 
 #[derive(Default)]
 struct EntryState {
+    /// The source may answer otherwise now, so the record is stale whatever
+    /// its age, until a refresh keeps another.
+    expired: bool,
     /// The record once read from storage: `Some(None)` when storage holds
     /// none under this entry's key.
     record: Option<Option<Arc<CatalogRecord>>>,
@@ -197,7 +202,7 @@ impl ModelCatalogCache {
             // A refresh may have replaced the record while it loaded.
             let record = state.record.clone().flatten().or(record);
             let now = self.clock.now();
-            let current = state.revision == revision;
+            let current = !state.expired && state.revision == revision;
             if let (false, None, Some(record)) = (
                 force,
                 &state.failure,
@@ -250,6 +255,34 @@ impl ModelCatalogCache {
                 None => Err(message),
             },
         }
+    }
+
+    /// Reads the entry's source again at the next read, for an entry under
+    /// `key` that reaches the same source another way now: its refresh is
+    /// cancelled and its failure forgotten, which say nothing of the new way,
+    /// and its record is shown until the source answers.
+    pub fn expire(&self, provider: &ProviderId, key: String) {
+        let mut entries = self.lock();
+        let record = entries.get(provider).and_then(|previous| {
+            previous.cancel.cancel();
+            // None in memory may be one its refresh has stored by now, so
+            // the next read looks there.
+            let record = previous.lock().record.clone().flatten();
+            record.filter(|_| previous.key == key).map(Some)
+        });
+        let state = EntryState {
+            expired: true,
+            record,
+            ..EntryState::default()
+        };
+        entries.insert(
+            provider.clone(),
+            Arc::new(Entry {
+                key,
+                cancel: self.closing.child_token(),
+                state: Mutex::new(state),
+            }),
+        );
     }
 
     /// Drops the entry's record from memory and storage, and cancels its
@@ -426,6 +459,7 @@ async fn refresh(
                     changes.send_replace(());
                 }
                 state.record = Some(Some(record.clone()));
+                state.expired = false;
                 state.revision = revision;
                 state.failure = None;
             }
