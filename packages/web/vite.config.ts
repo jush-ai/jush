@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, type Plugin, type PreviewServer } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
@@ -128,20 +128,29 @@ function directHotUpdates(): Plugin {
 
 /**
  * The shared page's own entry: the build emits `share.html` beside
- * `index.html`, which the backend serves at `/s/:token`; the development server
- * answers that address with it the same way.
+ * `index.html`, which the backend serves at `/s/:token`. Both development
+ * and preview must select it before Vite falls back to the signed-in app.
  */
 function sharedPage(): Plugin {
+  function install({ middlewares }: Pick<PreviewServer, 'middlewares'>): void {
+    middlewares.use((request, _response, next) => {
+      if (request.url && /^\/s\/[^/?#]+\/?(?:[?#]|$)/.test(request.url)) {
+        request.url = '/share.html'
+      }
+      next()
+    })
+  }
   return {
     name: 'jush-shared-page',
     apply: 'serve',
-    configureServer(server) {
-      server.middlewares.use((request, _response, next) => {
-        if (request.url && /^\/s\/[^/?#]+\/?(?:[?#]|$)/.test(request.url)) {
-          request.url = '/share.html'
-        }
-        next()
-      })
+    configureServer: install,
+    configurePreviewServer(server) {
+      // Vite skips its missing-build check when a plugin serves preview.
+      const { root, build } = server.config
+      if (!existsSync(resolve(root, build.outDir))) {
+        throw new Error(`Build the web app before previewing it. No output directory: ${build.outDir}`)
+      }
+      install(server)
     },
   }
 }
