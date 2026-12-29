@@ -58,5 +58,5 @@
     "timedOut": "指令執行超過 60 秒",
     "commandFailed": "指令失敗：{message}"
   },
-  "mark": "有排程會喚醒此對話"
+  "mark": "有排程"
 }

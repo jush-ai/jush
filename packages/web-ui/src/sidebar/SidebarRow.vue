@@ -181,7 +181,7 @@ const rowClass = computed(() => [
       >
         <Pin :size="phone ? ICON_PX.in32 : ICON_PX.in24" />
       </span>
-      <!-- The alarm clock before the device's mark says schedules wake the conversation; a mark only, the row opens the conversation. -->
+      <!-- The alarm clock marks a conversation with schedules, even when all are paused. -->
       <span
         v-if="conversation.scheduled"
         role="img"

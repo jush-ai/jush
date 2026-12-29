@@ -97,7 +97,7 @@ export interface SidebarConversation {
    * absent on the Cloud and in a project.
    */
   device?: SidebarDevice
-  /** Whether it has schedules, which wake it and which an alarm clock at its row's end marks. */
+  /** Whether it has schedules, paused ones included. */
   scheduled?: boolean
   /** The name git gives the linked worktree it works in, which a mark at its row's end shows. */
   worktree?: string
