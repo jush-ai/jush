@@ -691,6 +691,10 @@ pub struct CheckpointState {
     /// under a running turn.
     #[garde(skip)]
     pub phase: SessionPhase,
+    /// Older checkpoints can't prove which assignment wrote an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(dive)]
+    pub assignment_progress: Option<AssignmentProgress>,
     /// The queued messages, in the order they run.
     #[garde(dive)]
     pub queue: Vec<QueuedMessage>,
@@ -762,7 +766,40 @@ impl Watch {
     }
 }
 
-/// The member's address when the sending command started. A stop can
+/// A queue can run in a round whose planned opening never reached the
+/// transcript. Count from its first request, even if the turn yielded
+/// before answering, or from a failure before it could ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssignmentProgress {
+    #[garde(dive)]
+    pub address: ReplyAddress,
+    #[garde(skip)]
+    pub first: TurnId,
+    #[garde(skip)]
+    pub step: AssignmentStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum AssignmentStep {
+    Request,
+    End(BlockId),
+    /// A timer had fired when this queue was saved. It gives the queue
+    /// no permission to run, but the old failure can't take it on restore.
+    QueueAfterRetry(BlockId),
+}
+
+impl AssignmentProgress {
+    pub fn end(&self) -> Option<&BlockId> {
+        match &self.step {
+            AssignmentStep::Request => None,
+            AssignmentStep::End(id) | AssignmentStep::QueueAfterRetry(id) => Some(id),
+        }
+    }
+}
+
+/// The member's address when a turn or sending command started. A stop can
 /// end the right to reply without ending the round, and a requested reply
 /// can continue the same work in a later round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
@@ -772,6 +809,14 @@ pub struct ReplyAddress {
     pub round: u64,
     #[garde(range(min = 1))]
     pub generation: u64,
+}
+
+impl ReplyAddress {
+    /// A timer can continue an open round or open the very next one for
+    /// the new result. It can't skip rounds as a requested reply can.
+    pub fn resumes(self, failed: Self) -> bool {
+        self.generation == failed.generation && matches!(self.round.checked_sub(failed.round), Some(0 | 1))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

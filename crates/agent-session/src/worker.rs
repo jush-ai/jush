@@ -157,7 +157,7 @@ async fn execute(
         }
         ActionKind::Continue | ActionKind::OpenReply => opening::continue_queued(s, cancel).await,
         ActionKind::Retry => opening::retry(s, cancel).await,
-        ActionKind::Resume { reason, source } => opening::resume(s, cancel, reason.clone(), *source).await,
+        ActionKind::Resume(why) => opening::resume(s, cancel, why).await,
         ActionKind::Edit => opening::edit(s, cancel).await,
         ActionKind::Switch { target, to } => editing::switch(s, cancel, target, *to).await,
         ActionKind::Clear => {

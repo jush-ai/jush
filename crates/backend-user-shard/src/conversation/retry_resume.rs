@@ -2,9 +2,9 @@
 //!
 //! A turn whose failure names when it can succeed again, such as a usage limit
 //! that resets at 09:00, stops holding what arrives then: a message or a
-//! command report that comes afterwards opens a turn. The turn is resumed then
-//! too, as the user's Resume would, when the user's `resumeAtRetry` preference
-//! says so at that moment.
+//! command report that comes afterwards opens a turn. If `resumeAtRetry` is
+//! on then, the timer asks the session to resume that failure. The session
+//! still has to obtain admission to the original assignment.
 //!
 //! A usage limit of an entry that rotates its accounts can succeed again as
 //! soon as one of them has room, whatever the reset of the account that
@@ -31,7 +31,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use jush_agent_session::TurnSource;
+use jush_agent_session::AutomaticResume;
 use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_database::subagent_conversations::SubagentOutcome;
 use jush_backend_device_access::root_of;
@@ -216,8 +216,7 @@ impl Shard {
         }
     }
 
-    /// Resumes the conversation's failed turn whose record is `error`, as the
-    /// user's Resume would, when the user's preference says so now.
+    /// Queue a resume only if the preference still allows it at the deadline.
     async fn resume_failed_turn(&self, conversation: &ConversationId, error: &BlockId) {
         let services = self.services();
         match services.control.preferences(self.user().clone()).await {
@@ -232,10 +231,10 @@ impl Shard {
             }
         }
         match self
-            .resume_unfinished_turn(conversation, |failed| &failed.id == error, None, TurnSource::Wake)
+            .resume_unfinished_turn(conversation, AutomaticResume::AtRetry(error))
             .await
         {
-            Ok(true) => tracing::info!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "resumed", "a failed turn resumed at its retry time"),
+            Ok(true) => tracing::info!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "queued", "a timed resume was queued for admission"),
             Ok(false) => tracing::info!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "skipped", "a failed turn was not the conversation's to resume"),
             Err(why) => {
                 tracing::warn!(event = "failed_turn_retry.settled", %conversation, turn = %error, outcome = "failed", %why, "a failed turn was not resumed at its retry time");
@@ -243,24 +242,10 @@ impl Shard {
         }
     }
 
-    /// Resumes the conversation's unfinished turn, as the user's Resume would.
-    ///
-    /// The conversation's tree opens if it is closed, the backend prepares the
-    /// Resume as it prepares the user's, and the root resumes only while it rests
-    /// with a last turn whose record `ended` accepts. `reason`, when given, is
-    /// what the resume tells the model before "Continue from where you left
-    /// off.".
-    ///
-    /// Answers whether the turn resumed; false when the backend would refuse the
-    /// user's Resume, as for an archived conversation, the last turn did not
-    /// end as `ended` expects, or the conversation is a subagent's that was
-    /// stopped, which does not come back by itself.
+    /// Restore the tree and prepare the action as for a user resume. The
+    /// session checks the triggering event against its current history.
     pub(crate) async fn resume_unfinished_turn(
-        &self,
-        conversation: &ConversationId,
-        ended: impl Fn(&ErrorBlock) -> bool,
-        reason: Option<&str>,
-        source: TurnSource,
+        &self, conversation: &ConversationId, event: AutomaticResume<'_>,
     ) -> Result<bool, String> {
         self.restore_tree(conversation).await?;
         let _files = self
@@ -282,20 +267,7 @@ impl Shard {
         let Some(tree) = self.agent().tree(&root_of(conversation)) else {
             return Ok(false);
         };
-        let session = tree.root().session();
-        let unchanged = session.phase() == SessionPhase::Idle
-            && session
-                .failed_turn()
-                .is_some_and(|failed| ended(&failed));
-        if !unchanged {
-            return Ok(false);
-        }
-        // The action reports its course to the conversation's pages as
-        // events; a refusal means the session is closing.
-        session
-            .resume_automatically(reason, source)
-            .map_err(|refusal| refusal.to_string())?;
-        Ok(true)
+        tree.root().session().resume_automatically(event).map_err(|refusal| refusal.to_string())
     }
 }
 

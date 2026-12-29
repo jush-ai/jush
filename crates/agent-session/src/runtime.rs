@@ -72,6 +72,9 @@ pub enum TurnSource {
     User,
     Wake,
     Reply(jush_agent_store::ReplyAddress),
+    /// No address is valid only for a local turn. A member needs the
+    /// exact round, not just a generation that still accepts replies.
+    AfterFailure(Option<jush_agent_store::ReplyAddress>),
     Continuation,
 }
 
@@ -79,7 +82,7 @@ pub enum TurnSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnAdmission {
     Local,
-    Assignment,
+    Assignment(jush_agent_store::ReplyAddress),
 }
 
 pub trait SessionRuntime {

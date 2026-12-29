@@ -102,6 +102,7 @@ pub enum Opening {
     Direct(TurnId),
     Wake(TurnId),
     Reply { input: TurnId, asked: ReplyAddress },
+    AfterFailure { input: TurnId, failed: ReplyAddress },
 }
 
 /// The only unfinished command is an append whose input might already
@@ -143,18 +144,30 @@ pub struct Receipt {
 /// Only a top-level conversation takes its project from its directory.
 const HOME_PROJECT: &str = "CASE WHEN sc.conversation_id IS NULL THEN c.target_project_id ELSE sc.project_id END";
 
-fn current_job(
-    db: &Connection, caller: &Caller, job: &str, owner: Option<&UserId>,
+enum AuthorityFor<'a> {
+    Command(&'a str),
+    TimedResume,
+}
+
+/// A command needs a live job. A timed resume has a saved caller instead,
+/// but a move can change that caller's scope without changing its round.
+fn authority(
+    db: &Connection, caller: &Caller, check: AuthorityFor<'_>, owner: Option<&UserId>,
 ) -> Result<Option<Authority>, StorageError> {
+    let job = match check {
+        AuthorityFor::Command(job) => Some(job),
+        AuthorityFor::TimedResume => None,
+    };
     let row = db.query_row(
         &format!("SELECT {HOME_PROJECT},
                 CASE WHEN sc.conversation_id IS NULL THEN c.id ELSE sc.root_conversation_id END,
                 p.pool_workflow_id, sc.workflow_id, j.reply_generation
-           FROM running_jobs j JOIN conversations c ON c.id = j.conversation_id
+           FROM conversations c
+           LEFT JOIN running_jobs j ON j.job_id = ?1 AND j.conversation_id = c.id
            LEFT JOIN subagent_conversations sc ON sc.conversation_id = c.id
            LEFT JOIN projects p ON p.id = {HOME_PROJECT} AND p.deleted_at IS NULL
-          WHERE j.job_id = ?1 AND j.conversation_id = ?2 AND j.delegation = 'current'
-            AND c.archived_at IS NULL AND j.round IS ?3 AND sc.round IS j.round AND sc.ended_at IS NULL
+          WHERE c.id = ?2 AND c.archived_at IS NULL AND sc.round IS ?3
+            AND (?1 IS NULL OR (j.delegation = 'current' AND j.round IS ?3 AND sc.ended_at IS NULL))
             AND (?4 IS NULL OR c.user_id = ?4)"),
         params![job, caller.conversation.as_str(), caller.round.map(integer), owner.map(UserId::as_str)],
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
@@ -219,7 +232,7 @@ pub(crate) fn can_request_reply(
     db: &Connection, conversation: &ConversationId, asked: ReplyAddress, job: &str,
 ) -> Result<bool, StorageError> {
     let caller = Caller { conversation: conversation.clone(), round: Some(asked.round), origin: None };
-    let Some(job) = current_job(db, &caller, job, None)? else { return Ok(false) };
+    let Some(job) = authority(db, &caller, AuthorityFor::Command(job), None)? else { return Ok(false) };
     Ok(job.reply_generation == Some(asked.generation)
         && reply_scope_in(db, conversation, None)?.accepts(Some(asked)))
 }
@@ -236,7 +249,7 @@ fn append_permitted(
     db: &Connection, caller: &Caller, invocation: &Invocation, target: &ConversationId,
     round: Option<u64>, route: &AppendTo,
 ) -> Result<Option<u64>, StorageError> {
-    let Some(job) = current_job(db, caller, &invocation.job, None)? else { return Ok(None) };
+    let Some(job) = authority(db, caller, AuthorityFor::Command(&invocation.job), None)? else { return Ok(None) };
     let Some(now) = current(db, target)? else { return Ok(None) };
     if now.round != round || !now.running || target == &caller.conversation { return Ok(None) }
     let member = subagent_by_id_in(db, target)?;
@@ -291,6 +304,16 @@ impl Assignments<'_> {
 
     pub async fn member(&self, id: ConversationId) -> Result<Option<Member>, StorageError> {
         self.0.subagent_conversation(id).await
+    }
+
+    /// The failed turn can belong to a still-open round. A closed one
+    /// needs the same check again in the transaction that reopens it.
+    pub async fn failed_member(&self, id: ConversationId, failed: ReplyAddress) -> Result<Option<Member>, StorageError> {
+        self.0.read(move |db, _| {
+            let Some(member) = subagent_by_id_in(db, &id)? else { return Ok(None) };
+            let Some(Address { owner, membership: Some(scope) }) = address_in(db, &id)? else { return Ok(None) };
+            Ok(may_resume(db, &member, failed, &scope, &owner)?.then_some(member))
+        }).await
     }
 
     /// Only read a saved answer when it could end a round. A restart
@@ -377,7 +400,7 @@ pub(crate) fn admit_spawn(
 ) -> Result<Option<super::subagent_conversations::SubagentCreation>, StorageError> {
     use super::subagent_conversations::SubagentCreation;
     let dispatch = &new.dispatch;
-    let Some(job) = current_job(db, &dispatch.caller, &dispatch.invocation.job, Some(&new.owner))? else {
+    let Some(job) = authority(db, &dispatch.caller, AuthorityFor::Command(&dispatch.invocation.job), Some(&new.owner))? else {
         return Ok(Some(SubagentCreation::SpawnerEnded));
     };
     if !job.may_spawn(&dispatch.scope, new.project_id.as_ref(), new.workflow_id.as_deref()) {
@@ -411,6 +434,29 @@ pub(crate) fn record_dispatch(
     remember(db, &dispatch.invocation, id, number, if round == 1 { "spawn" } else { "reopen" })
 }
 
+/// A reply can cross rounds of an assignment. A timer belongs to one
+/// failure, and cannot borrow a later round or a substitute caller.
+fn may_resume(
+    db: &Connection, member: &Member, failed: ReplyAddress, scope: &Membership, owner: &UserId,
+) -> Result<bool, StorageError> {
+    if member.unproven || member.reply_address() != failed
+        || !matches!(member.outcome, None | Some(SubagentOutcome::Error))
+    {
+        return Ok(false);
+    }
+    if let Some(caller) = &member.caller {
+        return Ok(authority(db, caller, AuthorityFor::TimedResume, Some(owner))?
+            .is_some_and(|now| now.can_direct(scope, caller, member)));
+    }
+    // Deleting a caller clears its ID but keeps the call site. A genuinely
+    // direct round (including a wake without a caller) needs neither.
+    Ok(db.query_row(
+        "SELECT source != 'dispatch' AND origin IS NULL AND caller_round IS NULL
+           FROM subagent_rounds WHERE conversation_id = ?1 AND round = ?2",
+        params![member.conversation_id.as_str(), integer(member.round)], |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn open_in(
     db: &Connection, previous: &Member, opening: &Opening,
 ) -> Result<Option<ReopenSubagent>, StorageError> {
@@ -422,7 +468,7 @@ pub(crate) fn open_in(
     match opening {
         Opening::Dispatch { request, max_live, .. } => {
             if request.scope != membership { return Ok(Some(ReopenSubagent::PoolChanged)) }
-            let job = current_job(db, &request.caller, &request.invocation.job, Some(&owner))?;
+            let job = authority(db, &request.caller, AuthorityFor::Command(&request.invocation.job), Some(&owner))?;
             if !job.is_some_and(|job| job.can_direct(&membership, &request.caller, previous)) {
                 return Ok(Some(ReopenSubagent::CallerUnavailable));
             }
@@ -431,14 +477,20 @@ pub(crate) fn open_in(
             }
             record_dispatch(db, id, round, previous.number, request)?;
         }
-        Opening::Direct(input) | Opening::Wake(input) | Opening::Reply { input, .. } => {
-            if let Opening::Reply { asked, .. } = opening && !previous.replies().accepts(Some(*asked)) {
-                return Ok(Some(ReopenSubagent::NotEnded));
-            }
-            let (source, caller) = if matches!(opening, Opening::Direct(_)) {
-                ("direct", None)
-            } else {
-                ("wake", membership.wake_caller(previous))
+        Opening::Direct(input) | Opening::Wake(input) | Opening::Reply { input, .. }
+        | Opening::AfterFailure { input, .. } => {
+            let (source, caller) = match opening {
+                Opening::AfterFailure { failed, .. } => {
+                    if !may_resume(db, previous, *failed, &membership, &owner)? {
+                        return Ok(Some(ReopenSubagent::NotEnded));
+                    }
+                    ("wake", previous.caller.clone())
+                }
+                Opening::Reply { asked, .. } if !previous.replies().accepts(Some(*asked)) => {
+                    return Ok(Some(ReopenSubagent::NotEnded));
+                }
+                Opening::Direct(_) => ("direct", None),
+                _ => ("wake", membership.wake_caller(previous)),
             };
             let caller = caller.as_ref();
             db.execute(
@@ -617,7 +669,7 @@ impl Assignments<'_> {
                 Stop::User { scope, targets } => (scope, targets.as_slice(), None),
                 Stop::Command { scope, target, caller, invocation } => {
                     // A move can change the caller's scope without ending its job.
-                    let Some(job) = current_job(&tx, caller, &invocation.job, None)? else { return Ok(Vec::new()) };
+                    let Some(job) = authority(&tx, caller, AuthorityFor::Command(&invocation.job), None)? else { return Ok(Vec::new()) };
                     (scope, std::slice::from_ref(target), Some((invocation, caller, job)))
                 }
             };

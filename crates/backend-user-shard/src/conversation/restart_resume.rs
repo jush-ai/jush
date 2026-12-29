@@ -56,14 +56,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use jush_agent_transcript::INTERRUPTED_CODE;
+use jush_agent_session::AutomaticResume;
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
 use jush_backend_device_access::{conversation_of, root_of};
 use jush_backend_page_sync::Part;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use jush_shared_types::{ErrorBlock, SessionPhase, WorkflowChoice};
+use jush_shared_types::{SessionPhase, WorkflowChoice};
 use jush_web_api_protocol::ids::ConversationId;
 use tokio::sync::Semaphore;
 
@@ -344,11 +344,7 @@ impl Shard {
             self.delegation().recheck(conversation);
             return "held";
         };
-        let interrupted = |record: &ErrorBlock| record.code.as_deref() == Some(INTERRUPTED_CODE);
-        match self
-            .resume_unfinished_turn(&conversation, interrupted, Some(RESTART_REASON), jush_agent_session::TurnSource::Continuation)
-            .await
-        {
+        match self.resume_unfinished_turn(&conversation, AutomaticResume::AfterRestart(RESTART_REASON)).await {
             Ok(true) => {
                 resuming.started = true;
                 tracing::info!(event = "interrupted_turn.settled", %conversation, outcome = "resumed", "a turn the shutdown interrupted resumed");

@@ -90,11 +90,12 @@ impl dyn DeviceShard + '_ {
         let root = root_of(&id.conversation);
         let slot = self.conversations().slot(&id.conversation);
         let registration = slot.registering.acquire().await;
+        let round = id.round;
         let (scope, indexed) = self.control().round_jobs(id, since).await?;
         let ids = commands(&indexed);
         let (saved, commands) = db.read(move |db| {
             let commands = running::command_evidence(db, Some(&scope), &ids)?;
-            let state = tree::round_state(db, &root, first.as_ref(), since, &commands)?;
+            let state = tree::round_state(db, &root, round, first.as_ref(), since, &commands)?;
             Ok((Some(state), commands))
         }).await?.unwrap_or_default();
         drop(registration);

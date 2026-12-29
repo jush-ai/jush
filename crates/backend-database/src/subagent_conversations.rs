@@ -101,10 +101,14 @@ impl SubagentConversationRecord {
         RoundId { conversation: self.conversation_id.clone(), round: self.round }
     }
 
+    pub fn reply_address(&self) -> jush_agent_store::ReplyAddress {
+        jush_agent_store::ReplyAddress { round: self.round, generation: self.reply_generation }
+    }
+
     pub fn replies(&self) -> jush_agent_store::ReplyScope {
-        use jush_agent_store::{ReplyAddress, ReplyScope};
+        use jush_agent_store::ReplyScope;
         if self.unproven || self.outcome == Some(SubagentOutcome::Aborted) { return ReplyScope::Closed }
-        ReplyScope::Assignment(ReplyAddress { round: self.round, generation: self.reply_generation })
+        ReplyScope::Assignment(self.reply_address())
     }
 
     pub fn caller_id(&self) -> Option<&ConversationId> {
@@ -1116,7 +1120,10 @@ impl Assignments<'_> {
             if previous.outcome == Some(SubagentOutcome::Aborted) {
                 count_from_now_in(&tx, &id, now)?;
             }
-            let new_work = !matches!(opening, Opening::Reply { .. });
+            let new_work = match opening {
+                Opening::Dispatch { .. } | Opening::Direct(_) | Opening::Wake(_) => true,
+                Opening::Reply { .. } | Opening::AfterFailure { .. } => false,
+            };
             let changed = tx.execute(
                 "UPDATE subagent_conversations
                     SET ended_at = NULL, outcome = NULL, error = NULL, round = round + 1, started_at = ?2,

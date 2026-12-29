@@ -453,7 +453,7 @@ impl AgentCoordinator for ShardAgentCoordinator {
 
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: TurnSource,
-    ) -> LocalBoxFuture<'a, Result<(), String>> {
+    ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyAddress, String>> {
         Box::pin(async move { self.shard()?.delegation().admit_turn(conversation_of(root), turn, source).await })
     }
 

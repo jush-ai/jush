@@ -758,6 +758,7 @@ async fn open_client(
 fn idle_state(model: ModelSelection) -> CheckpointState {
     CheckpointState {
         phase: SessionPhase::Idle,
+        assignment_progress: None,
         queue: Vec::new(),
         agent_inputs: Vec::new(),
         reports: Vec::new(),

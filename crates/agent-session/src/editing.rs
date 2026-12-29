@@ -566,6 +566,7 @@ pub async fn fork_seed(
 ) -> Result<ForkSeed, ForkError> {
     let state = CheckpointState {
         phase: jush_shared_types::SessionPhase::Idle,
+        assignment_progress: None,
         queue: Vec::new(),
         agent_inputs: Vec::new(),
         reports: Vec::new(),

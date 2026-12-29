@@ -60,6 +60,11 @@
 //! `core::intake` requires assignment admission for a member's requested
 //! reply, checks the address again after admission, takes input in one
 //! state change and saves what must survive before the model sees it.
+//! A member's timed resume uses the address from the failed opening. It
+//! obtains admission before rewriting history, and treats that rewrite
+//! as an opening save. Saving mail can't start the timed resume. If the
+//! process dies first, the old failure can't take the saved queue before
+//! the shard has read the deadline again.
 //! Closing a turn can also record input, but starts no request. Stop needn't
 //! wait for that save.
 //!
@@ -162,7 +167,7 @@ pub use runtime::{
 use self::{
     bus::EventBus,
     cancel::TurnCancel,
-    core::{AbortStep, ActionKind, CoreParts, ProviderSlot, SessionCore},
+    core::{AbortStep, ActionKind, CoreParts, ProviderSlot, Resume, SessionCore},
     input::InputQueue,
     reports::Watched,
 };
@@ -549,6 +554,13 @@ impl From<StoreError> for TurnError {
     }
 }
 
+/// The event that can resume an idle root. A timer can identify a
+/// failure, never choose an assignment or turn a resume into a wake.
+pub enum AutomaticResume<'a> {
+    AtRetry(&'a BlockId),
+    AfterRestart(&'a str),
+}
+
 /// Whether the session will do anything more by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Settle {
@@ -799,6 +811,7 @@ impl AgentSession {
             edits: Vec::new(),
             account: None,
             turn_speed: None,
+            assignment_progress: None,
             one_request: false,
             request_turn: None,
             ids: deps.ids.clone(),
@@ -898,6 +911,7 @@ impl AgentSession {
             edits: state.edits,
             account: state.account,
             turn_speed: state.turn_speed,
+            assignment_progress: state.assignment_progress,
             one_request: false,
             request_turn: None,
             ids: deps.ids.clone(),
@@ -1196,20 +1210,25 @@ impl AgentSession {
     /// own for a resume of its own, such as a subagent's after a backend
     /// restart.
     pub fn resume(&self, reason: Option<&str>) -> Result<ActionHandle, AdmissionError> {
-        self.shared.update(|core| {
-            core.admit(ActionKind::Resume {
-                reason: reason.map(str::to_owned),
-                source: TurnSource::User,
-            })
-        })
+        self.shared.update(|core| core.admit(ActionKind::Resume(Resume::User(reason.map(str::to_owned)))))
     }
 
-    /// A resume the product requested, not a user's direct assignment.
-    pub fn resume_automatically(&self, reason: Option<&str>, source: TurnSource) -> Result<ActionHandle, AdmissionError> {
-        self.shared.update(|core| core.admit(ActionKind::Resume {
-            reason: reason.map(str::to_owned),
-            source,
-        }))
+    /// Check and enqueue in one step. Admission to the assignment comes
+    /// later, under the action's lease and before any change to history.
+    pub fn resume_automatically(&self, event: AutomaticResume<'_>) -> Result<bool, AdmissionError> {
+        self.shared.update(|core| {
+            if core.phase() != SessionPhase::Idle { return Ok(false) }
+            let Some(failure) = core.transcript.turn_failure() else { return Ok(false) };
+            let resume = match event {
+                AutomaticResume::AtRetry(id) if id == &failure.id => Resume::AtRetry(id.clone()),
+                AutomaticResume::AfterRestart(reason) if failure.code.as_deref() == Some(jush_agent_store::INTERRUPTED_CODE) => {
+                    Resume::AfterRestart(reason.to_owned())
+                }
+                _ => return Ok(false),
+            };
+            drop(core.admit(ActionKind::Resume(resume))?);
+            Ok(true)
+        })
     }
 
     /// The estimate of the next request with the window in use. It reads
@@ -1343,9 +1362,10 @@ impl AgentSession {
 
     /// An interrupted turn can take waiting input before its first model
     /// request. Check the member's address before releasing the checkpoint.
-    pub async fn restore_replies(&self) -> Result<(), String> {
-        if self.shared.read(|core| core.inputs().has_requested_reply()) {
-            self.retain_replies(&self.shared.runtime.reply_scope().await?);
+    pub async fn restore_inbox(&self) -> Result<(), String> {
+        if self.shared.read(SessionCore::needs_inbox_check) {
+            let scope = self.shared.runtime.reply_scope().await?;
+            self.shared.update(|core| core.restore_inbox(&scope));
         }
         Ok(())
     }

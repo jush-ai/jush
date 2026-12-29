@@ -727,8 +727,7 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 return Ok(TurnAdmission::Local);
             }
             let coordinator = server.coordinator().ok_or_else(|| "the coordinator is gone".to_owned())?;
-            coordinator.begin_turn(&self.root, turn, source).await?;
-            Ok(TurnAdmission::Assignment)
+            coordinator.begin_turn(&self.root, turn, source).await.map(TurnAdmission::Assignment)
         })
     }
 

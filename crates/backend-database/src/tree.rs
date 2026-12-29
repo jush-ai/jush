@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, StoredSubagent, Switched};
 use jush_agent_store::{
-    Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
+    AssignmentProgress, Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
     Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, Work, media::BlobStore, turn_of, work_of,
 };
 use jush_runner_client::decode_output;
@@ -1634,21 +1634,29 @@ pub struct RoundState {
 }
 
 pub fn round_state(
-    db: &Connection, node: &NodeId, input: Option<&TurnId>, started_at: Timestamp, commands: &running::CommandEvidence,
+    db: &Connection, node: &NodeId, round: u64, input: Option<&TurnId>, started_at: Timestamp, commands: &running::CommandEvidence,
 ) -> Result<RoundState, StorageError> {
-    let mut facts = summary_waiting_on(db, |command| commands.belongs(command))?;
+    let (mut facts, assignment) = summary_waiting_on(db, |command| commands.belongs(command))?;
     let path = Path::read(db, node.as_str())?;
-    let from = match input {
-        Some(input) => match turn_position(db, node, input)? {
-            Some(at) => Some(count(at)),
-            // An explicit wake or resume need not have a user block.
-            None => db.query_row(
-                &format!("SELECT min({POSITION}) FROM {PATH_ROWS} WHERE run.node_id = ?1 AND blocks.turn_id = ?2"),
-                params![node.as_str(), input.as_str()], |row| row.get::<_, Option<i64>>(0),
-            )?,
-        },
+    let mut from = match input {
+        Some(input) => round_start(db, node, input)?,
         None => Some(0),
     };
+    // A resume can reuse a turn ID. Admission alone can't make the old
+    // failure the next round's result.
+    if let Some(saved) = assignment && facts.last_turn.as_ref().is_some_and(|end| saved.end() == Some(&end.id)) {
+        if saved.address.round != round {
+            facts.last_turn = None;
+        } else if from.is_none() && let Some(planned) = input && !planned.is_dispatch() && planned != &saved.first {
+            // A crash can leave only the queue to run in an admitted round.
+            // Never replace an opening edited off the selected path.
+            let written: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND turn_id = ?2)",
+                params![node.as_str(), planned.as_str()], |row| row.get(0),
+            )?;
+            if !written { from = round_start(db, node, &saved.first)? }
+        }
+    }
     // Replacing an input on the current path doesn't undo its delivery.
     let started = match (input, from) {
         (Some(input), None) => db.query_row(
@@ -1679,6 +1687,15 @@ pub fn round_state(
         String::new()
     };
     Ok(RoundState { facts, written, started })
+}
+
+fn round_start(db: &Connection, node: &NodeId, input: &TurnId) -> Result<Option<i64>, StorageError> {
+    if let Some(at) = turn_position(db, node, input)? { return Ok(Some(count(at))) }
+    // An explicit wake or resume need not have a user block.
+    Ok(db.query_row(
+        &format!("SELECT min({POSITION}) FROM {PATH_ROWS} WHERE run.node_id = ?1 AND blocks.turn_id = ?2"),
+        params![node.as_str(), input.as_str()], |row| row.get(0),
+    )?)
 }
 
 /// The old tree kept the end in the node's record, not necessarily in a
@@ -2231,12 +2248,12 @@ pub fn output_revision(connection: &Connection) -> Result<u64, StorageError> {
 /// The summary facts of the tree `connection` holds; the empty facts when it
 /// has no root yet.
 pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
-    summary_waiting_on(connection, |_| true)
+    summary_waiting_on(connection, |_| true).map(|(facts, _)| facts)
 }
 
 fn summary_waiting_on(
     connection: &Connection, waits: impl Fn(&CommandId) -> bool,
-) -> Result<SummaryFacts, StorageError> {
+) -> Result<(SummaryFacts, Option<AssignmentProgress>), StorageError> {
     let root: Option<(String, String, i64)> = connection
         .query_row(
             "SELECT id, state, output_revision FROM nodes WHERE parent_id IS NULL",
@@ -2246,10 +2263,10 @@ fn summary_waiting_on(
         .optional()?;
     let last_attachment = conversation_attachments::last(connection)?;
     let Some((id, state, revision)) = root else {
-        return Ok(SummaryFacts {
+        return Ok((SummaryFacts {
             last_attachment,
             ..SummaryFacts::EMPTY
-        });
+        }, None));
     };
     let state: CheckpointState = json("nodes", "state", &state)?;
     let (last, last_turn) = path_end(connection, &id, 0..i64::MAX, state.phase)?;
@@ -2260,7 +2277,7 @@ fn summary_waiting_on(
             .watches
             .iter()
             .any(|watch| watch.watch != jush_agent_store::Watch::Service && waits(&watch.command_id));
-    Ok(SummaryFacts {
+    Ok((SummaryFacts {
         phase: state.phase,
         revision: decode("nodes", "output_revision", u64::try_from(revision))?,
         last,
@@ -2268,7 +2285,7 @@ fn summary_waiting_on(
         turn_speed: state.turn_speed,
         last_attachment,
         has_pending_work,
-    })
+    }, state.assignment_progress))
 }
 
 /// Bound the same walk by the end an execution named or by the input a

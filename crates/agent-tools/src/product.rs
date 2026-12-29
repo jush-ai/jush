@@ -568,10 +568,10 @@ pub trait AgentCoordinator {
         &'a self, root: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyScope, String>>;
 
-    /// Bind an accepted turn to the member's assignment before inference.
+    /// Return the address admitted for this turn, not a later snapshot.
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: jush_agent_session::TurnSource,
-    ) -> LocalBoxFuture<'a, Result<(), String>>;
+    ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyAddress, String>>;
 
     /// Returns the root setup for `root` when `root` is a subagent conversation;
     /// `Ok(None)` for top-level conversations.

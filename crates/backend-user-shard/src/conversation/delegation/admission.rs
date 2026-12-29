@@ -4,6 +4,7 @@
 
 use jush_agent_server::WakeReceipt;
 use jush_agent_session::TurnSource;
+use jush_agent_store::ReplyAddress;
 use jush_agent_tools::AgentCall;
 use jush_backend_database::delegation::{AppendTo, Caller, Dispatch, Invocation, Membership, Opening, Operation, Receipt, RoundId, Stop};
 use jush_backend_database::subagent_conversations::{
@@ -191,7 +192,7 @@ impl Delegation {
     /// while waiting for the accepted action to acknowledge cancellation.
     pub(in crate::conversation) async fn admit_turn(
         &self, id: ConversationId, turn: TurnId, source: TurnSource,
-    ) -> Result<(), String> {
+    ) -> Result<ReplyAddress, String> {
         self.await_recovery(&id).await;
         if self.host.stopping() { return Err("the backend is shutting down".to_owned()) }
         self.target(&id).await.admit(turn, source).await
@@ -270,9 +271,7 @@ impl Reopen {
         };
         self.target.profile_resolved();
         self.target.started(&reopened);
-        if let Err(error) = self.target.adopt_commands().await {
-            tracing::warn!(event = "subagent.profile_refresh_failed", subagent = %id, %error);
-        }
+        self.target.refresh_after_reopen().await;
         self.target.start_assignment(reopened.round, reopened.caller_id()).await;
         let owner = self.target.owner.clone();
         drop(self.target);
@@ -286,10 +285,22 @@ impl Target {
         self.host().control().member(self.id()).await.map_err(text)
     }
 
-    async fn admit(self, turn: TurnId, source: TurnSource) -> Result<(), String> {
+    /// The tree tracks incomplete command refreshes. Reporting a refusal
+    /// now would discard the opening of an already committed round.
+    async fn refresh_after_reopen(&self) {
+        if let Err(error) = self.adopt_commands().await {
+            tracing::warn!(event = "subagent.profile_refresh_failed", subagent = %self.id(), %error);
+        }
+    }
+
+    async fn admit(self, turn: TurnId, source: TurnSource) -> Result<ReplyAddress, String> {
         let id = self.id();
-        let member = self.current().await?
-            .ok_or_else(|| "the agent no longer exists".to_owned())?;
+        let member = match source {
+            TurnSource::AfterFailure(Some(failed)) => self.host().control().failed_member(id.clone(), failed)
+                .await.map_err(text)?.ok_or("the failed assignment has changed")?,
+            TurnSource::AfterFailure(None) => return Err("the failure has no assignment address".to_owned()),
+            _ => self.current().await?.ok_or("the agent no longer exists")?,
+        };
         if let TurnSource::Reply(asked) = source && !member.replies().accepts(Some(asked)) {
             self.retain_replies(&member);
             return Err("the assignment that requested the reply ended".to_owned());
@@ -298,7 +309,7 @@ impl Target {
             return Err("the original assignment has ended".to_owned());
         }
         if member.is_running() {
-            return Ok(());
+            return Ok(member.reply_address());
         }
         // A stop already committed but hasn't finished cancelling this
         // session. Never turn its last queued action into a new assignment.
@@ -312,7 +323,10 @@ impl Target {
             TurnSource::User => Opening::Direct(turn),
             TurnSource::Wake => Opening::Wake(turn),
             TurnSource::Reply(asked) => Opening::Reply { input: turn, asked },
-            TurnSource::Dispatch | TurnSource::Continuation => return Err("the assignment has ended".to_owned()),
+            TurnSource::AfterFailure(Some(failed)) => Opening::AfterFailure { input: turn, failed },
+            TurnSource::AfterFailure(None) | TurnSource::Dispatch | TurnSource::Continuation => {
+                return Err("the assignment has ended".to_owned());
+            }
         };
         let owner = self.owner.clone();
         owner.run(async move {
@@ -326,7 +340,8 @@ impl Target {
             if !self.running() {
                 self.owner.recheck(self.id());
             }
-            self.adopt_commands().await
+            self.refresh_after_reopen().await;
+            Ok(opened.reply_address())
         }).await
     }
 

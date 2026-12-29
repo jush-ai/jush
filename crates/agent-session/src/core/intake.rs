@@ -3,9 +3,9 @@
 //! Check it after the last wait, then take it here instead of handing a
 //! checked batch to a caller that might wait again.
 
-use jush_agent_store::{ReplyAddress, retry_handoff};
+use jush_agent_store::{ReplyAddress, ReplyScope, retry_handoff};
 use jush_conversation_lane_protocol::AgentCode;
-use jush_shared_types::{MessageComment, UserContentBlock};
+use jush_shared_types::{BlockId, MessageComment, TurnId, UserContentBlock};
 use tokio_util::sync::CancellationToken;
 
 use super::{Activity, Prompt, SessionCore, Written};
@@ -33,7 +33,7 @@ impl TurnAdmission {
     pub(crate) fn needs_opening_save(self) -> bool {
         match self {
             Self::Local => false,
-            Self::Assignment => true,
+            Self::Assignment(_) => true,
         }
     }
 }
@@ -89,15 +89,60 @@ impl Turn<'_> {
         Ok(())
     }
 
+    /// A refused timer owns no input. Don't record another failure or
+    /// consume messages that arrived while checking the assignment.
+    pub(crate) async fn open_after_failure(&self, error: &BlockId) -> Result<Option<TurnAdmission>, TurnError> {
+        let (s, cancel) = self.parts();
+        let Some((turn, address)) = s.read(|core| {
+            if &core.transcript.turn_failure()?.id != error { return None }
+            let address = core.assignment_progress.as_ref().filter(|saved| saved.end() == Some(error)).map(|saved| saved.address);
+            Some((core.turn(), address))
+        }) else { return Ok(None) };
+        match cancel.guard(s.admit_turn(turn.clone(), TurnSource::AfterFailure(address))).await? {
+            Ok(admission) => Ok(Some(admission)),
+            Err(error) => {
+                tracing::warn!(event = "turn.resume_refused", %turn, %error);
+                Ok(None)
+            }
+        }
+    }
+
     pub(crate) async fn begin_turn(&self, source: TurnSource) -> Result<TurnAdmission, TurnError> {
         let (s, cancel) = self.parts();
         let turn = s.read(SessionCore::turn);
-        cancel.guard(s.runtime.begin_turn(turn, source)).await?
+        cancel.guard(s.admit_turn(turn, source)).await?
             .map_err(|why| TurnError::refused(AgentCode::AgentEnded, why))
     }
 }
 
 impl SessionShared {
+    /// Save the address from the admission itself. A later read could
+    /// already describe the next assignment, even within the same round.
+    async fn admit_turn(&self, turn: TurnId, source: TurnSource) -> Result<TurnAdmission, String> {
+        let admission = self.runtime.begin_turn(turn, source).await?;
+        match (source, admission) {
+            (TurnSource::Reply(_) | TurnSource::AfterFailure(Some(_)), TurnAdmission::Local) => {
+                return Err("the turn needs assignment admission".to_owned());
+            }
+            (TurnSource::AfterFailure(None), TurnAdmission::Assignment(_)) => {
+                return Err("the failure has no assignment address".to_owned());
+            }
+            (TurnSource::Reply(asked), TurnAdmission::Assignment(now)) if !ReplyScope::Assignment(now).accepts(Some(asked)) => {
+                return Err("the admission doesn't accept the reply".to_owned());
+            }
+            (TurnSource::AfterFailure(Some(failed)), TurnAdmission::Assignment(now)) if !now.resumes(failed) => {
+                return Err("the admission belongs to a different assignment".to_owned());
+            }
+            (_, TurnAdmission::Assignment(address)) => self.update(|core| {
+                if let Activity::Running(run) = &mut core.activity {
+                    run.assignment = Some(address);
+                }
+            }),
+            (_, TurnAdmission::Local) => {}
+        }
+        Ok(admission)
+    }
+
     async fn take_checked(
         &self,
         cancel: &TurnCancel,
@@ -214,12 +259,10 @@ impl SessionShared {
             }
             // Stop can hold the assignment while it waits for this action to
             // acknowledge cancellation. Don't wait for that same assignment.
-            let open = self.runtime.begin_turn(turn.clone(), TurnSource::Reply(asked));
+            let open = self.admit_turn(turn.clone(), TurnSource::Reply(asked));
             let Ok(admission) = cancel.guard(open).await else { return Ok(false) };
-            match admission? {
-                TurnAdmission::Assignment => Ok(self.update(|core| core.inputs.admit_opening(&turn))),
-                TurnAdmission::Local => Err("a member's reply needs assignment admission".to_owned()),
-            }
+            admission?;
+            Ok(self.update(|core| core.inputs.admit_opening(&turn)))
         }, |error: &String| tracing::warn!(event = "wake.admission_failed", %turn, %error)).await;
         cancel.check()?;
         Ok(result.unwrap_or(false))

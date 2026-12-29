@@ -5,15 +5,16 @@
 
 use std::rc::Rc;
 
-use jush_agent_transcript::{opens_input_turn, resume_point, resume_point_within, rewind, turn_of, unwind};
+use jush_agent_store::StoreError;
+use jush_agent_transcript::{ResumePoint, opens_input_turn, resume_point, resume_point_within, rewind, turn_of, unwind};
 use jush_conversation_lane_protocol::AgentCode;
 use jush_provider_common::ErrorCode;
-use jush_shared_types::{Block, MessageComment, TurnId, UserContentBlock};
+use jush_shared_types::{Block, BlockId, MessageComment, Timestamp, TurnId, UserContentBlock};
 
 use super::Turn;
 use crate::{
-    SessionShared, TurnError, TurnSource, cancel::TurnCancel,
-    core::{Prompt, SessionCore}, editing, persist, window,
+    SessionShared, TurnAdmission, TurnError, TurnSource, cancel::TurnCancel,
+    core::{Prompt, Resume, SessionCore}, editing, persist, window,
 };
 
 pub(crate) async fn send(
@@ -93,69 +94,113 @@ async fn run_opened(turn: Turn<'_>) -> Result<(), TurnError> {
     super::run_turn(turn, true).await
 }
 
-/// Finishes an unfinished turn.
-///
-/// It unwinds the turn to its resume point, keeping the compactions after it,
-/// marks the stop it continues as resumed, appends a `resume` block and infers
-/// again. A turn that left nothing but leftovers runs again from its input, as
-/// a retry does. A turn a filtered reply ended tells the model so, as one
-/// that goes on after a filtered reply does.
-pub(crate) async fn resume(
-    s: &Rc<SessionShared>,
-    cancel: &TurnCancel,
-    mut reason: Option<String>,
-    source: TurnSource,
-) -> Result<(), TurnError> {
-    let (point, resumed_turn_started_at) = {
-        let _turn = s.persist_gate.acquire().await;
-        // The scan may pass the whole window, as one that holds a
-        // compaction and leftovers: it goes on before it.
-        let point = loop {
-            let found = s.read(|core| {
-                let blocks = core.transcript.blocks();
-                resume_point_within(blocks).or_else(|| (core.transcript.start() == 0).then(|| resume_point(blocks)))
-            });
-            if let Some(found) = found {
-                break found;
-            }
-            window::reach_further(s).await?;
-        };
-        // The unwind comes before a pending switch lands: a switch that
-        // compacts would move the cut.
-        let (kept, filtered, started_at) = s.read(|core| {
+/// The scan can pass the whole window, for example a compaction and
+/// leftovers. The caller holds the session's save order while reading.
+async fn find_resume_point(s: &SessionShared) -> Result<ResumePoint, StoreError> {
+    loop {
+        let found = s.read(|core| {
             let blocks = core.transcript.blocks();
-            let filtered = blocks[point.cut..].iter().any(|block| {
-                matches!(block, Block::Error(error) if error.code.as_deref() == Some(ErrorCode::Filtered.as_str()))
-            });
-            let started_at = blocks[..point.cut]
-                .iter()
-                .rev()
-                .find_map(turn_of)
-                .and_then(|resumed_turn| {
-                    blocks
-                        .iter()
-                        .find(|block| turn_of(block) == Some(resumed_turn))
-                        .map(Block::created_at)
-                });
-            (unwind(blocks, point.cut), filtered, started_at)
+            resume_point_within(blocks).or_else(|| (core.transcript.start() == 0).then(|| resume_point(blocks)))
         });
-        persist::commit_rewrite_held(s, kept).await?;
-        s.update(SessionCore::reset_audio_eviction);
-        if filtered {
-            reason.get_or_insert_with(|| super::FILTERED_REASON.to_owned());
-        }
-        (point, started_at)
-    };
-    let turn = Turn { session: s, cancel };
-    if let Some(id) = point.rerun {
-        return rerun(turn, id, source).await;
+        if let Some(found) = found { return Ok(found) }
+        window::reach_further(s).await?;
     }
+}
+
+struct Unwound {
+    filtered: bool,
+    started_at: Option<Timestamp>,
+}
+
+async fn unwind_held(s: &SessionShared, cut: usize) -> Result<Unwound, StoreError> {
+    // The unwind comes before a pending switch lands: a switch that
+    // compacts would move the cut.
+    let (kept, filtered, started_at) = s.read(|core| {
+        let blocks = core.transcript.blocks();
+        let filtered = blocks[cut..].iter().any(|block| {
+            matches!(block, Block::Error(error) if error.code.as_deref() == Some(ErrorCode::Filtered.as_str()))
+        });
+        let started_at = blocks[..cut]
+            .iter()
+            .rev()
+            .find_map(turn_of)
+            .and_then(|resumed_turn| {
+                blocks
+                    .iter()
+                    .find(|block| turn_of(block) == Some(resumed_turn))
+                    .map(Block::created_at)
+            });
+        (unwind(blocks, cut), filtered, started_at)
+    });
+    persist::commit_rewrite_held(s, kept).await?;
+    s.update(SessionCore::reset_audio_eviction);
+    Ok(Unwound { filtered, started_at })
+}
+
+/// A turn that left nothing but leftovers runs again from its input. For
+/// any other turn, append a resume block before asking the model again.
+pub(crate) async fn resume(s: &Rc<SessionShared>, cancel: &TurnCancel, why: &Resume) -> Result<(), TurnError> {
+    let turn = Turn { session: s, cancel };
+    let (source, reason) = match why {
+        Resume::User(reason) => (TurnSource::User, reason.clone()),
+        Resume::AfterRestart(reason) => (TurnSource::Continuation, Some(reason.clone())),
+        Resume::AtRetry(error) => return timed_resume(turn, error).await,
+    };
+    let (rerun_id, saved) = {
+        let _order = s.persist_gate.acquire().await;
+        let point = find_resume_point(s).await?;
+        (point.rerun, unwind_held(s, point.cut).await?)
+    };
+    if let Some(id) = rerun_id { return rerun(turn, id, source).await }
     let admission = turn.begin_turn(source).await?;
+    continue_unwound(turn, admission, saved, reason).await
+}
+
+/// A timer has no authority to remove an error. Ask for the turn that
+/// will actually run, without holding the save order across admission.
+async fn timed_resume(turn: Turn<'_>, error: &BlockId) -> Result<(), TurnError> {
+    let (s, cancel) = turn.parts();
+    let rerun = {
+        let _order = s.persist_gate.acquire().await;
+        find_resume_point(s).await?.rerun
+    };
+    if let Some(id) = &rerun {
+        s.update(|core| core.take_over_turn(id.clone()));
+    }
+    let Some(admission) = turn.open_after_failure(error).await? else { return Ok(()) };
+    let write = || async {
+        let _order = s.persist_gate.acquire().await;
+        // A save during admission or backoff can release an earlier part
+        // of the window. Never reuse an index from a previous read.
+        let point = find_resume_point(s).await?;
+        if cancel.is_cancelled() || point.rerun != rerun { return Ok(None) }
+        unwind_held(s, point.cut).await.map(Some)
+    };
+    let saved = if admission.needs_opening_save() {
+        persist::save_opening(s, cancel, write).await?
+    } else {
+        write().await?
+    };
+    let Some(saved) = saved else {
+        cancel.check()?;
+        return Err(TurnError::refused(AgentCode::AgentEnded, "The unfinished turn changed"));
+    };
+    if rerun.is_some() { return run_opened(turn).await }
+    continue_unwound(turn, admission, saved, None).await
+}
+
+async fn continue_unwound(
+    turn: Turn<'_>, admission: TurnAdmission, saved: Unwound, mut reason: Option<String>,
+) -> Result<(), TurnError> {
+    let (s, cancel) = turn.parts();
+    if saved.filtered {
+        reason.get_or_insert_with(|| super::FILTERED_REASON.to_owned());
+    }
     // A stop that came during the save is recorded after the published
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
     s.update(|core| {
-        if let Some(at) = resumed_turn_started_at {
+        if let Some(at) = saved.started_at {
             core.latch_turn_started_at(at);
         }
         core.mark_abort_resumed();

@@ -686,7 +686,7 @@ impl<H: DeviceResolver> Tree<H> {
         .await?;
         let session = assembled.node.session().clone();
         if let Some(setup) = &root_setup && let Some(continuation) = &mut assembled.continuation {
-            session.restore_replies().await.map_err(OpenError::Toolset)?;
+            session.restore_inbox().await.map_err(OpenError::Toolset)?;
             let running = continuation.running.iter();
             session.end_with_work(match &setup.round {
                 AgentRound::Running { commands, first_input } => {

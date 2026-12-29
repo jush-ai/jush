@@ -24,7 +24,8 @@ use std::{
 };
 
 use jush_agent_store::{
-    CheckpointState, CheckpointUpdate, CommandWatch, EditReceipt, PendingAgentInput, Watch,
+    AssignmentProgress, AssignmentStep, CheckpointState, CheckpointUpdate, CommandWatch, EditReceipt,
+    PendingAgentInput, ReplyAddress, ReplyScope, Watch,
     media::{self, HeldMedia, ModelView},
 };
 use jush_agent_transcript::{
@@ -132,10 +133,11 @@ pub(crate) struct SessionCore {
     pub(super) held: bool,
     /// The record of the failed turn whose failure has passed: a request could
     /// succeed again, so the turn holds nothing more
-    /// ([`failed_turn_holds`](Self::failed_turn_holds)). Not saved: the
-    /// backend, which reads when a failure passes, says it again after a
-    /// restore.
+    /// ([`failed_turn_holds`](Self::failed_turn_holds)). The backend reads
+    /// the deadline again on restore. A queue saved while the timer was
+    /// opening a turn already knows it passed.
     passed_failure: Option<BlockId>,
+    assignment_progress: Option<AssignmentProgress>,
     /// The session sends one request per turn and runs no tool, as a
     /// session copy does.
     pub(super) one_request: bool,
@@ -352,6 +354,8 @@ pub(super) struct ActionRun {
     queued_ms: u64,
     /// When the user stopped the action, until it records the stop.
     stop_at: Option<Timestamp>,
+    /// From admission, before a stop or reassignment could change it.
+    assignment: Option<ReplyAddress>,
     /// Set only when this action writes a terminal block, never on restore.
     terminal: Option<BlockId>,
     /// What the action's turn did, which its end's line counts.
@@ -515,6 +519,14 @@ enum Written {
     SaveBeforeUse,
 }
 
+/// A timed resume names its failure. Only the opening can recover the
+/// assignment that admitted it.
+pub(super) enum Resume {
+    User(Option<String>),
+    AfterRestart(String),
+    AtRetry(BlockId),
+}
+
 pub(super) enum ActionKind {
     /// A message: appends a `user` block and runs a turn.
     Send {
@@ -529,12 +541,7 @@ pub(super) enum ActionKind {
     /// Only the addressed reply with this turn's ID can open the turn.
     OpenReply,
     Retry,
-    /// Resumes the unfinished turn; `reason` says what made Jush resume it,
-    /// none when the user did.
-    Resume {
-        reason: Option<String>,
-        source: super::TurnSource,
-    },
+    Resume(Resume),
     /// A compaction pass: the user's, or one while the session is `idle`,
     /// before its prompt cache expires.
     Compact {
@@ -552,13 +559,17 @@ pub(super) enum ActionKind {
 }
 
 impl ActionKind {
+    fn timed_resume(&self) -> bool {
+        matches!(self, Self::Resume(Resume::AtRetry(_)))
+    }
+
     /// The name the log gives the action.
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Send { .. } => "send",
             Self::Continue | Self::OpenReply => "continue",
             Self::Retry => "retry",
-            Self::Resume { .. } => "resume",
+            Self::Resume(_) => "resume",
             Self::Compact { .. } => "compact",
             Self::Clear => "clear",
             Self::Edit => "edit",
@@ -747,6 +758,7 @@ pub(super) struct CoreParts {
     /// The speed of its last turn that streamed long enough, as its
     /// checkpoint keeps it.
     pub(super) turn_speed: Option<TurnSpeed>,
+    pub(super) assignment_progress: Option<AssignmentProgress>,
     /// Whether the session sends one request per turn and runs no tool, as
     /// a session copy does.
     pub(super) one_request: bool,
@@ -789,6 +801,7 @@ impl SessionCore {
             activity: Activity::Idle,
             held: false,
             passed_failure: None,
+            assignment_progress: parts.assignment_progress,
             one_request: parts.one_request,
             request_turn: parts.request_turn,
             disposing: false,
@@ -1283,6 +1296,7 @@ impl SessionCore {
             contexts: Vec::new(),
             queued_ms,
             stop_at: None,
+            assignment: None,
             terminal: None,
             tally: TurnTally::default(),
             start: Some(StartedAction { kind, cancel, reply }),
@@ -1425,6 +1439,29 @@ impl SessionCore {
         }
     }
 
+    pub(super) fn needs_inbox_check(&self) -> bool {
+        self.inputs.has_requested_reply()
+            || matches!(&self.assignment_progress, Some(saved) if matches!(saved.step, AssignmentStep::QueueAfterRetry(_)))
+    }
+
+    /// A saved queue shouldn't race the shard's deadline lookup. Don't
+    /// wake here: a committed reply and the user's queue still go first.
+    pub(super) fn restore_inbox(&mut self, scope: &ReplyScope) {
+        self.retain_replies(scope);
+        if let Some(saved) = &mut self.assignment_progress
+            && let AssignmentStep::QueueAfterRetry(error) = &saved.step
+        {
+            if matches!(scope, ReplyScope::Assignment(now) if now.resumes(saved.address))
+                && (self.inputs.has_agent_input() || self.inputs.has_report())
+                && self.transcript.turn_failure().is_some_and(|failure| failure.id == *error)
+            {
+                self.passed_failure = Some(error.clone());
+            } else {
+                saved.step = AssignmentStep::End(error.clone());
+            }
+        }
+    }
+
     /// Restore the opening, not the fact that an older failure passed.
     /// If this reply expires, other input still belongs to that failure.
     pub(super) fn restore_opening(&mut self, first: &TurnId) {
@@ -1482,6 +1519,7 @@ impl SessionCore {
 
     /// Counts a provider request of the running turn, and says its number.
     pub(super) fn count_request(&mut self) -> u32 {
+        self.record_progress(AssignmentStep::Request);
         match &mut self.activity {
             Activity::Running(run) => {
                 run.terminal = None;
@@ -1573,6 +1611,7 @@ impl SessionCore {
             action = run.kind.name(),
             outcome = match outcome {
                 "answered" if run.tally.yielded => "yielded",
+                "answered" if run.tally.requests == 0 && run.kind.timed_resume() => "skipped",
                 // An action that asks the model nothing, such as a compaction
                 // or an edit's save, ends as completed, not as answered.
                 "answered" if matches!(run.kind.as_ref(), ActionKind::Compact { .. } | ActionKind::Clear | ActionKind::Edit | ActionKind::Switch { .. }) => "completed",
@@ -1618,8 +1657,21 @@ impl SessionCore {
         }
     }
 
+    // A turn can yield with text and no end. Don't wait for the next
+    // turn's answer to decide where the report starts.
+    fn record_progress(&mut self, step: AssignmentStep) {
+        let Activity::Running(run) = &self.activity else { return };
+        self.assignment_progress = run.assignment.map(|address| {
+            let first = self.assignment_progress.as_ref()
+                .filter(|saved| saved.address.round == address.round)
+                .map_or_else(|| run.turn.clone(), |saved| saved.first.clone());
+            AssignmentProgress { address, first, step }
+        });
+    }
+
     /// Called at the append, not when an action inspects the path it left.
     fn wrote_terminal(&mut self, id: BlockId) {
+        self.record_progress(AssignmentStep::End(id.clone()));
         if let Activity::Running(run) = &mut self.activity {
             run.terminal = Some(id);
         }
@@ -3905,6 +3957,18 @@ impl SessionCore {
         if let Some(input) = &self.posting {
             state.agent_inputs.push((**input).clone());
         }
+        // Only the rewrite starts the timed resume. A concurrent save
+        // records what the queue knows, not a running turn.
+        if let Activity::Running(run) = &self.activity
+            && let ActionKind::Resume(Resume::AtRetry(error)) = run.kind.as_ref() && !self.action_began()
+        {
+            state.phase = SessionPhase::Idle;
+            if (!state.agent_inputs.is_empty() || !state.reports.is_empty())
+                && let Some(saved) = &mut state.assignment_progress && saved.end() == Some(error)
+            {
+                saved.step = AssignmentStep::QueueAfterRetry(error.clone());
+            }
+        }
         self.persist.recorded = state.phase;
         let update = CheckpointUpdate {
             state,
@@ -3940,6 +4004,7 @@ impl SessionCore {
     pub(super) fn checkpoint_state(&self) -> CheckpointState {
         CheckpointState {
             phase: self.recorded_phase(),
+            assignment_progress: self.assignment_progress.clone(),
             queue: self.kept_messages(),
             agent_inputs: self.inputs.agent_inputs().cloned().collect(),
             reports: self.inputs.reports(Opens::Turn).cloned().collect(),

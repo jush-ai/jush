@@ -171,11 +171,20 @@ pub(super) async fn write_if_dirty(s: &SessionShared) -> Result<(), StoreError> 
 /// checkpoint can still list this input as queued. Stop can interrupt the
 /// wait between attempts, not the attempt itself.
 pub(super) async fn save_input(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
-    jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), || flush(s), |error| {
+    save_opening(s, cancel, || flush(s)).await
+}
+
+/// An admitted member's first save can also be a history rewrite. Each
+/// attempt joins the save order anew, so backoff never holds the order.
+pub(super) async fn save_opening<T, F: Future<Output = Result<T, StoreError>>>(
+    s: &SessionShared, cancel: &TurnCancel, attempt: impl FnMut() -> F,
+) -> Result<T, TurnError> {
+    let saved = jush_agent_store::retry_handoff(cancel.child_token().cancelled_owned(), attempt, |error| {
         tracing::warn!(event = "input.save_failed", %error, "the turn waits for its input to be saved");
         s.emit(SessionEvent::Error { report: error.clone().into() });
     }).await;
-    cancel.check()
+    cancel.check()?;
+    saved.ok_or(TurnError::Cancelled)
 }
 
 /// Commits a history rewrite of the session's own, a retry, an unwind or a
