@@ -505,7 +505,7 @@ fn legacy_due_bytes(path: &Path) -> Result<u64, StorageError> {
     }
     match schema_fit(path, DatabaseKind::Conversation) {
         Ok(SchemaFit::Current) => {}
-        Ok(SchemaFit::Migrates | SchemaFit::Other) => return Ok(0),
+        Ok(SchemaFit::Migrates { .. } | SchemaFit::Other) => return Ok(0),
         Err(_) => return Ok(0),
     }
     match legacy_subagents::has_legacy_nodes(path) {
@@ -551,7 +551,7 @@ pub(crate) fn due_bytes(path: &Path, kind: DatabaseKind) -> Result<u64, StorageE
         Err(error) => return Err(error),
     };
     Ok(match fit {
-        SchemaFit::Migrates => size,
+        SchemaFit::Migrates { .. } => size,
         SchemaFit::Current | SchemaFit::Other => 0,
     })
 }

@@ -173,7 +173,7 @@ pub async fn extract_legacy_subagents(
         if fit == SchemaFit::Other {
             continue;
         }
-        let needs_schema = fit == SchemaFit::Migrates;
+        let needs_schema = matches!(fit, SchemaFit::Migrates { .. });
         if needs_schema {
             match conversations.bring_current(&parent_id).await {
                 Ok(()) => {}

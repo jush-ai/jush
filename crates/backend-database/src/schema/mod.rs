@@ -165,7 +165,11 @@ pub enum SchemaFit {
     Current,
     /// It holds nothing yet or records a schema in the history: opening
     /// gives it this build's schema.
-    Migrates,
+    Migrates {
+        /// The size after a checkpoint. The last committed pages may still
+        /// be in the write-ahead log when an upgrade checks for room.
+        bytes: u64,
+    },
     /// It records another schema, as a newer release or a development build
     /// of another unpublished schema made it: opening refuses it.
     Other,
@@ -181,12 +185,20 @@ pub fn schema_fit(path: &Path, kind: DatabaseKind) -> Result<SchemaFit, StorageE
     let recorded: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     // A database that records no version and holds no table is new, and
     // `apply` gives it the schema.
-    if recorded == 0 && tables(&connection)? == 0 {
-        return Ok(SchemaFit::Migrates);
-    }
-    Ok(match kind.schema().current(recorded) {
+    let current = if recorded == 0 && tables(&connection)? == 0 {
+        Some(false)
+    } else {
+        kind.schema().current(recorded)
+    };
+    Ok(match current {
         Some(true) => SchemaFit::Current,
-        Some(false) => SchemaFit::Migrates,
+        Some(false) => SchemaFit::Migrates {
+            bytes: connection.query_row(
+                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
+                [],
+                |row| row.get::<_, i64>(0),
+            )? as u64,
+        },
         None => SchemaFit::Other,
     })
 }

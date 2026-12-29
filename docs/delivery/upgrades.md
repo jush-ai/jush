@@ -293,8 +293,21 @@ runners', which no step waits for:
 5. **Data.** `jush-server` reads the schema version of each database in the
    data directory that the configuration names, and compares it with the new
    backend's. It knows them, because it is built from the same workspace.
-   - The databases whose versions differ are migrated, so they are copied, and
-     the file system must have room for the copy.
+   - When databases need migration, the check allows for the snapshot and
+     for a return if the new release fails to start. For example, if the
+     databases to migrate total 12 GiB and the largest is 1 GiB, a first
+     upgrade normally needs 26 GiB free on the file system that holds
+     `<JUSH_BACKEND_DATA>/snapshots/`. If the databases are on a separate
+     file system, it also needs 3 GiB free there.
+   - The snapshot stays intact during a return. On one file system, the
+     return copies it back alongside the current databases. On separate
+     file systems, the return copies the current databases to the snapshot
+     disk and replaces them one at a time on the data disk. A bind mount
+     can require both copies on the same disk at once.
+   - Each file system needs a further 2 GiB, included in the example.
+     SQLite migrates in place. The check includes committed growth still
+     in the write-ahead logs, but the new tables and logs a migration
+     writes can exceed the reserve.
    - A database whose version is neither the new schema's nor in its history
      stops the upgrade here, naming the file, before anything is interrupted:
      the new backend could not open it. A development build of another
@@ -598,8 +611,15 @@ the database copies, the switch and the return on failure are an upgrade's.
 the other directory under `releases/`. It refuses when that release is the
 newer one, as after a rollback, because going forward is an upgrade.
 
+Before stopping the services, `jush-server rollback` checks for room to
+restore the snapshot as described in [Prepare](#prepare), including the
+current databases' logs and 2 GiB free on each file system it writes to.
+It counts only the copies still to be made.
+
 The earlier release's own `jush-server` carries out the return, as each release
-carries out the move to itself.
+carries out the move to itself. An automatic return after a failed start or
+a move resumed after an interruption needs the same space for copies but
+tries to finish even if the reserve is no longer free.
 
 1. It stops both services.
 2. It restores the databases from that release's snapshot, when the upgrade

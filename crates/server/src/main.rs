@@ -661,7 +661,8 @@ fn rollback(layout: &Layout, yes: bool) -> Result<(), Box<dyn std::error::Error>
     }
     let backend = Settings::read(&layout.config())?.backend_data()?;
     let snapshot = data::snapshot(&backend, &earlier);
-    if snapshot.exists() && !yes {
+    let restores = snapshot.try_exists()?;
+    if restores && !yes {
         let taken = std::fs::metadata(&snapshot)?.modified()?;
         let taken = jiff::Timestamp::try_from(taken)?;
         print!(
@@ -673,6 +674,11 @@ fn rollback(layout: &Layout, yes: bool) -> Result<(), Box<dyn std::error::Error>
         if !answer.trim().eq_ignore_ascii_case("y") {
             return Err("nothing changed".into());
         }
+    }
+    // The earlier release carries out the rollback and may not check for
+    // room before it stops the services.
+    if restores {
+        data::check_restore(&backend, &snapshot, &current)?;
     }
     Err(hand_over(layout, &earlier, "move").into())
 }

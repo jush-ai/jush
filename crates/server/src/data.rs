@@ -14,10 +14,12 @@
 
 use std::{
     io,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
 use jush_backend_database::{DatabaseKind, SchemaFit, schema_fit};
+use jush_machine_manager_protocol::ROOM_RESERVE;
 use semver::Version;
 
 /// The databases of a data directory, relative to it, with their kinds.
@@ -46,17 +48,29 @@ fn databases(data: &Path) -> io::Result<Vec<(PathBuf, DatabaseKind)>> {
     Ok(databases)
 }
 
-/// The databases of `data` that this release would migrate, relative to it. A database it could not open, of a schema neither its
-/// own nor in its history, stops the move here, before anything is
-/// interrupted, naming each such file.
-pub fn migrating(data: &Path) -> io::Result<Vec<PathBuf>> {
+/// A file the upgrade copies after shutdown, when SQLite has written back
+/// the pages that were still in its log during preparation.
+pub struct Migrating {
+    path: PathBuf,
+    file: std::fs::Metadata,
+    committed_bytes: u64,
+}
+
+/// The databases of `data` that this release would migrate. A database it
+/// could not open, of a schema neither its own nor in its history, stops the
+/// move here, before anything is interrupted, naming each such file.
+pub fn migrating(data: &Path) -> io::Result<Vec<Migrating>> {
     let mut migrating = Vec::new();
     let mut other = Vec::new();
     for (database, kind) in databases(data)? {
         let path = data.join(&database);
         match schema_fit(&path, kind).map_err(io::Error::other)? {
             SchemaFit::Current => {}
-            SchemaFit::Migrates => migrating.push(database),
+            SchemaFit::Migrates { bytes } => migrating.push(Migrating {
+                path: database,
+                file: std::fs::metadata(&path)?,
+                committed_bytes: bytes,
+            }),
             SchemaFit::Other => other.push(path.display().to_string()),
         }
     }
@@ -69,56 +83,197 @@ pub fn migrating(data: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(migrating)
 }
 
-/// The bytes the snapshot of `databases` needs free.
-pub fn size(data: &Path, databases: &[PathBuf]) -> io::Result<u64> {
-    let mut total = 0;
-    for database in databases {
-        total += std::fs::metadata(data.join(database))?.len();
-    }
-    Ok(total)
-}
-
-/// Refuses a write of `bytes` to the filesystem of `path` that would leave it
-/// less than the reserve every large write leaves
-/// ([`ROOM_RESERVE`](jush_machine_manager_protocol::ROOM_RESERVE)).
+/// Refuses a write of `bytes` that would leave less than [`ROOM_RESERVE`]
+/// on the file system of `path`.
 pub fn ensure_room(path: &Path, bytes: u64, what: &str) -> io::Result<()> {
+    let needed = bytes.saturating_add(ROOM_RESERVE);
     let stats = rustix::fs::statvfs(path)?;
+    if stats.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+        return Err(io::Error::other(format!("{} is on a read-only file system", path.display())));
+    }
     let free = stats.f_bavail.saturating_mul(stats.f_frsize);
-    let needed = bytes.saturating_add(jush_machine_manager_protocol::ROOM_RESERVE);
     if free >= needed {
         return Ok(());
     }
     Err(io::Error::other(format!(
-        "Not enough disk space for {what}: needs {:.1} GB more",
-        (needed - free) as f64 / 1e9
+        "Free {} for {what}: {}",
+        crate::progress::size(needed - free),
+        path.display()
     )))
 }
 
+fn snapshots(data: &Path) -> PathBuf {
+    data.join("snapshots")
+}
+
 pub fn snapshot(data: &Path, version: &Version) -> PathBuf {
-    data.join("snapshots").join(version.to_string())
+    snapshots(data).join(version.to_string())
 }
 
 fn abandoned(data: &Path, version: &Version) -> PathBuf {
-    data.join("snapshots").join(format!("abandoned-{version}"))
+    snapshots(data).join(format!("abandoned-{version}"))
+}
+
+/// A failed start must be able to put the originals back *and* keep the
+/// snapshot. Estimate the failed release's databases at their size after
+/// shutdown. The reserve is for changes we cannot measure yet, such as the
+/// log a migration leaves on a failed start, not for a second copy.
+pub fn check_snapshot(data: &Path, from: &Version, to: &Version, migrating: &[Migrating]) -> io::Result<()> {
+    let snapshots = snapshots(data);
+    std::fs::create_dir_all(&snapshots)?;
+    let mut room = RestoreRoom::new(data, to)?;
+    let mut added = 0_u64;
+    let mut growth = 0_u64;
+    for database in migrating.iter().rev() {
+        let bytes = database.committed_bytes.max(database.file.len());
+        added = added.saturating_add(bytes);
+        growth = growth.saturating_add(bytes - database.file.len());
+        room.include(&database.path, bytes, bytes, reclaimed(&database.file))?;
+    }
+    // A retry replaces its own snapshot before writing another byte. It
+    // cannot count on reclaiming any other release's snapshot.
+    let previous = snapshot(data, from);
+    if previous.try_exists()? {
+        for (file, _) in databases(&previous)? {
+            added = added.saturating_sub(reclaimed(&std::fs::symlink_metadata(previous.join(file))?));
+        }
+    }
+    let local = growth.saturating_add(room.staged);
+    if room.location != Location::SameMount {
+        ensure_room(data, local, "database recovery")?;
+    }
+    if room.location != Location::Separate {
+        added = added.saturating_add(local);
+    }
+    ensure_room(&snapshots, added.saturating_add(room.saved), "snapshots")
+}
+
+/// Checks a requested rollback while the server still runs. A return after
+/// a failed start, or an interrupted move, must not wait for a reserve.
+pub fn check_restore(data: &Path, snapshot: &Path, leaving: &Version) -> io::Result<()> {
+    let mut room = RestoreRoom::new(data, leaving)?;
+    for (database, _) in databases(snapshot)?.into_iter().rev() {
+        let kept = std::fs::metadata(snapshot.join(&database))?.len();
+        let target = data.join(&database);
+        let mut current = 0_u64;
+        let mut released = 0_u64;
+        for suffix in LOG_FILES.into_iter().chain([""]) {
+            if let Some(file) = metadata_if_there(&with_suffix(&target, suffix))? {
+                current = current.saturating_add(file.len());
+                released = released.saturating_add(reclaimed(&file));
+            }
+        }
+        room.include(&database, kept, current, released)?;
+    }
+    ensure_room(data, room.staged, "restoring the databases")?;
+    // A bind mount can be read-only even when the data mount is writable.
+    if room.saved > 0 || room.location == Location::BindMount {
+        ensure_room(&snapshots(data), room.saved, "saving the current databases")?;
+    }
+    Ok(())
+}
+
+/// Space [`restore`] needs in addition to the snapshot it keeps intact.
+struct RestoreRoom {
+    location: Location,
+    aside: Option<PathBuf>,
+    staged: u64,
+    saved: u64,
+}
+
+impl RestoreRoom {
+    fn new(data: &Path, leaving: &Version) -> io::Result<Self> {
+        let aside = abandoned(data, leaving);
+        Ok(Self {
+            location: location(data, &snapshots(data))?,
+            aside: aside.try_exists()?.then_some(aside),
+            staged: 0,
+            saved: 0,
+        })
+    }
+
+    /// Include each database in reverse restore order. Its copy must fit
+    /// before the original can give any space back to the copies that
+    /// follow. A rename gives nothing back; an earlier return that already
+    /// saved the original needs no second copy of it.
+    fn include(&mut self, database: &Path, kept: u64, current: u64, released: u64) -> io::Result<()> {
+        let saved = match &self.aside {
+            Some(aside) => aside.join(database).try_exists()?,
+            None => false,
+        };
+        if saved || self.location != Location::SameMount {
+            self.staged = self.staged.saturating_sub(released);
+        }
+        self.staged = self.staged.saturating_add(kept);
+        if !saved {
+            match self.location {
+                Location::SameMount => {}
+                Location::BindMount => self.staged = self.staged.saturating_add(current),
+                Location::Separate => self.saved = self.saved.saturating_add(current),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Location {
+    SameMount,
+    BindMount,
+    Separate,
+}
+
+fn location(data: &Path, snapshots: &Path) -> io::Result<Location> {
+    if std::fs::metadata(data)?.dev() != std::fs::metadata(snapshots)?.dev() {
+        return Ok(Location::Separate);
+    }
+    // Linux refuses a rename across mounts even when they share a disk.
+    // If the kernel cannot tell us, allow for the copy.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+        let mount = |path: &Path| {
+            let stat = statx(CWD, path, AtFlags::empty(), StatxFlags::MNT_ID).ok()?;
+            (stat.stx_mask & StatxFlags::MNT_ID.bits() != 0).then_some(stat.stx_mnt_id)
+        };
+        if !matches!((mount(data), mount(snapshots)), (Some(a), Some(b)) if a == b) {
+            return Ok(Location::BindMount);
+        }
+    }
+    Ok(Location::SameMount)
+}
+
+/// A sparse file gives back only its allocated blocks, and a hard link
+/// gives back nothing while another name remains.
+fn reclaimed(file: &std::fs::Metadata) -> u64 {
+    if file.is_file() && file.nlink() == 1 { file.blocks().saturating_mul(512) } else { 0 }
+}
+
+fn metadata_if_there(path: &Path) -> io::Result<Option<std::fs::Metadata>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Keeps `databases` in the snapshot of `version`, made anew.
 pub fn take(
     data: &Path,
     version: &Version,
-    databases: &[PathBuf],
+    databases: &[Migrating],
     progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<()> {
     let snapshot = snapshot(data, version);
     remove(&snapshot)?;
     std::fs::create_dir_all(&snapshot)?;
-    let total = size(data, databases)?;
+    let total = databases.iter().map(|database| database.file.len()).sum();
     let mut done = 0;
     progress(done, total);
     for database in databases {
-        let target = snapshot.join(database);
+        let target = snapshot.join(&database.path);
         std::fs::create_dir_all(target.parent().expect("a database lies in a directory"))?;
-        copy(&data.join(database), &target, &mut |read| {
+        copy(&data.join(&database.path), &target, &mut |read| {
             done += read;
             progress(done, total);
         })?;
@@ -150,7 +305,13 @@ pub fn restore(data: &Path, version: &Version, leaving: &Version) -> io::Result<
     let aside = abandoned(data, leaving);
     let owner = std::fs::metadata(data)?;
     let mut touched = std::collections::BTreeSet::new();
-    for (database, _) in databases(&snapshot)? {
+    let restoring = databases(&snapshot)?;
+    // A retry starts from the first database. A later one's interrupted
+    // copy can occupy the only room for the first one until removed.
+    for (database, _) in &restoring {
+        remove_file_if_there(&with_suffix(&data.join(database), PARTIAL))?;
+    }
+    for (database, _) in restoring {
         let kept = snapshot.join(&database);
         let target = data.join(&database);
         let moved = aside.join(&database);
@@ -255,7 +416,7 @@ fn remove_file_if_there(path: &Path) -> io::Result<()> {
 /// Removes the snapshots but those of `kept`, as a move that succeeded
 /// does.
 pub fn prune(data: &Path, kept: &[String]) -> io::Result<()> {
-    let snapshots = data.join("snapshots");
+    let snapshots = snapshots(data);
     let entries = match std::fs::read_dir(&snapshots) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -280,7 +441,6 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// service user writes it; a copy that the root `jush-server` made is root's
 /// otherwise.
 fn own_like(path: &Path, owner: &std::fs::Metadata) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt as _;
     if std::fs::metadata(path)?.uid() == owner.uid() {
         return Ok(());
     }

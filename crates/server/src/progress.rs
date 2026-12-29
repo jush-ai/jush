@@ -118,7 +118,7 @@ fn said(state: &UpdateState) -> Option<String> {
 }
 
 /// `1.2 GB`, `840 MB`, as the update screen writes them.
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB", "TB"] {

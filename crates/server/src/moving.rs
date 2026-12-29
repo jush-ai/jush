@@ -162,8 +162,7 @@ fn prepare(
         if migrating.is_empty() {
             Data::Keep
         } else {
-            let size = data::size(&backend, &migrating)?;
-            data::ensure_room(&backend, size, &format!("the databases {to} migrates"))?;
+            data::check_snapshot(&backend, from, to, &migrating)?;
             notices.done(
                 UpgradeStepKind::CheckDatabases,
                 StepSummary::Count {
