@@ -5,6 +5,7 @@ import { transcriptShown } from '@jush-ai/web-ui/agent/session-status'
 import { NO_COST } from '@jush-ai/web-ui/agent/context-cost'
 import { writeConversationCopy, writeNode, type ConversationCopy, type NodeWrite } from '../state/offline'
 import type { Conversation, SideRecord } from '../state/types'
+import { copiesThrough } from './activity'
 
 /**
  * How long the page lets a conversation's changes gather before it writes
@@ -56,6 +57,7 @@ export function createConversationCopies(find: (id: string) => Conversation | un
         return conversation && transcriptShown(conversation.load)
           ? [conversation.metadata.read.value, conversation.agentsHeld, conversation.history, conversation.failures,
               conversation.instructions, conversation.summaries, { ...conversation.replyBlockFacts },
+              copiesThrough(conversation.attachmentDescriptions),
               ...conversation.subagents.map((agent) => agent.history), ...conversation.sides.map((side) => side.history)]
           : null
       },
@@ -321,7 +323,11 @@ function copyOf(conversation: Conversation): ConversationCopy | null {
     },
     ...conversation.sides.flatMap((side) => sideEntry(toRaw(side))),
   ]
-  return { metadata: toRaw(metadata), run: conversation.metadataRun, agents: { version: toRaw(version), entries }, attachments: toRaw(conversation.attachmentDescriptions), replyBlocks: knownBlocks(conversation) }
+  return {
+    metadata: toRaw(metadata), run: conversation.metadataRun, agents: { version: toRaw(version), entries },
+    attachments: toRaw(conversation.attachmentDescriptions), copiesThrough: copiesThrough(conversation.attachmentDescriptions),
+    replyBlocks: knownBlocks(conversation),
+  }
 }
 
 /** A side question as its entry says it; none for one still being asked, which no entry names yet. */

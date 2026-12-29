@@ -54,6 +54,7 @@ impl Shard {
             summaries,
             versions: page.versions,
             attachments: Vec::new(),
+            copies_through: None,
             reply_blocks: Vec::new(),
             version: Some(page.version),
             commands,

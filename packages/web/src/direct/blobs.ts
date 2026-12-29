@@ -1,0 +1,236 @@
+/**
+ * The page's private blob reads. Only its current conversation's own
+ * descriptions can identify a copy. They are hints: the binding, the peer
+ * and the bytes all have to check out independently. No path goes to the
+ * service worker or into a URL.
+ */
+import { toRaw } from 'vue'
+import {
+  blobPreviewSchema, UPLOAD_CHUNK_BYTES, type AttachmentSourceDto, type BlobPreview, type ConversationAttachment,
+} from '@jush-ai/protocol'
+import { blobOpenedSchema, type BlobRead } from '../api/generated/web-api'
+import { useSession } from '../auth/session'
+import { descriptionsOf } from '../conversation/activity'
+import { useConversations } from '../conversation/store'
+import { holds } from '../state/account-owner'
+import { useProduct } from '../state/product'
+import { bindingOn, directRouteOn, type DirectRoute } from '.'
+import { bytesToEnd } from './operations'
+import { ChannelFailed, openOn, type DirectPeer } from './peer'
+import { mediaHeaders, rangeAnswer, rangeBytes, rangeHeaders, rangeStatus } from './raw'
+import { blobRoute } from './routes'
+
+interface Candidate {
+  source: AttachmentSourceDto
+  route: DirectRoute
+  peer: DirectPeer
+}
+
+interface Snapshot {
+  owner: string
+  conversation: string
+  blob: string
+  size: number
+  paths: AttachmentSourceDto[]
+}
+
+interface Held {
+  bytes: Uint8Array<ArrayBuffer>
+  sourceSize?: string | null
+}
+
+/** A synthetic response doesn't enter the browser's HTTP cache. Keep a
+ * few windows of complete originals and previews, never part of a movie.
+ * The session object owns the cache, so a new account cannot inherit it. */
+const kept = new WeakMap<object, Map<string, Held>>()
+const CACHE_BYTES = 4 * UPLOAD_CHUNK_BYTES
+
+function remember(cache: Map<string, Held>, key: string, value: Held): void {
+  if (value.bytes.length > UPLOAD_CHUNK_BYTES)
+    return
+  cache.delete(key)
+  cache.set(key, value)
+  let bytes = 0
+  for (const item of cache.values())
+    bytes += item.bytes.length
+  for (const [old, item] of cache) {
+    if (bytes <= CACHE_BYTES)
+      return
+    cache.delete(old)
+    bytes -= item.bytes.length
+  }
+}
+
+function current(snapshot: Snapshot): boolean {
+  const session = useSession()
+  return !session.leaving && session.user?.id === snapshot.owner && holds(snapshot.owner)
+    && useProduct().activeConversationId === snapshot.conversation
+}
+
+function locate(blob: string, owner: string): Snapshot | null {
+  const product = useProduct()
+  const item = useConversations().items.find((entry) => entry.id === product.activeConversationId)
+  if (!item || item.archived || !holds(owner))
+    return null
+  const paths: AttachmentSourceDto[] = []
+  const seen = new Set<string>()
+  let size = 0
+  const add = (description: ConversationAttachment) => {
+    size = description.size
+    const sources = [...(description.copies ?? [])]
+    if (description.source)
+      sources.push(description.source)
+    for (const source of sources) {
+      const key = `${source.device}\0${source.path}`
+      if (!seen.has(key)) {
+        seen.add(key)
+        paths.push(source)
+      }
+    }
+  }
+  for (const description of descriptionsOf(item.attachmentDescriptions, blob))
+    add(description)
+  for (const child of item.subagents) {
+    const descriptions = item.subagentAttachments[child.id]
+    if (descriptions) {
+      for (const description of descriptionsOf(descriptions, blob))
+        add(description)
+    }
+  }
+  return paths.length && size > 0 ? { owner, conversation: item.id, blob, size, paths } : null
+}
+
+function* candidates(snapshot: Snapshot, preview: BlobPreview | null): Generator<Candidate> {
+  const { conversation, size } = snapshot
+  for (const source of snapshot.paths) {
+    if (!current(snapshot))
+      return
+    const route = directRouteOn(conversation, source.device)
+    const peer = route?.device.current()
+    if (!route || !peer)
+      continue
+    const canRead = () => {
+      const device = bindingOn(conversation, source.device)?.device
+      return current(snapshot) && route.current() && device && device.route !== 'server'
+        && (!device.restricted || (!preview && size <= UPLOAD_CHUNK_BYTES))
+    }
+    if (canRead())
+      yield { source, peer, route: { ...route, current: () => !!canRead() } }
+  }
+}
+
+async function readCopy(snapshot: Snapshot, candidate: Candidate, read: BlobRead, signal: AbortSignal): Promise<Held> {
+  const { source, route, peer } = candidate
+  const { blob, size } = snapshot
+  const copy = { path: source.path, blob, size, read }
+  const channel = await openOn(peer, route, { op: 'blob', ...route.scope, copy }, blobOpenedSchema, true, signal)
+  try {
+    const opened = await channel.answer()
+    if (read.kind === 'original' && opened.length !== read.length)
+      throw new ChannelFailed('The copy has the wrong length')
+    // Never allocate a decoder's arbitrary reported size. Even an
+    // uncompressed 4096-square RGBA preview fits in 64 MiB.
+    if (read.kind === 'preview' && opened.length > 64 * 1024 * 1024)
+      throw new ChannelFailed('The preview exceeds its decoded dimensions')
+    const bytes = await bytesToEnd(() => channel.next(), opened.length)
+    if (read.kind === 'original' && bytes.length === size) {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).toHex()
+      if (digest !== blob)
+        throw new Error('The copy differs from the snapshot')
+    }
+    signal.throwIfAborted()
+    if (!route.current() || route.device.current() !== peer)
+      throw new DOMException('The device changed.', 'AbortError')
+    return { bytes, sourceSize: opened.sourceSize }
+  } finally {
+    channel.close()
+  }
+}
+
+/** The server's query validation. Unknown presets and incorrect types stay
+ * with it, including the distinction between no preset and an empty one. */
+function presetOf(url: URL): BlobPreview | null | undefined {
+  if (!url.searchParams.has('thumb'))
+    return null
+  const preset = blobPreviewSchema.safeParse(url.searchParams.get('thumb'))
+  if (!preset.success)
+    return undefined
+  const type = (url.searchParams.get('type') ?? 'image/*').split(';', 1)[0]!.trim().toLowerCase()
+  const allowed = preset.data === 'waveform' ? type.startsWith('audio/')
+    : type.startsWith('video/') || (type.startsWith('image/') && type !== 'image/svg+xml')
+  return allowed ? preset.data : undefined
+}
+
+/** A complete derived answer, a checked original, or the next window of
+ * one. The worker asks for the next offset only when its consumer pulls. */
+export interface BlobWindow {
+  status: number
+  headers: Record<string, string>
+  bytes: Uint8Array<ArrayBuffer>
+  cached: boolean
+}
+
+export async function blobWindow(url: URL, range: string | null, signal: AbortSignal): Promise<BlobWindow | null> {
+  const blob = blobRoute(url.pathname)
+  const preset = presetOf(url)
+  const session = useSession()
+  const user = session.user
+  if (!blob || preset === undefined || !user || session.leaving || !holds(user.id))
+    return null
+  let cache = kept.get(toRaw(user))
+  if (!cache)
+    kept.set(toRaw(user), cache = new Map())
+  const key = `${blob}:${preset ?? ''}`
+  let value = cache.get(key)
+  const cached = !!value
+  let size = value?.bytes.length ?? 0
+  let offset = 0
+  if (!value) {
+    const snapshot = locate(blob, user.id)
+    if (!snapshot)
+      return null
+    size = snapshot.size
+    const part = rangeBytes(rangeAnswer(range, size))
+    if (!preset && !part)
+      return null
+    const whole = size <= UPLOAD_CHUNK_BYTES
+    offset = whole ? 0 : part?.offset ?? 0
+    const read: BlobRead = preset ? { kind: 'preview', preset } : {
+      kind: 'original', offset, length: whole ? size : Math.min(UPLOAD_CHUNK_BYTES, part!.length),
+    }
+    for (const candidate of candidates(snapshot, preset)) {
+      signal.throwIfAborted()
+      try {
+        value = await readCopy(snapshot, candidate, read, signal)
+        break
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof ChannelFailed)
+          candidate.route.device.failed(candidate.peer)
+      }
+    }
+    if (!value || !current(snapshot))
+      return null
+    if (preset)
+      size = value.bytes.length
+  }
+  if (size === value.bytes.length)
+    remember(cache, key, value)
+  const waveform = preset === 'waveform'
+  const part = rangeAnswer(waveform ? null : range, size)
+  const wanted = rangeBytes(part)
+  if (!wanted)
+    return null
+  const headers: Record<string, string> = {
+    'cache-control': 'private, max-age=31536000, immutable', vary: 'Cookie',
+    'content-length': String(wanted.length),
+    ...(waveform ? { 'content-type': 'application/json', 'x-content-type-options': 'nosniff' }
+      : { ...mediaHeaders(preset ? 'image/webp' : url.searchParams.get('type')), ...rangeHeaders(part) }),
+  }
+  if (preset && !waveform && value.sourceSize && /^\d+x\d+$/.test(value.sourceSize))
+    headers['x-jush-source-size'] = value.sourceSize
+  // Transferring the buffer detaches it. Retain complete cached objects.
+  const start = wanted.offset - offset
+  const bytes = size === value.bytes.length ? value.bytes.slice(start, start + wanted.length) : value.bytes
+  return { status: rangeStatus(part), headers, bytes, cached }
+}

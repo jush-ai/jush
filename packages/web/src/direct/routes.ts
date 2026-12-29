@@ -1,3 +1,8 @@
+/** Only a private, content-addressed route. A share never asks a device. */
+export function blobRoute(pathname: string): string | null {
+  return /^\/api\/blobs\/([0-9a-f]{64})$/.exec(pathname)?.[1] ?? null
+}
+
 /** The same raw file routes in the worker and its page. A malformed URL stays with the server. */
 export function rawRoute(pathname: string): { conversation: string; device: string | null } | null {
   const match = /^\/api\/conversations\/([^/]+)(?:\/devices\/([^/]+))?\/fs\/raw$/.exec(pathname)

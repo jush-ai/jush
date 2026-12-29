@@ -248,7 +248,7 @@ async fn view(mut context: InvocationContext, args: &ViewArgs) -> Result<Complet
 /// judged by its first bytes, so a large text file still names `cat`.
 async fn view_file(context: &InvocationContext, path: &str) -> Result<(), FileError> {
     let resolved = jush_command_sdk::paths::resolve(&context.request.cwd, path)?;
-    let mut file = tokio::fs::File::open(resolved).await?;
+    let mut file = tokio::fs::File::open(&resolved).await?;
     let size = file.metadata().await?.len();
     if size > MAX_MEDIUM_BYTES {
         let mut opening = vec![0; OPENING_BYTES];
@@ -266,7 +266,8 @@ async fn view_file(context: &InvocationContext, path: &str) -> Result<(), FileEr
     let name = Path::new(path)
         .file_name()
         .map(|name| name.to_string_lossy().into_owned());
-    show(context, path, name, Bytes::from(bytes)).await
+    let copy = resolved.to_str().filter(|_| resolved.is_absolute()).map(str::to_owned);
+    show(context, path, name, copy, Bytes::from(bytes)).await
 }
 
 /// Shows the model what stdin holds. Stdin over the medium bound is read to
@@ -290,7 +291,7 @@ async fn view_stdin(context: &mut InvocationContext) -> Result<(), FileError> {
     if size > MAX_MEDIUM_BYTES {
         return Err(oversized(STDIN, &bytes, size));
     }
-    show(context, STDIN, None, Bytes::from(bytes)).await
+    show(context, STDIN, None, None, Bytes::from(bytes)).await
 }
 
 /// Why `named`, `size` bytes beginning with `opening`, more than a medium
@@ -312,6 +313,7 @@ async fn show(
     context: &InvocationContext,
     named: &str,
     name: Option<String>,
+    path: Option<String>,
     bytes: Bytes,
 ) -> Result<(), FileError> {
     let Some(media_type) = sniff_media_type(&bytes) else {
@@ -340,7 +342,8 @@ async fn show(
             .await
             .map_err(std::io::Error::other)??;
     }
-    let facts = facts::facts(&bytes, media_type, name);
+    let mut facts = facts::facts(&bytes, media_type, name);
+    facts.path = path;
     context.output.medium(facts, bytes).await?;
     Ok(())
 }

@@ -2109,7 +2109,7 @@ pub struct SummaryFacts {
     pub last: Option<Terminal>,
     pub last_turn: Option<EndedTurn>,
     pub turn_speed: Option<TurnSpeed>,
-    pub last_attachment: u64,
+    pub last_attachment: conversation_attachments::AttachmentCursor,
     /// Whether the root's saved checkpoint still holds pending messages,
     /// agent inputs, turn-opening reports, or non-service command watches.
     pub has_pending_work: bool,
@@ -2130,7 +2130,7 @@ impl SummaryFacts {
         last: None,
         last_turn: None,
         turn_speed: None,
-        last_attachment: 0,
+        last_attachment: conversation_attachments::AttachmentCursor { number: 0, copy: 0 },
         has_pending_work: false,
     };
 }

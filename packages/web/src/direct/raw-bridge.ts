@@ -10,7 +10,8 @@ import { watch } from 'vue'
 import { z } from 'zod'
 import { readOpenedSchema } from '../api/generated/web-api'
 import { directRouteOn, type DirectRoute } from '.'
-import { rawRoute } from './routes'
+import { blobRoute, rawRoute } from './routes'
+import { blobWindow } from './blobs'
 import { ChannelFailed, openOn, type DirectPeer, type OperationChannel } from './peer'
 import { rawAnswer, type RawRequest } from './raw'
 
@@ -35,7 +36,25 @@ export function answerRawRequests(container: ServiceWorkerContainer): void {
     const port = event.ports[0]
     if (!request.success || !port)
       return
-    void serve(request.data, port)
+    const url = new URL(request.data.url)
+    if (url.origin !== location.origin || location.pathname.startsWith('/s/')) {
+      port.postMessage({ type: 'network' })
+      port.close()
+    } else if (blobRoute(url.pathname)) {
+      const reading = new AbortController()
+      port.onmessage = (message) => {
+        if (message.data?.type === 'cancel')
+          reading.abort()
+      }
+      void blobWindow(url, request.data.range, reading.signal).then((answer) => {
+        if (answer)
+          port.postMessage({ type: 'window', ...answer }, [answer.bytes.buffer])
+        else
+          port.postMessage({ type: 'network' })
+      }, () => port.postMessage({ type: 'network' })).finally(() => port.close())
+    } else {
+      void serve(request.data, port)
+    }
   })
   // A listener added this way hears the worker only once the page starts
   // its messages, which the worker's requests wait for.

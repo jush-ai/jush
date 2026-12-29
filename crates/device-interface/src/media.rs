@@ -15,6 +15,8 @@ pub struct CommandMedium {
     pub size: u64,
     /// Its file's name; none for one viewed from stdin.
     pub name: Option<String>,
+    /// Only the attachment write needs this path. A command record has none.
+    pub path: Option<String>,
     /// An image's or a video's size in pixels, from its header.
     pub width: Option<u32>,
     pub height: Option<u32>,

@@ -148,6 +148,13 @@ impl Shard {
     /// What a page shows of `record` while it shows the conversation.
     pub async fn conversation_metadata(&self, record: ConversationRecord) -> Result<ConversationMetadata, StorageError> {
         let facts = self.summary_facts(&record.id).await;
+        self.metadata_from(record, facts).await
+    }
+
+    /// A lane also uses the attachment cursors from this same read.
+    pub(super) async fn metadata_from(
+        &self, record: ConversationRecord, facts: SummaryFacts,
+    ) -> Result<ConversationMetadata, StorageError> {
         let resolved = self.device_shard().resolve_target(&record).await?;
         let services = self.services();
         let devices = services
@@ -205,7 +212,7 @@ impl Shard {
                 devices,
             },
             pins,
-            last_attachment: facts.last_attachment,
+            last_attachment: facts.last_attachment.number,
             plugin_revisions: self.plugins().plugin_revisions(&record.id),
             credential_requests,
             schedules,

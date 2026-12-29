@@ -133,7 +133,7 @@ pub(super) async fn transcript(
     };
     // Error blocks come whole, so their facts read as the stream's.
     page.failures = failure_facts(&services.vault, &services.provider_registry, &page.blocks).await;
-    page.attachments = attachment_facts(&services.conversations, &record.id, replies(&page.blocks))
+    (page.attachments, page.copies_through) = attachment_facts(&services.conversations, &record.id, &page.blocks)
         .await
         .map_err(ApiError::conversation_unreadable)?;
     let named = named_blocks(replies(&page.blocks));
@@ -205,6 +205,7 @@ pub(super) fn page_answer(
             summaries: Vec::new(),
             versions: Vec::new(),
             attachments: Vec::new(),
+            copies_through: None,
             reply_blocks: Vec::new(),
             version: None,
             commands: Vec::new(),
@@ -239,6 +240,7 @@ pub(super) fn page_answer(
                 summaries,
                 versions,
                 attachments: Vec::new(),
+                copies_through: None,
                 reply_blocks: Vec::new(),
                 version: None,
                 commands: Vec::new(),

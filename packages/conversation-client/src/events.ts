@@ -85,6 +85,7 @@ export type ClientSessionEvent =
       failures: Failures
       /** The descriptions of the attachments `blocks` name. */
       attachments: ConversationAttachment[]
+      copiesThrough?: number
       /** The facts of the plugins' reply blocks `blocks` name. */
       replyBlocks: ReplyBlockFacts[]
       /** The entries of the agent's newest instructions block. */

@@ -22,6 +22,7 @@ use bytes::Bytes;
 use jush_agent_tools::{EnvironmentScope, ShellEnvironmentFactory};
 use jush_backend_blobs::blobs::UserBlobs;
 use jush_backend_database::command_outputs::{CommandOutput, OutputRow};
+use jush_backend_database::conversation_attachments::AttachmentSource;
 use jush_backend_database::control::ControlService;
 use jush_backend_database::conversations::ConversationDb;
 use jush_agent_store::retry_handoff;
@@ -518,6 +519,9 @@ impl Keeper {
             blob,
             node: Some(self.node.clone()),
             source: None,
+            copies: medium.path.iter().map(|path| AttachmentSource {
+                device: self.device.clone(), path: path.clone(),
+            }).collect(),
         };
         let announce = {
             let shard = shard.this();

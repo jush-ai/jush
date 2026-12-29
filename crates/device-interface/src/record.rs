@@ -369,9 +369,13 @@ impl CommandRecord {
         ending: Ending,
         whole: Arc<WholeOutput>,
         binary_stdout: Option<BinaryOutput>,
-        media: Vec<CommandMedium>,
+        mut media: Vec<CommandMedium>,
         page: &str,
     ) -> bool {
+        // Only the attachment write needed the source, never a command's history.
+        for medium in &mut media {
+            medium.path = None;
+        }
         let running = self.is_running();
         if running {
             self.page.push(page);

@@ -12,6 +12,7 @@ members = [
   "crates/shared-openh264",
   "crates/shared-h264",
   "crates/shared-recording",
+  "crates/shared-previews",
   "crates/shared-recording-protocol",
   "crates/shared-cli",
   "crates/shared-processes",

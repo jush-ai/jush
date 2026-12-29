@@ -738,6 +738,7 @@ pub struct JobMedium {
     /// Its file's name, and an image's or video's size in pixels and a
     /// video's length, as the handler read them from its header.
     pub name: Option<String>,
+    pub path: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     pub duration_ms: Option<u64>,
@@ -1664,6 +1665,7 @@ impl Link {
                 size,
                 sha256,
                 name,
+                path,
                 width,
                 height,
                 duration_ms,
@@ -1685,6 +1687,7 @@ impl Link {
                         size,
                         sha256,
                         name,
+                        path,
                         width,
                         height,
                         duration_ms,

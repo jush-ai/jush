@@ -262,10 +262,27 @@ async fn fetch(
     shard
         .with_device(conversation, Some(device), &CancellationToken::new(), async |admitted| {
             let paths = admitted.device.identity().paths;
-            let path = paths.join(&paths.resolve(cwd, directory), &row.name);
-            admitted.device
+            let directory = paths.resolve(cwd, directory);
+            let path = paths.join(&directory, &row.name);
+            let name = admitted.device
                 .download_stream(&path, size, stream, row.blob.as_str().to_owned(), options)
-                .await
+                .await?;
+            // Keep the file admission through the write: deletion waits for
+            // it before removing the database. A hint never fails a download.
+            let copy = AttachmentSource { device: device.clone(), path: paths.join(&directory, &name) };
+            let saved = shard.conversation_db(conversation).call(move |connection| {
+                let transaction = connection.transaction()?;
+                let added = row.source.as_ref() != Some(&copy)
+                    && conversation_attachments::remember_copy(&transaction, &row.blob, &copy)?;
+                transaction.commit()?;
+                Ok(added)
+            }).await;
+            match saved {
+                Ok(true) => shard.summary_changed(conversation),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(event = "attachment.copy_not_saved", %error, "could not record the downloaded copy"),
+            }
+            Ok::<_, DeviceError>(name)
         })
         .await
         .map_err(|error| error.to_string())?
@@ -545,6 +562,7 @@ async fn store(
             device: device.clone(),
             path: full_path,
         }),
+        copies: Vec::new(),
     };
     let announce = {
         let shard = shard.this();
@@ -596,7 +614,7 @@ pub async fn carry(
     if rows.is_empty() || shard.control().conversation(to.clone()).await.map_err(|error| error.to_string())?.is_none() {
         return Ok(message.renumbered(&numbers));
     }
-    for row in rows {
+    for (row, copies) in rows {
         shard.blobs().keep(&row.blob).await;
         let attachment = Unnumbered {
             name: row.name,
@@ -606,6 +624,7 @@ pub async fn carry(
             blob: row.blob,
             node: Some(root_of(from)),
             source: row.source,
+            copies,
         };
         let announce = {
             let shard = shard.this();
@@ -638,6 +657,8 @@ pub(crate) struct Unnumbered {
     pub(crate) node: Option<NodeId>,
     /// The file it is copied from; none for a file the user sends.
     pub(crate) source: Option<AttachmentSource>,
+    /// A viewed file can accelerate a read but isn't a file card's action.
+    pub(crate) copies: Vec<AttachmentSource>,
 }
 
 /// How [`commit`] numbers an attachment.
@@ -656,7 +677,7 @@ pub(crate) enum Numbering {
 /// record the page can read (`conversation_attachments::last`). Then calls
 /// `announce`, which sends the summary to the user's pages. With
 /// [`Numbering::SameBytes`] an attachment that has its blob already is
-/// answered instead, and nothing is written or announced.
+/// answered instead. Announce it again only for a new copy.
 ///
 /// The write and the announcement run in a task of `tasks`, which the shard's
 /// close waits for. A call stopped once the write is on its way, whose future
@@ -677,7 +698,11 @@ pub(crate) fn commit(
                 if numbering == Numbering::SameBytes
                     && let Some(row) = conversation_attachments::with_blob(&transaction, &attachment.blob)?
                 {
-                    return Ok((row, false));
+                    let mut copies = attachment.copies;
+                    copies.extend(attachment.source);
+                    let added = conversation_attachments::remember_copies(&transaction, &row, &copies)?;
+                    transaction.commit()?;
+                    return Ok((row, added));
                 }
                 let row = AttachmentRow {
                     number: AttachmentNumber(sequences::next(&transaction, Sequence::Attachment)?),
@@ -691,6 +716,7 @@ pub(crate) fn commit(
                 let stored = StoredAttachment {
                     row,
                     node: attachment.node,
+                    copies: attachment.copies,
                 };
                 conversation_attachments::insert(&transaction, std::slice::from_ref(&stored))?;
                 transaction.commit()?;

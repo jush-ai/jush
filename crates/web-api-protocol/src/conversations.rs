@@ -727,6 +727,9 @@ pub enum ConversationFrame {
     /// which a reply may already name.
     Attachments {
         attachments: Vec<ConversationAttachment>,
+        /// The page can follow later copies from this point on reconnect.
+        #[schemars(range(max = MAX_SAFE_INTEGER))]
+        copies_through: u64,
     },
     /// The saved messages, whole, with their entity tag, at each change of the
     /// list a page follows.
@@ -934,6 +937,10 @@ pub struct TranscriptPage {
     /// The attachments its blocks name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<ConversationAttachment>,
+    /// The device copies known when the attachment descriptions were read.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u64", range(max = MAX_SAFE_INTEGER))]
+    pub copies_through: Option<u64>,
     /// The reply blocks its blocks name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reply_blocks: Vec<ReplyBlockFacts>,

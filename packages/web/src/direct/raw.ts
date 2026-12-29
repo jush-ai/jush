@@ -113,15 +113,19 @@ function attachment(name: string | null): string {
  * keeps it inert, and anything else as a download named after the file.
  */
 export function contentHeaders(path: string, download: boolean): Record<string, string> {
+  return mediaHeaders(previewMediaType(path), download, fileName(path))
+}
+
+/** A blob uses the type in its URL but never a device file's name. */
+export function mediaHeaders(mediaType: string | null, download = false, name: string | null = null): Record<string, string> {
   const headers: Record<string, string> = { 'x-content-type-options': 'nosniff' }
-  const mediaType = previewMediaType(path)
   if (mediaType !== null && !download && showsInPlace(mediaType)) {
     if (mediaType.startsWith('image/'))
       headers['content-security-policy'] = IMAGE_CONTENT_POLICY
     headers['content-type'] = mediaType
   } else {
     headers['content-type'] = 'application/octet-stream'
-    headers['content-disposition'] = attachment(fileName(path))
+    headers['content-disposition'] = attachment(name)
   }
   return headers
 }

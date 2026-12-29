@@ -158,6 +158,7 @@ impl JobMedia {
             size,
             sha256,
             name: facts.name,
+            path: facts.path.filter(|path| std::path::Path::new(path).is_absolute() && !path.contains('\0')),
             width: facts.width,
             height: facts.height,
             duration_ms: facts.duration_ms,

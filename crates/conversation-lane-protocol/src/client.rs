@@ -44,6 +44,11 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[garde(range(max = MAX_SAFE_INTEGER))]
         draft: Option<u64>,
+        /// A copy can arrive without changing either an attachment number
+        /// or a transcript version. Omit before the first description.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[garde(range(max = MAX_SAFE_INTEGER))]
+        copies_through: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[garde(dive)]
         follows: Vec<Follow>,

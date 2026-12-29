@@ -1,0 +1,30 @@
+[package]
+name = "jush-shared-previews"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+jush-shared-types = { path = "../shared-types" }
+bytes.workspace = true
+fast_image_resize = "6"
+# BMP uploads and FFmpeg's PAM frames as well as the pictures a model reads.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "pnm", "webp"] }
+libwebp-sys2 = { version = "0.1.11", features = ["static", "1_5"] }
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tracing.workspace = true
+which = "8"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

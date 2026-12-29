@@ -12,9 +12,12 @@
 //! - its blob;
 //! - the node of the agent that uploaded it, none for a file the user sent;
 //! - the file an upload was copied from, its device and its full path, which
-//!   which a card of a file that is no image or video opens in the Files window
+//!   a card of a file that is no image or video opens in the Files window
 //!   in the copy's place while the page can read it; none for a file the user
 //!   sent, and never in a share's snapshot, which shows only the copy.
+//!
+//! Extra places a device read those bytes belong to the blob, not to the
+//! card. Only an owner's descriptions include them. They confer no access.
 //!
 //! A row is written once, or copied into a Fork's destination or, under a
 //! number of its own there, into the conversation of an agent that a message
@@ -201,6 +204,7 @@ impl AttachmentRow {
             width: self.pixels.map(|pixels| pixels.width),
             height: self.pixels.map(|pixels| pixels.height),
             blob: self.blob,
+            copies: Vec::new(),
             source: self.source.map(|source| AttachmentSourceDto {
                 device: source.device,
                 path: source.path,
@@ -225,6 +229,8 @@ pub struct AttachmentSource {
 pub struct StoredAttachment {
     pub row: AttachmentRow,
     pub node: Option<NodeId>,
+    /// Extra paths, oldest first. A fork carries them once per blob.
+    pub copies: Vec<AttachmentSource>,
 }
 
 /// Writes `rows` in `transaction`, the caller's, which gives their numbers
@@ -236,7 +242,7 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT (number) DO NOTHING",
     )?;
-    for StoredAttachment { row, node } in rows {
+    for StoredAttachment { row, node, copies } in rows {
         let written = insert.execute(params![
             column(row.number.0),
             row.name,
@@ -256,6 +262,7 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
                 reason: format!("{} does not name the file being stored", row.number),
             });
         }
+        remember_copies(transaction, row, copies)?;
     }
     Ok(())
 }
@@ -289,29 +296,119 @@ pub fn with_blob(connection: &Connection, blob: &BlobRef) -> Result<Option<Attac
         .transpose()
 }
 
-/// The attachments of `numbers` that the conversation has, in their order.
+/// The attachments of `numbers` and their extra paths, in number order.
 pub fn read_all(
     connection: &Connection,
     numbers: &BTreeSet<AttachmentNumber>,
-) -> Result<Vec<AttachmentRow>, StorageError> {
+) -> Result<Vec<(AttachmentRow, Vec<AttachmentSource>)>, StorageError> {
     let mut rows = Vec::new();
     for number in numbers {
-        rows.extend(read(connection, *number)?);
+        if let Some(row) = read(connection, *number)? {
+            rows.push(with_copies(connection, row)?);
+        }
     }
     Ok(rows)
 }
 
-/// The attachments agents uploaded with a number above `after`, in their
-/// order; none a user sent.
-pub fn uploaded_after(connection: &Connection, after: u64) -> Result<Vec<AttachmentRow>, StorageError> {
-    connection
-        .prepare_cached(
-            "SELECT number, name, media_type, size, width, height, blob, source_device, source_path
-             FROM attachments WHERE number > ?1 AND node_id IS NOT NULL ORDER BY number",
-        )?
-        .query_map([column(after)], |row| Ok(decode_row(row)))?
-        .map(|row| row?)
-        .collect()
+/// All the new paths of an attachment, even on a duplicate upload.
+pub fn remember_copies(
+    transaction: &Transaction<'_>, row: &AttachmentRow, copies: &[AttachmentSource],
+) -> Result<bool, StorageError> {
+    let mut added = false;
+    for copy in copies {
+        if row.source.as_ref() != Some(copy) {
+            added |= remember_copy(transaction, &row.blob, copy)?;
+        }
+    }
+    Ok(added)
+}
+
+/// Remember a path once, even when several commands find the same file.
+pub fn remember_copy(
+    transaction: &Transaction<'_>,
+    blob: &BlobRef,
+    copy: &AttachmentSource,
+) -> Result<bool, StorageError> {
+    let inserted = transaction.prepare_cached(
+        "INSERT INTO blob_copies (blob, device, path) VALUES (?1, ?2, ?3)
+         ON CONFLICT (blob, device, path) DO NOTHING",
+    )?.execute(params![blob.as_str(), copy.device.as_str(), copy.path])?;
+    Ok(inserted != 0)
+}
+
+/// Another number's source is evidence too, never this card's action.
+/// The caller can carry the paths in the order they became known.
+fn with_copies(
+    connection: &Connection, row: AttachmentRow,
+) -> Result<(AttachmentRow, Vec<AttachmentSource>), StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT device, path FROM (
+           SELECT source_device AS device, source_path AS path, 0 AS id FROM attachments
+             WHERE blob = ?1 AND source_device IS NOT NULL
+           UNION ALL SELECT device, path, id FROM blob_copies WHERE blob = ?1
+         ) GROUP BY device, path ORDER BY max(id), device, path",
+    )?;
+    let mut rows = statement.query([row.blob.as_str()])?;
+    let mut copies = Vec::new();
+    while let Some(source) = rows.next()? {
+        let copy = decode_copy(source)?;
+        if Some(&copy) != row.source.as_ref() {
+            copies.push(copy);
+        }
+    }
+    Ok((row, copies))
+}
+
+fn decode_copy(row: &Row<'_>) -> Result<AttachmentSource, StorageError> {
+    Ok(AttachmentSource {
+        device: decode("blob_copies", "device", DeviceId::try_from(row.get::<_, String>("device")?))?,
+        path: row.get("path")?,
+    })
+}
+
+/// The owner's descriptions. A share uses `description` alone, on a row
+/// read from its snapshot without a source.
+pub fn descriptions(
+    connection: &Connection,
+    numbers: &BTreeSet<AttachmentNumber>,
+    blobs: &BTreeSet<BlobRef>,
+) -> Result<Vec<ConversationAttachment>, StorageError> {
+    let mut rows = read_all(connection, numbers)?;
+    for blob in blobs {
+        if let Some(row) = with_blob(connection, blob)? && !numbers.contains(&row.number) {
+            rows.push(with_copies(connection, row)?);
+        }
+    }
+    Ok(rows.into_iter().map(|(row, copies)| {
+        let mut description = row.description();
+        description.copies = copies.into_iter().rev()
+            .map(|copy| AttachmentSourceDto { device: copy.device, path: copy.path }).collect();
+        description
+    }).collect())
+}
+
+/// The two independently increasing cursors of an open page. An upload
+/// can give a user-sent attachment its first device copy without taking a
+/// new attachment number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachmentCursor {
+    pub number: u64,
+    pub copy: u64,
+}
+
+/// The descriptions added since the page opened or last caught up.
+pub fn uploaded_after(connection: &Connection, after: AttachmentCursor) -> Result<Vec<ConversationAttachment>, StorageError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT number FROM attachments WHERE number > ?1 AND node_id IS NOT NULL
+         UNION SELECT min(number) FROM attachments WHERE blob IN
+            (SELECT blob FROM blob_copies WHERE id > ?2) GROUP BY blob ORDER BY 1",
+    )?;
+    let mut rows = statement.query(params![column(after.number), column(after.copy)])?;
+    let mut numbers = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        numbers.insert(AttachmentNumber(decode(TABLE, "number", u64::try_from(row.get::<_, i64>(0)?))?));
+    }
+    descriptions(connection, &numbers, &BTreeSet::new())
 }
 
 /// The attachment `number` as the snapshot of the share `token` keeps it;
@@ -332,19 +429,29 @@ pub fn read_shared(
         .transpose()
 }
 
-/// The number of the conversation's latest attachment, 0 before its first.
+/// The latest attachment and copy, zero before the first of each.
 /// Numbers are given and their rows written in one transaction, so every
 /// number up to it that has no row never will.
-pub fn last(connection: &Connection) -> Result<u64, StorageError> {
-    let number: i64 = connection
-        .prepare_cached("SELECT coalesce(max(number), 0) FROM attachments")?
-        .query_row([], |row| row.get(0))?;
-    decode(TABLE, "number", u64::try_from(number))
+pub fn last(connection: &Connection) -> Result<AttachmentCursor, StorageError> {
+    let (number, copy): (i64, i64) = connection.prepare_cached(
+        "SELECT coalesce((SELECT max(number) FROM attachments), 0),
+                coalesce((SELECT max(id) FROM blob_copies), 0)",
+    )?.query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(AttachmentCursor {
+        number: decode(TABLE, "number", u64::try_from(number))?,
+        copy: decode("blob_copies", "id", u64::try_from(copy))?,
+    })
 }
 
 /// Every attachment of the conversation, by number, with who stored it,
 /// which a Fork copies into its destination.
 pub fn all(connection: &Connection) -> Result<Vec<StoredAttachment>, StorageError> {
+    let mut copies = BTreeMap::<String, Vec<AttachmentSource>>::new();
+    let mut paths = connection.prepare_cached("SELECT blob, device, path FROM blob_copies ORDER BY id")?;
+    let mut sources = paths.query([])?;
+    while let Some(source) = sources.next()? {
+        copies.entry(source.get("blob")?).or_default().push(decode_copy(source)?);
+    }
     let mut statement = connection.prepare_cached(
         "SELECT number, name, media_type, size, width, height, blob, node_id, source_device, source_path
          FROM attachments ORDER BY number",
@@ -354,6 +461,7 @@ pub fn all(connection: &Connection) -> Result<Vec<StoredAttachment>, StorageErro
     while let Some(row) = rows.next()? {
         let node: Option<String> = row.get("node_id")?;
         attachments.push(StoredAttachment {
+            copies: copies.remove(&row.get::<_, String>("blob")?).unwrap_or_default(),
             row: decode_row(row)?,
             node: node.map(|node| decode(TABLE, "node_id", NodeId::try_from(node))).transpose()?,
         });

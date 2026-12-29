@@ -5061,23 +5061,18 @@ version = "0.1.65"
 dependencies = [
  "async-trait",
  "bytes",
- "fast_image_resize",
  "futures-util",
- "image",
  "jush-agent-store",
+ "jush-shared-previews",
  "jush-shared-types",
  "jush-web-api-protocol",
- "libwebp-sys2",
  "object_store",
- "rustix",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
  "url",
- "which",
 ]
 
 [[package]]
@@ -6549,6 +6544,8 @@ dependencies = [
  "jush-runner-process",
  "jush-runner-protocol",
  "jush-shared-artifacts",
+ "jush-shared-previews",
+ "jush-shared-types",
  "libc",
  "notify",
  "rustix",
@@ -6840,6 +6837,24 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "jush-shared-previews"
+version = "0.1.65"
+dependencies = [
+ "bytes",
+ "fast_image_resize",
+ "image",
+ "jush-shared-types",
+ "libwebp-sys2",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

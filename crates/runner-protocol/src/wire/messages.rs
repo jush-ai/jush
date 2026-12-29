@@ -1461,6 +1461,10 @@ pub enum Outbound {
             with = "unwrap_or_skip"
         )]
         name: Option<String>,
+        /// The device's path, absent for stdin and older jobs.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+        #[garde(inner(length(min = 1), custom(without_nul)))]
+        path: Option<String>,
         /// An image's or a video's size in pixels, and a video's length,
         /// as its medium record gave them.
         #[serde(
@@ -2468,15 +2472,6 @@ pub enum FileHash {
         path: String,
     },
     TooLarge { size: u64 },
-}
-
-impl FileHash {
-    /// The answer for `size` bytes of the file at `path` whose SHA-256 is
-    /// `sha256`, in lowercase hexadecimal; anything else is refused.
-    pub fn hashed(size: u64, sha256: String, path: String) -> Result<Self, String> {
-        let sha256 = BlobRef::try_from(sha256)?;
-        Ok(Self::Hashed { size, sha256, path })
-    }
 }
 
 /// A file's version, from its size and modification time in milliseconds:

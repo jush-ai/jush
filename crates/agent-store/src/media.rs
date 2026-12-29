@@ -247,6 +247,23 @@ pub fn references(block: &Block) -> impl Iterator<Item = &BlobRef> {
     sources(block).into_iter().filter_map(Source::reference)
 }
 
+/// A page opens the original attachment even when the model sees a
+/// smaller picture, or only a file tag. Never put those originals in the
+/// model's held media just to find the page's device copies.
+pub fn displayed_references(block: &Block) -> impl Iterator<Item = &BlobRef> {
+    let (content, comments) = match block {
+        Block::User(user) => (user.content.as_slice(), user.comments.as_slice()),
+        Block::Steer(steer) => (steer.content.as_slice(), steer.comments.as_slice()),
+        _ => (&[][..], &[][..]),
+    };
+    let originals = content.iter().chain(comments.iter().flat_map(|comment| &comment.content))
+        .filter_map(|part| match part {
+            UserContentBlock::Attachment(record) => Some(&record.sha256),
+            _ => None,
+        });
+    references(block).chain(originals)
+}
+
 /// Every blob a block names: its media, then the two sides of each edit segment
 /// of the files its shell command changed, which only the user sees.
 ///

@@ -231,6 +231,8 @@ export interface ConversationClientOptions {
    * it. A frame neither the protocol nor it takes drops the connection.
    */
   conversationFrame?: (frame: unknown) => ConversationFrameTake | null
+  /** The last device copies the page applied, also on reconnect. */
+  copiesThrough?: () => number | undefined
   /** Optional frames the client or its `conversationFrame` can take on this lane. */
   understands?: readonly Understood[]
   /**
@@ -347,10 +349,12 @@ export class ConversationClient {
   /** The message the root's running turn started with, until its turn writes it. */
   private starting: QueuedMessage | null = null
   private readonly conversationFrame: (frame: unknown) => ConversationFrameTake | null
+  private readonly copiesThrough: ConversationClientOptions['copiesThrough']
 
   constructor(connect: ConversationConnect, options: ConversationClientOptions = {}) {
     this.connect = connect
     this.conversationFrame = options.conversationFrame ?? (() => null)
+    this.copiesThrough = options.copiesThrough
     this.understands = options.understands ?? []
     this.values = options.values ?? ['metadata', 'saved', 'workflows']
     this.reader = options.reader ?? null
@@ -460,9 +464,11 @@ export class ConversationClient {
         stopClose()
       }
       const draft = this.draft
+      const copiesThrough = this.copiesThrough?.()
       const opening = {
         type: 'open' as const,
         ...(draft === undefined ? {} : { draft }),
+        ...(copiesThrough === undefined ? {} : { copiesThrough }),
         ...this.followsOf(),
         understands: [...this.understands],
       }
@@ -1724,6 +1730,7 @@ export class ConversationClient {
       versions: read.versions ?? [],
       failures: read.failures ?? {},
       attachments: read.attachments ?? [],
+      ...(read.copiesThrough === undefined ? {} : { copiesThrough: read.copiesThrough }),
       replyBlocks: read.replyBlocks ?? [],
       instructions: read.instructions ?? [],
       summaries: read.summaries ?? [],

@@ -16,7 +16,7 @@ import { pageLog } from '@jush-ai/web-ui/infra/log'
 import type { AgentEntry, Version } from '@jush-ai/protocol'
 import { conversationFrameSchema } from '../api/generated/web-api'
 import type { Conversation } from '../state/types'
-import { describeAttachments, describeReplyBlocks, updateLiveStatus } from './activity'
+import { copiesThrough, describeAttachments, describeReplyBlocks, updateLiveStatus } from './activity'
 
 interface ChildStream {
   mode: 'live' | 'rest'
@@ -112,7 +112,8 @@ export function createSubagentLanes(
         return
       }
       const childAttachments = (parent.subagentAttachments[childId] ??= {})
-      describeAttachments({ attachmentDescriptions: childAttachments }, event.attachments)
+      describeAttachments({ attachmentDescriptions: childAttachments }, event.attachments,
+        event.type === 'transcript_reset' ? { baseline: event.copiesThrough } : undefined)
       const childReplyBlocks = (parent.subagentReplyBlocks[childId] ??= {})
       describeReplyBlocks({ replyBlockFacts: childReplyBlocks }, event.replyBlocks)
       agent.history = boundedHistory(
@@ -246,6 +247,7 @@ export function createSubagentLanes(
     stopStream(childId)
     const controller = new AbortController()
     const client = createConversationClient(childId, {
+      copiesThrough: () => copiesThrough(parent.subagentAttachments[childId]),
       reader: {
         conversation: (signal) => deps.readDetail(childId, signal),
         transcript: (_node, signal, options) => deps.readTranscript(childId, signal, options?.first === true),
@@ -267,7 +269,7 @@ export function createSubagentLanes(
           apply: () => {
             if (data.type === 'attachments') {
               const childAttachments = (parent.subagentAttachments[childId] ??= {})
-              describeAttachments({ attachmentDescriptions: childAttachments }, data.attachments)
+              describeAttachments({ attachmentDescriptions: childAttachments }, data.attachments, { through: data.copiesThrough })
             }
           },
         }

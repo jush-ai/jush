@@ -1354,6 +1354,7 @@ fn command_medium(medium: JobMedium, bytes: Result<Bytes, String>) -> CommandMed
         media_type: medium.media_type,
         size: medium.size,
         name: medium.name,
+        path: medium.path,
         width: medium.width,
         height: medium.height,
         duration_ms: medium.duration_ms,

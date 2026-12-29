@@ -165,6 +165,7 @@ const conversationRecordSchema = z.object({
   agents: z.object({ version: versionSchema, entries: z.array(agentEntrySchema) }),
   /** The descriptions of the attachments its replies name, by id. */
   attachments: z.record(z.string(), conversationAttachmentSchema),
+  copiesThrough: z.int().nonnegative().optional(),
   /** The facts of the plugins' reply blocks its replies name, by `tag:id`. */
   replyBlocks: z.record(z.string(), z.unknown()),
 })

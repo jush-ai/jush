@@ -51,6 +51,7 @@
 //! The crate knows no jobs, commands or the connection that carries the
 //! requests.
 
+pub mod copies;
 pub mod files;
 pub mod fs;
 pub mod git;

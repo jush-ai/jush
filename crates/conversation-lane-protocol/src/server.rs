@@ -20,7 +20,7 @@ pub type Failures = BTreeMap<BlockId, ProviderFailureFacts>;
 
 /// An attachment of the conversation as a reply shows it
 /// (`crates/backend-device-access/src/attachment_commands.rs`): what its card
-/// or its picture needs before its bytes. It never changes.
+/// or its picture needs before its bytes. Only its copies can grow.
 ///
 /// A frame or a page that carries blocks carries the attachments their texts
 /// name, read when it is sent, never stored with the blocks.
@@ -66,6 +66,10 @@ pub struct ConversationAttachment {
     )]
     #[schemars(with = "AttachmentSourceDto")]
     pub source: Option<AttachmentSourceDto>,
+    /// Additional places the owner may find these exact bytes, most recent
+    /// first. Never a file card's action or part of a shared snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<AttachmentSourceDto>,
 }
 
 /// A plugin's reply block as a reply shows it: what the page's component of

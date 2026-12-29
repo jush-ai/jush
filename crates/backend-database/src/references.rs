@@ -31,7 +31,7 @@ use super::StorageError;
 use super::columns::{decode, json};
 use super::command_outputs::{self, OutputRow};
 use super::control::ControlService;
-use super::{conversation_attachments, shares};
+use super::shares;
 use super::drafts::draft_blobs;
 use super::media_jobs::media_job_blobs;
 use super::plugin_values::plugin_blobs;
@@ -147,11 +147,11 @@ pub fn conversation_blobs(connection: &Connection) -> Result<BTreeSet<BlobRef>, 
             blobs.extend(comment_references(&queued.comments).cloned());
         }
     }
-    blobs.extend(
-        conversation_attachments::all(connection)?
-            .into_iter()
-            .map(|attachment| attachment.row.blob),
-    );
+    let mut attached = connection.prepare("SELECT DISTINCT blob FROM attachments")?;
+    let mut rows = attached.query([])?;
+    while let Some(row) = rows.next()? {
+        blobs.insert(decode("attachments", "blob", BlobRef::try_from(row.get::<_, String>(0)?))?);
+    }
     for output in command_outputs::all(connection)? {
         if let OutputRow::Stored { blob, .. } = output.output {
             blobs.insert(blob);

@@ -13,6 +13,8 @@ bench = false
 
 [dependencies]
 jush-shared-artifacts = { path = "../shared-artifacts" }
+jush-shared-types = { path = "../shared-types" }
+jush-shared-previews = { path = "../shared-previews" }
 jush-command-protocol = { path = "../command-protocol" }
 jush-command-sdk = { path = "../command-sdk" }
 jush-runner-process = { path = "../runner-process" }

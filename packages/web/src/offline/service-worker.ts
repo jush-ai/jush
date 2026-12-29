@@ -8,7 +8,8 @@ import {
   pushedNotification,
   type NotificationWords,
 } from './notifications'
-import { rawRoute } from '../direct/routes'
+import { blobRoute, rawRoute } from '../direct/routes'
+import { answerBlob } from './transfers'
 
 /**
  * The page's one service worker, served from the root so that its scope is the
@@ -16,7 +17,7 @@ import { rawRoute } from '../direct/routes'
  *
  * - The direct channel's raw requests
  *   (`packages/web/src/direct/raw-bridge.ts`): a `GET` of a conversation's raw
- *   file route, which an image, a video, a PDF or a download makes, goes to the
+ *   file route or a signed-in page's private blob route goes to the
  *   page that made it. The page answers it over its direct channel when it has
  *   one to the conversation's device, or sends it to the network.
  * - Opening offline: a navigation of the app goes to the network first and,
@@ -29,7 +30,7 @@ import { rawRoute } from '../direct/routes'
  *   still shows. A click on one opens its conversation, in a page of the
  *   product that is open, never a share's, or a new one.
  *
- * It answers nothing else from a cache: not `build.json`, the API, the page
+ * It answers nothing else from a cache: not `build.json`, other API calls, the page
  * connection or a share's page. It imports only what needs no page.
  */
 
@@ -108,7 +109,9 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   if (event.request.method !== 'GET' || url.origin !== self.location.origin)
     return
-  if (rawRoute(url.pathname))
+  if (blobRoute(url.pathname) && event.clientId && event.request.credentials !== 'omit')
+    event.respondWith(answerBlob(event.request, self.clients.get(event.clientId)))
+  else if (rawRoute(url.pathname))
     event.respondWith(answer(event))
   else if (event.request.mode === 'navigate' && isAppPage(url.pathname))
     event.respondWith(navigate(event))

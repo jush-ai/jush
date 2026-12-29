@@ -246,6 +246,8 @@ struct MediumHeader {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     height: Option<u32>,
@@ -268,6 +270,7 @@ impl Record {
                     size: *size,
                     media_type: facts.media_type.clone(),
                     name: facts.name.clone(),
+                    path: facts.path.clone(),
                     width: facts.width,
                     height: facts.height,
                     duration_ms: facts.duration_ms,
@@ -383,6 +386,7 @@ impl RecordDecoder {
                     facts: MediumFacts {
                         media_type: header.media_type,
                         name: header.name,
+                        path: header.path,
                         width: header.width,
                         height: header.height,
                         duration_ms: header.duration_ms,

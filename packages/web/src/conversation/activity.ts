@@ -1,5 +1,5 @@
 import { withAdded } from '@jush-ai/web-ui/infra/keep-same'
-import { toRaw } from 'vue'
+import { shallowReactive, toRaw } from 'vue'
 import {
   EMPTY_TRANSCRIPT,
   applyTranscriptPatches,
@@ -154,6 +154,21 @@ export function syncSubagents(
   updateLiveStatus(conversation)
 }
 
+/** A lookup by bytes lives exactly as long as the descriptions it indexes.
+ * A user's sends can give several numbers to the same attachment. */
+const byBlob = new WeakMap<Conversation['attachmentDescriptions'], Map<string, Set<string>>>()
+const through = shallowReactive(new WeakMap<Conversation['attachmentDescriptions'], number>())
+
+export function copiesThrough(descriptions: Conversation['attachmentDescriptions'] | undefined): number | undefined {
+  return descriptions && through.get(toRaw(descriptions))
+}
+
+export function descriptionsOf(descriptions: Conversation['attachmentDescriptions'], blob: string): ConversationAttachment[] {
+  const held = toRaw(descriptions)
+  const ids = byBlob.get(held)?.get(blob)
+  return ids ? Array.from(ids, (id) => held[id]).filter((entry) => entry?.blob === blob) as ConversationAttachment[] : []
+}
+
 /**
  * Holds `attachments`, the descriptions of attachments of the conversation,
  * as a frame or a page brings them. A description the backend sends that
@@ -165,14 +180,32 @@ export function syncSubagents(
 export function describeAttachments(
   holder: Pick<Conversation, 'attachmentDescriptions'>,
   attachments: readonly ConversationAttachment[],
-  fromCopy = false,
+  progress?: { baseline?: number, through?: number, fromCopy?: boolean },
 ): void {
   // The raw map's checks, so descriptions stay plain objects the offline copy can keep.
   const held = toRaw(holder.attachmentDescriptions)
+  const fromCopy = progress?.fromCopy
+  // A page read knows only the attachments it names. It can establish
+  // the baseline, but only a lane's catch-up can advance an existing one.
+  const next = progress?.through ?? through.get(held) ?? progress?.baseline
+  if (next !== undefined)
+    through.set(held, next)
   for (const attachment of attachments) {
     const before = held[attachment.id]
     if (!before || (!fromCopy && JSON.stringify(before) !== JSON.stringify(attachment))) {
+      // A late history read can predate a new copy the live lane sent.
+      if (before?.blob === attachment.blob && (before.copies?.length ?? 0) > (attachment.copies?.length ?? 0))
+        continue
       holder.attachmentDescriptions[attachment.id] = attachment
+      let index = byBlob.get(held)
+      if (!index)
+        byBlob.set(held, index = new Map())
+      if (before && before.blob !== attachment.blob)
+        index.get(before.blob)?.delete(before.id)
+      let ids = index.get(attachment.blob)
+      if (!ids)
+        index.set(attachment.blob, ids = new Set())
+      ids.add(attachment.id)
     }
   }
 }
@@ -218,7 +251,7 @@ export function applyConversationEvent(
     // with the agents it read.
     takeAgents(conversation, [event.agent], event.version, event.receivedAt, false)
   } else if (event.type === 'transcript_reset' || event.type === 'transcript_patch') {
-    describeAttachments(conversation, event.attachments)
+    describeAttachments(conversation, event.attachments, event.type === 'transcript_reset' ? { baseline: event.copiesThrough } : undefined)
     describeReplyBlocks(conversation, event.replyBlocks)
     if (event.type === 'transcript_reset' && event.node === conversation.id) {
       // The root's page brings what its context card and its compaction

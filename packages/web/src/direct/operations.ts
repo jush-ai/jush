@@ -104,8 +104,11 @@ export async function describeDirect(peer: DirectPeer, route: DirectRoute, path:
   }
 }
 
-/** Every byte the runner sends until it closes the channel. */
-async function bytesToEnd(next: () => Promise<{ kind: 'text' | 'bytes'; bytes?: Uint8Array } | null>): Promise<Uint8Array> {
+/** Every byte until the runner closes the channel. Check the length while
+ * receiving, before retaining excess bytes or trusting a short answer. */
+export async function bytesToEnd(
+  next: () => Promise<{ kind: 'text' | 'bytes'; bytes?: Uint8Array } | null>, expected?: number,
+): Promise<Uint8Array<ArrayBuffer>> {
   const parts: Uint8Array[] = []
   let length = 0
   for (;;) {
@@ -114,9 +117,13 @@ async function bytesToEnd(next: () => Promise<{ kind: 'text' | 'bytes'; bytes?: 
       break
     if (message.kind !== 'bytes' || !message.bytes)
       throw new ChannelFailed('The runner sent text among bytes')
-    parts.push(message.bytes)
     length += message.bytes.length
+    if (expected !== undefined && length > expected)
+      throw new ChannelFailed('The channel exceeded its answer length')
+    parts.push(message.bytes)
   }
+  if (expected !== undefined && length !== expected)
+    throw new ChannelFailed('The channel closed before its answer was complete')
   const bytes = new Uint8Array(length)
   let offset = 0
   for (const part of parts) {

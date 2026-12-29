@@ -491,6 +491,7 @@ impl Session {
         let (connection, mut frames) = self.shard.agent().connect(self.root.clone(), resolver);
         let open = ClientFrame::Open {
             draft: None,
+            copies_through: None,
             follows: Vec::new(),
             understands: Vec::new(),
         };

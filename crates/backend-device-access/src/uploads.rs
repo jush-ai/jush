@@ -90,6 +90,7 @@ impl dyn DeviceShard + '_ {
             // The user's file is no agent's upload.
             node: None,
             source: None,
+            copies: Vec::new(),
         };
         let row = commit(self.tasks(), self.conversation_db(id), numbered, Numbering::Next, || {}).await?;
         let number = row.number.to_string();

@@ -41,7 +41,7 @@ use jush_runner_device::{
 };
 use jush_runner_jobs::commands::streams::{StreamOpener, StreamRefusal, StreamStart};
 use jush_runner_protocol::{
-    direct::{ChannelError, ChannelErrorCode},
+    direct::{BlobCopy, BlobOpened, ChannelError, ChannelErrorCode},
     search::SearchQuery,
     files::{
         DirectoryEntry, Effect, FileWatchMessage, FileWatchRequest, FsFailure, PageSubscriptions,
@@ -156,6 +156,17 @@ impl Operations for DeviceOperations {
                 read_at,
                 body: read.body.unwrap_or_else(|| Box::pin(futures_util::stream::empty())),
             })
+        })
+    }
+
+    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)> {
+        let cancel = self.closed.child_token();
+        let guard = cancel.clone().drop_guard();
+        // Keep digest checks and decoders off the thread driving the peers.
+        let task = AbortOnDropHandle::new(self.control.spawn(jush_runner_device::copies::read(copy, cancel)));
+        Box::pin(async move {
+            let _guard = guard;
+            task.await.map_err(|error| failed(io::Error::other(error)))?.map_err(failed)
         })
     }
 

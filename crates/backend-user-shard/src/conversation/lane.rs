@@ -93,7 +93,8 @@ use jush_agent_store::media::HeldMedia;
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::ConversationRecord;
 use jush_backend_page_sync::Part;
-use jush_backend_database::conversation_attachments::{AttachmentRow, uploaded_after};
+use jush_backend_database::conversation_attachments::{AttachmentCursor, uploaded_after};
+use jush_conversation_lane_protocol::ConversationAttachment;
 use jush_conversation_lane_protocol::{
     SteerOutcome, Follow, Followed,
     ClientContent, ClientFrame, ClientFrameKind, EditOutcome, FrameError, Refusal,
@@ -201,13 +202,13 @@ enum ToPage {
 /// follows, and what is newer than the page holds.
 struct Current {
     metadata: Option<ConversationMetadata>,
-    /// The number of the conversation's latest attachment.
-    last_attachment: u64,
+    /// The latest attachment and device copy.
+    last_attachment: AttachmentCursor,
     saved: Option<SavedListing>,
     workflows: Option<ConversationWorkflowList>,
     shares: Option<ConversationShares>,
     draft: Option<ConversationDraft>,
-    uploaded: Vec<AttachmentRow>,
+    uploaded: Vec<ConversationAttachment>,
 }
 
 /// A read of the conversation for the page, under way.
@@ -223,6 +224,7 @@ struct Showing<'a> {
 struct OwnFollows {
     /// The revision of the draft the page holds, when the frame is its `open`.
     opening: Option<u64>,
+    copies_through: Option<u64>,
     /// Whether the page understands `metadata_changed`, when the frame is its
     /// `open`.
     changes: Option<bool>,
@@ -236,15 +238,16 @@ impl OwnFollows {
     /// frame that follows or ends following a value is one of them.
     fn split(frame: ClientFrame) -> (Option<Self>, Option<ClientFrame>) {
         match frame {
-            ClientFrame::Open { draft, follows, understands } => {
+            ClientFrame::Open { draft, copies_through, follows, understands } => {
                 let (own, rest) = follows.into_iter().partition(|follow| is_own(&follow.value));
                 let own = Self {
                     opening: Some(draft.unwrap_or(0)),
+                    copies_through,
                     changes: Some(understands.contains(&Understood::MetadataChanged)),
                     follow: own,
                     unfollow: Vec::new(),
                 };
-                (Some(own), Some(ClientFrame::Open { draft, follows: rest, understands }))
+                (Some(own), Some(ClientFrame::Open { draft, copies_through, follows: rest, understands }))
             }
             ClientFrame::Follow(follow) if is_own(&follow.value) => {
                 (Some(Self { follow: vec![follow], ..Self::default() }), None)
@@ -280,11 +283,16 @@ struct Shown {
     saved: Option<String>,
     workflows: Option<String>,
     shares: Option<String>,
-    /// The number of the latest attachment the page holds, whose uploads since
-    /// go to it with their descriptions; none before its open.
-    attached_through: Option<u64>,
+    /// A first open needs only missing paths. Later updates also send uploads.
+    attachments: Option<FollowingAttachments>,
     /// The revision of the draft the page holds; none before its open.
     draft: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum FollowingAttachments {
+    Copies(u64),
+    All(AttachmentCursor),
 }
 
 impl Shown {
@@ -309,6 +317,7 @@ impl Shown {
     fn apply(&mut self, own: OwnFollows) {
         if let Some(draft) = own.opening {
             self.draft = Some(draft);
+            self.attachments = own.copies_through.map(FollowingAttachments::Copies);
         }
         if let Some(changes) = own.changes {
             self.understands_changes = changes;
@@ -426,10 +435,9 @@ impl Shard {
                         // The read takes the place of one under way, which it
                         // covers.
                         ToPage::Follows { own, shown: heard } => {
-                            let opening = own.opening.is_some();
                             shown.apply(own);
                             showing = Some(Showing {
-                                read: self.read_current(&id, &shown, opening),
+                                read: self.read_current(&id, &shown),
                                 shown: heard,
                             });
                         }
@@ -438,7 +446,7 @@ impl Shard {
                     // read finds all that changed meanwhile.
                     () = watch.marked(), if showing.is_none() => {
                         watch.take();
-                        showing = Some(Showing { read: self.read_current(&id, &shown, false), shown: None });
+                        showing = Some(Showing { read: self.read_current(&id, &shown), shown: None });
                     }
                     outgoing = frames.recv() => match outgoing {
                         Outgoing::Frames(step) => {
@@ -576,7 +584,7 @@ impl Shard {
         match self
             .prepare_frame(
                 conversation,
-                &ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() },
+                &ClientFrame::Open { draft: None, copies_through: None, follows: Vec::new(), understands: Vec::new() },
             )
             .await?
         {
@@ -627,7 +635,7 @@ impl Shard {
         });
         let (connection, mut frames) = self.agent().connect(root_of(conversation), resolver);
         let message_id = message.message_id.clone();
-        let steps = [ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() }, ClientFrame::Send(message)];
+        let steps = [ClientFrame::Open { draft: None, copies_through: None, follows: Vec::new(), understands: Vec::new() }, ClientFrame::Send(message)];
         for frame in steps {
             let sending = matches!(frame, ClientFrame::Send(_));
             let LaneAnswer { refused, sent } = self.lane_frame(conversation, &connection, &mut frames, frame).await;
@@ -1116,7 +1124,7 @@ impl Shard {
                 let added = blocks_added(&patches);
                 let failures = failure_facts(&services.vault, provider_registry, &added).await;
                 let (attachments, reply_blocks) = streamed
-                    .named(&services.conversations, self.plugins(), conversation, &node, &patches)
+                    .named(&services.conversations, self.plugins(), conversation, &node, &patches, &added)
                     .await;
                 let attachments = attachments.unwrap_or_else(|error| {
                     tracing::warn!(
@@ -1142,8 +1150,8 @@ impl Shard {
 
     /// Reads what a page that holds `shown` follows of the conversation
     /// itself: its metadata and each list, its draft when newer than the
-    /// page's, and the attachments agents uploaded since the page's open, none
-    /// with `opening`, whose moment is the baseline.
+    /// page's, and uploads since the page's open. On open, catch up only
+    /// copies: the transcript already brings the numbers its blocks name.
     ///
     /// None when the page follows nothing, the conversation is gone, or a read
     /// failed, which is logged: the next change reads it again.
@@ -1151,12 +1159,11 @@ impl Shard {
         &'a self,
         conversation: &'a ConversationId,
         shown: &Shown,
-        opening: bool,
     ) -> LocalBoxFuture<'a, Option<Current>> {
         let follows = shown.follows_any();
         let (metadata, saved) = (shown.metadata.is_some(), shown.saved.is_some());
         let (workflows, shares) = (shown.workflows.is_some(), shown.shares.is_some());
-        let (held_draft, held_attachment) = (shown.draft, shown.attached_through.filter(|_| !opening));
+        let (held_draft, following) = (shown.draft, shown.attachments);
         let read = async move {
             let services = self.services();
             let Some(record) = services
@@ -1170,13 +1177,11 @@ impl Shard {
             let draft_revision = record.draft_revision;
             // The metadata costs far more than the one fact of it that every
             // lane needs, so it is built only for a page that follows it.
-            let (metadata, last_attachment) = match metadata {
-                true => {
-                    let metadata = self.conversation_metadata(record).await?;
-                    let last_attachment = metadata.last_attachment;
-                    (Some(metadata), last_attachment)
-                }
-                false => (None, self.summary_facts(conversation).await.last_attachment),
+            let facts = self.summary_facts(conversation).await;
+            let last_attachment = facts.last_attachment;
+            let metadata = match metadata {
+                true => Some(self.metadata_from(record, facts).await?),
+                false => None,
             };
             let saved = match saved {
                 true => Some(services.control.saved_listing(conversation.clone()).await?),
@@ -1194,8 +1199,12 @@ impl Shard {
                 Some(held) if draft_revision > held => Some(services.control.draft(conversation.clone()).await?),
                 _ => None,
             };
+            let held_attachment = following.map(|follow| match follow {
+                FollowingAttachments::Copies(copy) => AttachmentCursor { number: last_attachment.number, copy },
+                FollowingAttachments::All(cursor) => cursor,
+            });
             let uploaded = match held_attachment {
-                Some(held) if last_attachment > held => services
+                Some(held) if last_attachment != held => services
                     .conversations
                     .read(conversation, move |connection| uploaded_after(connection, held))
                     .await?
@@ -1227,7 +1236,7 @@ impl Shard {
 async fn send_current(page: &mut Lane, shown: &mut Shown, current: Current) -> bool {
     let Current { metadata, last_attachment, saved, workflows, shares, draft, uploaded } = current;
     let mut frames = Vec::new();
-    shown.attached_through = Some(last_attachment);
+    shown.attachments = Some(FollowingAttachments::All(last_attachment));
     if let (Some(held), Some(metadata)) = (&mut shown.metadata, metadata) {
         let etag = etag_of(&metadata);
         // The digests of a metadata the page holds already are kept; a
@@ -1287,7 +1296,8 @@ async fn send_current(page: &mut Lane, shown: &mut Shown, current: Current) -> b
     }
     if !uploaded.is_empty() {
         frames.push(ConversationFrame::Attachments {
-            attachments: uploaded.into_iter().map(|row| row.description()).collect(),
+            attachments: uploaded,
+            copies_through: last_attachment.copy,
         });
     }
     if frames.is_empty() {

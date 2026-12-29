@@ -360,6 +360,18 @@ CREATE TABLE attachments (
   CHECK ((width IS NULL) = (height IS NULL))
 ) STRICT;
 
+CREATE INDEX attachments_by_blob ON attachments (blob);
+
+-- Where a tool read the same bytes, apart from the attachment's immutable
+-- card action. A new copy need not mean a new attachment number.
+CREATE TABLE blob_copies (
+  id     INTEGER PRIMARY KEY,
+  blob   TEXT NOT NULL,
+  device TEXT NOT NULL,
+  path   TEXT NOT NULL CHECK (path <> ''),
+  UNIQUE (blob, device, path)
+) STRICT;
+
 -- Each content of the conversation (`contents.rs`): bytes a block holds,
 -- once, under the SHA-256 of their bytes, compressed with zstd. A content
 -- never changes; it is removed once no record names it.

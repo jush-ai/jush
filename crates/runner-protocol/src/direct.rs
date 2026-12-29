@@ -295,6 +295,15 @@ pub enum ChannelHeader {
         #[garde(inner(length(min = 1)))]
         version: Option<String>,
     },
+    /// Only the snapshot `copy` names can answer this request.
+    Blob {
+        #[garde(custom(conversation_name))]
+        conversation: String,
+        #[garde(length(min = 1), custom(without_nul))]
+        cwd: String,
+        #[garde(dive)]
+        copy: BlobCopy,
+    },
     /// Writes the bytes that follow to `path`, then `{ end: true }`.
     Write {
         #[garde(custom(conversation_name))]
@@ -389,6 +398,7 @@ impl ChannelHeader {
     pub fn scope(&self) -> Option<Scope<'_>> {
         let (Self::Stream { conversation, cwd, .. }
         | Self::Read { conversation, cwd, .. }
+        | Self::Blob { conversation, cwd, .. }
         | Self::Write { conversation, cwd, .. }
         | Self::Text { conversation, cwd, .. }
         | Self::List { conversation, cwd, .. }
@@ -402,6 +412,49 @@ impl ChannelHeader {
         };
         Some(Scope { conversation, cwd })
     }
+}
+
+/// A candidate path and the immutable content it must hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct BlobCopy {
+    #[garde(length(min = 1), custom(without_nul))]
+    pub path: String,
+    #[garde(skip)]
+    pub blob: jush_shared_types::BlobRef,
+    #[garde(range(min = 1, max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub size: u64,
+    #[garde(dive)]
+    pub read: BlobRead,
+}
+
+/// The page pulls at most one upload window at a time so the browser's
+/// receive queue cannot grow to hold a movie a player has paused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BlobRead {
+    Original {
+        #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+        offset: u64,
+        #[garde(range(min = 1, max = crate::wire::UPLOAD_CHUNK_BYTES))]
+        length: u64,
+    },
+    Preview {
+        #[garde(skip)]
+        preset: jush_shared_types::preview::BlobPreview,
+    },
+}
+
+/// The byte count before the binary messages. A poster also names its
+/// source's dimensions after rotation, as the server's header does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct BlobOpened {
+    #[garde(range(min = 1, max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<String>,
 }
 
 /// The conversation an operation acts for and its directory.

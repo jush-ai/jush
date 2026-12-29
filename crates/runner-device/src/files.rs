@@ -589,7 +589,6 @@ pub async fn hash(
     limit: u64,
     cancel: &CancellationToken,
 ) -> io::Result<wire::FileHash> {
-    use sha2::{Digest, Sha256};
     let target = target?;
     let target = tokio::task::spawn_blocking(move || dunce::canonicalize(target))
         .await
@@ -601,31 +600,21 @@ pub async fn hash(
     let path = target.to_string_lossy().into_owned();
     // The read is limited to the size the file had when it was opened.
     let (file, len, stat) = open_range(Ok(target), 0, None, cancel).await?;
-    let mut file = file.take(len);
     if stat.size > limit {
         return Ok(wire::FileHash::TooLarge { size: stat.size });
     }
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut chunk = vec![0; CHUNK_BYTES];
-    loop {
-        crate::fs::check_cancelled(cancel)?;
-        let read = file.read(&mut chunk).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&chunk[..read]);
-        size += read as u64;
-    }
-    wire::FileHash::hashed(size, format!("{:x}", hasher.finalize()), path)
-        .map_err(io::Error::other)
+    let mut file = file.into_std().await;
+    let cancel = cancel.clone();
+    let (sha256, _) = tokio::task::spawn_blocking(move || crate::copies::identify(&mut file, len, &cancel))
+        .await.map_err(io::Error::other)??;
+    Ok(wire::FileHash::Hashed { size: len, sha256, path })
 }
 
 /// The regular file at `target`, positioned at `offset`, and the bytes of
 /// it to read: `length`, or to the end it had when it was opened. With its
 /// metadata then, which the read answers so that no `stat` precedes it
 /// (`crates/runner-device/src/lib.rs`).
-async fn open_range(
+pub(crate) async fn open_range(
     target: io::Result<PathBuf>,
     offset: u64,
     length: Option<u64>,

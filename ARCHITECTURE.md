@@ -414,6 +414,7 @@ shared-local-socket -> command-sdk
 shared-tcp -> none
 shared-artifacts -> none
 shared-recording-protocol -> shared-types
+shared-previews -> shared-types
 shared-openh264 -> shared-artifacts
 shared-h264 -> shared-openh264
 shared-recording -> shared-h264, shared-openh264, shared-recording-protocol, shared-types
@@ -458,7 +459,7 @@ plugin-widget -> plugin-interface, command-declarations, command-package-browser
 plugin-registry -> plugin-interface, plugin-file, plugin-browser, plugin-mobile, plugin-skydive, plugin-skills, plugin-web, plugin-image, plugin-video, plugin-audio, plugin-widget, plugin-changes, plugin-file-browser
 runner-client -> command-protocol, command-declarations, shared-types, shared-gates, runner-protocol, device-interface, device-paths
 runner-process -> shared-artifacts, command-protocol, command-sdk, runner-protocol, shared-lanes, shared-local-socket
-runner-device -> shared-artifacts, command-protocol, command-sdk, runner-process, runner-protocol
+runner-device -> shared-artifacts, shared-types, shared-previews, command-protocol, command-sdk, runner-process, runner-protocol
 runner-direct -> live-view-protocol, runner-protocol
 runner-command-packages -> shared-artifacts, command-protocol, command-sdk, runner-process, runner-protocol
 runner-shell -> command-protocol, command-sdk, runner-process, runner-protocol, shared-local-socket
@@ -468,7 +469,7 @@ live-view-coding -> live-view, shared-h264, shared-openh264
 command-package-browser-chrome -> command-package-browser-protocol, command-protocol, command-sdk, live-view, live-view-protocol, shared-artifacts, shared-recording, shared-recording-protocol, shared-types
 backend-page-sync -> backend-database, web-api-protocol, plugin-host
 backend-database -> shared-artifacts, agent-store, conversation-lane-protocol, shared-types, shared-gates, runner-client, machine-manager-protocol, runner-protocol, device-interface, device-paths, web-api-protocol, plugin-interface, plugin-host
-backend-blobs -> agent-store, shared-types, web-api-protocol
+backend-blobs -> agent-store, shared-previews, shared-types, web-api-protocol
 backend-accounts -> backend-database, command-protocol, shared-types, web-api-protocol
 backend-providers -> backend-database, backend-page-sync, machine-manager-protocol, shared-types, provider-common, provider-registry, web-api-protocol
 backend-runners -> shared-artifacts, backend-blobs, backend-database, backend-page-sync, command-protocol, shared-gates, runner-client, runner-protocol, device-interface, web-api-protocol

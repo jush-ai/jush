@@ -27,7 +27,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use jush_backend_database::StorageError;
-use jush_backend_database::conversation_attachments::{AttachmentNumber, read_all};
+use jush_agent_store::media::displayed_references;
+use jush_backend_database::conversation_attachments::{AttachmentNumber, descriptions, last};
 use jush_backend_database::conversations::ConversationStores;
 use jush_backend_database::shares::{block_attachments, named_attachments, named_reply_blocks};
 use jush_conversation_lane_protocol::{ConversationAttachment, ReplyBlockFacts, TranscriptPatch};
@@ -41,30 +42,33 @@ use jush_web_api_protocol::ids::ConversationId;
 /// Bounded because the socket holds them in memory for as long as it lives.
 const KEPT_BLOCKS: usize = 8;
 
-/// The attachments of `conversation` named by `replies`, the replies' text
-/// blocks, in their order; none for a conversation without a database yet.
-pub async fn attachment_facts<'a>(
+/// A tool result or a message may name a blob without an attachment tag.
+pub async fn attachment_facts(
     conversations: &ConversationStores,
     conversation: &ConversationId,
-    replies: impl IntoIterator<Item = &'a TextBlock>,
-) -> Result<Vec<ConversationAttachment>, StorageError> {
-    described(conversations, conversation, replies.into_iter().flat_map(block_attachments).collect()).await
+    blocks: &[Block],
+) -> Result<(Vec<ConversationAttachment>, Option<u64>), StorageError> {
+    described(conversations, conversation, replies(blocks).flat_map(block_attachments).collect(), blocks).await
 }
 
-/// The descriptions of `numbers` that the conversation has.
+/// The attachment descriptions a text or a medium needs.
 async fn described(
     conversations: &ConversationStores,
     conversation: &ConversationId,
     numbers: BTreeSet<AttachmentNumber>,
-) -> Result<Vec<ConversationAttachment>, StorageError> {
-    if numbers.is_empty() {
-        return Ok(Vec::new());
+    blocks: &[Block],
+) -> Result<(Vec<ConversationAttachment>, Option<u64>), StorageError> {
+    let blobs: BTreeSet<_> = blocks.iter().flat_map(displayed_references).cloned().collect();
+    if numbers.is_empty() && blobs.is_empty() {
+        return Ok((Vec::new(), None));
     }
-    let rows = conversations
-        .read(conversation, move |connection| read_all(connection, &numbers))
+    // The progress and the descriptions must come from one snapshot.
+    Ok(conversations
+        .read(conversation, move |connection| {
+            Ok((descriptions(connection, &numbers, &blobs)?, Some(last(connection)?.copy)))
+        })
         .await?
-        .unwrap_or_default();
-    Ok(rows.into_iter().map(|row| row.description()).collect())
+        .unwrap_or_default())
 }
 
 /// The reply blocks `replies`, the replies' text blocks, name, by tag and
@@ -154,11 +158,12 @@ impl StreamedText {
         conversation: &ConversationId,
         node: &NodeId,
         patches: &[TranscriptPatch],
+        added: &[Block],
     ) -> (Result<Vec<ConversationAttachment>, StorageError>, Vec<ReplyBlockFacts>) {
         let (mut named, mut blocks) = self.apply(node, patches);
         named.retain(|number| !self.described.contains(number));
         blocks.retain(|block| !self.told.contains(block));
-        let found = described(conversations, conversation, named).await;
+        let found = described(conversations, conversation, named, added).await.map(|(rows, _)| rows);
         if let Ok(found) = &found {
             self.sent(found);
         }

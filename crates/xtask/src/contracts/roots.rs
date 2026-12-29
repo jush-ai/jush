@@ -339,6 +339,7 @@ pub fn web() -> Vec<Root> {
         receives::<direct::ChannelRefusal>(),
         receives::<direct::Opened>(),
         receives::<direct::ReadOpened>(),
+        receives::<direct::BlobOpened>(),
         receives::<direct::TextOpened>(),
         receives::<direct::VideoOpened>(),
         receives::<direct::Listed>(),

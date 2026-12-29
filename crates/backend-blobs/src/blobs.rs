@@ -336,12 +336,7 @@ impl BlobStores {
 
     /// The namespaces in `objects`, whose puts are timed by `clock`.
     pub fn new(objects: Arc<dyn ObjectStore>, clock: Arc<dyn Clock>) -> Self {
-        // Bound concurrent thumbnail decodes to at most 4 (and at least 1) so
-        // bursts of uncached screenshots do not spike memory on small hosts.
-        let permits = std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(2)
-            .clamp(1, thumbnails::MAX_DECODERS);
+        let permits = jush_shared_previews::permits();
         Self {
             objects,
             again: Arc::new(PutAgain {
@@ -969,10 +964,8 @@ impl UserBlobs {
         // Only the bytes decide what a cache key contains, never the type
         // a caller happened to ask for on the first read.
         let kind = jush_agent_store::attachments::upload_media_type("", &opening.bytes);
-        let preview = if size == BlobPreview::Waveform || kind.starts_with("video/") || kind == "image/avif" {
-            let result = recordings::generate(self.objects.as_ref(), &self.location(blob), size).await;
-            drop(permit);
-            result?
+        let preview = if jush_shared_previews::recording(&kind, size) {
+            recordings::generate(self.objects.as_ref(), &self.location(blob), size, permit).await?
         } else {
             if opening.size > MAX_SOURCE_BYTES {
                 return Ok(PreviewOutcome::Fallback);

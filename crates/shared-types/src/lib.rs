@@ -92,6 +92,7 @@ mod model;
 pub mod mp4;
 pub mod names;
 pub mod output;
+pub mod preview;
 mod provider_state;
 mod quota;
 mod read_at;

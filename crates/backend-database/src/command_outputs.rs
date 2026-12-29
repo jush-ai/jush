@@ -116,6 +116,7 @@ impl KeptMedium {
             media_type: self.media_type,
             size: self.size,
             name: self.name,
+            path: None,
             width: self.width,
             height: self.height,
             duration_ms: self.duration_ms,

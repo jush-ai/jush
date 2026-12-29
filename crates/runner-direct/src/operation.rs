@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use jush_runner_protocol::direct::{
-    ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
+    BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ChannelHeader, ChannelRefusal, DrivesListed, Introduction,
     Listed, MESSAGE_BYTES, Opened, QUEUE_BYTES, ReadOpened, ResidentBinding, StreamWatched,
     TextOpened, WATCH_HEARTBEAT, WriteEnd,
 };
@@ -97,6 +97,8 @@ pub trait Operations: Send + Sync + 'static {
     /// A file's bytes from `offset`, `length` of them or to its end.
     fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>)
     -> Answer<FileRange>;
+    /// A verified part of a snapshot or a preview made from it.
+    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)>;
     /// Writes `body` to `path`, in place whole once `body` ends cleanly, and
     /// not at all when it fails.
     fn write(&self, scope: Scope, path: String, replace: bool, body: ByteStream) -> Answer<()>;
@@ -364,6 +366,14 @@ async fn carry_out(
                 out.bytes(range.body).await;
             }
         }
+        ChannelHeader::Blob { copy, .. } => match operations.blob(copy).await {
+            Ok((opened, bytes)) => {
+                if out.answer(&opened).await {
+                    out.bytes(Box::pin(futures_util::stream::iter([Ok(bytes)]))).await;
+                }
+            }
+            Err(error) => { out.refuse(error).await; }
+        },
         ChannelHeader::Write { path, replace, .. } => {
             let body = write_body(input);
             match operations.write(scope, path, replace, body).await {

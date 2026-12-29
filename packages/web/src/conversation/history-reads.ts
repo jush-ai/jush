@@ -261,9 +261,9 @@ export function createHistoryReads<T extends HistoryHolder>(
     const isSubagent = node !== null && holder.subagents.some((agent) => agent.id === node)
     if (isSubagent && holder.subagentAttachments) {
       const map = (holder.subagentAttachments[node] ??= {})
-      describeAttachments({ attachmentDescriptions: map }, page.attachments ?? [])
+      describeAttachments({ attachmentDescriptions: map }, page.attachments ?? [], { baseline: page.copiesThrough })
     } else if (holder.attachmentDescriptions) {
-      describeAttachments({ attachmentDescriptions: holder.attachmentDescriptions }, page.attachments ?? [])
+      describeAttachments({ attachmentDescriptions: holder.attachmentDescriptions }, page.attachments ?? [], { baseline: page.copiesThrough })
     }
     if (isSubagent && holder.subagentReplyBlocks) {
       const map = (holder.subagentReplyBlocks[node] ??= {})

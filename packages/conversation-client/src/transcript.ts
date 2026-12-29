@@ -25,6 +25,7 @@ export interface TranscriptRead {
   versions?: BlockVersions[]
   failures?: Record<string, ProviderFailureFacts>
   attachments?: ConversationAttachment[]
+  copiesThrough?: number
   replyBlocks?: ReplyBlockFacts[]
   instructions?: InstructionEntry[]
   summaries?: { marker: string; summaryTokens: number }[]

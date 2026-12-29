@@ -126,7 +126,7 @@ import { usePreferences } from '../state/preferences'
 import { useSession } from '../auth/session'
 import type { Conversation, PendingSend, ProductAttachment } from '../state/types'
 import type { PendingSubmissionState } from '@jush-ai/web-ui/agent/types'
-import { applyConversationEvent, describeAttachments, describeReplyBlocks, privateRole, syncSubagents, takeAgents, updateLiveStatus } from './activity'
+import { applyConversationEvent, copiesThrough, describeAttachments, describeReplyBlocks, privateRole, syncSubagents, takeAgents, updateLiveStatus } from './activity'
 import { createOpeningTurns } from './opening-turns'
 import { createSubagentLanes, type SubagentLanesController } from './subagent-lanes'
 import { composerWriting, createRecordSync, draftFile, editedMessage, newRecord, wholeListed, type Message, type Writing } from './record'
@@ -1822,6 +1822,7 @@ export const useConversations = defineStore('conversations', () => {
     const { id } = conversation
     return {
       reader: conversationReader(id),
+      copiesThrough: () => copiesThrough(conversation.attachmentDescriptions),
       logged: (event, fields) => pageLog.info(event, fields, id),
       unapplied: (node, reason) => {
         // A change the page could not apply goes to the server's log, as the
@@ -1881,7 +1882,7 @@ export const useConversations = defineStore('conversations', () => {
           case 'shares':
             return { apply: () => {} }
           case 'attachments':
-            return { apply: () => describeAttachments(conversation, data.attachments) }
+            return { apply: () => describeAttachments(conversation, data.attachments, { through: data.copiesThrough }) }
           // A draft no newer than the one held, as this page's own save's,
           // which its answer's revision already holds, changes nothing.
           case 'draft':
@@ -2191,7 +2192,7 @@ export const useConversations = defineStore('conversations', () => {
       }
     }
     if (copy) {
-      describeAttachments(conversation, Object.values(copy.attachments), true)
+      describeAttachments(conversation, Object.values(copy.attachments), { fromCopy: true, baseline: copy.copiesThrough })
       for (const [key, facts] of Object.entries(copy.replyBlocks)) {
         conversation.replyBlockFacts[key] ??= facts
       }
@@ -2231,7 +2232,7 @@ export const useConversations = defineStore('conversations', () => {
       conversation.charts[conversation.id] = page.cacheChart
     }
     conversation.failures = { ...conversation.failures, ...page.failures }
-    describeAttachments(conversation, page.attachments ?? [])
+    describeAttachments(conversation, page.attachments ?? [], { baseline: page.copiesThrough })
     describeReplyBlocks(conversation, page.replyBlocks ?? [])
     conversation.instructions = page.instructions
     conversation.summaries = Object.fromEntries(page.summaries.map((summary) => [summary.marker, summary.summaryTokens]))

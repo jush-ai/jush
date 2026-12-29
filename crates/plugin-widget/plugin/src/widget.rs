@@ -145,6 +145,7 @@ async fn screenshots(
         let facts = MediumFacts {
             media_type: "image/png".into(),
             name: Some(format!("w{number}-{theme}.png")),
+            path: None,
             width: Some(drawn.width * 2),
             height: Some(drawn.height * 2),
             duration_ms: None,
