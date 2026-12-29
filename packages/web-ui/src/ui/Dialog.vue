@@ -87,6 +87,8 @@ import type { HeadlineText } from './ui-text'
 const props = defineProps<{
   isOpen: boolean
   overlayStore: OverlayStore
+  /** The page already gives this dialog its own history, including on a phone. */
+  routed?: boolean
   size?: 'md' | 'wide' | 'lg' | 'xl' | 'full'
   label?: HeadlineText
   /** Every dialog closes from its top-right corner; a flow that must finish can hide it. */
@@ -153,6 +155,8 @@ const id = useOverlay(
   },
   nested || props.stack ? 'stacked' : 'exclusive',
   'dialog',
+  undefined,
+  () => !props.routed,
 )
 
 // What opens inside, such as a dropdown, is a layer on this dialog: Escape closes it first.

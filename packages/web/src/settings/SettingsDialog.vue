@@ -53,7 +53,7 @@ import { useWorkspaces } from '../state/workspaces'
 import PortForwardsPanel from './PortForwardsPanel.vue'
 import StoragePanel from './StoragePanel.vue'
 import UsagePanel from './UsagePanel.vue'
-import { useSettingsAddress } from './address'
+import { ensureSettingsEntry, useSettingsAddress } from './address'
 import { CODE_CORRECTIONS, EMAIL_CORRECTIONS, PASSWORD_CORRECTIONS } from './corrections'
 import { usePluginSettings } from './plugins'
 import AgentPanel from './AgentPanel.vue'
@@ -112,6 +112,9 @@ const SECTION_PARTS = ['user', 'mode', 'manages', 'plugins'] as const
 const address = useSettingsAddress()
 /** Settings are open while the address is theirs (`address.ts`). */
 const open = computed(() => address.section.value !== undefined)
+watch(open, (shown) => {
+  if (shown) ensureSettingsEntry(router)
+}, { immediate: true })
 /** The section the address names; null for none chosen. */
 const tab = computed({
   get: () => address.section.value ?? null,
@@ -424,6 +427,7 @@ function resetShortcuts(): void {
   <SettingsDialog
     v-slot="{ section }"
     v-model:tab="tab"
+    routed
     :is-open="open"
     :overlay-store="appOverlayStore"
     :account="{ id: resources.userId, name: resources.username, email: resources.email }"
