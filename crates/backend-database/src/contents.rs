@@ -81,7 +81,7 @@ pub(crate) fn read(connection: &Connection, hash: &Hash) -> Result<Vec<u8>, Stor
 /// the pages the transaction freed back to the file system.
 pub(crate) fn remove_unnamed(transaction: &Connection, contents: impl IntoIterator<Item = i64>) -> Result<(), StorageError> {
     if delete_unnamed(transaction, contents)? > 0 {
-        vacuum(transaction, "PRAGMA incremental_vacuum")?;
+        super::sqlite::vacuum(transaction, "PRAGMA incremental_vacuum")?;
     }
     Ok(())
 }
@@ -99,27 +99,6 @@ pub(crate) fn delete_unnamed(transaction: &Connection, contents: impl IntoIterat
         removed += remove.execute([content])?;
     }
     Ok(removed)
-}
-
-/// Gives at most `pages` of the file's free pages back to the file system, in
-/// a transaction of its own; false when none is left.
-pub(crate) fn give_back(connection: &Connection, pages: i64) -> Result<bool, StorageError> {
-    let free = |connection: &Connection| connection.pragma_query_value(None, "freelist_count", |row| row.get::<_, i64>(0));
-    let before = free(connection)?;
-    if before == 0 {
-        return Ok(false);
-    }
-    vacuum(connection, &format!("PRAGMA incremental_vacuum({pages})"))?;
-    // A file that gives none back, as one made without the setting, is done.
-    Ok(free(connection)? < before)
-}
-
-fn vacuum(connection: &Connection, pragma: &str) -> Result<(), StorageError> {
-    // The pragma frees one page each time it is stepped.
-    let mut vacuum = connection.prepare_cached(pragma)?;
-    let mut steps = vacuum.query([])?;
-    while steps.next()?.is_some() {}
-    Ok(())
 }
 
 /// `stored` decompressed, with the dictionary it was compressed with.

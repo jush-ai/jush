@@ -1099,7 +1099,7 @@ fn delete_legacy_nodes_on(conn: &mut Connection) -> Result<(), StorageError> {
     while delete_legacy_blocks(conn)? {}
     // Left to the first content removed later, the pages would all go back in
     // that one transaction, while the conversation is in use.
-    while super::contents::give_back(conn, PAGES_AT_ONCE)? {}
+    while super::sqlite::give_back(conn, PAGES_AT_ONCE)? {}
     // Their path_runs and running_commands go with them.
     conn.execute("DELETE FROM nodes WHERE number > 0", [])?;
     Ok(())

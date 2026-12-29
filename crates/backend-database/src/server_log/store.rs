@@ -412,12 +412,13 @@ fn trim_batch(connection: &mut Connection, limits: Limits) -> Result<Step, Stora
             return Ok(Step::Deleted(deleted as u64));
         }
     }
-    let free: i64 = connection.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
-    if free > 0 {
-        connection.execute_batch(&format!("PRAGMA incremental_vacuum({VACUUM_PAGES})"))?;
-        return Ok(Step::Vacuumed);
-    }
-    Ok(Step::Done)
+    // A diagnostic read can pin even the last batch in the write-ahead log.
+    // Leave it for the next scheduled trim, which checks for it even when
+    // the free list is empty. Don't spin or keep appending batches.
+    Ok(match sqlite::reclaim(connection, VACUUM_PAGES)? {
+        sqlite::Reclaim::More => Step::Vacuumed,
+        sqlite::Reclaim::Busy | sqlite::Reclaim::Done => Step::Done,
+    })
 }
 
 /// The highest `seq` of the device's lines, from a connection of its own: the
