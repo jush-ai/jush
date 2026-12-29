@@ -23,7 +23,8 @@
 //!
 //! - Two sends run in the order they arrive.
 //! - An edit is refused while another connection's send runs or waits.
-//! - Each `abort` stops one thing.
+//! - Each `abort` stops one thing. A requested save confirmation follows
+//!   separately so a slow disk can't hold the draft or the next frame.
 
 use std::{
     cell::{Cell, RefCell},
@@ -33,7 +34,7 @@ use std::{
 };
 
 use jush_agent_session::{
-    AgentSession, EditCheck, EditSubmission, accepted, edit_digest, regenerate_digest,
+    AgentSession, EditCheck, EditSubmission, StopSave, Stopped, accepted, edit_digest, regenerate_digest,
 };
 use jush_agent_tools::DeviceResolver;
 use jush_conversation_lane_protocol::{
@@ -306,6 +307,24 @@ impl<H: DeviceResolver> Connection<H> {
         // A frame for a connection that lagged or lost its socket goes
         // nowhere; the socket is closing.
         let _ = self.outbox.push(frame);
+    }
+
+    /// Keep neither the lane nor its frame handler's gates for the check.
+    fn confirm_stop(&self, save: StopSave, save_id: String) {
+        let node = self.root.clone();
+        let outbox = Rc::downgrade(&self.outbox);
+        tokio::task::spawn_local(async move {
+            let confirmed = match save.confirm().await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(event = "stop.save_failed", %node, %error, "the stop's save could not be confirmed");
+                    false
+                }
+            };
+            if let Some(outbox) = outbox.upgrade() {
+                outbox.push(ServerFrame::AbortSave { save_id, confirmed });
+            }
+        });
     }
 
     fn reject(&self, command: ClientFrameKind, refusal: Refusal) {
@@ -663,8 +682,8 @@ impl<H: DeviceResolver> Connection<H> {
             ClientFrame::ClearMessageQueue {} => {
                 session.clear_message_queue();
             }
-            ClientFrame::Abort {} => {
-                let result = if tree.is_subagent() && let Some(turn) = session.active_turn() {
+            ClientFrame::Abort { save_id } => {
+                let Stopped { result, save } = if tree.is_subagent() && let Some(turn) = session.active_turn() {
                     let stopped = match self.server.coordinator() {
                         Some(owner) => owner.abort_turn(&self.root, turn).await,
                         None => Err("the subagent coordinator is unavailable".to_owned()),
@@ -677,12 +696,15 @@ impl<H: DeviceResolver> Connection<H> {
                             return false;
                         }
                     }
-                } else { session.abort().await };
+                } else { session.abort_with_save().await };
                 // Every command of the conversation whose start waits for
                 // its device ends and never runs, whichever turn left it,
                 // though started commands run on (`crates/backend-device-access/src/access.rs`).
                 tree.stop_waiting().await;
                 self.send(ServerFrame::AbortResult { result });
+                if let Some((save, id)) = save.zip(save_id) {
+                    self.confirm_stop(save, id);
+                }
                 return true;
             }
             ClientFrame::AbortSubagents {} | ClientFrame::AbortSubagent { .. } => {

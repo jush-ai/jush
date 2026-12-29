@@ -214,6 +214,10 @@
     "sendFailed": "No se pudo enviar al chat"
   },
   "stopFailed": "No se pudo detener",
+  "stopSave": {
+    "title": "No se pudo confirmar el guardado",
+    "message": "La tarea en “{title}” se detuvo, pero podría ejecutarse al reiniciar Jush."
+  },
   "subagents": {
     "mainAgent": "Agente principal",
     "agentNumber": "agente {number}",

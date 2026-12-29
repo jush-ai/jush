@@ -98,7 +98,7 @@ impl Delegation {
 
     pub(super) async fn abort_turn(
         &self, id: ConversationId, turn: jush_agent_session::ActiveTurn,
-    ) -> Result<jush_conversation_lane_protocol::AbortResult, String> {
+    ) -> Result<jush_agent_session::Stopped, String> {
         let target = self.target(&id).await;
         self.run(async move { target.abort_turn(turn).await }).await
     }

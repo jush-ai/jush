@@ -66,7 +66,9 @@
 //! checks its address at the stop. An unchecked reply waits even if an
 //! older failed turn could take it without running an action. Only its
 //! own admitted opening goes ahead of the queue on recovery. No
-//! cancellation races a store save.
+//! cancellation races a store save. The stopping page gets the result
+//! before the closing save. A separate check follows that stop, not the
+//! session's latest change or its next idle phase.
 //!
 //! Work that must outlive its waiter is owned by a task of the session, never
 //! by the waiting future.
@@ -141,6 +143,7 @@ use tokio_util::task::AbortOnDropHandle;
 pub use compaction::{CompactionConfig, compaction_refusal, token_threshold};
 pub use editing::ForkError;
 pub use input::Notice;
+pub use persist::StopSave;
 pub use editing::{
     Edit, EditCheck, EditComment, EditContent, EditError, EditSubmission, ForkSeed, accepted, edit_digest, fork_seed, regenerate_digest,
 };
@@ -703,6 +706,19 @@ impl SessionShared {
     fn return_runtime(&self, runtime: Box<dyn ProviderRuntime>) {
         self.update(|core| core.provider = ProviderSlot::Held(runtime));
         self.runtime_returned.notify_waiters();
+    }
+}
+
+/// The immediate answer to Stop, and a save to check only if it stopped something.
+pub struct Stopped {
+    pub result: AbortResult,
+    pub save: Option<StopSave>,
+}
+
+impl Stopped {
+    /// A member that changed turns while Stop waited had no target either.
+    pub fn nothing(can_abort_again: bool) -> Self {
+        Self { result: AbortResult { target: None, can_abort_again, given_back: None }, save: None }
     }
 }
 
@@ -1588,25 +1604,26 @@ impl AgentSession {
     /// when this returns; else the first waiting action. Whether another
     /// `abort` would stop more is read when the stop is recorded.
     pub async fn abort(&self) -> AbortResult {
-        match self.shared.update(SessionCore::abort_step) {
+        self.abort_with_save().await.result
+    }
+
+    /// Answers at the same point as `abort`. Checking the save later can't
+    /// stop the next action or mistake that action's changes for this stop.
+    pub async fn abort_with_save(&self) -> Stopped {
+        let (target, can_abort_again, given_back, position) = match self.shared.update(SessionCore::abort_step) {
             AbortStep::Running { target, cancel } => {
-                let can_abort_again = cancel.recorded().await;
-                AbortResult {
-                    target: Some(target),
-                    can_abort_again,
-                    given_back: cancel.take_given_back(),
-                }
+                let (again, position) = cancel.recorded().await;
+                (target, again, cancel.take_given_back(), position)
             }
-            AbortStep::Removed(target) => AbortResult {
-                target: Some(target),
-                can_abort_again: self.shared.read(SessionCore::can_abort_again),
-                given_back: None,
-            },
-            AbortStep::Nothing => AbortResult {
-                target: None,
-                can_abort_again: false,
-                given_back: None,
-            },
+            AbortStep::Removed(target) => {
+                let position = self.shared.core.borrow_mut().persist.stopped();
+                (target, self.shared.read(SessionCore::can_abort_again), None, position)
+            }
+            AbortStep::Nothing => return Stopped::nothing(false),
+        };
+        Stopped {
+            result: AbortResult { target: Some(target), can_abort_again, given_back },
+            save: Some(StopSave { session: self.shared.clone(), position }),
         }
     }
 
@@ -1692,7 +1709,7 @@ impl AgentSession {
     /// Saves now, after the saves ahead in the session's order. A caller
     /// behind the final save can't write to a later session's database.
     pub async fn flush(&self) -> Result<(), StoreError> {
-        persist::request(&self.shared).await
+        persist::request(&self.shared, None).await
     }
 
     /// Tries to save until this session closes or `stop` ends the retries.

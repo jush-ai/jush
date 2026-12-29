@@ -214,6 +214,10 @@
     "sendFailed": "Could Not Send to Conversation"
   },
   "stopFailed": "Could Not Stop",
+  "stopSave": {
+    "title": "Save Not Confirmed",
+    "message": "The task in “{title}” stopped, but it may run after Jush restarts."
+  },
   "subagents": {
     "mainAgent": "Main agent",
     "agentNumber": "agent {number}",

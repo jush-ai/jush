@@ -4,7 +4,7 @@ import { SHAPES, useCardCost } from '../fixtures/cost'
 import { GALLERY_MARKS, shownAmong } from '../fixtures/device-marks'
 import { correction, refusal, requestFailure } from '../fixtures/request-failures'
 import type { ShownError } from '@jush-ai/web-ui/infra/errors'
-import { reportStopFailure } from '@jush-ai/web-ui/agent/stop-failure'
+import { reportStopFailure, reportUnconfirmedStop } from '@jush-ai/web-ui/agent/stop-failure'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Layers, Play } from '@lucide/vue'
@@ -1103,7 +1103,15 @@ session.queue = [
   { id: 'q2', content: [{ type: 'text', text: 'Keep the light-mode screenshot in the same PR.' }] },
 ]
 const streamFlow = useTurnFlow({ id: 'gallery-stream' })
-const turnFlow = useTurnFlow({ id: 'gallery-turn' })
+const loseStopConfirmation = ref(false)
+const turnFlow = useTurnFlow({
+  id: 'gallery-turn',
+  onStopped({ id, title }) {
+    if (loseStopConfirmation.value) {
+      reportUnconfirmedStop(id, title)
+    }
+  },
+})
 // Return in the Turn specimen's empty composer, as a conversation page offers it.
 function turnNextWaiting(): (() => void) | undefined {
   const next = nextWaitingSend(turnList.value?.waiting ?? [])
@@ -3367,7 +3375,7 @@ onBeforeUnmount(() => {
       <GalleryCommandWakeup />
       <GallerySection
         title="Turn"
-        note="Requesting from the send, then each step rolls into the tail row, and the answer takes its place without a roll. The message shows at once as it will stay, and its delivery is part of the same wait: when the server confirms it, the row keeps its word and its clock. Not Delivered fails the delivery instead: a red alert stands left of the message and Not Delivered with the reason under it; the message’s hover actions offer Edit and Delete, a message sent next comes below it with its turn, and the alert sends it again with the same ID, as a new message at the end, and shows Requesting from then. Offline sends while the lane is lost: the message shows as it will stay and the tail row says Requesting; once the lane has been lost for half a second, the spinner over the transcript’s end turns, and the message goes with its ID once the lane is back within ten seconds, or shows Not Delivered with its alert after that, at once when the browser says it is offline. First Message sends a new conversation’s first message, which goes with the conversation’s creation: the tail row says Requesting from the send, through the opening of its lane. Steer and Queue send a message while the command runs: it shows as the steer or the queued message it will be from the send, its line and Steer, Recall and Delete in view, in the row and at the height it keeps once the server holds it, below the turn with nothing under it. Recall takes it back at once: into the composer when that is empty, the caret at its end; when the composer holds a draft, the draft stays and a Message Recalled toast offers Undo, which sends it again the same way. Delete takes it away at once and gives nothing back. Steer, Recall or Delete pressed before the server holds it is carried out once it does. While messages wait, the empty composer says “Press ⏎ to send the next message now”, and Return there sends the first of them now, as its Send does, one for each press. Resume, Retry and Connect wait for the server first."
+        note="Requesting from the send, then each step rolls into the tail row, and the answer takes its place without a roll. The message shows at once as it will stay, and its delivery is part of the same wait: when the server confirms it, the row keeps its word and its clock. Not Delivered fails the delivery instead: a red alert stands left of the message and Not Delivered with the reason under it; the message’s hover actions offer Edit and Delete, a message sent next comes below it with its turn, and the alert sends it again with the same ID, as a new message at the end, and shows Requesting from then. Offline sends while the lane is lost: the message shows as it will stay and the tail row says Requesting; once the lane has been lost for half a second, the spinner over the transcript’s end turns, and the message goes with its ID once the lane is back within ten seconds, or shows Not Delivered with its alert after that, at once when the browser says it is offline. First Message sends a new conversation’s first message, which goes with the conversation’s creation: the tail row says Requesting from the send, through the opening of its lane. Steer and Queue send a message while the command runs: it shows as the steer or the queued message it will be from the send, its line and Steer, Recall and Delete in view, in the row and at the height it keeps once the server holds it, below the turn with nothing under it. Recall takes it back at once: into the composer when that is empty, the caret at its end; when the composer holds a draft, the draft stays and a Message Recalled toast offers Undo, which sends it again the same way. Delete takes it away at once and gives nothing back. Steer, Recall or Delete pressed before the server holds it is carried out once it does. While messages wait, the empty composer says “Press ⏎ to send the next message now”, and Return there sends the first of them now, as its Send does, one for each press. Resume, Retry and Connect wait for the server first. Stop pressed during delivery applies once the message arrives, never if delivery fails. An unanswered message returns to the composer without waiting for the save. With Lose Save Confirmation on, stop a replay: only this page warns that the task may run after a restart. The warning stays until dismissed. There is no second Stop: that would stop different work."
       >
         <div class="mb-3 flex flex-wrap gap-2">
           <Button
@@ -3415,6 +3423,7 @@ onBeforeUnmount(() => {
             size="sm"
             @click="playTurn('queue')"
           >Queue</Button>
+          <Switch v-model="loseStopConfirmation" label="Lose Save Confirmation" />
         </div>
         <div class="gallery-frame h-[28rem] bg-surface">
           <SessionSurface ref="turnSurface">

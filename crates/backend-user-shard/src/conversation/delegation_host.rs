@@ -133,19 +133,17 @@ impl Target {
         Ok(())
     }
 
-    pub(super) async fn abort_turn(&self, turn: jush_agent_session::ActiveTurn) -> Result<jush_conversation_lane_protocol::AbortResult, String> {
+    pub(super) async fn abort_turn(&self, turn: jush_agent_session::ActiveTurn) -> Result<jush_agent_session::Stopped, String> {
         let tree = self.tree().ok_or("the member closed")?;
         let session = tree.root().session();
         if session.active_turn().as_ref() == Some(&turn) {
             self.host().control().stop_replies(self.id()).await.map_err(text)?;
             session.retain_replies(&jush_agent_store::ReplyScope::Closed);
             if session.active_turn().as_ref() == Some(&turn) {
-                return Ok(session.abort().await);
+                return Ok(session.abort_with_save().await);
             }
         }
-        Ok(jush_conversation_lane_protocol::AbortResult {
-            target: None, can_abort_again: session.status().turn_goes_on, given_back: None,
-        })
+        Ok(jush_agent_session::Stopped::nothing(session.status().turn_goes_on))
     }
 
     pub(super) async fn abort(&self) {

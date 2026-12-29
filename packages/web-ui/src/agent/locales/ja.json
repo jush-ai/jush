@@ -214,6 +214,10 @@
     "sendFailed": "会話に送信できませんでした"
   },
   "stopFailed": "停止できませんでした",
+  "stopSave": {
+    "title": "保存を確認できませんでした",
+    "message": "「{title}」のタスクは停止しましたが、Jush の再起動後に実行される可能性があります。"
+  },
   "subagents": {
     "mainAgent": "メインエージェント",
     "agentNumber": "エージェント {number}",

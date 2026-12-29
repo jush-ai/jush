@@ -975,7 +975,7 @@ impl Session {
         for prompt in &mut self.prompts {
             prompt.stopped = true;
         }
-        let answer = self.frame(ClientFrame::Abort {}).await?;
+        let answer = self.frame(ClientFrame::Abort { save_id: None }).await?;
         self.take(answer.sent).await?;
         if waited {
             let answer = self.frame(ClientFrame::AbortSubagents {}).await?;

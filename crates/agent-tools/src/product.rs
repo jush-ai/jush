@@ -562,7 +562,7 @@ pub trait AgentCoordinator {
     /// Stop one turn, not its children or the member's queued messages.
     fn abort_turn<'a>(
         &'a self, root: &'a NodeId, turn: jush_agent_session::ActiveTurn,
-    ) -> LocalBoxFuture<'a, Result<jush_conversation_lane_protocol::AbortResult, String>>;
+    ) -> LocalBoxFuture<'a, Result<jush_agent_session::Stopped, String>>;
 
     fn reply_scope<'a>(
         &'a self, root: &'a NodeId,

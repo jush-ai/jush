@@ -108,7 +108,12 @@ pub struct AttachmentSourceDto {
 pub enum ServerFrame {
     /// The connection is attached and follows what its `open` named. It
     /// carries no data of the conversation.
-    Opened,
+    Opened {
+        /// The client can ask for a save confirmation when it stops work.
+        #[serde(default)]
+        #[garde(skip)]
+        confirms_stops: bool,
+    },
     /// What the page holds of `value` cannot be brought current by what the
     /// server keeps: the value's version is of another epoch, or past the
     /// recent changes the server holds. The server ended the follow of
@@ -261,10 +266,18 @@ pub enum ServerFrame {
         #[garde(dive)]
         at: Option<Version>,
     },
-    /// Answers `abort`, in request order.
+    /// Answers `abort` in request order, without waiting for the closing save.
     AbortResult {
         #[garde(dive)]
         result: AbortResult,
+    },
+    /// Answers the save check that `abort` requested, after `abort_result`
+    /// named a target. A later save can still succeed if this one failed.
+    AbortSave {
+        #[garde(length(min = 1))]
+        save_id: String,
+        #[garde(skip)]
+        confirmed: bool,
     },
     /// A command's live view (`crates/agent-server/src/server/tree/live.rs`): the same for
     /// every page, whatever any page or the model read.

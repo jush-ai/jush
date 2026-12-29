@@ -2211,14 +2211,9 @@ impl SessionCore {
             comments: steer.comments.clone(),
             schedule: steer.schedule.clone(),
         });
-        // A schedule can have a delivery to acknowledge before the worker
-        // writes its user block. Keep it first until that block replaces it.
-        self.starting_schedule().cloned().into_iter().chain(steers).chain(self.queued_messages()).collect()
-    }
-
-    fn starting_schedule(&self) -> Option<&QueuedMessage> {
-        let Activity::Running(run) = &self.activity else { return None };
-        run.unwritten.as_ref().filter(|message| message.schedule.is_some())
+        // A save can come between taking the next message and writing its
+        // first block. Until then the queue is still its only saved copy.
+        self.starting().cloned().into_iter().chain(steers).chain(self.queued_messages()).collect()
     }
 
     // Steers and agent messages.
@@ -4068,7 +4063,7 @@ impl SessionCore {
             // restore, even though no request had started.
             (Activity::Running(run), _) if matches!(run.kind.as_ref(),
                 ActionKind::Continue | ActionKind::OpenReply) && !self.action_began() => SessionPhase::Idle,
-            _ if self.starting_schedule().is_some() => SessionPhase::Idle,
+            _ if self.starting().is_some() => SessionPhase::Idle,
             (_, phase) => phase,
         }
     }

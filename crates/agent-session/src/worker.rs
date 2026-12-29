@@ -81,14 +81,14 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
     }
     let result = match s.conclude(&cancel, body).await {
         Conclusion::Shutdown(end) => {
-            cancel.acknowledge(false);
+            cancel.acknowledge(s, false);
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(end));
             }
             return;
         }
         Conclusion::RejectedEdit => {
-            cancel.acknowledge(s.read(|core| core.can_abort_again()));
+            cancel.acknowledge(s, s.read(|core| core.can_abort_again()));
             s.update(|core| core.end_action());
             if let Some(reply) = reply {
                 let _ = reply.send(Ok(ActionEnd::Dropped));
@@ -104,7 +104,7 @@ async fn run_action(s: &Rc<SessionShared>, started: StartedAction) {
         // answer may go before the closing save ends.
         s.release_events();
     }
-    cancel.acknowledge(s.read(|core| core.can_abort_again()));
+    cancel.acknowledge(s, s.read(|core| core.can_abort_again()));
     s.update(|core| core.end_action());
     // The closing save records the session idle, so a checkpoint that says
     // an action was running is one the process died in. Stop doesn't wait
@@ -224,7 +224,7 @@ async fn end_switch(
     body: Result<(), TurnError>,
     reply: Option<ActionReply>,
 ) {
-    cancel.acknowledge(s.read(|core| core.can_abort_again()));
+    cancel.acknowledge(s, s.read(|core| core.can_abort_again()));
     // The new path's usage reaches clients before the phase goes idle. A
     // stopped switch's token is cancelled, so the estimate reads with one
     // nothing stops.

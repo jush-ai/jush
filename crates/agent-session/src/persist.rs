@@ -48,6 +48,23 @@ use tokio::sync::Notify;
 
 use super::{SessionEvent, SessionShared, TurnError, cancel::TurnCancel};
 
+/// The stop and its session stay together across the wait for a member's
+/// coordinator, even if another session opens under the same name.
+pub struct StopSave {
+    pub(super) session: Rc<SessionShared>,
+    pub(super) position: u64,
+}
+
+impl StopSave {
+    /// Joins the save order only if the stop still needs a checkpoint.
+    pub async fn confirm(self) -> Result<(), StoreError> {
+        if self.session.read(|core| core.persist.saved_stops >= self.position) {
+            return Ok(());
+        }
+        request(&self.session, Some(self.position)).await
+    }
+}
+
 /// Whether a save is due and which rows it writes.
 #[derive(Debug)]
 pub(crate) struct PersistMarks {
@@ -56,6 +73,10 @@ pub(crate) struct PersistMarks {
     pub(crate) withdrawn_schedules: Vec<TurnId>,
     /// The phase the last save the session prepared records.
     pub(crate) recorded: SessionPhase,
+    /// Stops recorded here and in the last successful checkpoint. Neither
+    /// the transcript revision nor the queue alone covers both kinds.
+    stops: u64,
+    saved_stops: u64,
 }
 
 impl Default for PersistMarks {
@@ -65,25 +86,45 @@ impl Default for PersistMarks {
             rows: DirtyRows::default(),
             withdrawn_schedules: Vec::new(),
             recorded: SessionPhase::Idle,
+            stops: 0,
+            saved_stops: 0,
         }
+    }
+}
+
+impl PersistMarks {
+    pub(super) fn stopped(&mut self) -> u64 {
+        self.stops += 1;
+        self.stops
     }
 }
 
 /// The caller holds the save order through the result, including putting
 /// back the rows if the store refused them.
-fn prepare(s: &SessionShared) -> Option<(CheckpointUpdate, DirtyRows)> {
-    let pending = s.update(|core| core.prepare_checkpoint());
-    if pending.is_none() {
-        s.update(|core| core.release_settled());
-    }
-    pending
+struct Save {
+    update: CheckpointUpdate,
+    rows: DirtyRows,
+    stops: u64,
 }
 
-async fn write(s: &SessionShared, update: CheckpointUpdate, rows: DirtyRows) -> Result<(), StoreError> {
+fn prepare(s: &SessionShared) -> Option<Save> {
+    s.update(|core| {
+        let stops = core.persist.stops;
+        let Some((update, rows)) = core.prepare_checkpoint() else {
+            core.persist.saved_stops = stops;
+            core.release_settled();
+            return None;
+        };
+        Some(Save { update, rows, stops })
+    })
+}
+
+async fn write(s: &SessionShared, Save { update, rows, stops }: Save) -> Result<(), StoreError> {
     let sent = update.withdrawn_schedules.len();
     let saved = s.store.save(update).await;
     match &saved {
         Ok(()) => s.update(|core| {
+            core.persist.saved_stops = stops;
             core.persist.withdrawn_schedules.drain(..sent);
             core.release_settled();
         }),
@@ -94,16 +135,19 @@ async fn write(s: &SessionShared, update: CheckpointUpdate, rows: DirtyRows) -> 
 
 /// An outside request can give up its place in line, but not abandon a
 /// prepared checkpoint. The final save waits on the same permit.
-pub(super) async fn request(s: &Rc<SessionShared>) -> Result<(), StoreError> {
+pub(super) async fn request(s: &Rc<SessionShared>, stop: Option<u64>) -> Result<(), StoreError> {
     let turn = s.persist_gate.acquire().await;
+    if stop.is_some_and(|position| s.read(|core| core.persist.saved_stops >= position)) {
+        return Ok(());
+    }
     if s.persister.borrow().is_none() {
         return Err(StoreError::Failed(super::AdmissionError::Closed.to_string()));
     }
-    let Some((update, rows)) = prepare(s) else { return Ok(()) };
+    let Some(save) = prepare(s) else { return Ok(()) };
     let session = s.clone();
     tokio::task::spawn_local(async move {
         let _turn = turn;
-        write(&session, update, rows).await
+        write(&session, save).await
     }).await.expect("the session's save runs to completion")
 }
 
@@ -115,8 +159,8 @@ pub(super) async fn flush(s: &SessionShared) -> Result<(), StoreError> {
 }
 
 pub(super) async fn write_if_dirty(s: &SessionShared) -> Result<(), StoreError> {
-    let Some((update, rows)) = prepare(s) else { return Ok(()) };
-    write(s, update, rows).await
+    let Some(save) = prepare(s) else { return Ok(()) };
+    write(s, save).await
 }
 
 /// Only retry the input save, never a request or a tool. Failing the action

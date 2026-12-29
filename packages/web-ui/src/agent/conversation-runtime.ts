@@ -31,7 +31,7 @@ import type {
 import { ConversationLaneError } from '../transport/conversation-lane'
 import { pendingReturnCheck, waitToReconnect } from '../transport/liveness'
 import { failureHeadline } from './error-detail'
-import { reportStopFailure } from './stop-failure'
+import { reportStopFailure, reportUnconfirmedStop } from './stop-failure'
 import { SHOWN_HALF, boundedHistory } from './history'
 import { hasAcceptedSubmission, isWritten } from './submission'
 import type { ConversationState } from './types'
@@ -80,6 +80,7 @@ function refusedRemoval(steer: boolean): RemovalRefusedError {
 export type RuntimeState = Pick<
   ConversationState,
   | 'id'
+  | 'title'
   | 'history'
   | 'shownAt'
   | 'shownWithin'
@@ -526,6 +527,12 @@ export class ConversationRuntime {
   /** Stops one thing; answers the message the stop gave back, if any. */
   async abort(): Promise<QueuedMessage | null> {
     const result = await (await this.ensureOpen()).abort()
+    const { id, title } = this.options.state
+    void result.saveConfirmed?.then((confirmed) => {
+      if (!confirmed) {
+        reportUnconfirmedStop(id, title)
+      }
+    })
     return result.givenBack ?? null
   }
 

@@ -110,9 +110,7 @@ impl SessionCore {
         }
         if self.starting() != self.published.starting.as_ref() {
             let starting = self.starting().cloned();
-            if starting.iter().chain(&self.published.starting).any(|message| message.schedule.is_some()) {
-                self.mark_state_changed();
-            }
+            self.mark_state_changed();
             self.published.starting = starting.clone();
             events.push(SessionEvent::StartingChanged { starting });
         }

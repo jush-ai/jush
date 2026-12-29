@@ -731,7 +731,7 @@ impl Shard {
         let replies = match self.handle_frame(conversation, connection, frame).await {
             Handled::Replies(replies) | Handled::Opened { replies } => replies,
             Handled::OpenRefused { mut replies } => {
-                replies.push(ServerFrame::Opened);
+                replies.push(ServerFrame::Opened { confirms_stops: false });
                 replies
             }
         };
@@ -915,7 +915,7 @@ impl Shard {
         // archived conversation runs nothing.
         if matches!(
             frame,
-            ClientFrame::Abort {}
+            ClientFrame::Abort { .. }
                 | ClientFrame::AbortSubagents {}
                 | ClientFrame::AbortSubagent { .. }
                 | ClientFrame::ShellAbort { .. }

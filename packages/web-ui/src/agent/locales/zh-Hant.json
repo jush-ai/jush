@@ -214,6 +214,10 @@
     "sendFailed": "無法傳送到對話"
   },
   "stopFailed": "無法停止",
+  "stopSave": {
+    "title": "無法確認是否已儲存",
+    "message": "「{title}」中的工作已停止，但在 Jush 重新啟動後仍可能執行。"
+  },
   "subagents": {
     "mainAgent": "主智慧體",
     "agentNumber": "智慧體 {number}",

@@ -1222,7 +1222,7 @@ impl<H: DeviceResolver> Tree<H> {
         });
         // A frame the fresh outbox refuses belongs to a socket that is gone;
         // the next emit detaches the connection.
-        outbox.push(ServerFrame::Opened);
+        outbox.push(ServerFrame::Opened { confirms_stops: true });
     }
 
     /// The agents' version now.

@@ -437,7 +437,7 @@ impl AgentCoordinator for ShardAgentCoordinator {
 
     fn abort_turn<'a>(
         &'a self, root: &'a NodeId, turn: jush_agent_session::ActiveTurn,
-    ) -> LocalBoxFuture<'a, Result<jush_conversation_lane_protocol::AbortResult, String>> {
+    ) -> LocalBoxFuture<'a, Result<jush_agent_session::Stopped, String>> {
         Box::pin(async move { self.shard()?.delegation().abort_turn(conversation_of(root), turn).await })
     }
 

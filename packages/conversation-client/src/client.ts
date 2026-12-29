@@ -295,6 +295,9 @@ export class ConversationClient {
   private readonly listeners = new Set<ConversationClientListener>()
   private readonly actionWaiters: ActionWaiter[] = []
   private readonly abortWaiters: Waiter<AbortResult>[] = []
+  /** Stop replies come in order. Their save checks can finish in either order. */
+  private readonly abortSaves = new Map<string, (confirmed: boolean) => void>()
+  private confirmsStops = false
   /** Whether the client was disposed: it opens no more. */
   private disposed = false
   /** The nodes the page follows, the root's included. */
@@ -740,14 +743,29 @@ export class ConversationClient {
     return this.action('clear', null, { type: 'clear' })
   }
 
-  /** Stops one thing; answers what it stopped, in request order. */
-  abort(): Promise<AbortResult> {
+  /**
+   * Stops one thing. Take the draft back at once. `saveConfirmed` is null
+   * when nothing stopped or the server doesn't support the check. Otherwise
+   * it resolves to false if the save or its confirmation was lost. Don't
+   * resend Stop: that would stop the next thing.
+   */
+  abort(): Promise<AbortResult & { saveConfirmed: Promise<boolean> | null }> {
     if (!this.transport) {
       return Promise.reject(new Error('Agent connection closed'))
     }
+    const saveId = this.confirmsStops ? createId() : null
     return new Promise((resolve, reject) => {
-      this.abortWaiters.push({ resolve, reject })
-      this.sendFrame({ type: 'abort' })
+      this.abortWaiters.push({
+        resolve: (result) => {
+          // Register before the next frame, even in the same packet.
+          const saveConfirmed = saveId !== null && result.target !== null
+            ? new Promise<boolean>((done) => this.abortSaves.set(saveId, done))
+            : null
+          resolve({ ...result, saveConfirmed })
+        },
+        reject,
+      })
+      this.sendFrame(saveId === null ? { type: 'abort' } : { type: 'abort', saveId })
     })
   }
 
@@ -1071,9 +1089,14 @@ export class ConversationClient {
   }
 
   private rejectAborts(error: Error): void {
+    this.confirmsStops = false
     for (const waiter of this.abortWaiters.splice(0)) {
       waiter.reject(error)
     }
+    for (const done of this.abortSaves.values()) {
+      done(false)
+    }
+    this.abortSaves.clear()
   }
 
   /**
@@ -1112,6 +1135,7 @@ export class ConversationClient {
   private handle(frame: ServerFrame): void {
     switch (frame.type) {
       case 'opened':
+        this.confirmsStops = frame.confirmsStops === true
         this.emit(frame)
         return
       case 'transcript_patch':
@@ -1149,17 +1173,19 @@ export class ConversationClient {
         this.emit(frame)
         return
       case 'abort_result':
-        this.emit(frame)
         this.abortWaiters.shift()?.resolve(frame.result)
+        this.emit(frame)
+        return
+      case 'abort_save':
+        this.abortSaves.get(frame.saveId)?.(frame.confirmed)
+        this.abortSaves.delete(frame.saveId)
         return
       case 'rejected':
+        if (frame.command === 'abort') {
+          this.abortWaiters.shift()?.reject(new RefusedError(frame))
+        }
         this.emit(frame)
         this.rejectAction(frame.command, new RefusedError(frame))
-        if (frame.command === 'abort') {
-          for (const waiter of this.abortWaiters.splice(0)) {
-            waiter.reject(new RefusedError(frame))
-          }
-        }
         return
       case 'error': {
         this.emit(frame)
@@ -1174,7 +1200,7 @@ export class ConversationClient {
             waiter.reject(error)
           }
         }
-        this.rejectAborts(error)
+        // A session error, even a failed save, isn't a reply to Stop.
         return
       }
       case 'closed':
