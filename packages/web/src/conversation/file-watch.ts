@@ -21,12 +21,6 @@ import {
   type FileWatchRequest,
 } from '../api/generated/web-api'
 
-/** Opens a connection of a conversation's watch. */
-export type OpenConversationWatchLink = (conversationId: string, handlers: WatchLinkHandlers) => WatchLink
-
-/** Opens a connection of a conversation's watch of its attached device `deviceId`. */
-export type OpenAttachedWatchLink = (conversationId: string, deviceId: string, handlers: WatchLinkHandlers) => WatchLink
-
 /**
  * Follows the device `deviceId`'s state for the page's lifetime: calls
  * `cameOnline` each time the device comes online, and answers what tells
@@ -90,108 +84,9 @@ function laneWatchLink(target: LaneTarget, handlers: WatchLinkHandlers, device?:
   }
 }
 
-/** The relay's watch of a conversation. */
-export const relayWatchLink: OpenConversationWatchLink = (conversationId, handlers) =>
-  laneWatchLink({ kind: 'file_watch', conversation: conversationId }, handlers)
-
-/**
- * The relay's watch of a conversation's attached device: the conversation's
- * watch, whose subscriptions name the device. A direct channel reaches only
- * the primary device, so an attached device's watch is always on the relay.
- */
-export const relayAttachedWatchLink: OpenAttachedWatchLink = (conversationId, deviceId, handlers) =>
-  laneWatchLink({ kind: 'file_watch', conversation: conversationId }, handlers, deviceId)
-
-/**
- * A conversation's file watch: one watch of the device the conversation runs
- * on, which carries the subscriptions of what the conversation's views keep
- * of it, on the relay or the direct channel as the path to the device is
- * chosen, and one of each attached device its attachment picker lists. When
- * the conversation moves to another device, the watch of the one it left lets
- * go of what it carried.
- *
- * Each Device's watch has a connection of its own: the backend's `offline`
- * names no device, and ends the connection with every subscription on it.
- *
- * Each watch opens only while its device is online, as the device's state from
- * the synchronization channel holds it, and at once when the device comes
- * online (`FollowDevice`).
- */
-export class ConversationWatch {
-  private current: { deviceId: string; channel: WatchChannel } | null = null
-  private readonly channels = new Map<string, WatchChannel>()
-  private readonly attachedChannels = new Map<string, WatchChannel>()
-  /** Whether each device a watch serves is online, from its follow. */
-  private readonly devices = new Map<string, () => boolean>()
-
-  constructor(
-    private readonly conversationId: string,
-    private readonly openLink: OpenConversationWatchLink = relayWatchLink,
-    private readonly openAttachedLink: OpenAttachedWatchLink = relayAttachedWatchLink,
-    private readonly followDevice: FollowDevice = () => () => true,
-  ) {}
-
-  /** Whether the device `deviceId` is online, following it from the first time it is asked. */
-  private deviceOnline(deviceId: string): boolean {
-    let online = this.devices.get(deviceId)
-    if (!online) {
-      online = this.followDevice(deviceId, () => this.online(deviceId))
-      this.devices.set(deviceId, online)
-    }
-    return online()
-  }
-
-  /** The watch of the attached device `deviceId`, whose kept files are `files`. */
-  attached(deviceId: string, files: DeviceFiles): WatchChannel {
-    let channel = this.attachedChannels.get(deviceId)
-    if (!channel) {
-      channel = new WatchChannel(
-        files,
-        (handlers) => this.openAttachedLink(this.conversationId, deviceId, handlers),
-        undefined,
-        () => this.deviceOnline(deviceId),
-      )
-      this.attachedChannels.set(deviceId, channel)
-    }
-    return channel
-  }
-
-  /** The watch of the conversation's device, the device `deviceId` whose kept files are `files`. */
-  channel(deviceId: string, files: DeviceFiles): WatchChannel {
-    let channel = this.channels.get(deviceId)
-    if (!channel) {
-      channel = new WatchChannel(
-        files,
-        (handlers) => this.openLink(this.conversationId, handlers),
-        undefined,
-        () => this.deviceOnline(deviceId),
-      )
-      this.channels.set(deviceId, channel)
-    }
-    if (this.current?.deviceId !== deviceId) {
-      this.current?.channel.retire()
-      this.current = { deviceId, channel }
-    }
-    return channel
-  }
-
-  /**
-   * The device `deviceId` came online, as a stopped Cloud that started: the
-   * watch of it as the conversation's device or as an attached device, waiting to
-   * connect again or dormant, connects now.
-   */
-  online(deviceId: string): void {
-    this.channels.get(deviceId)?.online()
-    this.attachedChannels.get(deviceId)?.online()
-  }
-
-  /**
-   * The path to the device changed (`packages/web/src/direct/index.ts`): the watch reopens on the other path at once and subscribes again
-   * to what it carries.
-   */
-  move(): void {
-    this.current?.channel.move()
-  }
+/** Name even the primary device, so a delayed subscription cannot land on a different one after a move. */
+export function relayWatchLink(conversation: string, device: string, handlers: WatchLinkHandlers): WatchLink {
+  return laneWatchLink({ kind: 'file_watch', conversation }, handlers, device)
 }
 
 /** Each device's folder dialog watch, for the page's lifetime. */

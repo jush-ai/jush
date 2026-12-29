@@ -6,10 +6,12 @@
  * answer directly goes to the network, the relay, which also answers a
  * version the file no longer has.
  */
+import { watch } from 'vue'
 import { z } from 'zod'
 import { readOpenedSchema } from '../api/generated/web-api'
-import { directRoute } from '.'
-import { ChannelFailed, type DirectPeer, type OperationChannel } from './peer'
+import { directRouteOn, type DirectRoute } from '.'
+import { rawRoute } from './routes'
+import { ChannelFailed, openOn, type DirectPeer, type OperationChannel } from './peer'
 import { rawAnswer, type RawRequest } from './raw'
 
 /** A request the worker hands the page. */
@@ -22,9 +24,6 @@ const rawRequestSchema = z.object({
 
 /** What the worker asks of a body: its next bytes, or to stop. */
 const pullSchema = z.object({ type: z.enum(['pull', 'cancel']) })
-
-/** The raw route's path: `/api/conversations/:id/fs/raw`. */
-const RAW_ROUTE = /^\/api\/conversations\/([^/]+)\/fs\/raw$/
 
 /**
  * Answers the requests the page's service worker hands it, for the page's
@@ -46,9 +45,9 @@ export function answerRawRequests(container: ServiceWorkerContainer): void {
 /** Answers one request on `port`: over the direct channel when the page can, or by sending it to the network. */
 async function serve(request: z.infer<typeof rawRequestSchema>, port: MessagePort): Promise<void> {
   const url = new URL(request.url)
-  const conversation = RAW_ROUTE.exec(url.pathname)?.[1]
+  const target = rawRoute(url.pathname)
   const path = url.searchParams.get('path')
-  const route = conversation ? directRoute(decodeURIComponent(conversation)) : null
+  const route = target ? directRouteOn(target.conversation, target.device) : null
   const peer = route?.device.current()
   if (!route || !peer || !path) {
     port.postMessage({ type: 'network' })
@@ -65,13 +64,17 @@ async function serve(request: z.infer<typeof rawRequestSchema>, port: MessagePor
   let body: OperationChannel<unknown> | null = null
   let length = 0
   try {
-    const answer = await answerOf(peer, route.scope, raw)
+    const answer = await answerOf(peer, route, raw)
     body = answer.body
     length = answer.length
+    if (!route.current()) {
+      body?.close()
+      throw new DOMException('The device changed.', 'AbortError')
+    }
     port.postMessage({ type: 'answer', status: answer.status, headers: answer.headers, body: body !== null })
   } catch (error) {
     if (error instanceof ChannelFailed)
-      route.device.failed()
+      route.device.failed(peer)
     // The relay answers what the channel did not: a version the file no
     // longer has, a refusal, or a channel that failed.
     port.postMessage({ type: 'network' })
@@ -79,7 +82,7 @@ async function serve(request: z.infer<typeof rawRequestSchema>, port: MessagePor
     return
   }
   if (body)
-    pump(body, length, port, () => route.device.failed())
+    pump(body, length, port, () => route.device.failed(peer), route.current)
   else
     port.close()
 }
@@ -87,13 +90,13 @@ async function serve(request: z.infer<typeof rawRequestSchema>, port: MessagePor
 /** The relay's answer to `raw`, and the open channel of its bytes when it sends any. */
 async function answerOf(
   peer: DirectPeer,
-  scope: { conversation: string; cwd: string },
+  route: DirectRoute,
   raw: RawRequest,
 ): Promise<{ status: number; headers: Record<string, string>; body: OperationChannel<unknown> | null; length: number }> {
   // What the file is, its size and version, without its bytes; a version
   // the URL names that it no longer has is refused.
-  const probe = await peer.open(
-    { ...scope, op: 'read', path: raw.path, length: 0, ...(raw.version ? { version: raw.version } : {}) },
+  const probe = await openOn(peer, route,
+    { ...route.scope, op: 'read', path: raw.path, length: 0, ...(raw.version ? { version: raw.version } : {}) },
     readOpenedSchema,
   )
   const file = await probe.answer()
@@ -102,8 +105,8 @@ async function answerOf(
   if (!answer.bytes)
     return { status: answer.status, headers: answer.headers, body: null, length: 0 }
   // The part, of that version only.
-  const read = await peer.open(
-    { ...scope, op: 'read', path: raw.path, offset: answer.bytes.offset, length: answer.bytes.length, version: file.version },
+  const read = await openOn(peer, route,
+    { ...route.scope, op: 'read', path: raw.path, offset: answer.bytes.offset, length: answer.bytes.length, version: file.version },
     readOpenedSchema,
   )
   await read.answer()
@@ -115,34 +118,42 @@ async function answerOf(
  * whether the body ended complete, with all `length` of its bytes, or cut
  * short, which the browser sees as a failed transfer.
  */
-function pump(body: OperationChannel<unknown>, length: number, port: MessagePort, failed: () => void): void {
+function pump(body: OperationChannel<unknown>, length: number, port: MessagePort, failed: () => void, current: () => boolean): void {
   let received = 0
   let pulling = Promise.resolve()
+  let closed = false
+  const close = (type?: 'end' | 'failed') => {
+    if (closed)
+      return
+    closed = true
+    unwatch()
+    body.close()
+    if (type)
+      port.postMessage({ type })
+    port.close()
+  }
+  const unwatch = watch(current, () => close('failed'))
   port.onmessage = (event) => {
     const asked = pullSchema.safeParse(event.data)
     if (!asked.success)
       return
-    if (asked.data.type === 'cancel') {
-      body.close()
-      port.close()
-      return
-    }
+    if (asked.data.type === 'cancel')
+      return close()
     pulling = pulling.then(async () => {
       try {
         const message = await body.next()
-        if (message === null) {
-          port.postMessage({ type: received === length ? 'end' : 'failed' })
+        if (closed)
           return
-        }
-        if (message.kind === 'bytes') {
-          received += message.bytes.length
-          port.postMessage({ type: 'bytes', bytes: message.bytes }, [message.bytes.buffer])
-        }
-        else
-          port.postMessage({ type: 'failed' })
+        if (message === null)
+          return close(received === length ? 'end' : 'failed')
+        if (message.kind !== 'bytes' || received + message.bytes.length > length)
+          return close('failed')
+        received += message.bytes.length
+        port.postMessage({ type: 'bytes', bytes: message.bytes }, [message.bytes.buffer])
       } catch {
-        failed()
-        port.postMessage({ type: 'failed' })
+        if (!closed)
+          failed()
+        close('failed')
       }
     })
   }

@@ -328,9 +328,10 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn watch(&self, scope: Scope, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream {
+    fn watch(&self, scope: Scope, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream {
         let (messages, said) = mpsc::unbounded_channel();
         let watch = PageWatchTask {
+            outside,
             watches: self.watches.clone(),
             cwd: PathBuf::from(&scope.cwd),
             cancel: self.closed.clone(),
@@ -492,6 +493,7 @@ impl InputSource for PageSource {
 /// connection's watches, which the backend's subscriptions share, with the same
 /// numbers.
 struct PageWatchTask {
+    outside: bool,
     watches: Watches,
     cwd: PathBuf,
     cancel: CancellationToken,
@@ -501,7 +503,7 @@ struct PageWatchTask {
 impl PageWatchTask {
     async fn run(self, mut requests: mpsc::UnboundedReceiver<FileWatchRequest>) {
         let (subscriptions, mut reports) = Subscriptions::new(self.watches.clone(), self.cwd.clone());
-        let mut page = PageSubscriptions::new(Some(self.cwd.to_string_lossy().into_owned()));
+        let mut page = PageSubscriptions::new((!self.outside).then(|| self.cwd.to_string_lossy().into_owned()));
         let mut held = Held::default();
         loop {
             let expiry = page.next_expiry();

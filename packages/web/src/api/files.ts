@@ -230,14 +230,19 @@ export interface FileRoutes {
  * A conversation's device file routes: its directory listing, drives, file text
  * and raw bytes, uploads and deletes.
  */
-export function conversationFileRoutes(conversationId: string): Required<FileRoutes> {
+export function deviceFileBase(conversationId: string, deviceId: string): string {
+  return `/conversations/${encodeURIComponent(conversationId)}/devices/${encodeURIComponent(deviceId)}/fs`
+}
+
+export function conversationFileRoutes(conversationId: string, deviceId: string): Required<FileRoutes> {
   const base = `/conversations/${encodeURIComponent(conversationId)}/fs`
   return {
     directory: base,
     drives: `${base}/drives`,
     lists: `${base}/lists`,
     text: `${base}/file`,
-    raw: `${base}/raw`,
+    // A URL can outlive the tree that made it, for example in a download.
+    raw: `${deviceFileBase(conversationId, deviceId)}/raw`,
     upload: `${base}/raw`,
     remove: base,
     search: `${base}/search`,

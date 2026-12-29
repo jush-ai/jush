@@ -116,7 +116,7 @@ pub trait Operations: Send + Sync + 'static {
     /// The page's file watch: its `subscribe`, `unsubscribe` and `renew`
     /// messages come through `requests`, and the watch says what the
     /// relay's would.
-    fn watch(&self, scope: Scope, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream;
+    fn watch(&self, scope: Scope, outside: bool, requests: mpsc::UnboundedReceiver<FileWatchRequest>) -> WatchStream;
     /// Opens a user stream: its output bytes, once it opened.
     fn stream(&self, scope: Scope, request: StreamRequest) -> Answer<ByteStream>;
     /// A `stream` channel of `conversation` opened the user stream `name`.
@@ -442,12 +442,12 @@ async fn carry_out(
                 out.refuse(error).await;
             }
         },
-        ChannelHeader::Watch { .. } => {
+        ChannelHeader::Watch { outside, .. } => {
             if !out.answer(&Opened::new()).await {
                 return;
             }
             let (requests, requested) = mpsc::unbounded_channel();
-            let watch = operations.watch(scope, requested);
+            let watch = operations.watch(scope, outside, requested);
             watch_messages(watch, input, requests, out).await;
         }
         // The peer answers it, and the stream that names it carries it.

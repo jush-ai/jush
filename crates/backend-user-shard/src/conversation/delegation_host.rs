@@ -353,7 +353,7 @@ impl Host {
     }
 
     pub(super) fn returned(&self, id: &ConversationId) {
-        self.0.subagents().forget(id);
+        self.0.subagents().forget_member(id);
         self.0.schedules_changed(id);
     }
 

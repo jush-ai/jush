@@ -779,6 +779,18 @@ export class DeviceFiles implements WatchListener {
     throw new FileBrowserError(failure?.kind ?? 'other', failure?.message)
   }
 
+  /** A binding came back while a view still held the same file. */
+  resume(watch: WatchChannel): void {
+    if (!watch.available())
+      return
+    for (const entry of this.entries.values()) {
+      if (!entry.subscriptions.value.some((subscription) => !subscription.channel))
+        continue
+      if ([...entry.holders].some((holder) => holder.watch === watch))
+        this.subscribe(entry, watch)
+    }
+  }
+
   /**
    * The Device said something of `subscriptions`.
    *
@@ -797,7 +809,14 @@ export class DeviceFiles implements WatchListener {
     const heard = new Set(subscriptions)
     const now = Date.now()
     for (const entry of this.entries.values()) {
-      if (entry.shown === 0 || entry.reading || !entry.subscriptions.value.some((subscription) => heard.has(subscription)))
+      if (!entry.subscriptions.value.some((subscription) => heard.has(subscription)))
+        continue
+      if (entry.subscriptions.value.some((subscription) => !subscription.channel)) {
+        const other = [...entry.holders].reverse().find((holder) => holder.watch?.available())
+        if (other?.watch)
+          this.subscribe(entry, other.watch)
+      }
+      if (entry.shown === 0 || entry.reading)
         continue
       const failed = entry.state.answer === null && entry.state.failure !== null
       // An answer read at no number, as a conversation's workflows while its

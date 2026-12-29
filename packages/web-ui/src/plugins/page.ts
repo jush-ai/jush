@@ -126,10 +126,14 @@ export interface PluginCallOptions {
   signal?: AbortSignal
 }
 
-/**
- * A conversation's files: a product service, whichever page shows them.
- */
+/** Keep the device in a tab's file URL even if it happens to be primary now. */
+export function tabFiles(files: ConversationFileService, device: string | null): FileBrowserSource | undefined {
+  return device === null ? files.tree?.source : files.deviceSource(device)
+}
+
+/** A conversation's files: a product service, whichever page shows them. */
 export interface ConversationFileService {
+  readonly primaryDevice: string | null
   /** The device's file tree and file contents, while the conversation's device is known. */
   readonly tree: { source: FileBrowserSource; root: string; name?: string } | null
   /** The files of `device`, another device the conversation reaches, as its attachment picker reads them. */

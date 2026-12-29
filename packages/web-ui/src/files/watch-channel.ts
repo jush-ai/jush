@@ -181,6 +181,11 @@ export class WatchChannel {
     private readonly deviceOnline: () => boolean = () => true,
   ) {}
 
+  /** Can this view still serve a subscription that lost its other view? */
+  available(): boolean {
+    return this.deviceOnline()
+  }
+
   /** The watch carries `subscription` from now on: subscribed while open, and each time it opens. */
   carry(subscription: Subscription): void {
     subscription.channel = this

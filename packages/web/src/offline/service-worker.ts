@@ -8,6 +8,7 @@ import {
   pushedNotification,
   type NotificationWords,
 } from './notifications'
+import { rawRoute } from '../direct/routes'
 
 /**
  * The page's one service worker, served from the root so that its scope is the
@@ -33,9 +34,6 @@ import {
  */
 
 declare const self: ServiceWorkerGlobalScope
-
-/** The raw file route of a conversation. */
-const RAW_ROUTE = /^\/api\/conversations\/[^/]+\/fs\/raw$/
 
 /** Where a build's hashed files lie, whose names change with their content. */
 const HASHED = '/assets/'
@@ -110,7 +108,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url)
   if (event.request.method !== 'GET' || url.origin !== self.location.origin)
     return
-  if (RAW_ROUTE.test(url.pathname))
+  if (rawRoute(url.pathname))
     event.respondWith(answer(event))
   else if (event.request.mode === 'navigate' && isAppPage(url.pathname))
     event.respondWith(navigate(event))

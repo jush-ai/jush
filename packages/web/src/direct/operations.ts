@@ -6,6 +6,7 @@
  * operation's answer, as the relay's route would give it, unless it sends
  * the operation to the relay (`busy`, `too_large`).
  */
+import { watch } from 'vue'
 import type { Read } from '@jush-ai/web-ui/files/file-cache'
 import type { FileReads } from '@jush-ai/web-ui/files/kept-source'
 import type { FileSearchEvent, FileText, FileUploadOptions } from '@jush-ai/web-ui/files/types'
@@ -13,9 +14,9 @@ import type { OpenUserStream, StreamBytes, UserStream, UserStreamHandlers } from
 import { LiveFrameSplitter, frameKind } from '@jush-ai/web-ui/live/frames'
 import { REFUSED_FRAME } from '@jush-ai/web-ui/live/link'
 import { LIVE_ACK_FRAME, type StreamWatched } from '@jush-ai/protocol'
-import type { WatchLink } from '@jush-ai/web-ui/files/watch-channel'
+import type { OpenWatchLink, WatchLink } from '@jush-ai/web-ui/files/watch-channel'
 import { reconnectNow } from '@jush-ai/web-ui/transport/liveness'
-import { relayWatchLink, watchReceiver, watchText, type OpenConversationWatchLink } from '../conversation/file-watch'
+import { watchReceiver, watchText } from '../conversation/file-watch'
 import { ApiError } from '../api/client'
 import { fileBrowserEntry, fileBrowserError } from '../api/files'
 import { searchEvents } from '../api/file-search'
@@ -32,7 +33,7 @@ import {
   type WriteEnd,
 } from '../api/generated/web-api'
 import type { DirectRoute } from '.'
-import { ChannelFailed, ChannelRefused, relayAnswers, type DirectPeer, type OperationChannel } from './peer'
+import { ChannelFailed, ChannelRefused, openOn, relayAnswers, type DirectPeer, type OperationChannel } from './peer'
 
 /**
  * The relay's answer to a refusal of the runner's: the same code, status
@@ -68,15 +69,38 @@ export async function eitherPath<T>(
   if (!route || !peer)
     return relay()
   try {
-    return await direct(peer, route)
+    const answer = await direct(peer, route)
+    if (!route.current())
+      throw new DOMException('The device changed.', 'AbortError')
+    return answer
   } catch (error) {
+    if (!route.current())
+      throw new DOMException('The device changed.', 'AbortError')
     if (error instanceof ChannelFailed)
-      route.device.failed()
+      route.device.failed(peer)
     if (relayAnswers(error))
       return relay()
     if (error instanceof ChannelRefused)
       throw relayError(error)
     throw error
+  }
+}
+
+/** A fresh description, not a cache lookup: the file must still open on this device. */
+export async function describeDirect(peer: DirectPeer, route: DirectRoute, path: string, signal?: AbortSignal) {
+  signal?.throwIfAborted()
+  const channel = await openOn(peer, route, { ...route.scope, op: 'read', path, length: 0 }, readOpenedSchema, true, signal)
+  const close = () => channel.close()
+  signal?.addEventListener('abort', close, { once: true })
+  try {
+    signal?.throwIfAborted()
+    return await channel.answer()
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
+  } finally {
+    signal?.removeEventListener('abort', close)
+    close()
   }
 }
 
@@ -121,7 +145,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...relay,
     list: (path) =>
       either(async (peer, route) => {
-        const channel = await peer.open({ ...route.scope, op: 'list', path }, listedSchema)
+        const channel = await openOn(peer, route, { ...route.scope, op: 'list', path }, listedSchema)
         const listed = await channel.answer()
         return { value: listed.entries.map(fileBrowserEntry), readAt: listed.readAt }
       }, () => relay.list(path)),
@@ -129,7 +153,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
       ? {
           listDrives: () =>
             either(async (peer, route) => {
-              const channel = await peer.open({ ...route.scope, op: 'drives' }, drivesListedSchema)
+              const channel = await openOn(peer, route, { ...route.scope, op: 'drives' }, drivesListedSchema)
               const listed = await channel.answer()
               return { value: listed.drives, readAt: listed.readAt }
             }, () => relay.listDrives!()),
@@ -143,9 +167,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
             // from a read of none of its bytes.
             describe: (path: string) =>
               either(async (peer, route) => {
-                const channel = await peer.open({ ...route.scope, op: 'read', path, length: 0 }, readOpenedSchema)
-                const { size, modifiedAt, version, readAt } = await channel.answer()
-                channel.close()
+                const { size, modifiedAt, version, readAt } = await describeDirect(peer, route, path)
                 return { value: { size, modifiedAt, version }, readAt }
               }, () => relay.contents!.describe(path)),
           },
@@ -158,7 +180,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
               const text: ChannelHeader = held === null
                 ? { ...route.scope, op: 'text', path }
                 : { ...route.scope, op: 'text', path, version: held }
-              const channel = await peer.open(text, textOpenedSchema)
+              const channel = await openOn(peer, route, text, textOpenedSchema)
               const opened = await channel.answer()
               if (opened.unchanged)
                 return { unchanged: true, readAt: opened.readAt }
@@ -171,7 +193,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
       ? {
           createDirectory: (path: string, signal?: AbortSignal) =>
             either(async (peer, route) => {
-              const channel = await peer.open({ ...route.scope, op: 'mkdir', path }, openedSchema)
+              const channel = await openOn(peer, route, { ...route.scope, op: 'mkdir', path }, openedSchema, true, signal)
               await channel.answer()
             }, () => relay.createDirectory!(path, signal)),
         }
@@ -180,7 +202,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
       ? {
           remove: (path: string, signal?: AbortSignal) =>
             either(async (peer, route) => {
-              const channel = await peer.open({ ...route.scope, op: 'delete', path }, openedSchema)
+              const channel = await openOn(peer, route, { ...route.scope, op: 'delete', path }, openedSchema, true, signal)
               await channel.answer()
             }, () => relay.remove!(path, signal)),
         }
@@ -220,7 +242,7 @@ async function* searchEitherPath(
   let abort = () => {}
   try {
     opened = await eitherPath<OperationChannel<unknown> | null>(routeOf, async (peer, route) => {
-      const channel = await peer.open({ ...route.scope, op: 'search', root, query: { text } }, openedSchema, true, signal)
+      const channel = await openOn(peer, route, { ...route.scope, op: 'search', root, query: { text } }, openedSchema, true, signal)
       // An abort while the runner answers closes the channel too.
       abort = () => channel.close()
       signal.addEventListener('abort', abort, { once: true })
@@ -279,7 +301,7 @@ async function writeFile(
   options: FileUploadOptions,
 ): Promise<void> {
   options.signal.throwIfAborted()
-  const channel = await peer.open({ ...route.scope, op: 'write', path, replace: options.replace }, openedSchema)
+  const channel = await openOn(peer, route, { ...route.scope, op: 'write', path, replace: options.replace }, openedSchema, true, options.signal)
   const abort = () => channel.close()
   options.signal.addEventListener('abort', abort, { once: true })
   try {
@@ -354,10 +376,16 @@ export function directStream(routeOf: RouteOf, name: string, relay: OpenUserStre
     else
       stream = openDirect(peer, route, name, handlers, end, refused)
     // The choice changed: this view ends, and reopens at once on the other path.
-    const stopMoving = route?.device.onChange(() => {
+    const move = () => {
       end('moved')
       reconnectNow()
-    }) ?? (() => {})
+    }
+    const choice = route?.device.onChange(move)
+    const binding = watch(route ? route.current : () => routeOf() !== null, move)
+    function stopMoving() {
+      choice?.()
+      binding?.()
+    }
     return {
       send: (bytes) => stream.send(bytes),
       watched(now) {
@@ -384,8 +412,8 @@ export function directStream(routeOf: RouteOf, name: string, relay: OpenUserStre
  *   another frame.
  *
  * A live peer that cannot be made, or a refusal, leaves the view to the relay;
- * bytes sent before the channels open wait for them. A channel that fails sets
- * the device's choice to `relay`, where the view reopens; closing the view
+ * bytes sent before the channels open wait for them. A channel that fails
+ * ends only the live peer, not the file peer. Closing the view
  * closes its channels, opening ones included.
  */
 function openLive(
@@ -427,41 +455,35 @@ function openLive(
         refused(queued.splice(0))
       return
     }
-    // A channel of the live peer failed: the relay is the choice, which ends
-    // this view as `moved`. A channel the view's own close ended did not fail.
+    // The view's own close isn't a failure, nor is a live failure a file failure.
     const failed = () => {
       if (closed)
         return
       route.live.failed(peer)
-      route.device.failed()
-      if (!closed)
-        finish('direct_failed')
+      finish('direct_failed')
     }
     if (closed)
       return
     try {
-      const opened = await peer.open({ op: 'video' }, videoOpenedSchema, false, opening.signal)
+      const opened = await openOn(peer, route, { op: 'video' }, videoOpenedSchema, false, opening.signal)
       channels.push(opened)
       if (closed)
         return close()
       const { id } = await opened.answer()
       video = opened
-      const stream = await peer.open({ ...route.scope, op: 'stream', stream: name, video: id }, openedSchema, true, opening.signal)
+      const stream = await openOn(peer, route, { ...route.scope, op: 'stream', stream: name, video: id }, openedSchema, true, opening.signal)
       channels.push(stream)
       if (closed)
         return close()
       await stream.answer()
       control = stream
     } catch (error) {
-      if (error instanceof ChannelRefused && !closed) {
+      if (!closed && route.current()) {
+        if (error instanceof ChannelFailed)
+          route.live.failed(peer)
         close()
         refused(queued.splice(0))
-        return
       }
-      if (error instanceof ChannelFailed)
-        failed()
-      else if (!closed)
-        finish('direct_failed')
       return
     }
     send = (bytes) => {
@@ -548,11 +570,12 @@ function openDirect(
   let send: ((bytes: StreamBytes) => void) | null = null
   let watched = true
   let sayWatched: (() => void) | null = null
-  let close = () => {}
+  const opening = new AbortController()
+  let close = () => opening.abort()
   void (async () => {
     let channel: OperationChannel<Opened> | undefined
     try {
-      channel = await peer.open({ ...route.scope, op: 'stream', stream: name }, openedSchema)
+      channel = await openOn(peer, route, { ...route.scope, op: 'stream', stream: name }, openedSchema, true, opening.signal)
       close = () => channel?.close()
       if (closed) {
         channel.close()
@@ -564,8 +587,8 @@ function openDirect(
         refused(queued.splice(0))
         return
       }
-      if (error instanceof ChannelFailed)
-        route.device.failed()
+      if (!closed && error instanceof ChannelFailed)
+        route.device.failed(peer)
       end('direct_failed')
       return
     }
@@ -588,7 +611,8 @@ function openDirect(
           handlers.data(message.bytes)
       }
     } catch {
-      route.device.failed()
+      if (!closed)
+        route.device.failed(peer)
       end('direct_failed')
     }
   })()
@@ -616,19 +640,20 @@ function openDirect(
  * A conversation's file watch over either path: a `watch` channel while the
  * choice is `direct` as it opens, which carries the relay's messages, and
  * the relay's lane otherwise or when the runner refuses it. The watch
- * moves when the choice changes (`ConversationWatch.move`).
+ * moves when the choice changes, even if it started on the relay.
  */
-export const directWatchLink = (routeOf: RouteOf): OpenConversationWatchLink => (conversationId, handlers) => {
+export const directWatchLink = (routeOf: RouteOf, relay: OpenWatchLink): OpenWatchLink => (handlers) => {
   const route = routeOf()
   const peer = route?.device.current()
   if (!route || !peer)
-    return relayWatchLink(conversationId, handlers)
+    return relay(handlers)
   let closed = false
   let link: WatchLink | null = null
   const queued: Parameters<WatchLink['send']>[0][] = []
+  const opening = new AbortController()
   void (async () => {
     try {
-      const channel = await peer.open({ ...route.scope, op: 'watch' }, openedSchema)
+      const channel = await openOn(peer, route, { ...route.scope, op: 'watch', ...(!route.primary && { outside: true }) }, openedSchema, true, opening.signal)
       link = {
         // A message lost with a failing channel is sent again on the next connection.
         send: (request) => void channel.sendText(watchText(request)).catch(() => {}),
@@ -656,11 +681,11 @@ export const directWatchLink = (routeOf: RouteOf): OpenConversationWatchLink => 
     } catch (error) {
       if (error instanceof ChannelRefused && !closed) {
         // The runner refused the watch: the relay serves it.
-        link = relayWatchLink(conversationId, handlers)
+        link = relay(handlers)
         return
       }
-      if (error instanceof ChannelFailed)
-        route.device.failed()
+      if (!closed && error instanceof ChannelFailed)
+        route.device.failed(peer)
     }
     if (!closed)
       handlers.closed()
@@ -674,6 +699,7 @@ export const directWatchLink = (routeOf: RouteOf): OpenConversationWatchLink => 
     },
     close() {
       closed = true
+      opening.abort()
       link?.close()
     },
   }

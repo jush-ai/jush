@@ -39,7 +39,7 @@ import { sharedHistory } from './history'
 import { galleryHistory } from './browser-history'
 import { browserPlugin, galleryPageHost } from './plugins'
 import { galleryWidgets } from './widgets'
-import { galleryDevices } from './devices'
+import { GALLERY_DEVICE, galleryDevices } from './devices'
 
 /**
  * The gallery project as the tab kinds read a conversation's files.
@@ -55,6 +55,7 @@ export function galleryFiles(
   // The other checkout's working tree, made once a view shows it.
   let slot: ChangeSetSource | null = null
   return {
+    primaryDevice: GALLERY_DEVICE,
     tree: { source: project.source, root: project.root },
     // The gallery's other devices hold the same project, at the same place.
     deviceSource: () => project.source,

@@ -23,6 +23,16 @@ pub(crate) const MEMBERS: &str = "(SELECT sc.*, r.caller_id, r.caller_round, r.o
     FROM members sc LEFT JOIN subagent_rounds r ON r.conversation_id = sc.conversation_id
       AND sc.started_at IS NOT NULL AND r.round = sc.round)";
 
+// Device access and the pages told when that access changes stop at the
+// same private root. The two expressions are column names or parameters.
+fn private_parents(parent: &str, root: &str) -> String {
+    format!("WITH RECURSIVE parents(id) AS (
+        SELECT {parent} UNION
+        SELECT s.private_parent_id FROM subagent_conversations s JOIN parents p ON s.conversation_id = p.id
+        WHERE p.id != {root}
+      ) SELECT id FROM parents WHERE id IS NOT NULL")
+}
+
 /// An enrollment cuts off the worker and its private team. The starting
 /// point can be a middle member, so queries that require an actual root
 /// also check `private_root` on the matching rows. Both cross joins keep
@@ -348,12 +358,20 @@ pub(crate) fn subagent_by_id_in(
 }
 
 pub(crate) fn live_in(connection: &Connection, user_id: &UserId) -> Result<Vec<SubagentConversationRecord>, StorageError> {
-    let mut stmt = connection.prepare(&format!(
-        "SELECT sc.* FROM {MEMBERS} sc
-         JOIN conversations c ON c.id = sc.conversation_id
-         WHERE c.user_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL"
+    live_members(connection, "JOIN conversations c ON c.id = sc.conversation_id WHERE c.user_id = ?1", user_id.as_str())
+}
+
+pub(crate) fn live_in_project(connection: &Connection, project: &ProjectId) -> Result<Vec<SubagentConversationRecord>, StorageError> {
+    let mut live = live_members(connection, "WHERE sc.project_id = ?1", project.as_str())?;
+    live.sort_by_key(|member| std::cmp::Reverse((member.number, member.started_at)));
+    Ok(live)
+}
+
+fn live_members(connection: &Connection, scope: &str, id: &str) -> Result<Vec<SubagentConversationRecord>, StorageError> {
+    let mut stmt = connection.prepare_cached(&format!(
+        "SELECT sc.* FROM {MEMBERS} sc {scope} AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL"
     ))?;
-    let mut rows = stmt.query([user_id.as_str()])?;
+    let mut rows = stmt.query([id])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         out.push(subagent_row(row)?);
@@ -725,6 +743,48 @@ impl ControlService {
         .await
     }
 
+    /// A private assignment changes the roster of each ancestor, even when
+    /// the intervening conversations have no live session on this shard.
+    pub async fn private_ancestors(
+        &self, parent: ConversationId, root: ConversationId,
+    ) -> Result<Vec<ConversationId>, StorageError> {
+        self.read(move |db, _| {
+            let mut stmt = db.prepare_cached(&private_parents("?1", "?2"))?;
+            stmt.query_map(params![parent.as_str(), root.as_str()], |row| row.get::<_, String>(0))?
+                .map(|row| decode(TABLE, "private_parent_id", ConversationId::try_from(row?)))
+                .collect()
+        }).await
+    }
+
+    /// Resolves the live placements in one read, in the order the shard
+    /// holds them. Walk up only as far as the private root: a shared worker's
+    /// former parent cannot borrow the devices of its private children.
+    pub async fn live_placements(
+        &self,
+        owner: UserId,
+        ancestor: ConversationId,
+        ids: Vec<ConversationId>,
+    ) -> Result<Vec<Option<(SubagentConversationRecord, super::conversation_index::ExecutionTarget)>>, StorageError> {
+        self.read(move |connection, _| {
+            let parents = private_parents("sc.private_parent_id", "sc.private_root");
+            let mut statement = connection.prepare_cached(&format!(
+                "SELECT sc.*, c.target_kind, c.target_device_id, c.target_path,
+                        c.target_project_id, c.target_worktree_name, c.target_worktree_path
+                 FROM {MEMBERS} sc JOIN conversations c ON c.id = sc.conversation_id
+                 WHERE sc.conversation_id = ?1 AND c.user_id = ?2 AND c.archived_at IS NULL
+                   AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL
+                   AND NOT sc.enrolled AND sc.source != 'unproven' AND sc.private_root IS NOT NULL
+                   AND (sc.private_root = ?3 OR ?3 IN ({parents}))"
+            ))?;
+            ids.iter().map(|id| {
+                let mut rows = statement.query(params![id.as_str(), owner.as_str(), ancestor.as_str()])?;
+                let Some(row) = rows.next()? else { return Ok(None) };
+                let target = super::selection::execution_target(connection, &owner, id, &target_row(row)?)?;
+                Ok(Some((subagent_row(row)?, target)))
+            }).collect()
+        }).await
+    }
+
     /// One view for list and addressing. Shared workers are visible to
     /// pool peers; their private branches are not. Don't filter finished
     /// work before deciding whether a number is ambiguous.
@@ -1071,21 +1131,11 @@ impl ControlService {
         }).await
     }
 
-    /// Lists all currently running subagent conversations owned by `project_id`,
-    /// ordered by `number DESC` (for orderly shutdown on pool switch/leave or
-    /// project deletion).
+    /// Live assignments of this project, including its private members.
     pub async fn running_subagents_for_project(
-        &self,
-        project_id: ProjectId,
-    ) -> Result<Vec<ListedSubagent>, StorageError> {
-        self.call(move |connection, _| {
-            listed_in(
-                connection,
-                "sc.project_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL ORDER BY sc.number DESC, sc.started_at DESC",
-                [project_id.as_str()],
-            )
-        })
-        .await
+        &self, project: ProjectId,
+    ) -> Result<Vec<SubagentConversationRecord>, StorageError> {
+        self.call(move |db, _| live_in_project(db, &project)).await
     }
 
     /// Returns `(running_ids, history_count)` for every non-deleted project of

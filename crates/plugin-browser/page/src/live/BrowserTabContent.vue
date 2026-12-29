@@ -10,7 +10,7 @@ import { LiveNote } from '@jush-ai/plugin-sdk'
 import { ProgressLine } from '@jush-ai/plugin-sdk'
 import { RegionStatus } from '@jush-ai/plugin-sdk'
 import { Tooltip } from '@jush-ai/plugin-sdk'
-import { PaneReading, downloadProgress, downloadUrl, formatByteRatio, formatBytes, usePage, usePaneReady, usePaneWaiting } from '@jush-ai/plugin-sdk'
+import { PaneReading, downloadProgress, downloadUrl, fileIntent, formatByteRatio, formatBytes, tabFiles, usePage, usePaneReady, usePaneWaiting } from '@jush-ai/plugin-sdk'
 import { clientPlatform } from '@jush-ai/utils'
 import type { LiveDownload } from '../generated/plugin'
 import LiveView from './LiveView.vue'
@@ -41,6 +41,7 @@ import { BLANK_PAGE, deviceSnap, panelReport, panelSize, viewportChoices, type P
  */
 const props = defineProps<{
   conversation: string
+  device: string | null
   /** The conversation's browser, which the plugin's store keeps. */
   session: BrowserTabsController
   tabId: string
@@ -228,7 +229,7 @@ function downloadDetail(download: LiveDownload): string {
 
 /** Save: the file goes from the device to the user's computer through the file route, as Download does in Files. */
 function save(download: LiveDownload): void {
-  const contents = files(props.conversation).tree?.source.contents
+  const contents = tabFiles(files(props.conversation), props.device)?.contents
   if (!contents) {
     errors.report(t('failures.saveDownload'), new Error(t('failures.deviceFilesUnreachable')))
     return
@@ -239,7 +240,8 @@ function save(download: LiveDownload): void {
 /** Show in Files: the file the browser saved, on the device. */
 function showInFiles(download: LiveDownload): void {
   bubble.value = false
-  intents.open(props.conversation, { intent: 'file', payload: { path: download.path } })
+  const device = props.device === files(props.conversation).primaryDevice ? undefined : props.device ?? undefined
+  intents.open(props.conversation, fileIntent({ path: download.path, device }))
 }
 
 /** Stop, on the bound tab; a refusal is a toast. */

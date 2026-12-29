@@ -174,7 +174,7 @@ impl dyn DeviceShard + '_ {
         binding: &ResidentBinding,
         cancel: &CancellationToken,
     ) -> Result<UserStream, StreamError> {
-        let access = self.admit_stream(id, device, Attention::Watches, cancel).await?;
+        let access = self.stream_for(id, device, Attention::Watches, cancel, crate::access::Reach::Page).await?;
         let request = self
             .resident_request(&access.conversation, &access.admitted, binding, None)
             .await?;
@@ -257,7 +257,7 @@ impl dyn DeviceShard + '_ {
         };
         // Registered with the conversation's transfers until the answer is
         // in, so a transition ends the call.
-        let access = self.admit_stream(id, device, attention, cancel).await?;
+        let access = self.stream_for(id, device, attention, cancel, crate::access::Reach::Page).await?;
         let request = self
             .resident_request(
                 &access.conversation,

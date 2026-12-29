@@ -65,6 +65,7 @@ export function browserTabKind(store: BrowserStore): TabKind<BrowserTabData, Bro
       onBeforeUnmount(() => watched.end())
       return () => h(BrowserTabContent, {
         conversation: props.conversation,
+        device: props.device,
         session: watched.session.tabs,
         tabId: props.tabId,
         data: props.data,

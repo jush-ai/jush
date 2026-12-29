@@ -43,8 +43,8 @@ export interface DeviceDirectDeps {
   connect(signal: AbortSignal): Promise<DirectPeer>
   /** Calls `run` after `ms`, unless the answer is called first. */
   after(ms: number, run: () => void): () => void
-  /** A peer connected, which Automatic measures to decide (`packages/web/src/direct/measure.ts`). */
-  connected(): void
+  /** A new peer or a rejected peer in use again needs a measurement. */
+  measure(): void
 }
 
 /** What the page shows of a device's path. */
@@ -78,7 +78,7 @@ export class DeviceDirect {
   /** The device's route. */
   private route: DeviceRoute = 'automatic'
   /** Automatic found the direct path the slower one (`measure.ts`). */
-  private slower = false
+  private rejectedAt: number | null = null
   private readonly listeners = new Set<(choice: Choice) => void>()
 
   constructor(
@@ -93,6 +93,8 @@ export class DeviceDirect {
 
   /** The connected peer, while the choice is `direct`. */
   current(): DirectPeer | null {
+    if (this.route === 'automatic' && this.peer && this.rejectedAt !== null && Date.now() - this.rejectedAt >= RETRY_MS[0])
+      this.deps.measure()
     return this.state.choice === 'direct' ? this.peer : null
   }
 
@@ -154,7 +156,7 @@ export class DeviceDirect {
 
   /** What Automatic found of the paths: whether the direct one is the slower one now. */
   setSlower(slower: boolean): void {
-    this.slower = slower
+    this.rejectedAt = slower ? Date.now() : null
     this.choose()
   }
 
@@ -177,9 +179,8 @@ export class DeviceDirect {
    * A channel of the peer failed: the choice is `relay` at once, and the
    * page tries again later.
    */
-  failed(): void {
-    const peer = this.peer
-    if (!peer)
+  failed(peer = this.peer): void {
+    if (!peer || peer !== this.peer)
       return
     this.lost(peer)
     peer.close()
@@ -233,10 +234,10 @@ export class DeviceDirect {
         this.peer = peer
         this.state.peer = true
         // A new peer is used at once, before its measurement ends.
-        this.slower = false
+        this.rejectedAt = null
         this.choose()
         void peer.closed.then(() => this.lost(peer))
-        this.deps.connected()
+        this.deps.measure()
       },
       (error: unknown) => {
         if (this.attempt !== attempt)
@@ -279,7 +280,7 @@ export class DeviceDirect {
 
   /** The choice the peer, the route and Automatic's finding make. */
   private choose(): void {
-    const usable = this.peer !== null && (this.route === 'direct' || !this.slower)
+    const usable = this.peer !== null && (this.route === 'direct' || this.rejectedAt === null)
     this.set(usable ? 'direct' : 'relay')
   }
 

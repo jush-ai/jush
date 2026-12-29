@@ -374,6 +374,10 @@ pub enum ChannelHeader {
         conversation: String,
         #[garde(length(min = 1), custom(without_nul))]
         cwd: String,
+        /// Outside a working tree, including a home directory on a second device.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[garde(skip)]
+        outside: bool,
     },
 }
 
@@ -392,7 +396,7 @@ impl ChannelHeader {
         | Self::Mkdir { conversation, cwd, .. }
         | Self::Delete { conversation, cwd, .. }
         | Self::Search { conversation, cwd, .. }
-        | Self::Watch { conversation, cwd }) = self
+        | Self::Watch { conversation, cwd, .. }) = self
         else {
             return None;
         };

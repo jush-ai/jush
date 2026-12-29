@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
-import { Toolbar, downloadUrl, usePage, type ToolbarAction } from '@jush-ai/plugin-sdk'
+import { Toolbar, downloadUrl, tabFiles, usePage, type ToolbarAction } from '@jush-ai/plugin-sdk'
 import DeviceView from './DeviceView.vue'
 import { drawsWebgl } from './webgl'
 import type { MobileDevicesController } from './controller'
@@ -23,6 +23,7 @@ import { t } from '../locales/text'
  */
 const props = defineProps<{
   conversation: string
+  device: string | null
   /** The conversation's simulators, which the plugin's store keeps. */
   session: MobileDevicesController
   tabId: string
@@ -72,7 +73,7 @@ const hinge = computed(() => device.fold?.kind === 'hinge' && drawsWebgl() ? dev
 /** Where the page reads the device's 3D body: the file on the runner's device, through its files. */
 const bodyUrl = computed(() => {
   const body = hinge.value?.body
-  return body ? files(props.conversation).tree?.source.contents?.url(body) ?? null : null
+  return body ? tabFiles(files(props.conversation), props.device)?.contents?.url(body) ?? null : null
 })
 
 /** The file a control left on the runner's device goes to the user's computer, as a download does. */
@@ -80,7 +81,7 @@ function save(path: string | null): void {
   if (!path) {
     return
   }
-  const contents = files(props.conversation).tree?.source.contents
+  const contents = tabFiles(files(props.conversation), props.device)?.contents
   if (!contents) {
     errors.report(t('failures.save'), new Error(t('failures.deviceFilesUnreachable')))
     return

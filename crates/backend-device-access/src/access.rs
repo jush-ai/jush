@@ -585,6 +585,7 @@ impl ConversationDevice {
 /// file lease, then the Cloud's admission.
 pub struct Admitted {
     pub device: ConversationDevice,
+    pub(crate) borrowed: Option<CancellationToken>,
     /// The Cloud's device and the conversation's directory there, which a
     /// read makes once it let go of the file gate.
     unmade: Option<(DeviceId, String)>,
@@ -738,9 +739,17 @@ impl<'a> Waits<'a> {
     }
 }
 
+/// Only a request from the user's page can borrow a private descendant's device.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Work,
+    Page,
+}
+
 /// The device an operation reaches, before any Cloud admission.
 struct Selected {
     device: DeviceRecord,
+    borrowed: Option<CancellationToken>,
     root: String,
     /// The directory as the conversation's target stores it, which its device
     /// creates and names on its first use over a connection
@@ -833,10 +842,9 @@ impl dyn DeviceShard + '_ {
         cancel: &CancellationToken,
         operation: impl AsyncFnOnce(&ConversationDevice) -> T,
     ) -> Result<T, DeviceAccessError> {
-        let admitted = self.admit_device(id, device, Waits::request(cancel).reading()).await?;
-        let output = operation(&admitted.device).await;
-        drop(admitted);
-        Ok(output)
+        let admitted = self.admit_for(id, device, Waits::request(cancel).reading(), Reach::Page).await?;
+        let waits = Waits { ended: admitted.borrowed.as_ref(), ..Waits::request(cancel) };
+        waits.wait(operation(&admitted.device)).await
     }
 
     /// Runs `operation` once on the conversation's device as a request the user
@@ -852,16 +860,14 @@ impl dyn DeviceShard + '_ {
         cancel: &CancellationToken,
         operation: impl AsyncFnOnce(&ConversationDevice) -> T,
     ) -> Result<T, DeviceAccessError> {
-        let Admitted { device: admitted, unmade, _files, _cloud } =
-            self.admit_device(id, device, Waits::request(cancel).reading()).await?;
+        let Admitted { device: admitted, unmade, borrowed, _files, _cloud } =
+            self.admit_for(id, device, Waits::request(cancel).reading(), Reach::Page).await?;
         drop(_files);
         if let Some((device, root)) = unmade {
             self.make_cloud_directory(id, &device, &root, &admitted).await;
         }
-        let output = operation(&admitted).await;
-        drop(admitted);
-        drop(_cloud);
-        Ok(output)
+        let waits = Waits { ended: borrowed.as_ref(), ..Waits::request(cancel) };
+        waits.wait(operation(&admitted)).await
     }
 
     /// Admits an operation on the conversation's device (§ device operations):
@@ -873,6 +879,16 @@ impl dyn DeviceShard + '_ {
         id: &ConversationId,
         device: Option<&DeviceId>,
         waits: Waits<'_>,
+    ) -> Result<Admitted, DeviceAccessError> {
+        self.admit_for(id, device, waits, Reach::Work).await
+    }
+
+    pub(crate) async fn admit_for(
+        &self,
+        id: &ConversationId,
+        device: Option<&DeviceId>,
+        waits: Waits<'_>,
+        reach: Reach,
     ) -> Result<Admitted, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
@@ -887,7 +903,7 @@ impl dyn DeviceShard + '_ {
             if let Some(reason) = waiting.as_ref().and_then(HeldWait::failed) {
                 return Err(DeviceError::new(DeviceErrorKind::Unavailable, reason).into());
             }
-            let mut selected = self.select_device(&record.id, device, true, waits.agent, waits.unreached).await?;
+            let mut selected = self.select_device(&record.id, device, true, waits, reach).await?;
             // A read of a Cloud conversation's directory makes it, once the
             // gate is let go (`with_unheld_device`).
             let unmade = (!waits.creates && matches!(selected.typed, Some(TypedDirectory::Cloud(_))))
@@ -958,6 +974,7 @@ impl dyn DeviceShard + '_ {
             self.track_idle(&record.id);
             return Ok(Admitted {
                 device: admitted,
+                borrowed: selected.borrowed,
                 unmade,
                 _files: files,
                 _cloud: cloud,
@@ -987,11 +1004,22 @@ impl dyn DeviceShard + '_ {
         attention: Attention,
         cancel: &CancellationToken,
     ) -> Result<StreamAccess, DeviceAccessError> {
+        self.stream_for(id, device, attention, cancel, Reach::Work).await
+    }
+
+    pub(crate) async fn stream_for(
+        &self,
+        id: &ConversationId,
+        device: Option<&DeviceId>,
+        attention: Attention,
+        cancel: &CancellationToken,
+        reach: Reach,
+    ) -> Result<StreamAccess, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
         // As for a file transfer: no await between the check and the
         // registration.
-        let open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
+        let mut open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
         let waits = Waits::until_ended(cancel, &open.ended);
         let purpose = match attention {
             Attention::Watches | Attention::Operates => Purpose::Demand,
@@ -1000,7 +1028,7 @@ impl dyn DeviceShard + '_ {
         let mut waited_for_return = false;
         let (files, mut selected) = loop {
             let files = waits.wait(slot.files.enter(purpose)).await?;
-            let selected = self.select_device(&record.id, device, false, false, false).await?;
+            let selected = self.select_device(&record.id, device, false, waits, reach).await?;
             match self.returning(&selected.device.id) {
                 Some(rest) if !waited_for_return => {
                     drop(files);
@@ -1015,6 +1043,7 @@ impl dyn DeviceShard + '_ {
         }
         // A detach of its device ends it.
         open.bind(&selected.device.id).map_err(|_| Refusal::Busy)?;
+        open.until(self, selected.borrowed.as_ref())?;
         // A stream shows what the conversation's work left: it makes no
         // directory.
         selected.typed = None;
@@ -1086,8 +1115,8 @@ impl dyn DeviceShard + '_ {
         id: &ConversationId,
         device: Option<&DeviceId>,
         allocate: bool,
-        agent: bool,
-        unreached: bool,
+        waits: Waits<'_>,
+        reach: Reach,
     ) -> Result<Selected, DeviceAccessError> {
         let control = self.control();
         let record = self.owned_conversation(id).await?;
@@ -1095,6 +1124,7 @@ impl dyn DeviceShard + '_ {
             return Err(Refusal::Archived.into());
         }
         let target = self.resolve_target(&record).await?;
+        let mut borrowed = None;
         let named = match device {
             None => None,
             Some(device) => {
@@ -1106,7 +1136,16 @@ impl dyn DeviceShard + '_ {
                 match reached {
                     Some(reached) => Some(reached),
                     // Its owner is checked below, as every device's is.
-                    None if unreached => Some(ReachableDevice {
+                    None if reach == Reach::Page => {
+                        borrowed = Some(self.page_placement(&record, device).await?.ok_or(Refusal::NotAttached)?);
+                        Some(ReachableDevice {
+                            name: String::new(),
+                            device: device.clone(),
+                            path: self.devices().home(device).ok_or(Refusal::HomeUnknown)?,
+                            role: DeviceRole::Agent,
+                        })
+                    }
+                    None if waits.unreached => Some(ReachableDevice {
                         name: String::new(),
                         device: device.clone(),
                         path: String::new(),
@@ -1140,7 +1179,7 @@ impl dyn DeviceShard + '_ {
             // A subagent's own device starts its shells where the device does,
             // whatever the device is to the conversation now, and its jobs
             // wait for the device as the primary device's do.
-            Some(_) if agent => (self.devices().home(&device.id).unwrap_or_default(), None, true),
+            Some(_) if waits.agent => (self.devices().home(&device.id).unwrap_or_default(), None, true),
             Some(other) if other.role != DeviceRole::Primary => (other.path, None, false),
             _ => {
                 let typed = match (&target, &record.target) {
@@ -1164,6 +1203,7 @@ impl dyn DeviceShard + '_ {
         };
         Ok(Selected {
             device,
+            borrowed,
             root,
             typed,
             primary,

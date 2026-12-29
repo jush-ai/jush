@@ -110,6 +110,14 @@ impl DeviceShard for Shard {
             .collect()
     }
 
+    fn page_placement<'a>(
+        &'a self,
+        owner: &'a jush_backend_database::conversation_index::ConversationRecord,
+        device: &'a DeviceId,
+    ) -> LocalBoxFuture<'a, Result<Option<tokio_util::sync::CancellationToken>, jush_backend_database::StorageError>> {
+        Box::pin(self.page_placement_on(owner, device))
+    }
+
     fn agent_changes(&self, conversation: &ConversationId) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.agent.tree(&root_of(conversation)).map(|tree| tree.changes())
     }

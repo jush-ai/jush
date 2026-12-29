@@ -43,6 +43,12 @@ export function executionFor(conversation: Pick<Conversation, 'target' | 'cwd'>)
   }
 }
 
+type BoundDevice = SessionDevice & {
+  cwd: string | null
+  /** The private assignment that lends the device, unless it is already attached. */
+  loan?: string
+}
+
 /**
  * The devices the conversation reaches as its windows name them, as its
  * device access admits them: its primary device first, then the attached ones
@@ -53,28 +59,33 @@ export function executionFor(conversation: Pick<Conversation, 'target' | 'cwd'>)
  */
 export function sessionDevices(
   conversation: Pick<Conversation, 'target' | 'cwd' | 'attachedDevices' | 'subagents'>,
-): SessionDevice[] {
+): BoundDevice[] {
   const execution = executionFor(conversation)
   const devices = useProduct().snapshot?.devices ?? []
   const cloud = cloudDeviceIn(devices)?.id
-  const listed: SessionDevice[] = execution.deviceId === null
+  const listed: BoundDevice[] = execution.deviceId === null
     ? []
-    : [{ id: execution.deviceId, name: execution.name, primary: true, offline: execution.kind === 'device' && execution.state === 'offline' }]
+    : [{ id: execution.deviceId, name: execution.name, primary: true, offline: execution.kind === 'device' && execution.state === 'offline', cwd: execution.path }]
   for (const attached of conversation.attachedDevices.shown.value ?? []) {
     if (listed.some((device) => device.id === attached.deviceId)) {
       continue
     }
     const device = devices.find((each) => each.id === attached.deviceId)
     const offline = attached.deviceId !== cloud && (device?.state ?? 'offline') === 'offline'
-    listed.push({ id: attached.deviceId, name: attached.name, primary: false, offline })
+    listed.push({ id: attached.deviceId, name: attached.name, primary: false, offline, cwd: attached.cwd ?? device?.home ?? null })
   }
   for (const agent of conversation.subagents) {
-    if (agent.device === null || !isSubagentRunning(agent.phase) || listed.some((device) => device.id === agent.device)) {
+    const id = agent.deviceId
+    if (!id || !isSubagentRunning(agent.phase) || listed.some((device) => device.id === id))
       continue
-    }
-    const device = devices.find((each) => each.id === agent.device)
-    const offline = agent.device !== cloud && (device?.state ?? 'offline') === 'offline'
-    listed.push({ id: agent.device, name: device?.name ?? agent.device, primary: false, offline })
+    const device = devices.find((each) => each.id === id)
+    if (!device)
+      continue
+    // A device shared by several agents has one binding, not any one agent's working directory.
+    listed.push({
+      id, name: device.name, primary: false, offline: id !== cloud && device.state === 'offline',
+      cwd: device.home ?? null, loan: `${agent.id}:${agent.lifetime}:${agent.round}`,
+    })
   }
   return listed
 }

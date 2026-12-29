@@ -140,8 +140,9 @@ pub(crate) struct SubagentRuntime {
     /// `member -> (private root, private parent)`
     /// for synchronous status propagation when a subagent tree changes phase.
     parents: RefCell<HashMap<ConversationId, (Option<ConversationId>, Option<ConversationId>)>>,
-    /// Currently running non-pool subagents grouped by `root_conversation_id`.
-    live_by_root: RefCell<HashMap<ConversationId, HashSet<ConversationId>>>,
+    /// A page's use of a private descendant's device lasts at most as long
+    /// as this assignment at this placement. Dropping its guard ends that use.
+    live_by_root: RefCell<HashMap<ConversationId, HashMap<ConversationId, tokio_util::sync::DropGuard>>>,
     /// Only the current assignment waits. Old children may outlive it.
     current: RefCell<HashMap<ConversationId, (u64, String)>>,
     waiting: RefCell<HashMap<RoundId, HashSet<RoundId>>>,
@@ -181,10 +182,19 @@ impl SubagentRuntime {
     /// Install a single committed view without awaiting between rows.
     pub(super) fn replace_roster(&self, roster: Roster) -> Vec<SubagentConversationRecord> {
         self.live_pool_workers.borrow_mut().clear();
-        self.live_by_root.borrow_mut().clear();
-        self.current.borrow_mut().clear();
+        let mut previous = self.live_by_root.take();
+        let rounds = self.current.take();
         self.waiting.borrow_mut().clear();
-        for member in &roster.live { self.remember_subagent(member) }
+        // An unrelated device or project can trigger reconciliation. Keep
+        // the loan only for the same assignment under the same private root.
+        for member in &roster.live {
+            let guard = member.private_root.as_ref()
+                .filter(|_| !member.unproven && rounds.get(&member.conversation_id)
+                    .is_some_and(|(round, lifetime)| *round == member.round && lifetime == &member.role.lifetime))
+                .and_then(|root| previous.get_mut(root))
+                .and_then(|live| live.remove(&member.conversation_id));
+            self.install_member(member, guard);
+        }
         roster.live
     }
 
@@ -195,6 +205,10 @@ impl SubagentRuntime {
     /// `live_by_root` so they never block top-level conversations from resting,
     /// editing, or archiving. A member can wait on either kind of child.
     pub(crate) fn remember_subagent(&self, sub: &SubagentConversationRecord) {
+        self.install_member(sub, None);
+    }
+
+    fn install_member(&self, sub: &SubagentConversationRecord, guard: Option<tokio_util::sync::DropGuard>) {
         self.remember_ancestry(sub);
         if sub.is_running() {
             if let Some((previous, _)) = self.current.borrow_mut().insert(sub.conversation_id.clone(), (sub.round, sub.role.lifetime.clone()))
@@ -205,18 +219,7 @@ impl SubagentRuntime {
             if let Some(caller) = sub.caller.as_ref().and_then(Caller::id) {
                 self.waiting.borrow_mut().entry(caller).or_default().insert(sub.id());
             }
-            if !self.enter_pool(sub) {
-                self.live_pool_workers
-                    .borrow_mut()
-                    .remove(&sub.conversation_id);
-                if let Some(root) = &sub.private_root {
-                    self.live_by_root
-                        .borrow_mut()
-                        .entry(root.clone())
-                        .or_default()
-                        .insert(sub.conversation_id.clone());
-                }
-            }
+            self.install_placement(sub, guard);
         } else {
             self.mark_ended(sub);
         }
@@ -227,29 +230,55 @@ impl SubagentRuntime {
             *round == sub.round && lifetime == &sub.role.lifetime)
     }
 
-    /// A worker can finish or take a new assignment while a switch is
-    /// refreshing other workers. The list cannot start an assignment.
-    fn enter_pool(&self, sub: &SubagentConversationRecord) -> bool {
-        let Some(project) = &sub.project_id else { return false };
-        if !self.is_current(sub) || !self.is_active_pool_subagent(sub) { return false }
+    fn page_placement(&self, sub: &SubagentConversationRecord) -> Option<CancellationToken> {
+        if !sub.is_running() || sub.unproven || !self.is_current(sub) || self.is_active_pool_subagent(sub) {
+            return None;
+        }
+        let live = self.live_by_root.borrow();
+        let guard = live.get(sub.private_root.as_ref()?)?.get(&sub.conversation_id)?;
+        Some(guard.token().clone())
+    }
+
+    pub(crate) fn moved(&self, id: &ConversationId) {
+        if let Some((Some(root), _)) = self.parents_of(id)
+            && let Some(guard) = self.live_by_root.borrow_mut().get_mut(&root).and_then(|live| live.get_mut(id))
+        {
+            *guard = CancellationToken::new().drop_guard();
+        }
+    }
+
+    fn install_placement(&self, sub: &SubagentConversationRecord, guard: Option<tokio_util::sync::DropGuard>) {
+        let id = &sub.conversation_id;
+        if let Some(project) = sub.project_id.as_ref().filter(|_| sub.enrolled) {
+            self.live_pool_workers.borrow_mut().insert(id.clone(), project.clone());
+        } else {
+            self.live_pool_workers.borrow_mut().remove(id);
+            if let Some(root) = &sub.private_root {
+                self.live_by_root.borrow_mut().entry(root.clone()).or_default()
+                    .insert(id.clone(), guard.unwrap_or_else(|| CancellationToken::new().drop_guard()));
+            }
+        }
+    }
+
+    // Closing a pool can move a running private child back under a different
+    // root without changing its assignment. Neither start work from this
+    // snapshot nor touch the waits of an assignment that survived the switch.
+    fn rebind(&self, sub: &SubagentConversationRecord) {
+        if !self.is_current(sub) { return }
+        self.remember_ancestry(sub);
+        if self.page_placement(sub).is_some() { return }
         self.live_by_root.borrow_mut().retain(|_, children| {
             children.remove(&sub.conversation_id);
             !children.is_empty()
         });
-        self.remember_ancestry(sub);
-        self.live_pool_workers.borrow_mut().insert(sub.conversation_id.clone(), project.clone());
-        true
+        self.install_placement(sub, None);
     }
 
-    fn remove_from_live_root(&self, sub: &SubagentConversationRecord) {
-        if let Some(root) = &sub.private_root {
-            let mut map = self.live_by_root.borrow_mut();
-            if let Some(set) = map.get_mut(root) {
-                set.remove(&sub.conversation_id);
-                if set.is_empty() {
-                    map.remove(root);
-                }
-            }
+    fn remove_from_live_root(&self, root: &ConversationId, id: &ConversationId) {
+        let mut map = self.live_by_root.borrow_mut();
+        if let Some(set) = map.get_mut(root) {
+            set.remove(id);
+            if set.is_empty() { map.remove(root); }
         }
     }
 
@@ -299,7 +328,9 @@ impl SubagentRuntime {
         self.live_pool_workers
             .borrow_mut()
             .remove(&sub.conversation_id);
-        self.remove_from_live_root(sub);
+        if let Some(root) = &sub.private_root {
+            self.remove_from_live_root(root, &sub.conversation_id);
+        }
         true
     }
 
@@ -337,15 +368,18 @@ impl SubagentRuntime {
             (RoundId { conversation: id.clone(), round: *round }, lifetime.clone())).collect()
     }
 
-    /// Removes a deleted subagent from all in-memory maps.
+    /// Removes a deleted conversation and the placements it owned.
     pub(crate) fn forget(&self, id: &ConversationId) {
-        self.live_pool_workers.borrow_mut().remove(id);
-        if let Some((Some(root), _)) = self.parents.borrow_mut().remove(id)
-            && let Some(set) = self.live_by_root.borrow_mut().get_mut(&root)
-        {
-            set.remove(id);
-        }
+        self.forget_member(id);
         self.live_by_root.borrow_mut().remove(id);
+    }
+
+    /// An independent conversation returning from a pool keeps its private children.
+    pub(super) fn forget_member(&self, id: &ConversationId) {
+        self.live_pool_workers.borrow_mut().remove(id);
+        if let Some((Some(root), _)) = self.parents.borrow_mut().remove(id) {
+            self.remove_from_live_root(&root, id);
+        }
         self.reports.borrow_mut().retain(|to, pending| {
             pending.retain(|_, report| report.child != *id);
             to != id && !pending.is_empty()
@@ -663,7 +697,7 @@ impl Shard {
                 if let Some(pid) = &sub.project_id {
                     pool_projects.insert(pid.clone());
                 }
-            } else if let Some(root) = &sub.root_conversation_id {
+            } else if let Some(root) = &sub.private_root {
                 roots.insert(root.clone());
             }
         }
@@ -2032,6 +2066,7 @@ impl Shard {
                 .unwrap_or_default();
             let profile_unavailable = sub.is_running()
                 && self.subagents().is_profile_unavailable(&sub.conversation_id);
+            let device_id = self.subagents().page_placement(&sub).and_then(|_| resolved.device().cloned());
             out.push(SubagentConversationSummary {
                 id: sub.conversation_id.clone(),
                 lifetime: sub.role.lifetime,
@@ -2051,6 +2086,7 @@ impl Shard {
                 ended_at: sub.ended_at,
                 cwd: resolved.path().to_owned(),
                 device,
+                device_id,
                 on_path,
                 cost,
                 first_call_at,
@@ -2089,7 +2125,7 @@ impl Shard {
     }
 
     /// Marks metadata and sidebar summary dirty for `sub`'s own conversation,
-    /// its parent/root conversations, and (when in active pool mode) the
+    /// its private ancestors, and (when in active pool mode) the
     /// project's pool list, summary, and peer metadata.
     pub(crate) fn notify_subagent_parents(&self, sub: &SubagentConversationRecord) {
         self.mark(Part::Conversation(sub.conversation_id.clone()));
@@ -2106,15 +2142,33 @@ impl Shard {
             // Keep `ProjectDto.running_subagents` fresh for Enable Pool warnings.
             self.mark(Part::Projects);
         }
-        if let Some(root) = &sub.root_conversation_id {
+        if let Some(root) = &sub.private_root {
             self.mark(Part::Metadata(root.clone()));
             self.mark(Part::Conversation(root.clone()));
         }
-        if let Some(spawner) = sub.caller_id().or(sub.private_parent_id.as_ref())
-            && sub.root_conversation_id.as_ref() != Some(spawner)
+        if let Some(caller) = sub.caller_id()
+            && sub.private_root.as_ref() != Some(caller) && sub.private_parent_id.as_ref() != Some(caller)
         {
-            self.mark(Part::Metadata(spawner.clone()));
+            self.mark(Part::Metadata(caller.clone()));
         }
+        let Some(parent) = &sub.private_parent_id else { return };
+        if sub.private_root.as_ref() == Some(parent) { return }
+        self.mark(Part::Metadata(parent.clone()));
+        let Some(root) = &sub.private_root else { return };
+        // A middle page also lists the live devices of its descendants. Its
+        // parent may be idle and absent from the runtime after a restart.
+        let mut open = self.services().sync.followed_conversations(self.user());
+        open.retain(|id| id != parent && id != root && id != &sub.conversation_id);
+        if open.is_empty() { return }
+        let (shard, parent, root) = (self.this(), parent.clone(), root.clone());
+        self.tasks().spawn_local(async move {
+            match shard.services().control.private_ancestors(parent, root).await {
+                Ok(path) => open.retain(|id| path.contains(id)),
+                // On a failed lookup, refresh rather than leave a stale loan.
+                Err(error) => tracing::warn!(event = "subagent.ancestors_unread", %error),
+            }
+            for id in open { shard.mark(Part::Metadata(id)); }
+        });
     }
 
     /// Marks the metadata of the project's open conversations soon, so their
@@ -2173,7 +2227,7 @@ impl Shard {
             if self.agent().tree(&root).is_some_and(|tree| tree.is_subagent()) {
                 self.agent().invalidate_role(&root);
                 if let Ok(None) = self.services().control.subagent_conversation(id.clone()).await {
-                    self.subagents().forget(&id);
+                    self.subagents().forget_member(&id);
                     self.schedules_changed(&id);
                 }
                 changed.push(id);
@@ -2472,7 +2526,7 @@ impl Shard {
             None
         };
 
-        let (updated, change) = match control
+        let (updated, change, live) = match control
             .set_project_pool_workflow(
                 self.user().clone(),
                 project_id.clone(),
@@ -2481,7 +2535,7 @@ impl Shard {
             )
             .await?
         {
-            SetProjectPoolOutcome::Updated(updated, change) => (updated, change),
+            SetProjectPoolOutcome::Updated { project, change, live } => (project, change, live),
             SetProjectPoolOutcome::NotFound => return Err(PoolSwitchError::ProjectNotFound),
             SetProjectPoolOutcome::InvalidInitiatingConversation => {
                 return Err(PoolSwitchError::InvalidWorkflow(
@@ -2490,34 +2544,29 @@ impl Shard {
                 ));
             }
         };
+        // Revoke the old bindings before a stop can wait on a busy worker.
+        for sub in &live { self.subagents().rebind(sub); }
+        for stopped in &change.stopped {
+            if self.subagents().is_current(&stopped.member) {
+                self.subagents().moved(&stopped.member.conversation_id);
+            }
+        }
         let mut unblocked_parents = self.delegation().apply_scope_change(change).await;
         unblocked_parents.extend(self.refresh_report_memberships().await?);
 
-        // Move any surviving live subagents of `(project_id, target_workflow)`
-        // from blocking root sets into `live_pool_workers` and unblock only
-        // top-level parents (nested waiting subagents must stay waiting on
-        // their own live children).
-        if let Some(ref wf_id) = target_workflow_id
-            && let Ok(live_workers) = control.running_subagents_for_project(project_id.clone()).await
-        {
-            for ListedSubagent { subagent: sub, .. } in live_workers {
-                if sub.workflow_id.as_deref() == Some(wf_id.as_str()) && self.subagents().enter_pool(&sub) {
-                    if let Some(root) = &sub.root_conversation_id {
-                        unblocked_parents.insert(root.clone());
-                    }
-                    if let Some(spawner) = sub.caller_id().or(sub.private_parent_id.as_ref())
-                        && control
-                            .subagent_conversation(spawner.clone())
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_none()
-                    {
-                        unblocked_parents.insert(spawner.clone());
-                    }
-                    let _ = self.agent().adopt_tree_commands(&root_of(&sub.conversation_id)).await;
-                }
+        // A worker that joined the pool releases its top-level parent, but a
+        // nested caller still waits for the report of the work it dispatched.
+        for sub in live {
+            if !sub.enrolled || !self.subagents().is_current(&sub) { continue }
+            if let Some(root) = &sub.root_conversation_id {
+                unblocked_parents.insert(root.clone());
             }
+            if let Some(spawner) = sub.caller_id().or(sub.private_parent_id.as_ref())
+                && control.subagent_conversation(spawner.clone()).await.ok().flatten().is_none()
+            {
+                unblocked_parents.insert(spawner.clone());
+            }
+            let _ = self.agent().adopt_tree_commands(&root_of(&sub.conversation_id)).await;
         }
         for parent in unblocked_parents {
             self.delegation().settle_parent_if_waiting(&parent);
@@ -2615,8 +2664,8 @@ impl Shard {
             return Ok(0);
         };
         let targets = control.running_subagents_for_project(project_id.clone()).await?.into_iter()
-            .filter(|row| row.subagent.enrolled && row.subagent.workflow_id.as_ref() == Some(&wf_id))
-            .map(|row| row.subagent.id()).collect();
+            .filter(|sub| sub.enrolled && sub.workflow_id.as_ref() == Some(&wf_id))
+            .map(|sub| sub.id()).collect();
         let stopped = self.delegation().stop(targets, Membership::Pool(project_id.clone(), wf_id)).await? as u32;
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);
@@ -2651,6 +2700,31 @@ impl Shard {
             self.delegation().stop(vec![sub.id()], Membership::Pool(project_id.clone(), wf_id)).await?;
         }
         Ok(())
+    }
+
+    /// Only the page borrows a descendant's device. A shell must still attach
+    /// it. Resolve just the live private placements, never the history of a root.
+    pub(crate) async fn page_placement_on(
+        &self,
+        owner: &ConversationRecord,
+        device: &DeviceId,
+    ) -> Result<Option<CancellationToken>, StorageError> {
+        let runtime = self.subagents();
+        let root = private_scope(&owner.id, &owner.subagent);
+        let candidates: Vec<_> = runtime.live_by_root.borrow().get(&root).into_iter().flatten()
+            .filter(|(id, _)| **id != owner.id)
+            .map(|(id, guard)| (id.clone(), guard.token().clone()))
+            .collect();
+        if candidates.is_empty() { return Ok(None) }
+        let control = &self.services().control;
+        let rows = control.live_placements(
+            owner.owner.clone(), owner.id.clone(), candidates.iter().map(|(id, _)| id.clone()).collect(),
+        ).await?;
+        Ok(candidates.into_iter().zip(rows).find_map(|((_, lease), row)| {
+            let (sub, target) = row?;
+            (target.device() == Some(device) && !lease.is_cancelled() && runtime.page_placement(&sub).is_some())
+                .then_some(lease)
+        }))
     }
 
     /// Resolves the model selection currently used by `id`.

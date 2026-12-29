@@ -114,7 +114,7 @@ impl dyn DeviceShard + '_ {
             device: None,
             subscriber,
             page: PageSubscriptions::new(None),
-            _open: None,
+            open: None,
         };
         OpenedWatch::Watching(self.relay(Reach::Device, vec![watch], CancellationToken::new(), None))
     }
@@ -168,7 +168,7 @@ struct DeviceWatch {
     page: PageSubscriptions,
     /// The admission's registration with the conversation's transfers,
     /// dropped after the subscriptions.
-    _open: Option<OpenTransfer>,
+    open: Option<OpenTransfer>,
 }
 
 struct Relay {
@@ -218,7 +218,7 @@ impl Relay {
                     Some(request) => Heard::Page(request),
                     None => Heard::Over(End::Released),
                 },
-                (index, event) = next_event(&mut self.watches) => Heard::Device(index, event),
+                heard = next_event(&mut self.watches) => heard,
                 () = sleep_until(expiry), if expiry.is_some() => Heard::Expired,
             };
             // On the runtime's clock, which a test may hold still.
@@ -335,7 +335,7 @@ impl Relay {
             return Admission::Unavailable("This watch is of one device.".to_owned());
         };
         let cancel = self.ended.child_token();
-        let access = match shard.admit_stream(id, device, Attention::Looks, &cancel).await {
+        let access = match shard.stream_for(id, device, Attention::Looks, &cancel, crate::access::Reach::Page).await {
             Ok(access) => access,
             Err(DeviceAccessError::Refused(Refusal::Stopped)) => return Admission::Over(End::Offline),
             Err(DeviceAccessError::Device(error)) if matches!(error.kind, DeviceErrorKind::Offline) => {
@@ -358,7 +358,7 @@ impl Relay {
             device: device.cloned(),
             subscriber,
             page: PageSubscriptions::new(root),
-            _open: Some(access.open),
+            open: Some(access.open),
         })
     }
 
@@ -427,17 +427,19 @@ enum Admission {
 
 /// What the first of the devices reports, with its index; forever without
 /// one.
-async fn next_event(watches: &mut [DeviceWatch]) -> (usize, DeviceEvent) {
+async fn next_event(watches: &mut [DeviceWatch]) -> Heard {
     if watches.is_empty() {
         return std::future::pending().await;
     }
-    let (event, index, _) = select_all(
-        watches
-            .iter_mut()
-            .map(|watch| Box::pin(watch.subscriber.next())),
-    )
-    .await;
-    (index, event)
+    select_all(watches.iter_mut().enumerate().map(|(index, watch)| Box::pin(async move {
+        let next = watch.subscriber.next();
+        let Some(open) = &watch.open else { return Heard::Device(index, next.await) };
+        tokio::select! {
+            biased;
+            () = open.ended.cancelled() => Heard::Over(End::Changed),
+            event = next => Heard::Device(index, event),
+        }
+    }))).await.0
 }
 
 /// Waits until `deadline`, or forever without one.

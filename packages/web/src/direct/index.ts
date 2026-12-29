@@ -1,9 +1,8 @@
 /**
  * The page's direct channels (`crates/runner-direct/src/lib.rs`), one per
  * paired device it uses: the device's signaling lane and the choice of path
- * to it, while its runner is connected. A conversation's operations go to the
- * device its summary names as its device, in the directory the summary names, so
- * they stop going to a device once the conversation moved.
+ * to it, while its runner is connected. A conversation reaches the same
+ * devices in the same directories as its windows and attachment picker.
  *
  * The page keeps one choice per device, `relay` or `direct`, from the device's
  * route:
@@ -38,7 +37,7 @@
  * follow its numbers. The relay never closes because the direct channel opened.
  *
  * A page measures the two paths only when the user asks or the path it uses to
- * the device changes, so an idle page, or one that only shows a device's page,
+ * the device changes, or on reuse of a rejected path after a wait, so an idle page
  * sends nothing; the device's page shows the last measurement this browser
  * made, with when. Latency and loss decide the route; throughput is not
  * measured, since a speed test would move megabytes through the user's server
@@ -51,7 +50,7 @@ import { logStorageFailed, pageLog } from '@jush-ai/web-ui/infra/log'
 import { browserOnline } from '@jush-ai/web-ui/transport/liveness'
 import { useConversations } from '../conversation/store'
 import { useProduct } from '../state/product'
-import { executionFor } from '../targets/execution'
+import { executionFor, sessionDevices } from '../targets/execution'
 import { DEVICE_PATHS, statusPath, type DevicePath, type PathStatus, type DeviceRoute, type DirectStatus } from '@jush-ai/web-ui/devices/direct'
 import { DeviceDirect, directState, type DirectState, type Permission } from './device'
 import { DeviceLive } from './live'
@@ -79,53 +78,53 @@ const permission = ref<Permission | null>(null)
 
 /** Where a conversation's operations go directly: its device's path, and the conversation and directory each header names. */
 export interface DirectRoute {
+  deviceId: string
   device: DeviceDirect
+  primary: boolean
   /** The device's peer for live views, used while the device's choice is `direct`. */
   live: DeviceLive
   scope: { conversation: string; cwd: string }
+  /** Reactive, without opening a peer on the new device when a conversation moves. */
+  current(): boolean
 }
 
-/**
- * The direct route of `conversationId`, while its summary names a paired
- * device whose runner is connected; using it starts the device's
- * signaling. None for a conversation on the Cloud, or one not known yet.
- */
-export function directRoute(conversationId: string): DirectRoute | null {
-  const summary = useConversations().items.find((item) => item.id === conversationId)
-  if (!summary)
+/** A named device never stands for another after a move. Looking up a binding starts no connection. */
+export function bindingOn(conversation: string, deviceId: string | null) {
+  const summary = useConversations().items.find((item) => item.id === conversation)
+  if (!summary || summary.archived)
     return null
-  const execution = executionFor(summary)
-  if (execution.kind !== 'device' || !execution.deviceId || execution.state !== 'online' || !execution.path)
+  // A role change can reach the sidebar before the new list of children.
+  if ((summary.metadata.shown.value?.role.revision ?? -1) < summary.roleRevision)
     return null
-  const device = use(execution.deviceId)
+  const bound = sessionDevices(summary).find((item) => deviceId === null ? item.primary : item.id === deviceId)
+  if (!bound)
+    return null
+  const device = useProduct().snapshot?.devices?.find((candidate) => candidate.id === bound.id)
+  if (!device)
+    return null
+  const key = JSON.stringify([summary.lifetime, bound.id, bound.primary, bound.cwd, bound.loan])
+  return { device, cwd: bound.cwd, primary: bound.primary, key }
+}
+
+/** A route keeps track of the choice even on Relay Only, so an open stream can follow a later change. */
+export function directRouteOn(conversation: string, deviceId: string | null): DirectRoute | null {
+  const store = useConversations()
+  if (!store.currentBindings(conversation))
+    return null
+  const binding = bindingOn(conversation, deviceId)
+  if (!binding?.cwd || binding.device.kind !== 'user' || binding.device.state !== 'online')
+    return null
+  const { device, cwd } = binding
+  const { direct, live } = use(device.id)
   return {
-    device: device.direct,
-    live: device.live,
-    scope: { conversation: conversationId, cwd: execution.path },
+    deviceId: device.id, device: direct, live, primary: binding.primary, scope: { conversation, cwd },
+    current() {
+      if (!store.currentBindings(conversation))
+        return false
+      const now = bindingOn(conversation, deviceId)
+      return now?.key === binding.key && now.device.state === 'online'
+    },
   }
-}
-
-/**
- * The direct route of `conversationId` on its device `deviceId`: its primary
- * device's (`directRoute`), or an attached paired device's while its runner is
- * connected, in the directory its commands start in, its home without one.
- * None for a device the conversation does not reach, or the Cloud.
- */
-export function directRouteOn(conversationId: string, deviceId: string | null): DirectRoute | null {
-  const summary = useConversations().items.find((item) => item.id === conversationId)
-  if (!summary)
-    return null
-  if (deviceId === null || deviceId === executionFor(summary).deviceId)
-    return directRoute(conversationId)
-  const attached = summary.attachedDevices.shown.value?.find((each) => each.deviceId === deviceId)
-  const device = useProduct().snapshot?.devices?.find((candidate) => candidate.id === deviceId)
-  if (!attached || device?.kind !== 'user' || device.state !== 'online')
-    return null
-  const home = attached.cwd ?? device.home
-  if (!home)
-    return null
-  const used = use(deviceId)
-  return { device: used.direct, live: used.live, scope: { conversation: conversationId, cwd: home } }
 }
 
 /**
@@ -310,7 +309,7 @@ function use(deviceId: string): UsedDevice {
         }),
       after,
       // Automatic decides from a measurement of the new peer's path.
-      connected: () => void meter.measure(),
+      measure: () => void meter.measure(),
     },
     state,
   )
@@ -335,7 +334,7 @@ function use(deviceId: string): UsedDevice {
   const route = (): DeviceRoute => product.snapshot?.devices?.find((device) => device.id === deviceId)?.route ?? 'automatic'
   const measured = meters.get(deviceId) ?? reactive(keptMeasurement(deviceId))
   meters.set(deviceId, measured)
-  const meter = new DeviceMeter(direct, signaling, route, measured, pageClock, (state) => keepMeasurement(deviceId, state))
+  const meter = new DeviceMeter(direct, signaling, measured, pageClock, (state) => keepMeasurement(deviceId, state))
   direct.setPermission(permission.value)
   direct.setRoute(route())
   const device = { direct, live, signaling, meter }
@@ -397,7 +396,7 @@ export function followDirect(): void {
       () => {
         const summary = conversations.items.find((item) => item.id === product.activeConversationId)
         const execution = summary ? executionFor(summary) : null
-        return execution?.kind === 'device' && execution.state === 'online' ? execution.deviceId : null
+        return !summary?.archived && execution?.kind === 'device' && execution.state === 'online' ? execution.deviceId : null
       },
       (deviceId) => {
         if (deviceId)

@@ -42,14 +42,15 @@ export interface AgentRun {
    */
   cwd: string
   /**
-   * The device of its device when that is not the conversation's, which a move
-   * of the conversation left it on; null on the conversation's device.
+   * The display name of its device when different from the conversation's.
    */
   device: string | null
 }
 
 export interface SubagentRecord extends AgentRun {
   id: string
+  /** A private assignment's device, not the display name. */
+  deviceId?: string | null
   /**
    * The number the model knows it by, which a message links it with as
    * `agent:<number>`.

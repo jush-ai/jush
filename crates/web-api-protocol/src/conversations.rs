@@ -528,6 +528,10 @@ pub struct SubagentConversationSummary {
     #[schemars(with = "Nullable<String>")]
     #[garde(skip)]
     pub device: Option<String>,
+    /// A device the page can reach through this assignment. `device` is a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub device_id: Option<DeviceId>,
     /// Whether the spawn call block lies on the root conversation's current path.
     #[garde(skip)]
     pub on_path: bool,

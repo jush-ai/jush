@@ -1,12 +1,12 @@
 /**
  * The measuring of one device's paths (`packages/web/src/direct/measure.ts`):
- * a measurement only when the user selects Measure or the path this page
- * uses to the device changes, as a peer connects or goes, never on a timer
- * or because the device's page shows. Its figures, with when they were
+ * a measurement on Measure, a path change, or use of a rejected path after
+ * its retry wait, never on a timer or because the device's page shows.
+ * Its figures, with when they were
  * taken, are the device page's until the next one replaces them, in this
  * page and the next ones of this browser, and Automatic decides from them.
  */
-import type { DeviceRoute, PathFigures } from '@jush-ai/web-ui/devices/direct'
+import type { PathFigures } from '@jush-ai/web-ui/devices/direct'
 import { directWorse, measurePaths, type MeasureClock } from './measure'
 import type { DirectPeer } from './peer'
 import type { DeviceSignaling } from './signaling'
@@ -46,8 +46,6 @@ export class DeviceMeter {
       setSlower(slower: boolean): void
     },
     private readonly signaling: Pick<DeviceSignaling, 'ping' | 'onPong'>,
-    /** The device's route as every page of the user's sees it. */
-    private readonly route: () => DeviceRoute,
     /** Where the figures are kept for the views; a reactive object in the page. */
     readonly state: MeterState = meterState(),
     private readonly clock: MeasureClock = pageClock,
@@ -96,7 +94,7 @@ export class DeviceMeter {
     this.state.measuredAt = new Date().toISOString()
     this.keep(this.state)
     // A peer that went or was replaced meanwhile has its own measurement.
-    if (peer && peer === this.choice.connected() && this.route() === 'automatic') {
+    if (peer && peer === this.choice.connected()) {
       this.choice.setSlower(directWorse(measured.direct, measured.relay))
     }
   }

@@ -1,4 +1,7 @@
-import { computed, type ComputedRef } from 'vue'
+import { computed, watch, type ComputedRef } from 'vue'
+import { directRouteOn } from '../direct'
+import { describeDirect, eitherPath } from '../direct/operations'
+import { executionFor } from '../targets/execution'
 import type { AttachmentLookup, MessageAttachment } from '@jush-ai/web-ui/markdown/types'
 import { apiRequest } from '../api/client'
 import { describedAttachment } from '../api/attachments'
@@ -58,34 +61,55 @@ export function useSubagentMessageAttachments(
 
 /** The conversation's device as a file card's opening asks it. */
 export interface OpeningDevice {
-  /** The conversation whose card opens. */
+  /** The conversation whose windows open the card, and the child that owns it if different. */
   conversation: string
+  agent?: string
   /** The device it runs on; null while it is not known. */
   device: string | null
   /** Whether the page knows it is online; a stopped Cloud is not. */
   online: boolean
 }
 
-/**
- * The path of the file attachment `id` was uploaded from, when a card that
- * opens it shows that file: its device is the conversation's and online, and the
- * backend, asked once for this opening, finds the file there. The backend asks
- * the device the conversation runs on then, only while it is the attachment's,
- * and never wakes a stopped Cloud (`GET …/attachments/:id/file`). Any other
- * answer, a failed one included, opens the copy. A Device the page knows offline,
- * a stopped Cloud included, or another device is not asked.
- */
+/** A file card opens today's file only on its original primary device. Otherwise it opens the snapshot. */
 export async function attachmentOrigin(id: string, { source }: MessageAttachment, device: OpeningDevice): Promise<string | null> {
-  if (!source || source.device !== device.device || !device.online) {
+  if (!source || source.device !== device.device || !device.online)
     return null
+  const conversations = useConversations()
+  const current = () => {
+    const item = conversations.items.find((entry) => entry.id === device.conversation)
+    if (!item || item.archived)
+      return false
+    const execution = executionFor(item)
+    return execution.deviceId === source.device && execution.state === 'online'
   }
-  try {
-    // An unreachable backend is no reason to wait: the copy opens.
-    await apiRequest(`/conversations/${encodeURIComponent(device.conversation)}/attachments/${encodeURIComponent(id)}/file`, { waits: false })
-    return source.path
-  } catch {
-    // The file is not there, the device is another or stopped, or the backend
-    // could not say: the copy opens.
+  if (!current())
     return null
+  const direct = () => {
+    const route = directRouteOn(device.conversation, null)
+    if (!route || !device.agent)
+      return route
+    const agrees = () => conversations.items.find((item) => item.id === device.conversation)
+      ?.subagents.some((child) => child.id === device.agent && child.deviceId === source.device) ?? false
+    // Only the relay can confirm the primary device of an ended or unknown child.
+    return agrees() ? { ...route, current: () => route.current() && agrees() } : null
+  }
+  const stop = new AbortController()
+  const unwatch = watch(current, () => stop.abort(), { flush: 'sync' })
+  try {
+    await eitherPath(
+      direct,
+      async (peer, route) => {
+        await describeDirect(peer, route, source.path, stop.signal)
+      },
+      async () => {
+        const owner = encodeURIComponent(device.agent ?? device.conversation)
+        await apiRequest(`/conversations/${owner}/attachments/${encodeURIComponent(id)}/file`, { waits: false, signal: stop.signal })
+      },
+    )
+    return !stop.signal.aborted && current() ? source.path : null
+  } catch {
+    return null
+  } finally {
+    unwatch()
   }
 }

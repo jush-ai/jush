@@ -132,12 +132,12 @@ export function measurePaths(
 }
 
 /**
- * Whether the direct path is worse than the relay's: it lost more than one
- * of its 20 probes, or its latency is more than 20 ms above the relay's.
+ * Only for a peer actually probed. No latency means all 20 probes were lost.
+ * Otherwise more than one loss or 20 ms above the relay rejects the path.
  */
 export function directWorse(direct: PathFigures | null, relay: PathFigures | null): boolean {
   if (!direct) {
-    return false
+    return true
   }
   if (Math.round((direct.loss ?? 0) * MEASURE_PROBES) > WORSE_LOST_PROBES) {
     return true

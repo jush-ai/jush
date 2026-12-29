@@ -54,6 +54,7 @@ export {
   definePage,
   type AnyPluginPage,
   usePage,
+  tabFiles,
   type ConversationFileService,
   type ConversationPlugin,
   type IntentService,
@@ -74,7 +75,7 @@ export {
   type ReplyBlockMark,
   type ReplyBlockSelection,
 } from '@jush-ai/web-ui/plugins/page'
-export type { IntentName, IntentPayloads, IntentRequest } from '@jush-ai/web-ui/plugins/intents'
+export { fileIntent, type IntentName, type IntentPayloads, type IntentRequest } from '@jush-ai/web-ui/plugins/intents'
 // Where a pinned tab is, as the page's address holds it.
 export { definePlace, type TabPlace, type PlaceFields } from '@jush-ai/web-ui/plugins/place'
 export { windowHeight } from '@jush-ai/web-ui/ui/window-height'

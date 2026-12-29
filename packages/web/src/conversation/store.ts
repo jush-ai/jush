@@ -5194,6 +5194,8 @@ export const useConversations = defineStore('conversations', () => {
       items.value.find((item) => item.id === id)?.metadata.shown.value ?? null,
     /** The backend's run the metadata of the conversation `id` was read in; null when none is known. */
     metadataRunOf: (id: string): string | null => items.value.find((item) => item.id === id)?.metadataRun ?? null,
+    // Only an open lane confirms what a cached page shows of its devices.
+    currentBindings: (id: string): boolean => cache.get(id)?.runtime?.connected ?? false,
     costShown,
     watchRecentCost,
     /**

@@ -104,6 +104,7 @@ export function mobileDeviceKind(store: MobileStore): TabKind<MobileTabData> {
       onBeforeUnmount(() => watched.end())
       return () => h(MobileTabContent, {
         conversation: props.conversation,
+        device: props.device,
         session: watched.session.devices,
         tabId: props.tabId,
         data: props.data,

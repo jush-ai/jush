@@ -357,7 +357,8 @@ const files = computed<ConversationFiles | undefined>(() => {
       online: primaryDevice.value?.state === 'online',
     }),
     attachmentOriginForAgent: (agentId, id, attachment) => attachmentOrigin(id, attachment, {
-      conversation: agentId,
+      conversation: current.id,
+      agent: agentId,
       device: executionFor(current).deviceId ?? null,
       online: primaryDevice.value?.state === 'online',
     }),

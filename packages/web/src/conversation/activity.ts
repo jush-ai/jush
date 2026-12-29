@@ -118,6 +118,7 @@ export function syncSubagents(
       endedAt: summary.endedAt ?? undefined,
       cwd: summary.cwd,
       device: summary.device,
+      deviceId: summary.deviceId ?? null,
       sessionPhase: summary.sessionPhase,
       cost: summary.cost,
       firstCallAt: summary.firstCallAt,

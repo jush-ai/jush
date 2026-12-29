@@ -20,7 +20,7 @@ import { composerCapsule } from '@jush-ai/web-ui/agent/message-editor/capsules'
 import { savedParts, type SavedRow } from '@jush-ai/web-ui/agent/saved'
 import type { DraftFile } from '../api/generated/web-api'
 import { turnStartingMessage, type SendWay } from '@jush-ai/web-ui/agent/send-way'
-import { executionFor, deviceOptions, moveLock, primaryDeviceOf } from '../targets/execution'
+import { executionFor, deviceOptions, moveLock, primaryDeviceOf, sessionDevices } from '../targets/execution'
 import type { OfflineDevice } from '@jush-ai/web-ui/agent/offline-device'
 import type { DeviceChoice } from '@jush-ai/web-ui/targets/types'
 import type { MessageFileTarget } from '@jush-ai/web-ui/markdown/types'
@@ -359,43 +359,20 @@ const offlineDevice = keptComputed<OfflineDevice | null>(() => {
     : null
 })
 const remoteDevices = keptComputed(() => {
-  const primary = execution.value
-  const devices = [
-    ...(primary.deviceId
-      ? [
-          {
-            id: primary.deviceId,
-            label: primary.name,
-            state: primary.state,
-          },
-        ]
-      : []),
-    ...(props.conversation.attachedDevices.shown.value ?? [])
-      .filter((device) =>
-        resources.deviceById(device.deviceId) !== null,
-      )
-      .map((attached) => ({
-        id: attached.deviceId,
-        label: attached.name,
-        state: resources.deviceById(attached.deviceId)?.state ?? 'offline',
-      })),
-  ]
-  return devices.map((each) => {
-    const device = resources.deviceById(each.id)
-    const cwd =
-      each.id === primary.deviceId
-        ? primary.path
-        : props.conversation.attachedDevices.shown.value?.find(
-            (attached) => attached.deviceId === each.id,
-          )?.cwd
-    return {
-      ...each,
+  return sessionDevices(props.conversation).flatMap(({ id, name, cwd }) => {
+    const device = resources.deviceById(id)
+    if (!device)
+      return []
+    return [{
+      id,
+      label: name,
+      state: device.state,
       canWake: targetKindOf(device) === 'cloud',
       kind: targetKindOf(device),
-      source: conversationDeviceSource(props.conversation.id, each.id, each.id === primary.deviceId),
+      source: conversationDeviceSource(props.conversation.id, id),
       places: placesFor(device, resources.projects),
       cwd: cwd ?? undefined,
-    }
+    }]
   })
 })
 const remotePicker = ref<InstanceType<typeof RemoteFilePicker>>()

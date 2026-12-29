@@ -11,12 +11,13 @@ import type { CommitHistorySource } from '@jush-ai/web-ui/files/history'
 import type { ConversationFileService } from '@jush-ai/web-ui/plugins/page'
 import type { FileBrowserSource } from '@jush-ai/web-ui/files/types'
 import { t as shared } from '@jush-ai/web-ui/locales/text'
-import { conversationFileRoutes, fileSource, deviceFiles } from '../api/files'
+import { conversationFileRoutes, deviceFileBase, fileSource, deviceFiles } from '../api/files'
 import { useResources } from '../state/resources'
 import { executionFor } from '../targets/execution'
+import { WatchChannel } from '@jush-ai/web-ui/files/watch-channel'
 import { historyReads, readEditCopies, readRepositories, workingTreeReads } from './changes'
-import { ConversationWatch, type FollowDevice } from './file-watch'
-import { directRoute } from '../direct'
+import { relayWatchLink, type FollowDevice } from './file-watch'
+import { bindingOn, directRouteOn } from '../direct'
 import { directFileReads, directWatchLink } from '../direct/operations'
 import { agentDirectories } from '@jush-ai/web-ui/agent/working-directory'
 import { useConversations } from './store'
@@ -27,27 +28,48 @@ const NO_REPOSITORIES: FoundRepositories = { inRepository: false, repositories: 
 /** Each conversation's service, made once for the page's lifetime. */
 const services = new Map<string, ConversationFileService>()
 
-/** Each conversation's file watch, made once for the page's lifetime. */
-const watches = new Map<string, ConversationWatch>()
+/** One watch per device, shared by the tree, the picker, and device tabs even when a device changes roles. */
+const watches = new Map<string, WatchChannel>()
 
-/**
- * The file watch of a conversation's device, on the relay or its direct
- * channel: what the conversation's views keep of its device's files is subscribed
- * on it. Each of its watches opens while its device is online, and at once when
- * the device comes online, as a stopped Cloud that started.
- */
-export function conversationWatch(conversationId: string): ConversationWatch {
-  let watcher = watches.get(conversationId)
-  if (!watcher) {
-    watcher = new ConversationWatch(
-      conversationId,
-      directWatchLink(() => directRoute(conversationId)),
-      undefined,
-      followDevice,
-    )
-    watches.set(conversationId, watcher)
-  }
-  return watcher
+function conversationWatch(conversation: string, device: string): WatchChannel {
+  const key = `${conversation}\0${device}`
+  const known = watches.get(key)
+  if (known)
+    return known
+  const binding = () => bindingOn(conversation, device)
+  const route = () => directRouteOn(conversation, device)
+  const open = directWatchLink(route, (handlers) => relayWatchLink(conversation, device, handlers))
+  const channel: WatchChannel = new WatchChannel(
+    deviceFiles(device),
+    (handlers) => {
+      const stop = route()?.device.onChange(() => channel.move())
+      const link = open(handlers)
+      return {
+        send: link.send,
+        close() {
+          stop?.()
+          link.close()
+        },
+      }
+    },
+    undefined,
+    () => binding()?.device.state === 'online',
+  )
+  effectScope(true).run(() => {
+    watch(() => {
+      const bound = binding()
+      return bound ? `${bound.key}\0${bound.device.state}\0${!!route()}` : null
+    }, (current) => {
+      if (current === null) {
+        channel.retire()
+      } else {
+        deviceFiles(device).resume(channel)
+        channel.move()
+      }
+    })
+  })
+  watches.set(key, channel)
+  return channel
 }
 
 /** Follows a device's state from the synchronization channel, the Cloud's included, for the page's lifetime. */
@@ -73,11 +95,9 @@ export const followDevice: FollowDevice = (deviceId, cameOnline) => {
 export function conversationDeviceSource(
   conversationId: string,
   deviceId: string,
-  primary: boolean,
 ): FileBrowserSource {
   const resources = useResources()
-  const watcher = conversationWatch(conversationId)
-  const base = `/conversations/${encodeURIComponent(conversationId)}/devices/${encodeURIComponent(deviceId)}/fs`
+  const base = deviceFileBase(conversationId, deviceId)
   return fileSource({
     directory: base,
     drives: `${base}/drives`,
@@ -85,7 +105,8 @@ export function conversationDeviceSource(
     raw: `${base}/raw`,
   }, resources.deviceById(deviceId), {
     details: true,
-    watch: (files) => primary ? watcher.channel(deviceId, files) : watcher.attached(deviceId, files),
+    watch: () => conversationWatch(conversationId, deviceId),
+    through: (reads) => directFileReads(() => directRouteOn(conversationId, deviceId), reads),
   })
 }
 
@@ -113,17 +134,6 @@ export function conversationFiles(conversationId: string): ConversationFileServi
     const target = execution.value
     return target ? resources.deviceById(target.deviceId) : null
   })
-  const watcher = conversationWatch(conversationId)
-  // For the page's lifetime: while the device is online, the watch moves
-  // whenever the path to its device changes (`packages/web/src/direct/index.ts`).
-  effectScope(true).run(() => {
-    watch(() => device.value?.state === 'online' ? device.value.id : null, (online, _previous, onCleanup) => {
-      if (online === null)
-        return
-      const moving = directRoute(conversationId)?.device.onChange(() => watcher.move())
-      onCleanup(() => moving?.())
-    }, { immediate: true })
-  })
   // The tree and the working tree's place, from plain values and the
   // source the device's files keep: a product state that leaves the device
   // and the directory as they are, as each frame of a turn does, keeps them
@@ -134,9 +144,13 @@ export function conversationFiles(conversationId: string): ConversationFileServi
   const source = computed(() => {
     const current = device.value
     return current
-      ? fileSource(conversationFileRoutes(conversationId), current, {
-          watch: (files) => watcher.channel(current.id, files),
-          through: (reads) => directFileReads(() => directRoute(conversationId), reads),
+      ? fileSource(conversationFileRoutes(conversationId, current.id), current, {
+          watch: () => conversationWatch(conversationId, current.id),
+          through: (reads) => directFileReads(() => {
+            if (deviceId.value !== current.id)
+              throw new DOMException('The conversation moved.', 'AbortError')
+            return directRouteOn(conversationId, null)
+          }, reads),
         })
       : null
   })
@@ -170,7 +184,7 @@ export function conversationFiles(conversationId: string): ConversationFileServi
       const files = deviceFiles(device)
       set = keptChangeSet(workingTreeReads(conversationId, tree === conversationRoot ? undefined : tree), tree, {
         files,
-        watch: watcher.channel(device, files),
+        watch: conversationWatch(conversationId, device),
       })
       trees.set(key, set)
     }
@@ -191,7 +205,7 @@ export function conversationFiles(conversationId: string): ConversationFileServi
       const files = deviceFiles(device)
       history = keptHistory(historyReads(conversationId, tree === conversationRoot ? undefined : tree), tree, {
         files,
-        watch: watcher.channel(device, files),
+        watch: conversationWatch(conversationId, device),
       })
       histories.set(key, history)
     }
@@ -270,10 +284,13 @@ export function conversationFiles(conversationId: string): ConversationFileServi
   })
 
   const service: ConversationFileService = {
+    get primaryDevice() {
+      return deviceId.value
+    },
     get tree() {
       return tree.value
     },
-    deviceSource: (other) => conversationDeviceSource(conversationId, other, other === deviceId.value),
+    deviceSource: (other) => conversationDeviceSource(conversationId, other),
     get root() {
       return root.value
     },

@@ -18,6 +18,7 @@
  * connection state is `failed` or `closed`.
  */
 import { z } from 'zod'
+import { watch } from 'vue'
 import { DIRECT_CONNECT_MS, DIRECT_MESSAGE_BYTES, DIRECT_PROBE_LABEL, DIRECT_QUEUE_BYTES } from '@jush-ai/protocol'
 import type { DirectAddresses, DirectAttempt, DirectPermission, DirectStage } from '@jush-ai/web-ui/devices/direct'
 import { channelRefusalSchema, videoOpenedSchema, type ChannelErrorCode, type ChannelHeader, type ReadAt, type VideoOpened } from '../api/generated/web-api'
@@ -74,6 +75,7 @@ export type ChannelMessage = { kind: 'text'; text: string } | { kind: 'bytes'; b
 
 /** One operation's open channel, its header sent. */
 export interface OperationChannel<T> {
+  readonly closed: Promise<void>
   /**
    * The runner's answer, its first message: at once for most operations,
    * once its file is in place for a write. A refusal throws `ChannelRefused`.
@@ -86,6 +88,40 @@ export interface OperationChannel<T> {
   /** Sends bytes in messages of at most the channel's size, each once the queue has room. */
   sendBytes(bytes: Uint8Array): Promise<void>
   close(): void
+}
+
+/** The device is shared between conversations, but an operation may outlive
+ * neither the binding it started on nor the caller that asked for it. */
+export async function openOn<T>(
+  peer: DirectPeer,
+  route: { current(): boolean },
+  header: ChannelHeader,
+  answer: z.ZodType<T>,
+  ordered = true,
+  signal?: AbortSignal,
+): Promise<OperationChannel<T>> {
+  if (!route.current())
+    throw new DOMException('The device changed.', 'AbortError')
+  const binding = new AbortController()
+  const stop = watch(route.current, () => binding.abort(), { flush: 'sync' })
+  const ended = signal ? AbortSignal.any([signal, binding.signal]) : binding.signal
+  try {
+    const channel = await peer.open(header, answer, ordered, ended)
+    if (ended.aborted) {
+      channel.close()
+      ended.throwIfAborted()
+    }
+    ended.addEventListener('abort', channel.close, { once: true })
+    void channel.closed.finally(() => {
+      stop()
+      ended.removeEventListener('abort', channel.close)
+    })
+    return channel
+  } catch (error) {
+    stop()
+    ended.throwIfAborted()
+    throw error
+  }
 }
 
 /** A connected peer. */
@@ -500,9 +536,9 @@ function opened(channel: OperationDataChannel, limitMs?: number, signal?: AbortS
       settle(signal!.reason)
       channel.close()
     }
+    const timer = limitMs === undefined ? undefined : setTimeout(() => settle(new ChannelFailed('The direct channel did not open in time')), limitMs)
     if (signal?.aborted)
       return abort()
-    const timer = limitMs === undefined ? undefined : setTimeout(() => settle(new ChannelFailed('The direct channel did not open in time')), limitMs)
     channel.addEventListener('open', open)
     channel.addEventListener('close', close)
     signal?.addEventListener('abort', abort)
@@ -561,7 +597,7 @@ async function channelOn<T>(
   channel.binaryType = 'arraybuffer'
   channel.bufferedAmountLowThreshold = DIRECT_QUEUE_BYTES / 2
   const inbox = new Inbox()
-  channel.addEventListener('open', () => channel.send(JSON.stringify(header)))
+  const closed = Promise.withResolvers<void>()
   channel.addEventListener('message', (event: MessageEvent) => {
     if (typeof event.data === 'string')
       inbox.push({ kind: 'text', text: event.data })
@@ -571,6 +607,7 @@ async function channelOn<T>(
   // A channel closes as its operation's end; one that closes because its
   // connection went is a failure.
   channel.addEventListener('close', () => {
+    closed.resolve()
     const lost = connection.connectionState !== 'connected'
     inbox.finish(lost ? new ChannelFailed('The direct connection went') : 'closed')
   })
@@ -582,6 +619,14 @@ async function channelOn<T>(
     if (signal?.aborted)
       throw error
     throw connection.connectionState === 'connected' ? new ChannelNeverOpened() : error
+  }
+  try {
+    signal?.throwIfAborted()
+    channel.send(JSON.stringify(header))
+  } catch (error) {
+    channel.close()
+    signal?.throwIfAborted()
+    throw new ChannelFailed(String(error))
   }
   let answered: Promise<T> | null = null
   const answer = () => {
@@ -605,6 +650,7 @@ async function channelOn<T>(
       throw new ChannelFailed('The direct channel closed')
   }
   return {
+    closed: closed.promise,
     answer,
     async next() {
       await answer()

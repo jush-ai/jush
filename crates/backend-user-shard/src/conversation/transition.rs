@@ -385,6 +385,10 @@ impl Shard {
         let Some(switched) = switched? else {
             return Ok(None);
         };
+        if let Some(sub) = &record.subagent {
+            self.subagents().moved(&record.id);
+            self.notify_subagent_parents(sub);
+        }
         // A move may make or bring back a project, and changes the count of
         // a project's saved messages it joins with its own; the pages of the
         // conversations that share the list it shows now read it again.

@@ -161,10 +161,12 @@ impl dyn DeviceShard + '_ {
         let slot = self.conversations().slot(&record.id);
         // From the check to the registration nothing awaits, so a transition
         // that closes the conversation's transfers never misses this one.
-        let open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
-        let waits = Waits::until_ended(cancel, &open.ended);
-        let admitted = self.admit_device(&record.id, device, waits).await?;
+        let mut open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
+        let ended = open.ended.clone();
+        let waits = Waits::until_ended(cancel, &ended);
+        let admitted = self.admit_for(&record.id, device, waits, crate::access::Reach::Page).await?;
         bind_to(&open, &admitted)?;
+        open.until(self, admitted.borrowed.as_ref())?;
         let request = request.from_home(&admitted.device);
         let device = &admitted.device.device;
         let path = match &request.path {
@@ -434,6 +436,7 @@ pub struct OpenTransfer {
     set: Rc<TransferSet>,
     id: u64,
     pub ended: CancellationToken,
+    borrow_watch: Option<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 /// A detach's hold that keeps new transfers and streams from reaching a
@@ -444,6 +447,19 @@ pub struct DeviceClosed {
 }
 
 impl OpenTransfer {
+    /// The assignment can end without a transition of the borrowing page's
+    /// conversation. Stop following it when the transfer itself ends first.
+    pub(crate) fn until(&mut self, shard: &dyn DeviceShard, borrowed: Option<&CancellationToken>) -> Result<(), Refusal> {
+        let Some(borrowed) = borrowed.cloned() else { return Ok(()) };
+        if borrowed.is_cancelled() { return Err(Refusal::NotAttached) }
+        let ended = self.ended.clone();
+        self.borrow_watch = Some(tokio_util::task::AbortOnDropHandle::new(shard.tasks().spawn_local(async move {
+            borrowed.cancelled().await;
+            ended.cancel();
+        })));
+        Ok(())
+    }
+
     /// Says which device the admitted transfer reaches, so a detach of it
     /// ends this one. Refused while a detach of that device is ending its
     /// transfers.
@@ -508,6 +524,7 @@ impl TransferSet {
             set: self.clone(),
             id,
             ended,
+            borrow_watch: None,
         })
     }
 

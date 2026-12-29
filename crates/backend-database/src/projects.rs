@@ -104,7 +104,11 @@ impl ProjectRecord {
 /// Outcome of `ControlService::set_project_pool_workflow`.
 #[derive(Debug, Clone)]
 pub enum SetProjectPoolOutcome {
-    Updated(ProjectRecord, super::delegation::ScopeChange),
+    Updated {
+        project: ProjectRecord,
+        change: super::delegation::ScopeChange,
+        live: Vec<super::subagent_conversations::SubagentConversationRecord>,
+    },
     NotFound,
     InvalidInitiatingConversation,
 }
@@ -390,8 +394,16 @@ impl ControlService {
             let Some(updated) = project_in(&transaction, &id)? else {
                 return Ok(SetProjectPoolOutcome::NotFound);
             };
+            // A private assignment can survive a switch but have a different
+            // private root. Return its new binding with the stops, not in a
+            // second read that could observe its successor instead.
+            let live = if previous != workflow_id {
+                super::subagent_conversations::live_in_project(&transaction, &id)?
+            } else {
+                Vec::new()
+            };
             transaction.commit()?;
-            Ok(SetProjectPoolOutcome::Updated(updated, change))
+            Ok(SetProjectPoolOutcome::Updated { project: updated, change, live })
         })
         .await
     }

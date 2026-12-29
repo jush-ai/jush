@@ -163,6 +163,13 @@ pub trait DeviceShard {
     /// a directory there; none while its tree is not open
     /// (`crates/agent-server/src/node/mod.rs`).
     fn agent_placements(&self, conversation: &ConversationId) -> Vec<Placement>;
+    /// A page may use a live private descendant's primary device without
+    /// attaching it to the parent's commands. The token ends that use.
+    fn page_placement<'a>(
+        &'a self,
+        owner: &'a jush_backend_database::conversation_index::ConversationRecord,
+        device: &'a DeviceId,
+    ) -> LocalBoxFuture<'a, Result<Option<CancellationToken>, jush_backend_database::StorageError>>;
     /// Whether the conversation's subagent `node` is live and works on
     /// `device`.
     fn agent_works_on(&self, conversation: &ConversationId, node: &NodeId, device: &DeviceId) -> bool;
