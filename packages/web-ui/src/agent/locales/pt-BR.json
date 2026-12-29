@@ -213,6 +213,11 @@
     "sendToNew": "Nova conversa",
     "sendFailed": "Não foi possível enviar para a conversa"
   },
+  "stopFailed": "Não foi possível parar",
+  "stopSave": {
+    "title": "Não foi possível confirmar o salvamento",
+    "message": "A tarefa em “{title}” foi interrompida, mas pode ser executada quando o Jush for reiniciado."
+  },
   "subagents": {
     "mainAgent": "Agente principal",
     "agentNumber": "agente {number}",

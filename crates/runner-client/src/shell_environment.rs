@@ -32,7 +32,7 @@
 //! changes no request.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{BTreeMap, HashMap},
     rc::Rc,
     sync::Arc,
@@ -42,10 +42,10 @@ use std::{
 use bytes::Bytes;
 use jush_command_protocol::{CommandContext, EditKind as JobEditKind};
 use jush_device_interface::{
-    BinaryOutput, CommandMedium, CommandRecord, CommandSet, CommandStatus, DEFAULT_BINARY_LIMIT_BYTES,
+    BinaryOutput, CommandMedium, CommandRecord, CommandSet, CommandStatus, CommandWait, DEFAULT_BINARY_LIMIT_BYTES,
     DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
-    JobCaller, Missing, Numbers, OutputRecord, PageFeed, PageView, ProcessEnd, Seen,
-    ShellEnvironment, ShellError, SpawnErrorKind, Streams, TakenUp, Unreachable, UnsentStart, WholeOutput,
+    JobCaller, JobDispatch, Missing, Numbers, OutputRecord, PageFeed, PageView, ProcessEnd, Seen,
+    ShellEnvironment, ShellError, SpawnErrorKind, Streams, TakenUp, Unreachable, WholeOutput,
     binary_line,
 };
 use jush_runner_protocol::{
@@ -70,21 +70,20 @@ use crate::{
 /// job's start, output and edit publication, and refuses when the
 /// conversation's device is no longer `device`. `cancel` ends its waits before
 /// the job starts. While the job's start waits for its device, a paired
-/// device whose runner is away, it says so through `waiting`. It holds
+/// device whose runner is away, it says so through `shown`. It holds
 /// `withdrawal` while the job runs, and makes the request when the device
 /// leaves the conversation; the environment stops the command.
 pub trait DeviceAccess {
-    fn run_job<'a>(
+    fn admit_job<'a>(
         &'a self,
         device: &'a DeviceKey,
-        cancel: CancellationToken,
-        waiting: JobWaiting<'a>,
+        cancel: &'a CancellationToken,
+        shown: &'a dyn Fn(Option<String>),
         withdrawal: Rc<Withdrawal>,
-        job: LocalBoxFuture<'a, ()>,
-    ) -> LocalBoxFuture<'a, Result<(), DeviceError>>;
+    ) -> LocalBoxFuture<'a, Result<Box<dyn std::any::Any>, DeviceError>>;
 
     /// Registers a job taken up again after a restart, which runs on `device`,
-    /// with the conversation, as [`run_job`](Self::run_job) does a new one,
+    /// with the conversation, as [`admit_job`](Self::admit_job) does a new one,
     /// until the answer is dropped.
     fn hold_adopted<'a>(
         &'a self,
@@ -93,39 +92,19 @@ pub trait DeviceAccess {
     ) -> LocalBoxFuture<'a, Option<Box<dyn std::any::Any>>>;
 }
 
-/// How a job whose start may wait for its device (`crates/backend-device-access/src/access.rs`) shows it: waiting for the device it names, and no
-/// longer waiting with `None`, which the wait awaits before it goes on.
-#[derive(Clone, Copy)]
-pub struct JobWaiting<'a> {
-    pub shown: &'a dyn Fn(Option<String>) -> LocalBoxFuture<'a, ()>,
-}
-
-/// Keeps what a command leaves when it ends, before its command reads as
-/// ended: the copies of its edits (`crates/agent-store/src/media.rs`), and
-/// its whole output (`crates/agent-server/src/server/shell_output.rs`). A failure to keep
-/// them is the keeper's to record.
+/// The durable handoff between the device and its command. Only `dispatch`
+/// can authorize a start. Only a committed `keep_output` permits release.
 pub trait CommandKeeper {
-    /// Records that `command` runs as the job `job` on the environment's device,
-    /// before the job starts, so that a backend that starts again takes it up,
-    /// its reports name it by its title, and an interrupted call's command
-    /// keeps whether it is a service (`crates/backend-database/src/command_outputs.rs`). A
-    /// record of it as not yet sent becomes one of it as sent.
-    ///
-    /// A failure to record it is the keeper's to log: the command runs all the
-    /// same.
-    fn started<'a>(&'a self, command: &'a CommandId, job: &'a str, start: &'a KeptStart) -> LocalBoxFuture<'a, ()>;
+    fn register<'a>(
+        &'a self, command: &'a CommandId, job: &'a str, request: &'a ExecRequest,
+    ) -> LocalBoxFuture<'a, Result<(), DeviceError>>;
 
-    /// Records that `command` waits to start as the job `job` until its
-    /// device, a paired device whose runner is away, is back, with what it
-    /// will send then, so a backend that starts again keeps it waiting and
-    /// sends it once the runner connects (`crates/backend-device-access/src/access.rs`). A failure to record it is the keeper's to log.
-    fn waiting<'a>(
-        &'a self,
-        command: &'a CommandId,
-        job: &'a str,
-        start: &'a KeptStart,
-        unsent: &'a UnsentStart,
-    ) -> LocalBoxFuture<'a, ()>;
+    fn dispatch<'a>(&'a self, job: &'a str) -> LocalBoxFuture<'a, Result<bool, DeviceError>>;
+
+    /// None when shutdown left recovery to the next backend.
+    fn recover<'a>(&'a self, command: &'a CommandId, job: &'a str) -> LocalBoxFuture<'a, Option<JobDispatch>>;
+
+    fn stop<'a>(&'a self, job: &'a str) -> LocalBoxFuture<'a, bool>;
 
     /// The list the command's view shows of `files`: every file, each
     /// segment with its copies when they were stored.
@@ -159,7 +138,8 @@ pub trait CommandKeeper {
 
     /// Records the command's end, `end`, with its whole output, what its
     /// result tells of its media and the title of the call that started it,
-    /// in place of its record as running.
+    /// in place of its record as running. False leaves the device's copy
+    /// intact for the next owner.
     fn keep_output<'a>(
         &'a self,
         command: &'a CommandId,
@@ -167,18 +147,8 @@ pub trait CommandKeeper {
         end: CommandEnd,
         output: &'a WholeOutput,
         media: &'a [CommandMedium],
-    ) -> LocalBoxFuture<'a, ()>;
-}
-
-/// What a command's record keeps of the call that started it: the call
-/// `caller` names, titled `title`, started it as a service or not.
-pub struct KeptStart {
-    pub caller: JobCaller,
-    pub title: String,
-    /// The call's script, which the record keeps with its title for the
-    /// pages' view.
-    pub script: String,
-    pub service: bool,
+        detached: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, bool>;
 }
 
 /// Builds each job's command context (`crates/command-protocol/src/invocation.rs`).
@@ -270,9 +240,8 @@ struct Environment {
     /// Cancelled when the environment lets go of its commands, which run
     /// on.
     detached: CancellationToken,
-    /// Changes each time one of its commands ends, which a wait for a
-    /// command's end watches.
-    ends: watch::Sender<()>,
+    /// Wakes waits for a recorded stop or an end. Neither waits on output.
+    transitions: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -281,22 +250,10 @@ struct State {
     running: HashMap<CommandId, Rc<Running>>,
 }
 
-/// How a command's run begins: with a new job, or with one it takes up
-/// again.
+/// The two ways into the same follower. Only a start needs admission.
 enum Begin {
-    /// A new job `job`, whose record as not yet sent exists already when
-    /// `recorded`, as for one a backend that started again sends.
-    Start { request: ExecRequest, job: String, recorded: bool },
-    Adopt { job: String, caller: JobCaller },
-}
-
-/// How following a job ended.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Followed {
-    /// The command settled, or never ran.
-    Ended,
-    /// The environment let go of it, and it runs on.
-    Detached,
+    Start(ExecRequest),
+    Adopt(JobCaller),
 }
 
 /// How a command ended and the whole output it settles with, which
@@ -310,6 +267,14 @@ struct Settlement {
     page: String,
 }
 
+impl Settlement {
+    fn not_started(end: CommandEnd, reason: Option<&str>) -> Self {
+        let mut output = Vec::new();
+        let page = reason.map_or_else(String::new, |reason| push_reason(&mut output, reason));
+        Self { end, output: WholeOutput::new(output, None), binary_stdout: None, media: Vec::new(), page }
+    }
+}
+
 /// A job that ended: the job, its end as the runner reported it, and what
 /// the backend received of each of its streams.
 struct EndedJob<'a> {
@@ -318,12 +283,32 @@ struct EndedJob<'a> {
     streams: [Received; 2],
 }
 
-/// A command that has not ended.
+/// The device can be finished before the command can publish its end.
+/// Only the command record tells a reader that the result is available.
+enum Progress {
+    /// Stop during restore must cancel a waiting start, not a sent job.
+    Recovering,
+    StopIfWaiting,
+    Starting,
+    Following(RemoteJob),
+    Saving(Option<RemoteJob>),
+    Done,
+}
+
+impl Progress {
+    fn job(&self) -> Option<&RemoteJob> {
+        match self {
+            Self::Recovering | Self::StopIfWaiting | Self::Starting | Self::Done => None,
+            Self::Following(job) => Some(job),
+            Self::Saving(job) => job.as_ref(),
+        }
+    }
+}
+
 struct Running {
     /// Stops it: an abort, or the caller's cancellation.
     stop: CancellationToken,
-    /// Its job, once started.
-    job: watch::Sender<Option<RemoteJob>>,
+    progress: watch::Sender<Progress>,
     /// Asks it to stop, when its device leaves the conversation.
     withdrawal: Rc<Withdrawal>,
     /// Asks its stop to end it as lost instead of waiting for a runner that
@@ -332,25 +317,23 @@ struct Running {
     /// The output the backend received within the streams' views, in the
     /// order it came: the whole output when neither stream went beyond.
     received: RefCell<Vec<OutputRecord>>,
-    settled: watch::Sender<bool>,
 }
 
 impl Running {
-    async fn settled(&self) {
-        let mut settled = self.settled.subscribe();
-        // The sender lives as long as this `Running`.
-        let _ = settled.wait_for(|settled| *settled).await;
+    fn job(&self) -> Option<RemoteJob> {
+        self.progress.borrow().job().cloned()
     }
 
-    /// Its job, once it started: a command still acquiring its device, such as
-    /// a Cloud that wakes, is waited for; none when it ended without one.
     async fn started(&self) -> Option<RemoteJob> {
-        let mut job = self.job.subscribe();
-        tokio::select! {
-            // The sender lives as long as this `Running`.
-            started = job.wait_for(Option::is_some) => started.ok().and_then(|job| job.clone()),
-            () = self.settled() => self.job.borrow().clone(),
-        }
+        let mut progress = self.progress.subscribe();
+        progress.wait_for(|p| matches!(p, Progress::Following(_) | Progress::Saving(_) | Progress::Done))
+            .await.ok()?.job().cloned()
+    }
+
+    async fn wait(&self, until: CommandWait) {
+        let mut progress = self.progress.subscribe();
+        let _ = progress.wait_for(|p| matches!(p, Progress::Done)
+            || until == CommandWait::Device && matches!(p, Progress::Saving(_))).await;
     }
 }
 
@@ -362,7 +345,7 @@ impl RemoteShellEnvironment {
             state: RefCell::default(),
             tasks: TaskTracker::new(),
             detached: CancellationToken::new(),
-            ends: watch::Sender::new(()),
+            transitions: watch::Sender::new(()),
         }))
     }
 
@@ -379,26 +362,29 @@ impl RemoteShellEnvironment {
         cancel: CancellationToken,
     ) -> Result<CommandId, ShellError> {
         let command = numbered(self.0.options.numbers.next(Sequence::Command).await?);
-        let record = CommandRecord::new(
-            command.clone(),
-            request.caller.tool_use_id.clone(),
-            request.title.clone(),
-            &request.script,
-            request.service,
-        )
-        .on_device(self.0.options.named.clone());
-        let (running, record) = self.hold(&command, record, cancel.child_token());
+        let job = RemoteDevice::job_id();
         let environment = self.clone();
-        let task_command = command.clone();
-        let begin = Begin::Start {
-            request,
-            job: RemoteDevice::job_id(),
-            recorded: false,
-        };
+        let running = self.track(&command, cancel.child_token(), Progress::Starting);
+        let (registration, registered) = tokio::sync::oneshot::channel();
+        // The caller can be dropped while a write is in flight. The owner
+        // finishes registration and observes its cancellation either way.
         self.0.tasks.spawn_local(async move {
-            environment.run(task_command, begin, running, record).await;
+            if let Some(keeper) = &environment.0.options.keeper
+                && let Err(error) = keeper.register(&command, &job, &request).await
+            {
+                environment.done(&command, &running);
+                let _ = registration.send(Err(error));
+                return;
+            }
+            let record = CommandRecord::new(
+                command.clone(), request.caller.tool_use_id.clone(), request.title.clone(),
+                &request.script, request.service,
+            ).on_device(environment.0.options.named.clone());
+            let record = environment.show(record);
+            let _ = registration.send(Ok(command.clone()));
+            environment.run(command, job, Begin::Start(request), running, record).await;
         });
-        Ok(command)
+        Ok(registered.await.map_err(|_| DeviceError::offline("the shell environment closed"))??)
     }
 
     /// Takes up `taken`, which its call started on this environment's device
@@ -413,76 +399,80 @@ impl RemoteShellEnvironment {
     /// (`crates/backend-device-access/src/access.rs`). A command the environment
     /// holds already stays as it is.
     pub fn adopt(&self, taken: TakenUp) {
-        let TakenUp {
-            command,
-            job,
-            caller,
-            title,
-            script,
-            service,
-            running,
-            seen,
-            unsent,
-        } = taken;
-        if self.0.state.borrow().records.contains_key(&command) {
+        let TakenUp { command, job, caller, title, script, service, running, seen } = taken;
+        let state = self.0.state.borrow();
+        if state.records.contains_key(&command) || state.running.contains_key(&command) {
             return;
         }
+        drop(state);
         let record = CommandRecord::taken_up(
-            command.clone(),
-            caller.tool_use_id.clone(),
-            title.clone(),
-            &script,
-            service,
-            running,
-            seen,
-        )
-        .on_device(self.0.options.named.clone());
-        let (running, record) = self.hold(&command, record, CancellationToken::new());
-        let begin = match unsent {
-            Some(UnsentStart { script, cwd, viewable }) => Begin::Start {
-                request: ExecRequest {
-                    script,
-                    cwd,
-                    caller,
-                    title,
-                    service,
-                    viewable,
-                },
-                job,
-                recorded: true,
-            },
-            None => Begin::Adopt { job, caller },
-        };
+            command.clone(), caller.tool_use_id.clone(), title.clone(), &script, service, running, seen,
+        ).on_device(self.0.options.named.clone());
+        let running = self.track(&command, CancellationToken::new(), Progress::Recovering);
+        let record = self.show(record);
         let environment = self.clone();
         self.0.tasks.spawn_local(async move {
-            environment.run(command, begin, running, record).await;
+            let dispatch = match &environment.0.options.keeper {
+                Some(keeper) => tokio::select! {
+                    recovered = keeper.recover(&command, &job) => match recovered {
+                        Some(dispatch) => dispatch,
+                        None => {
+                            environment.0.detached.cancel();
+                            return;
+                        }
+                    },
+                    () = environment.0.detached.cancelled() => return,
+                },
+                None => JobDispatch::Sent,
+            };
+            let pending = running.progress.send_replace(Progress::Starting);
+            if matches!(pending, Progress::StopIfWaiting) {
+                if matches!(dispatch, JobDispatch::Waiting { .. }) { running.stop.cancel(); }
+                environment.0.transitions.send_replace(());
+            }
+            let begin = match dispatch {
+                JobDispatch::Waiting { cwd, viewable } => Begin::Start(ExecRequest {
+                    block: None, script, cwd, caller, title, service, viewable,
+                }),
+                JobDispatch::Cancelled => {
+                    running.stop.cancel();
+                    environment.stopping(&record);
+                    let stopped = Settlement::not_started(CommandEnd::Stopped, None);
+                    environment.settle(&command, &running, &record, stopped).await;
+                    return;
+                }
+                JobDispatch::Stopping | JobDispatch::Sent => {
+                    if dispatch == JobDispatch::Stopping {
+                        running.stop.cancel();
+                        environment.stopping(&record);
+                    }
+                    Begin::Adopt(caller)
+                }
+            };
+            environment.run(command, job, begin, running, record).await;
         });
     }
 
-    /// Holds a new running command and tells the pages of it.
-    fn hold(
-        &self,
-        command: &CommandId,
-        record: CommandRecord,
-        stop: CancellationToken,
-    ) -> (Rc<Running>, Rc<RefCell<CommandRecord>>) {
-        let record = Rc::new(RefCell::new(record));
+    /// A turn can stop while registration is in flight. Track the call
+    /// before that write but show no command until registration succeeds.
+    fn track(&self, command: &CommandId, stop: CancellationToken, progress: Progress) -> Rc<Running> {
         let running = Rc::new(Running {
             stop,
-            job: watch::Sender::new(None),
+            progress: watch::Sender::new(progress),
             withdrawal: Rc::default(),
             loses_if_away: Withdrawal::default(),
             received: RefCell::new(Vec::new()),
-            settled: watch::Sender::new(false),
         });
-        {
-            let mut state = self.0.state.borrow_mut();
-            state.records.insert(command.clone(), record.clone());
-            state.running.insert(command.clone(), running.clone());
-        }
-        // The pages learn of the command before its first output.
+        self.0.state.borrow_mut().running.insert(command.clone(), running.clone());
+        running
+    }
+
+    fn show(&self, record: CommandRecord) -> Rc<RefCell<CommandRecord>> {
+        let command = record.command_id().clone();
+        let record = Rc::new(RefCell::new(record));
+        self.0.state.borrow_mut().records.insert(command, record.clone());
         self.report(&record);
-        (running, record)
+        record
     }
 
     /// Tells the pages that `record`'s view changed.
@@ -490,166 +480,94 @@ impl RemoteShellEnvironment {
         self.0.options.feed.changed(record);
     }
 
-    /// Runs one command to its end, inside the product's device access when there
-    /// is one. A command taken up again runs outside it, since it holds its
-    /// device already and its runner may still be away. A command the environment
-    /// lets go of runs on, unsettled, and so does one whose start still waits
-    /// for its device, which its record keeps waiting.
     async fn run(
         &self,
         command: CommandId,
+        id: String,
         begin: Begin,
         running: Rc<Running>,
         record: Rc<RefCell<CommandRecord>>,
     ) {
-        // The device leaving the conversation stops the command as an abort
-        // does, and its end says why. A command whose runner is away at that
-        // moment ends as lost, since only that runner could report the stop.
-        self.0.tasks.spawn_local({
-            let environment = self.clone();
-            let running = running.clone();
-            let command = command.clone();
-            async move {
-                tokio::select! {
-                    reason = running.withdrawal.asked() => {
-                        running.loses_if_away.withdraw(&reason);
-                        let _ = environment.stop_command(&command);
+        // Withdrawal differs from an ordinary stop: a device the
+        // conversation has left might never return.
+        let withdrawal = async {
+            let reason = running.withdrawal.asked().await;
+            running.loses_if_away.withdraw(&reason);
+            running.stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = self.drive(&command, &id, begin, &running, &record) => result,
+            () = withdrawal => unreachable!("withdrawal asks the job to stop"),
+        };
+        // The access has ended. Retrying the save holds no file or Cloud
+        // admission and never repeats the device work that made the result.
+        let settlement = match result {
+            Ok(Some(settlement)) => settlement,
+            Ok(None) => return,
+            Err(reason) => {
+                let withdrawn = running.withdrawal.reason();
+                if running.stop.is_cancelled() || withdrawn.is_some() {
+                    running.progress.send_replace(Progress::Saving(None));
+                    tokio::select! {
+                        () = self.record_stop(&id, &record) => {}
+                        () = self.0.detached.cancelled() => return,
                     }
-                    () = running.settled() => {}
-                    () = environment.0.detached.cancelled() => {}
+                    Settlement::not_started(CommandEnd::Stopped, withdrawn.as_deref())
+                } else if self.0.detached.is_cancelled() {
+                    return;
+                } else {
+                    Settlement::not_started(CommandEnd::Exited { exit_code: 127 }, Some(&reason))
                 }
             }
-        });
-        let failure: RefCell<Option<String>> = RefCell::new(None);
-        let followed = Cell::new(Followed::Ended);
-        let mut wait = None;
-        let job = match begin {
-            Begin::Start { request, job, recorded } => {
-                let start = KeptStart {
-                    caller: request.caller.clone(),
-                    title: request.title.clone(),
-                    script: request.script.clone(),
-                    service: request.service,
+        };
+        self.settle(&command, &running, &record, settlement).await;
+    }
+
+    /// Hold device access through the last read of files, output and media.
+    /// A detached command stays in storage for the next owner.
+    async fn drive(
+        &self, command: &CommandId, id: &str, begin: Begin,
+        running: &Running, record: &Rc<RefCell<CommandRecord>>,
+    ) -> Result<Option<Settlement>, String> {
+        let options = &self.0.options;
+        let key = options.device.key();
+        match begin {
+            Begin::Start(request) => {
+                let shown = |device| {
+                    if record.borrow_mut().mark_waiting(device) {
+                        self.report(record);
+                    }
                 };
-                let unsent = UnsentStart {
-                    script: request.script.clone(),
-                    cwd: request.cwd.clone(),
-                    viewable: request.viewable.clone(),
+                let _held = match &options.access {
+                    Some(access) => {
+                        let cancel = running.stop.child_token();
+                        let admission = access.admit_job(&key, &cancel, &shown, running.withdrawal.clone());
+                        tokio::pin!(admission);
+                        let result = tokio::select! {
+                            result = &mut admission => result,
+                            () = self.0.detached.cancelled() => {
+                                cancel.cancel();
+                                admission.await
+                            }
+                        };
+                        Some(result.map_err(|error| error.message)?)
+                    }
+                    None => None,
                 };
-                wait = Some((job.clone(), start, unsent, Cell::new(recorded)));
-                Begin::Start { request, job, recorded }
+                self.execute(command, request, id, running, record).await
             }
-            adopt @ Begin::Adopt { .. } => adopt,
-        };
-        let adopted = matches!(job, Begin::Adopt { .. });
-        // A command taken up again counts as the conversation's job on its
-        // device, so a detach of the device stops it as it stops the others.
-        let _held = match (&self.0.options.access, adopted) {
-            (Some(access), true) => {
-                access
-                    .hold_adopted(&self.0.options.device.key(), running.withdrawal.clone())
-                    .await
-            }
-            _ => None,
-        };
-        let job = async {
-            let ran = match job {
-                Begin::Start { request, job, .. } => {
-                    let (_, start, _, _) = wait.as_ref().expect("a new job has its start");
-                    self.execute(&command, request, &job, start, &running, &record).await
-                }
-                Begin::Adopt { job, caller } => {
-                    let job = self.0.options.device.adopt_job(
-                        job,
-                        self.context().await,
-                        Some(caller),
-                        self.selection(),
-                        running.stop.clone(),
-                    );
-                    // The runner's following of the job is unknown.
-                    Ok(self.follow(&command, job, false, &running, &record).await)
-                }
-            };
-            match ran {
-                Ok(outcome) => followed.set(outcome),
-                Err(error) => *failure.borrow_mut() = Some(error),
-            }
-        };
-        // The pages show a command whose start waits for its device as
-        // waiting for it, and its record keeps it, not yet sent, from the
-        // wait's start.
-        let shown = |device: Option<String>| -> LocalBoxFuture<'_, ()> {
-            Box::pin(async {
-                let waits = device.is_some();
-                if record.borrow_mut().mark_waiting(device) {
-                    self.report(&record);
-                }
-                if let (true, Some((job, start, unsent, recorded)), Some(keeper)) =
-                    (waits, &wait, &self.0.options.keeper)
-                    && !recorded.replace(true)
-                {
-                    keeper.waiting(&command, job, start, unsent).await;
-                }
-            })
-        };
-        // A wait for the device ends when the command stops, and when the
-        // environment lets go of its commands, which leaves it waiting in
-        // its record.
-        let admission = running.stop.child_token();
-        let access = match (&self.0.options.access, &wait) {
-            (Some(access), Some(_)) if !adopted => {
-                let key = self.0.options.device.key();
-                let waiting = JobWaiting { shown: &shown };
-                let ran = access.run_job(&key, admission.clone(), waiting, running.withdrawal.clone(), Box::pin(job));
-                let let_go = async {
-                    self.0.detached.cancelled().await;
-                    admission.cancel();
-                    std::future::pending::<()>().await;
+            Begin::Adopt(caller) => {
+                let _held = match &options.access {
+                    Some(access) => access.hold_adopted(&key, running.withdrawal.clone()).await,
+                    None => None,
                 };
-                tokio::select! {
-                    ran = ran => ran.map_err(|error| error.message),
-                    () = let_go => unreachable!("the wait for a let-go never ends"),
-                }
+                let job = options.device.adopt_job(
+                    id.to_owned(), self.context().await, Some(caller), self.selection(), running.stop.clone(),
+                );
+                Ok(self.follow(command, job, false, running, record).await)
             }
-            _ => {
-                job.await;
-                Ok(())
-            }
-        };
-        if followed.get() == Followed::Detached {
-            return;
         }
-        // Let go of before its job started: it never ran, and its record
-        // keeps it for the backend that takes it up again.
-        if self.0.detached.is_cancelled() && !running.stop.is_cancelled() && running.job.borrow().is_none() {
-            return;
-        }
-        let failure = access.err().or_else(|| failure.into_inner());
-        if let Some(reason) = failure
-            && record.borrow().is_running()
-        {
-            let mut output = running.received.take();
-            let (end, page) = if running.stop.is_cancelled() || running.withdrawal.reason().is_some() {
-                let page = running
-                    .withdrawal
-                    .reason()
-                    .map_or_else(String::new, |reason| push_reason(&mut output, &reason));
-                (CommandEnd::Stopped, page)
-            } else {
-                (CommandEnd::Exited { exit_code: 127 }, push_reason(&mut output, &reason))
-            };
-            let output = WholeOutput::new(output, None);
-            let settlement = Settlement {
-                end,
-                output,
-                binary_stdout: None,
-                media: Vec::new(),
-                page,
-            };
-            self.end(&command, &record, settlement, None).await;
-        }
-        self.0.state.borrow_mut().running.remove(&command);
-        running.settled.send_replace(true);
     }
 
     /// The command context of a job taken up again, whose rpc calls act
@@ -671,10 +589,9 @@ impl RemoteShellEnvironment {
         command: &CommandId,
         request: ExecRequest,
         id: &str,
-        start: &KeptStart,
         running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
-    ) -> Result<Followed, String> {
+    ) -> Result<Option<Settlement>, String> {
         let context = (self.0.options.context)()
             .await
             .map_err(|error| error.message)?;
@@ -688,18 +605,25 @@ impl RemoteShellEnvironment {
             .unwrap_or_else(|| self.0.options.device.default_cwd().to_owned());
         let mut env = self.0.options.initial_env.clone();
         env.insert("PWD".into(), cwd.clone());
-        if let Some(keeper) = &self.0.options.keeper {
-            keeper.started(command, id, start).await;
+        if self.0.detached.is_cancelled() {
+            return Ok(None);
         }
-        // A device detached while the job waited for the keeper never starts it.
-        if let Some(reason) = running.withdrawal.reason() {
-            return Err(reason);
+        if let Some(keeper) = &self.0.options.keeper
+            && !keeper.dispatch(id).await.map_err(|error| error.message)?
+        {
+            return Err("The job no longer has permission to start".to_owned());
+        }
+        // Stop can arrive during the write. Detach alone leaves a
+        // committed dispatch running for the next owner to take up.
+        if running.stop.is_cancelled() || running.withdrawal.reason().is_some() {
+            return Err("Shell command aborted".into());
         }
         let job = self
             .0
             .options
             .device
             .start_job(JobStart {
+                invoking_job: None,
                 id: id.to_owned(),
                 script: request.script,
                 cwd,
@@ -729,8 +653,8 @@ impl RemoteShellEnvironment {
         unfollowed: bool,
         running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
-    ) -> Followed {
-        running.job.send_replace(Some(job.clone()));
+    ) -> Option<Settlement> {
+        running.progress.send_replace(Progress::Following(job.clone()));
         let mut streams = [Received::default(), Received::default()];
         // The job is followed while a page watches; it starts unfollowed.
         let mut watching = self.0.options.feed.watching();
@@ -742,18 +666,19 @@ impl RemoteShellEnvironment {
         // job ended, which ends the output below.
         let stop = async {
             running.stop.cancelled().await;
-            if record.borrow_mut().mark_stopping() {
-                self.report(record);
-            }
-            // A runner that is away when its command is being stopped for the
-            // device's detach or the environment's end is not waited for.
-            tokio::select! {
-                _ = job.stop() => {}
-                _ = async {
-                    let reason = running.loses_if_away.asked().await;
-                    job.lose_when_away(&reason).await
-                } => {}
-            }
+            // An unavailable database must not keep a reachable process
+            // running. A page can rely on the stop once it sees it.
+            let save = self.record_stop(job.id(), record);
+            let signal = async {
+                tokio::select! {
+                    _ = job.stop() => {}
+                    _ = async {
+                        let reason = running.loses_if_away.asked().await;
+                        job.lose_when_away(&reason).await
+                    } => {}
+                }
+            };
+            tokio::join!(save, signal);
         };
         tokio::pin!(stop);
         let mut stopped = false;
@@ -789,18 +714,20 @@ impl RemoteShellEnvironment {
                 () = &mut stop, if !stopped => stopped = true,
                 () = self.0.detached.cancelled() => {
                     job.let_go();
-                    return Followed::Detached;
+                    return None;
                 }
             }
         }
         let end = job.end().await;
+        // Stop can now return even if fetching the result stalls. It
+        // mustn't keep a page lane waiting for the later detach.
+        self.0.transitions.send_replace(());
         let ended = EndedJob {
             job: &job,
             end,
             streams,
         };
-        self.finish(command, running, record, ended).await;
-        Followed::Ended
+        self.finish(command, running, record, ended).await
     }
 
     /// Settles the record from the job's end: its edits and its whole
@@ -812,7 +739,7 @@ impl RemoteShellEnvironment {
         running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
         ended: EndedJob<'_>,
-    ) {
+    ) -> Option<Settlement> {
         let EndedJob { job, end, streams } = ended;
         // The reads the completion needs go out together (`crates/runner/src/environment.rs`): the edits' copies, the kept output and the
         // media.
@@ -836,7 +763,7 @@ impl RemoteShellEnvironment {
                 record.borrow_mut().set_files(files);
             }
         };
-        let exit_code = match &end.status {
+        let (exit_code, stopped) = match &end.status {
             // A job the runner could not run names why; any other kind is
             // bash's own.
             ProcessEnd::NotStarted(error) => {
@@ -853,7 +780,7 @@ impl RemoteShellEnvironment {
                     media: Vec::new(),
                     page,
                 };
-                return self.end(command, record, settlement, Some(job)).await;
+                return Some(settlement);
             }
             ProcessEnd::Lost(reason) => {
                 // What the device held beyond what the backend received went
@@ -888,13 +815,15 @@ impl RemoteShellEnvironment {
                     media,
                     page,
                 };
-                return self.end(command, record, settlement, Some(job)).await;
+                return Some(settlement);
             }
-            ProcessEnd::Exited(code) => *code,
+            // A stop may arrive while the runner is away and the script
+            // has already exited. The stop cannot change that exit.
+            ProcessEnd::Exited(code) => (*code, false),
             ProcessEnd::Signalled(signal) if matches!(signal.as_str(), "SIGTERM" | "SIGKILL") => {
-                130
+                (130, running.stop.is_cancelled())
             }
-            ProcessEnd::Signalled(_) => 128,
+            ProcessEnd::Signalled(_) => (128, false),
         };
         let lengths = end.output.unwrap_or(wire::OutputLengths {
             stdout_bytes: streams[0].received(),
@@ -912,7 +841,18 @@ impl RemoteShellEnvironment {
                 Some(job.read_output().await)
             }
         };
-        let (files, kept_output, media) = tokio::join!(retained, kept_output, self.media(job));
+        // Exit doesn't mean we have the result. A stalled read must not
+        // keep disposal waiting for the link that shutdown closes next.
+        // The next owner can fetch the same job. Once we have its bytes,
+        // finish attaching and saving them before releasing it.
+        let (files, kept_output, media) = tokio::select! {
+            biased;
+            read = async { tokio::join!(retained, kept_output, self.media(job)) } => read,
+            () = self.0.detached.cancelled() => {
+                job.let_go();
+                return None;
+            }
+        };
         set_files(files);
         let (mut output, mut page, read) = match kept_output {
             None => (WholeOutput::new(received, None), String::new(), false),
@@ -955,9 +895,6 @@ impl RemoteShellEnvironment {
         } else if let Some(length) = binary_length {
             page.insert_str(0, &format!("{}\n", binary_line(length)));
         }
-        // A stop of the command, or of the call that watches it, is a stop
-        // (`crates/agent-server/src/server/tree/live.rs`), whatever signal ended the job.
-        let stopped = running.stop.is_cancelled();
         let end = if stopped {
             // A stop that the device's detach made says why, as the end of a
             // command that never ran does.
@@ -979,14 +916,7 @@ impl RemoteShellEnvironment {
             record.grew(StreamKind::Stdout, lengths.stdout_bytes);
             record.grew(StreamKind::Stderr, lengths.stderr_bytes);
         }
-        let settlement = Settlement {
-            end,
-            output,
-            binary_stdout: binary,
-            media,
-            page,
-        };
-        self.end(command, record, settlement, Some(job)).await;
+        Some(Settlement { end, output, binary_stdout: binary, media, page })
     }
 
     /// The media the job's commands returned
@@ -1054,17 +984,17 @@ impl RemoteShellEnvironment {
             .collect()
     }
 
-    /// Ends the command with its whole output: the keeper stores it, the
-    /// runner lets the job's directory go, since the backend now has what it
-    /// needs of the job, and the record settles, the pages' view with
-    /// `page` added.
-    async fn end(
+    /// Publish the end and release the runner's copy only after commit.
+    async fn settle(
         &self,
         command: &CommandId,
+        running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
         settlement: Settlement,
-        job: Option<&RemoteJob>,
     ) {
+        let job = running.job();
+        running.progress.send_replace(Progress::Saving(job.clone()));
+        self.0.transitions.send_replace(());
         let Settlement {
             end,
             output,
@@ -1074,7 +1004,13 @@ impl RemoteShellEnvironment {
         } = settlement;
         if let Some(keeper) = &self.0.options.keeper {
             let title = record.borrow().title().to_owned();
-            keeper.keep_output(command, &title, end.clone(), &output, &media).await;
+            if !keeper.keep_output(command, &title, end.clone(), &output, &media, &self.0.detached).await {
+                if let Some(job) = job {
+                    job.let_go();
+                }
+                self.0.detached.cancel();
+                return;
+            }
         }
         if let Some(job) = job {
             job.release().await;
@@ -1083,16 +1019,16 @@ impl RemoteShellEnvironment {
             record
                 .borrow_mut()
                 .settle(ending_of(end), Arc::new(output), binary_stdout, media, &page);
+        self.done(command, running);
         if ended {
-            self.ended_now(record);
+            self.report(record);
         }
     }
 
-    /// `record`'s command ended just now: the pages and the waits for its
-    /// end learn of it.
-    fn ended_now(&self, record: &Rc<RefCell<CommandRecord>>) {
-        self.report(record);
-        self.0.ends.send_replace(());
+    fn done(&self, command: &CommandId, running: &Running) {
+        self.0.state.borrow_mut().running.remove(command);
+        running.progress.send_replace(Progress::Done);
+        self.0.transitions.send_replace(());
     }
 
     fn record(&self, command: &CommandId) -> Result<Rc<RefCell<CommandRecord>>, ShellError> {
@@ -1117,7 +1053,7 @@ impl RemoteShellEnvironment {
             .borrow()
             .running
             .get(command)
-            .and_then(|running| running.job.borrow().clone()))
+            .and_then(|running| running.job()))
     }
 
     /// The model's status of `command`.
@@ -1154,19 +1090,31 @@ impl RemoteShellEnvironment {
         let running = self.0.state.borrow().running.get(command).cloned();
         if let Some(running) = running.filter(|_| record.borrow().is_running()) {
             running.stop.cancel();
-            // The pages show the stop at once, before the job's task takes it.
-            if record.borrow_mut().mark_stopping() {
-                self.report(&record);
-            }
         }
         Ok(())
     }
 
-    /// Waits until `running` has settled, or the environment let go of it,
-    /// which leaves it unsettled.
-    async fn settled_or_let_go(&self, running: &Running) {
+    async fn record_stop(&self, job: &str, record: &Rc<RefCell<CommandRecord>>) {
+        if record.borrow().is_stopping() { return }
+        if let Some(keeper) = &self.0.options.keeper && !keeper.stop(job).await {
+            // Shutdown closes the page lanes before it disposes the tree.
+            // A lane waiting to acknowledge Stop must be able to leave.
+            self.0.detached.cancel();
+            return;
+        }
+        self.stopping(record);
+    }
+
+    fn stopping(&self, record: &Rc<RefCell<CommandRecord>>) {
+        if record.borrow_mut().mark_stopping() {
+            self.report(record);
+            self.0.transitions.send_replace(());
+        }
+    }
+
+    async fn wait_or_let_go(&self, running: &Running, until: CommandWait) {
         tokio::select! {
-            () = running.settled() => {}
+            () = running.wait(until) => {}
             () = self.0.detached.cancelled() => {}
         }
     }
@@ -1186,13 +1134,13 @@ impl ShellEnvironment for RemoteShellEnvironment {
             // The record outlives its release, which may come before this
             // wait sees the end.
             let record = self.record(command)?;
-            let mut ends = self.0.ends.subscribe();
+            let mut changes = self.0.transitions.subscribe();
             loop {
                 if let Some(ending) = record.borrow().ending() {
                     return Ok(ending);
                 }
                 // The sender lives in the environment `self` borrows.
-                let _ = ends.changed().await;
+                let _ = changes.changed().await;
             }
         })
     }
@@ -1220,7 +1168,7 @@ impl ShellEnvironment for RemoteShellEnvironment {
 
     fn unreachable(&self, command: &CommandId) -> Option<Unreachable> {
         let running = self.0.state.borrow().running.get(command).cloned()?;
-        let away = running.job.borrow().as_ref()?.away()?;
+        let away = running.job()?.away()?;
         Some(Unreachable {
             away_ms: u64::try_from(away.as_millis()).unwrap_or(u64::MAX),
         })
@@ -1270,7 +1218,7 @@ impl ShellEnvironment for RemoteShellEnvironment {
             let running = self.0.state.borrow().running.get(command).cloned();
             if let Some(running) = running {
                 running.stop.cancel();
-                self.settled_or_let_go(&running).await;
+                self.wait_or_let_go(&running, CommandWait::Saved).await;
             }
             // A command that ran keeps its output when its job ends, and
             // its device lets the job's directory go then.
@@ -1285,23 +1233,42 @@ impl ShellEnvironment for RemoteShellEnvironment {
 
     fn stop_waiting(&self) -> LocalBoxFuture<'_, ()> {
         Box::pin(async move {
-            let waiting: Vec<CommandId> = {
+            // An interrupted call cancels its command before we get here.
+            // It may already have left the device wait to record the stop.
+            let targets: Vec<_> = {
                 let state = self.0.state.borrow();
-                state
-                    .running
-                    .keys()
-                    .filter(|command| {
-                        state
-                            .records
-                            .get(*command)
-                            .is_some_and(|record| record.borrow().is_waiting())
-                    })
-                    .cloned()
-                    .collect()
+                state.running.iter().filter_map(|(id, running)| {
+                    if matches!(*running.progress.borrow(), Progress::Recovering | Progress::StopIfWaiting) {
+                        running.progress.send_replace(Progress::StopIfWaiting);
+                        return Some(id.clone());
+                    }
+                    if state.records.get(id).is_some_and(|record| record.borrow().is_waiting()) {
+                        running.stop.cancel();
+                    }
+                    running.stop.is_cancelled().then(|| id.clone())
+                }).collect()
             };
-            for command in waiting {
-                // The environment holds every command its state lists.
-                let _ = self.stop_command(&command);
+            let mut changes = self.0.transitions.subscribe();
+            loop {
+                let pending = {
+                    let state = self.0.state.borrow();
+                    targets.iter().any(|id| {
+                        let Some(running) = state.running.get(id) else { return false };
+                        match &*running.progress.borrow() {
+                            Progress::StopIfWaiting => true,
+                            // A confirmed exit can't start over or take a signal.
+                            Progress::Following(job) if job.is_ended() => false,
+                            Progress::Saving(Some(_)) | Progress::Done => false,
+                            _ => running.stop.is_cancelled()
+                                && !state.records.get(id).is_some_and(|record| record.borrow().is_stopping()),
+                        }
+                    })
+                };
+                if !pending { return }
+                tokio::select! {
+                    _ = changes.changed() => {}
+                    () = self.0.detached.cancelled() => return,
+                }
             }
         })
     }
@@ -1314,7 +1281,7 @@ impl ShellEnvironment for RemoteShellEnvironment {
         })
     }
 
-    fn dispose_all(&self) -> LocalBoxFuture<'_, ()> {
+    fn stop_jobs(&self, until: CommandWait) -> LocalBoxFuture<'_, ()> {
         Box::pin(async move {
             let running: Vec<_> = self.0.state.borrow().running.values().cloned().collect();
             // A command whose device's runner is away ends as lost: its stop
@@ -1326,7 +1293,7 @@ impl ShellEnvironment for RemoteShellEnvironment {
                 running.stop.cancel();
             }
             for running in &running {
-                self.settled_or_let_go(running).await;
+                self.wait_or_let_go(running, until).await;
             }
         })
     }

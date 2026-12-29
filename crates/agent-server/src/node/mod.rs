@@ -54,7 +54,7 @@ use std::{
 use jush_agent_session::{
     AgentSession, CommandLook, Continuation, ForkSeed, NewContext, RestoreError, RunningWork, SeenContext,
     SessionConfig, SessionDeps, SessionInit, SessionRuntime, StepOutcomes, SystemPrompt,
-    ToolInvocation,
+    ToolInvocation, TurnAdmission,
 };
 use jush_agent_store::{
     AgentTreeStore, Checkpoint, NodeRecord, Placement, RunningCommand, StoreError,
@@ -118,6 +118,12 @@ impl<H: DeviceResolver> Node<H> {
         &self.session
     }
 
+    /// Keep a caller's path stable from checking the dispatch site until
+    /// the session accepts a report. An edit already in progress wins.
+    pub fn hold_path(&self) -> Option<GateLease> {
+        self.runtime.lifecycle.try_enter(Purpose::Demand)
+    }
+
     /// Where the conversation works now.
     pub(crate) async fn conversation_placement(&self) -> Result<Placement, DeviceError> {
         self.runtime.conversation_placement().await
@@ -156,13 +162,14 @@ impl<H: DeviceResolver> Node<H> {
     /// The node's commands are `commands`, `inherited` with the node's
     /// `jush agent` group grafted for `subagent_capability`, from now on: its
     /// shells' jobs offer them as they start, and its jobs' calls run in them.
-    /// Its static capability index stays.
+    /// Its static capability index stays. Returns whether every existing
+    /// shell took the commands as well.
     pub(crate) fn replace_commands(
         &self,
         inherited: Rc<CommandSet>,
         commands: Rc<CommandSet>,
         subagent_capability: SubagentCapability,
-    ) {
+    ) -> bool {
         self.runtime.inherited.replace(inherited);
         self.runtime.commands.replace(commands.clone());
         self.runtime.subagent_capability.set(subagent_capability);
@@ -176,7 +183,9 @@ impl<H: DeviceResolver> Node<H> {
                 %error,
                 "a shell refused the node's new commands"
             );
+            return false;
         }
+        true
     }
 
     /// Stops a running command through the node's environment that runs it,
@@ -301,10 +310,8 @@ impl<H: DeviceResolver> Node<H> {
         self.runtime.environments.stop_waiting().await;
     }
 
-    /// Ends the node's shells on every device, their running commands with
-    /// them; a later tool call makes fresh ones.
-    pub async fn end_shells(&self) {
-        self.runtime.environments.end_all().await;
+    pub(crate) async fn end_shells(&self, until: jush_device_interface::CommandWait) {
+        self.runtime.environments.end_all(until).await;
     }
 
     /// Asks the commands the node runs to end, and waits for none.
@@ -360,8 +367,8 @@ impl<H: DeviceResolver> Node<H> {
             call_window_ms: runtime.call_window_ms,
         };
         // One left recorded running is tried again at the next restore.
-        let _ = adopt_all(access, &running, runtime.clock.now().as_millisecond()).await;
-        environments.stop_all().await
+        let _ = adopt_all(access, &running, runtime.clock.now().as_millisecond(), |_| true).await;
+        environments.forget_all()
     }
 
     /// Asks the node's commands on every device to stop and hands over its
@@ -398,25 +405,11 @@ impl<H: DeviceResolver> Node<H> {
     ///
     /// What this changed is saved at once.
     pub(crate) async fn continue_from(&self, continuation: Continuation) -> Result<(), StoreError> {
-        // The commands the node left running go on where their device kept them
-        // (`crates/runner-client/src/device_jobs.rs`). They are taken up
-        // as last recorded, on a device that admits nothing: no wait for the
-        // device, no wake of its Cloud, and the runner's hello says what
-        // became of each.
-        //
-        // One whose device cannot be resolved stays recorded running. The
-        // failure is logged, and a report or an rpc call of it tries again.
-        let _ = self.runtime.take_up(|_| true).await;
         let session = &self.session;
-        // Those of work that ended: the process that asked them to stop may
-        // have died before they did, and a stop while no tree was open asked
-        // nothing.
-        for command in session.ending_commands() {
-            if let Some(environment) = self.runtime.environments.owning(&command) {
-                // It holds the command, so it does not refuse the stop.
-                let _ = environment.abort(&command).await;
-            }
-        }
+        let ending = session.ending_commands();
+        let _ = adopt_all(self.runtime.shell_access(), &continuation.running,
+            self.runtime.clock.now().as_millisecond(), |command| ending.contains(command)).await;
+        if let Some(first) = &continuation.first_input { session.restore_opening(first) }
         for message in continuation.queued {
             // A restored session is live and has run nothing, so it admits
             // them; the actions report their course as events.
@@ -434,6 +427,7 @@ async fn adopt_all<H: DeviceResolver>(
     access: ShellAccess<'_, H>,
     running: &[RunningCommand],
     now: i64,
+    ending: impl Fn(&CommandId) -> bool,
 ) -> Option<String> {
     let mut left = None;
     let mut failed = 0_u64;
@@ -441,7 +435,7 @@ async fn adopt_all<H: DeviceResolver>(
     for command in running {
         // A clock that went back counts no time.
         let ran = u64::try_from(now - command.started.as_millisecond()).unwrap_or(0);
-        if let Err(error) = access.adopt(command, std::time::Duration::from_millis(ran)).await {
+        if let Err(error) = access.adopt(command, std::time::Duration::from_millis(ran), ending(&command.command)).await {
             tracing::warn!(
                 event = "command.adopt_failed",
                 conversation = %access.root,
@@ -623,8 +617,7 @@ impl<H: DeviceResolver> NodeRuntime<H> {
     /// (`crates/runner-client/src/device_jobs.rs`).
     ///
     /// Answers whether `which` picked one, or why one stays recorded running
-    /// without being taken up, as when its device cannot be reached now; the next
-    /// restore tries again.
+    /// without being taken up. A watch retries a failed handoff.
     async fn take_up(&self, which: impl Fn(&RunningCommand) -> bool) -> Result<bool, String> {
         let running = self.store.running_commands(&self.node).await.map_err(|error| {
             tracing::warn!(
@@ -636,14 +629,15 @@ impl<H: DeviceResolver> NodeRuntime<H> {
             );
             error.to_string()
         })?;
-        let picked: Vec<RunningCommand> = running.into_iter().filter(|command| which(command)).collect();
-        let unheld: Vec<RunningCommand> = picked
-            .iter()
-            .filter(|command| self.environments.owning(&command.command).is_none())
-            .cloned()
-            .collect();
-        let left = adopt_all(self.shell_access(), &unheld, self.clock.now().as_millisecond()).await;
-        left.map_or(Ok(!picked.is_empty()), Err)
+        let mut picked: Vec<_> = running.into_iter().filter(which).collect();
+        if picked.is_empty() { return Ok(false) }
+        picked.retain(|command| self.environments.owning(&command.command).is_none());
+        if picked.is_empty() { return Ok(true) }
+        let ending = self.server.upgrade().and_then(|server| server.node(&self.root, &self.node))
+            .map(|node| node.session().ending_commands()).unwrap_or_default();
+        let left = adopt_all(self.shell_access(), &picked, self.clock.now().as_millisecond(),
+            |command| ending.contains(command)).await;
+        left.map_or(Ok(true), Err)
     }
 
     /// The node as its context sources and resolver see it, with
@@ -678,57 +672,6 @@ impl<H: DeviceResolver> NodeRuntime<H> {
         }
     }
 
-    /// How `command`, which one of the node's environments held, ended.
-    ///
-    /// It ended as the conversation's record of it keeps it
-    /// (`crates/backend-database/src/command_outputs.rs`), which the record
-    /// holds before the command reads as ended. A command no record keeps, as
-    /// in a product without a keeper, ended as its environment says.
-    async fn end_of(&self, command: &CommandId) -> EndOf {
-        let recorded = self.store.command_end(command).await.unwrap_or_else(|error| {
-            tracing::warn!(
-                event = "command_end.read_failed",
-                conversation = %self.root,
-                node = %self.node,
-                %command,
-                %error,
-                "how a command ended could not be read"
-            );
-            None
-        });
-        let stopper = self.environments.stopper(command);
-        let end = recorded.or_else(|| {
-            let environment = self.environments.owning(command)?;
-            match environment.ended(command).now_or_never()?.ok()? {
-                Ending::Exited(exit_code) => Some(CommandEnd::Exited { exit_code }),
-                Ending::Aborted => Some(CommandEnd::Stopped),
-                Ending::Lost(reason) => Some(CommandEnd::Lost { reason }),
-            }
-        });
-        match end {
-            Some(CommandEnd::Exited { exit_code }) => EndOf::Exited(exit_code),
-            Some(CommandEnd::Stopped) => EndOf::Stopped(stopper),
-            Some(CommandEnd::Lost { reason }) => EndOf::Lost(reason),
-            Some(CommandEnd::Unrecorded) | None => EndOf::Unrecorded,
-        }
-    }
-
-    /// What the conversation stored of `command`, which ended and no
-    /// environment holds any more; none when it stored nothing of it.
-    async fn stored(&self, command: &CommandId) -> Option<StoredCommand> {
-        self.store.command_output(command).await.unwrap_or_else(|error| {
-            tracing::warn!(
-                event = "command_output.read_failed",
-                conversation = %self.root,
-                node = %self.node,
-                %command,
-                %error,
-                "the output of an ended command could not be read"
-            );
-            None
-        })
-    }
-
     /// What `command`, which ended and no environment holds any more, shows of
     /// its output since the node's last look.
     ///
@@ -758,6 +701,36 @@ impl<H: DeviceResolver> NodeRuntime<H> {
 }
 
 impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
+    fn holds_assignment(&self, turn: &jush_agent_session::AssignmentPermit, path: Option<&GateLease>) -> bool {
+        self.node == self.root && turn.key() == &self.root
+            && path.is_none_or(|lease| self.lifecycle.issued(lease))
+            && self.server.upgrade().and_then(|s| s.coordinator()).is_some_and(|c| c.issued(turn))
+    }
+
+    fn reply_scope(&self) -> LocalBoxFuture<'_, Result<jush_agent_store::ReplyScope, String>> {
+        Box::pin(async move {
+            let coordinator = self.server.upgrade().and_then(|server| server.coordinator())
+                .ok_or_else(|| "the coordinator is gone".to_owned())?;
+            coordinator.reply_scope(&self.root).await
+        })
+    }
+
+    fn begin_turn(
+        &self, turn: jush_shared_types::TurnId, source: jush_agent_session::TurnSource,
+    ) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
+        Box::pin(async move {
+            if self.node != self.root {
+                return Ok(TurnAdmission::Local);
+            }
+            let Some(server) = self.server.upgrade() else { return Err("the server is closing".to_owned()) };
+            if !server.tree(&self.root).is_some_and(|tree| tree.is_subagent()) {
+                return Ok(TurnAdmission::Local);
+            }
+            let coordinator = server.coordinator().ok_or_else(|| "the coordinator is gone".to_owned())?;
+            coordinator.begin_turn(&self.root, turn, source).await.map(TurnAdmission::Assignment)
+        })
+    }
+
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease> {
         Box::pin(self.admission.enter(Purpose::Demand))
     }
@@ -1067,12 +1040,12 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
     /// node was restored.
     fn command_ended<'a>(&'a self, command: &'a CommandId) -> LocalBoxFuture<'a, ()> {
         Box::pin(async move {
-            // A command its device cannot be reached for now has not ended:
-            // it reports nothing until the node takes it up.
-            if self.environments.owning(command).is_none()
-                && self.take_up(|running| running.command == *command).await.is_err()
-            {
-                std::future::pending::<()>().await;
+            // The watch ends with the session. A failed read or device
+            // resolution isn't an end and must not strand the watch.
+            if self.environments.owning(command).is_none() {
+                jush_agent_store::retry_handoff(std::future::pending(), || {
+                    self.take_up(|running| running.command == *command)
+                }, |_| {}).await;
             }
             if let Some(environment) = self.environments.owning(command) {
                 // An environment that forgot the command answers an error:
@@ -1150,24 +1123,45 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 let title = environment.title(command).unwrap_or_default();
                 return Some(progress_report(command, &title, running_ms, idle_ms));
             }
-            if self.environments.stopper(command) == Some(Stopper::Itself) {
+            let stopper = self.environments.stopper(command);
+            if stopper == Some(Stopper::Itself) {
                 dropped("end", "stopped_by_node");
                 return None;
             }
-            let end = self.end_of(command).await;
-            // Its record names it by the title of the call that started it,
-            // whatever became of that call (`crates/agent-session/src/reports.rs`).
-            let (title, status) = match self.environments.owning(command) {
-                Some(environment) => (environment.title(command).unwrap_or_default(), None),
-                None => match self.stored(command).await {
-                    Some(stored) => {
-                        // Its record keeps them without their bytes, so the
-                        // report names their attachments.
-                        media.clone_from(&stored.media);
-                        (stored.title.clone(), self.stored_status(command, stored))
+            // A live environment publishes only saved results. Without it,
+            // read the end, output and media together. A failed read isn't
+            // an empty result: keep the watch until it can deliver one.
+            let (title, end, status) = match self.environments.owning(command) {
+                Some(environment) => {
+                    let end = match environment.ended(command).await {
+                        Ok(Ending::Exited(code)) => EndOf::Exited(code),
+                        Ok(Ending::Aborted) => EndOf::Stopped(stopper),
+                        Ok(Ending::Lost(reason)) => EndOf::Lost(reason),
+                        Err(_) => EndOf::Unrecorded,
+                    };
+                    (environment.title(command).unwrap_or_default(), end, None)
+                }
+                None => {
+                    let saved = jush_agent_store::retry_handoff(std::future::pending(), || {
+                        self.store.command_output(command)
+                    }, |error| {
+                        tracing::warn!(event = "command_output.read_failed", conversation = %self.root,
+                            node = %self.node, %command, %error);
+                    }).await?;
+                    match saved {
+                        Some(stored) => {
+                            let end = match &stored.end {
+                                CommandEnd::Exited { exit_code } => EndOf::Exited(*exit_code),
+                                CommandEnd::Stopped => EndOf::Stopped(stopper),
+                                CommandEnd::Lost { reason } => EndOf::Lost(reason.clone()),
+                                CommandEnd::Unrecorded => EndOf::Unrecorded,
+                            };
+                            media.clone_from(&stored.media);
+                            (stored.title.clone(), end, self.stored_status(command, stored))
+                        }
+                        None => (String::new(), EndOf::Unrecorded, None),
                     }
-                    None => (String::new(), None),
-                },
+                }
             };
             let mut report = end_report(command, &title, end, status.as_ref());
             if !media.is_empty() {
@@ -1430,14 +1424,14 @@ pub(crate) async fn assemble<H: DeviceResolver>(
                 let ended = !matches!(report.event, ReportEvent::Running { .. });
                 let recorded = running.iter().any(|running| running.command == report.command_id);
                 if ended && report.output.is_empty() && !recorded
-                    && let Some(stored) = node_runtime.stored(&report.command_id).await
+                    && let Some(stored) = store.command_output(&report.command_id).await?
                     && let Some(status) = node_runtime.stored_status(&report.command_id, stored)
                 {
                     fill_output(report, &status);
                 }
             }
             let (session, continuation) =
-                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, &running).await?;
+                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, running).await?;
             (session, Some(continuation))
         }
         Origin::Forked { seed, .. } => {
@@ -1457,7 +1451,7 @@ pub(crate) async fn assemble<H: DeviceResolver>(
             };
             // A new node has no commands of its own yet.
             let (session, continuation) =
-                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, &[]).await?;
+                AgentSession::restore(checkpoint, record.id.clone(), runtime, deps, Vec::new()).await?;
             (session, Some(continuation))
         }
         Origin::New {
@@ -1476,7 +1470,9 @@ pub(crate) async fn assemble<H: DeviceResolver>(
             store.create_node(record.clone(), initial).await?;
             let continuation = first_message.map(|message| Continuation {
                 interrupted: false,
+                first_input: None,
                 queued: vec![message],
+                running: Vec::new(),
             });
             (session, continuation)
         }

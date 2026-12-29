@@ -158,12 +158,7 @@ provideMessageAgents(() => ({
       stage.minimize('agents')
     }
   },
-  stop: (number) => {
-    const agent = props.agents.find((candidate) => candidate.number === number)
-    if (agent) {
-      emit('abortAgent', agent.id)
-    }
-  },
+  stop: (id) => emit('abortAgent', id),
 }))
 </script>
 

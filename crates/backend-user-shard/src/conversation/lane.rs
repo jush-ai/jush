@@ -87,7 +87,8 @@
 use std::rc::{Rc, Weak};
 
 use axum::extract::ws::close_code;
-use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles};
+use jush_agent_server::{ContentError, ContentResolver, FileReference, Outgoing, ResolvedFiles, RestoreError};
+use jush_agent_store::StoreError;
 use jush_agent_store::media::HeldMedia;
 use jush_backend_database::StorageError;
 use jush_backend_database::conversation_index::ConversationRecord;
@@ -122,6 +123,17 @@ use jush_backend_device_access::DeviceShard;
 /// The close code of a lane whose page fell a full outbox behind; the page
 /// reconnects and adopts the running tree.
 const LAGGED: u16 = 4001;
+
+/// An unavailable store can be tried again. A refused open cannot.
+#[derive(Debug, thiserror::Error)]
+enum OpenFailure {
+    #[error(transparent)]
+    Database(#[from] StorageError),
+    #[error(transparent)]
+    Agent(#[from] RestoreError),
+    #[error("{0}")]
+    Refused(String),
+}
 
 /// How a conversation lane ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -349,12 +361,7 @@ impl Shard {
         mut page: Lane,
         mut stream: LaneReader,
     ) {
-        // Counted before any wait, so the shard's close waits for this
-        // lane; one adopted as the close begins ends at once.
-        let _lane = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
+        let Some(_lane) = self.use_trees() else { return };
         let id = conversation.id;
         let watch = self
             .services()
@@ -493,6 +500,25 @@ impl Shard {
     /// model its record holds, and only when the backend would deliver an `open`.
     /// A tree that is live already is left as it is.
     pub(crate) async fn restore_tree(&self, conversation: &ConversationId) -> Result<(), String> {
+        self.open_tree(conversation).await.map_err(|error| error.to_string())
+    }
+
+    /// Retry only the open, releasing the file and settings gates between
+    /// attempts. Never retry the action that needed the tree.
+    pub(crate) async fn restore_for_work(
+        &self, conversation: &ConversationId, operation: &'static str,
+    ) -> Result<(), String> {
+        self.retry_handoff(operation, conversation, || async {
+            match self.open_tree(conversation).await {
+                Err(error @ OpenFailure::Database(_))
+                | Err(error @ OpenFailure::Agent(RestoreError::Read(StoreError::Failed(_))
+                    | RestoreError::Continue(StoreError::Failed(_)))) => Err(error),
+                result => Ok(result.map_err(|error| error.to_string())),
+            }
+        }).await.unwrap_or_else(|| Err("the backend is shutting down".to_owned()))
+    }
+
+    async fn open_tree(&self, conversation: &ConversationId) -> Result<(), OpenFailure> {
         let slot = self.conversations().slot(conversation);
         let files = slot.file_gate().enter(Purpose::Demand).await;
         self.restore_tree_under_gate(conversation, files).await
@@ -504,7 +530,7 @@ impl Shard {
     ///
     /// Waits for any open or restore in flight before answering so concurrent
     /// calls never read a half-restored tree. When no tree is open, spawns the
-    /// restore on `tree_openers` so cancelling `port` never drops an open
+    /// restore on the shard so canceling `port` never drops an open
     /// mid-flight after publication, and refuses instead of blocking when a
     /// reservation waits on the file gate.
     pub(crate) async fn ensure_tree_for_call(
@@ -520,9 +546,7 @@ impl Shard {
         if ready.is_some() {
             return Ok(());
         }
-        if self.is_closing() {
-            return Err("the backend is shutting down".to_owned());
-        }
+        let opening = self.use_trees().ok_or("the backend is shutting down")?;
         let slot = self.conversations().slot(conversation);
         let Some(files) = slot.file_gate().try_enter(Purpose::Demand) else {
             return Err("the conversation is being closed".to_owned());
@@ -530,9 +554,10 @@ impl Shard {
         let (tx, rx) = oneshot::channel();
         let shard = self.this();
         let conversation = conversation.clone();
-        self.tree_openers().spawn_local(async move {
+        self.tasks().spawn_local(async move {
+            let _opening = opening;
             let result = shard.restore_tree_under_gate(&conversation, files).await;
-            let _ = tx.send(result);
+            let _ = tx.send(result.map_err(|error| error.to_string()));
         });
         tokio::select! {
             restored = rx => restored.unwrap_or_else(|_| Err("the backend is shutting down".to_owned())),
@@ -544,15 +569,7 @@ impl Shard {
         &self,
         conversation: &ConversationId,
         _files: GateLease,
-    ) -> Result<(), String> {
-        let services = self.services();
-        services
-            .control
-            .conversation(conversation.clone())
-            .await
-            .map_err(|error| error.to_string())?
-            .filter(|record| record.owner == *self.user())
-            .ok_or("the conversation is gone")?;
+    ) -> Result<(), OpenFailure> {
         let slot = self.conversations().slot(conversation);
         let _settings = slot.settings.acquire().await;
         match self
@@ -560,16 +577,13 @@ impl Shard {
                 conversation,
                 &ClientFrame::Open { draft: None, follows: Vec::new(), understands: Vec::new() },
             )
-            .await
+            .await?
         {
-            Ok(Prepared::Deliver) => {}
-            Ok(Prepared::Refused(code, message)) => return Err(format!("{code}: {message}")),
-            Err(error) => return Err(error.to_string()),
+            Prepared::Deliver => {}
+            Prepared::Refused(code, message) => return Err(OpenFailure::Refused(format!("{code}: {message}"))),
         }
-        self.agent()
-            .restore(&root_of(conversation))
-            .await
-            .map_err(|error| error.to_string())
+        self.agent().restore(&root_of(conversation)).await?;
+        Ok(())
     }
 
     /// Restores the conversation's tree for a read that names its version,
@@ -599,6 +613,13 @@ impl Shard {
         conversation: &ConversationId,
         message: SendMessage,
     ) -> FirstMessageAnswer {
+        // The open and the send together are one use of the tree. Neither
+        // the page's later lane nor the HTTP caller owns that interval.
+        let Some(_sending) = self.use_trees() else {
+            return FirstMessageAnswer::Refused {
+                refusal: Refusal::new(ErrorCode::BackendClosing, "The backend is shutting down"),
+            };
+        };
         let resolver = Rc::new(ConversationFiles {
             shard: Rc::downgrade(self),
             conversation: conversation.clone(),
@@ -710,7 +731,7 @@ impl Shard {
         let replies = match self.handle_frame(conversation, connection, frame).await {
             Handled::Replies(replies) | Handled::Opened { replies } => replies,
             Handled::OpenRefused { mut replies } => {
-                replies.push(ServerFrame::Opened);
+                replies.push(ServerFrame::Opened { confirms_stops: false });
                 replies
             }
         };
@@ -744,7 +765,7 @@ impl Shard {
                     Ok(sharers) => sharers.key,
                     Err(error) => return Handled::Replies(vec![send_failed(error.to_string())]),
                 };
-                let sending = self.conversations().saved_list(&list).acquire().await;
+                let sending = self.saved_lists.acquire(list).await;
                 match control.saved_message(conversation.clone(), id.clone()).await {
                     Ok(Some(message)) => {
                         let content = content.unwrap_or_else(|| saved_content(message));
@@ -894,7 +915,7 @@ impl Shard {
         // archived conversation runs nothing.
         if matches!(
             frame,
-            ClientFrame::Abort {}
+            ClientFrame::Abort { .. }
                 | ClientFrame::AbortSubagents {}
                 | ClientFrame::AbortSubagent { .. }
                 | ClientFrame::ShellAbort { .. }
@@ -951,19 +972,9 @@ impl Shard {
                     .touch_conversation(record.id.clone())
                     .await?;
                 if is_subagent {
-                    self.subagents().mark_direct_turn_intent(&record.id);
                     self.mark(Part::Metadata(record.id));
                 } else {
                     self.mark(Part::Conversation(record.id));
-                }
-            }
-            ClientFrame::SendSaved { .. }
-            | ClientFrame::Retry {}
-            | ClientFrame::Resume {}
-            | ClientFrame::Regenerate { .. }
-            | ClientFrame::EditAndSend { .. } => {
-                if record.subagent.is_some() {
-                    self.subagents().mark_direct_turn_intent(&record.id);
                 }
             }
             _ => {}

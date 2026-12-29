@@ -96,6 +96,8 @@ pub enum PoolOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolMemberSummary {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub round: u64,
     #[garde(skip)]
     pub project_id: ProjectId,
     #[garde(skip)]
@@ -130,6 +132,8 @@ pub struct PoolMemberSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolAgentEntry {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub round: u64,
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub number: u64,
     #[garde(skip)]

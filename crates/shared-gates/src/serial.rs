@@ -29,6 +29,11 @@ impl SerialGate {
         SerialPermit(permit)
     }
 
+    /// Whether another handle, permit, or waiter still needs this gate.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1
+    }
+
     /// Holds the gate now, or none while someone holds or waits for it.
     pub fn try_acquire(&self) -> Option<SerialPermit> {
         self.0.clone().try_acquire_owned().ok().map(SerialPermit)
@@ -109,6 +114,11 @@ impl<K: Eq + Hash + Clone> KeyedSerialGate<K> {
         })
     }
 
+    /// A permit for the same key on another gate doesn't hold this one.
+    pub fn issued(&self, permit: &KeyedPermit<K>) -> bool {
+        Arc::ptr_eq(&self.gates, &permit.gates)
+    }
+
     /// How many keys have a holder or a waiter.
     pub fn len(&self) -> usize {
         self.gates
@@ -135,6 +145,13 @@ pub struct KeyedPermit<K: Eq + Hash> {
     gates: Arc<Mutex<HashMap<K, Arc<Semaphore>>>>,
     key: K,
     permit: Option<OwnedSemaphorePermit>,
+}
+
+impl<K: Eq + Hash> KeyedPermit<K> {
+    /// The key this permit holds, so a holder need not name it again.
+    pub fn key(&self) -> &K {
+        &self.key
+    }
 }
 
 impl<K: Eq + Hash> Drop for KeyedPermit<K> {

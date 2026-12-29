@@ -169,6 +169,8 @@ const WORK_STEPS: WorkStep[] = [
 const WORK_REPLY = 'The runner script lacked its execute bit and the status file still listed the old suite paths. All 412 mjsunit tests pass now.'
 
 export interface TurnFlowOptions {
+  /** Called only when the simulated server had something to stop. */
+  onStopped?: (state: TurnFlowState) => void
   id?: string
   title?: string
   /** The directory the conversation works in; its messages' relative paths resolve against it. */
@@ -249,8 +251,8 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
   const deliveries = new Map<string, number>()
   /** When the last message on its way is delivered, as `Date.now()`: the next one goes after it, never ahead. */
   let deliveredBy = 0
-  /** Recall, Delete or Steer pressed on a steer or queued message on its way, by id, carried out once it is held. */
-  const wishes = new Map<string, 'recall' | 'delete' | 'sendNow'>()
+  /** An action pressed on a message on its way applies once that message arrives. */
+  const wishes = new Map<string, 'recall' | 'delete' | 'sendNow' | 'stop'>()
   let token = 0
   let sequence = 0
   /** The call of the turn that runs now, whose command a stop ends. */
@@ -887,6 +889,9 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
   }
 
   function changeSubmission(id: string, change: Partial<PendingSubmissionState>): void {
+    if (change.error) {
+      wishes.delete(id)
+    }
     pendingSubmissions.value = pendingSubmissions.value.map((pending) => pending.id === id ? { ...pending, ...change } : pending)
   }
 
@@ -945,7 +950,9 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
       return
     }
     const wished = wishes.get(id)
-    wishes.delete(id)
+    if (wished !== 'stop' || state.phase !== 'idle') {
+      wishes.delete(id)
+    }
     if (state.phase === 'idle') {
       if (wished === 'recall') {
         // A message taken back before it went goes back to the user instead.
@@ -1008,6 +1015,11 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
     at(run, ADMIT_MS, () => {
       state.phase = 'running'
       admitMessage()
+      if (state.starting && wishes.get(state.starting.id) === 'stop') {
+        wishes.delete(state.starting.id)
+        stop()
+        return
+      }
       waitForModel()
     })
     deliveredBy = Math.max(deliveredBy, Date.now() + CONFIRM_MS)
@@ -1176,9 +1188,14 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
    */
   function stop(): void {
     if (state.phase === 'idle') {
+      const starting = turnStartingMessage(state.phase, pendingSubmissions.value)
+      if (starting) {
+        wishes.set(starting.id, 'stop')
+      }
       return
     }
     cancel()
+    options.onStopped?.(state)
     // An admitted message belongs to the turn: the stop writes it first.
     confirmMessage()
     const stopped = state.phase
@@ -1439,8 +1456,8 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
    * Stop Agent: the child stops at once, and each command it still runs
    * shows Stopping… until its runner, simulated here, says that it ended.
    */
-  function abortSubagent(id: string): void {
-    const agent = state.subagents.find((entry) => entry.id === id)
+  function abortSubagent(id: string, round?: number): void {
+    const agent = state.subagents.find((entry) => entry.id === id && (round === undefined || entry.round === round))
     if (agent?.phase === 'running') {
       agent.phase = 'aborted'
       agent.endedAt = now()

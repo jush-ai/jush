@@ -89,15 +89,7 @@ impl Shard {
     pub async fn ask(&self, id: ConversationId, request: AskRequest) -> Result<(SideQuestion, bool), SideRefusal> {
         let record = self.side_conversation(&id, true).await?;
         let side = NodeId::try_from(request.id).map_err(|_| SideRefusal::Conflict)?;
-        {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = self.tree_openers().token();
-            if self.is_closing() {
-                return Err(SideRefusal::Failed("the backend is shutting down".to_owned()));
-            }
-            self.restore_tree(&record.id).await.map_err(SideRefusal::Failed)?;
-        }
+        self.open_for_side(&record.id).await?;
         // The same request again, as one whose answer was lost, finds the
         // side question asked, and resolves its files no second time. Its
         // files are compared once resolved (`Tree::ask`); its place here.
@@ -237,7 +229,6 @@ impl Shard {
     }
 
     async fn open_for_side(&self, conversation: &ConversationId) -> Result<(), SideRefusal> {
-        let _opening = self.tree_openers().token();
         if self.is_closing() {
             return Err(SideRefusal::Failed("the backend is shutting down".to_owned()));
         }

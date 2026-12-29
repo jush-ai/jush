@@ -59,6 +59,16 @@ pub(crate) struct Schema {
     /// on an empty file.
     initial: &'static str,
     history: &'static [Shipped],
+    branches: &'static [Branch],
+}
+
+/// A run of independent changes also made in development without `missing`.
+/// Each snapshot already includes one more step, starting with the step
+/// from `after`. The last has all but `missing`, even after newer releases.
+struct Branch {
+    missing: &'static [Shipped],
+    after: &'static str,
+    snapshots: &'static [&'static str],
 }
 
 /// A schema a server may hold, one that `main` held before a change to it,
@@ -103,6 +113,7 @@ pub(crate) const CONTROL: Schema = Schema {
     initial: "",
     sql: include_str!("control.sql"),
     history: control::HISTORY,
+    branches: control::BRANCHES,
 };
 
 /// Each conversation's database's schema: its nodes, the records of its
@@ -116,6 +127,7 @@ pub(crate) const CONVERSATION: Schema = Schema {
     initial: "PRAGMA auto_vacuum = INCREMENTAL;",
     sql: include_str!("conversation.sql"),
     history: conversation::HISTORY,
+    branches: &[],
 };
 
 /// Turns a stored error into the migration's failure, which leaves the
@@ -211,17 +223,22 @@ impl Schema {
     /// The text of each schema in the history, oldest first.
     #[cfg(feature = "testing")]
     pub(crate) fn history(&self) -> impl Iterator<Item = &'static str> {
+        // All but the final snapshot also name a step in the history.
         self.history.iter().map(|shipped| shipped.sql)
+            .chain(self.branches.iter().filter_map(|branch| branch.snapshots.last().copied()))
     }
 
-    /// The migrations that bring a database of `recorded`'s schema to this
-    /// one, in order; none for a version the history does not hold.
-    fn migrations(&self, recorded: i32) -> Option<&'static [Shipped]> {
-        let from = self
-            .history
-            .iter()
-            .position(|shipped| version_of(shipped.sql) == recorded)?;
-        Some(&self.history[from..])
+    /// Choose the route by the recorded digest, never by inspecting columns.
+    fn migrations(&self, recorded: i32) -> Option<Vec<&'static Shipped>> {
+        for branch in self.branches {
+            if let Some(index) = branch.snapshots.iter().position(|sql| version_of(sql) == recorded) {
+                let start = self.history.iter().position(|step| step.sql == branch.after)?;
+                let remaining = self.history.get(start + index + 1..)?;
+                return Some(branch.missing.iter().chain(remaining).collect());
+            }
+        }
+        let from = self.history.iter().position(|step| version_of(step.sql) == recorded)?;
+        Some(self.history[from..].iter().collect())
     }
 
     /// Gives a file that holds no database yet what it takes before its

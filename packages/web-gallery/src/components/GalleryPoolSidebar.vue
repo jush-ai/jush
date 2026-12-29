@@ -42,6 +42,7 @@ function initialConversations(): SidebarConversation[] {
       pinned: false,
       unread: null,
       pool: {
+        round: 1,
         projectId: PROJECT_ID,
         workflowId: WORKFLOW_ID,
         number: 5,
@@ -57,6 +58,7 @@ function initialConversations(): SidebarConversation[] {
       pinned: false,
       unread: null,
       pool: {
+        round: 1,
         projectId: PROJECT_ID,
         workflowId: WORKFLOW_ID,
         number: 4,
@@ -153,6 +155,7 @@ function selectConversation(id: string): void {
       pinned: false,
       unread: null,
       pool: {
+        round: 1,
         projectId: PROJECT_ID,
         workflowId: WORKFLOW_ID,
         number: inHistory.number,
@@ -186,6 +189,7 @@ function spawnWorker(): void {
       pinned: false,
       unread: null,
       pool: {
+        round: 1,
         projectId: PROJECT_ID,
         workflowId: WORKFLOW_ID,
         number: num,
@@ -195,7 +199,8 @@ function spawnWorker(): void {
   ]
 }
 
-function finishWorker(id: string, outcome: 'completed' | 'aborted' = 'completed'): void {
+function finishWorker(id: string, outcome: 'completed' | 'aborted' = 'completed', round?: number): void {
+  if (round !== undefined && conversations.value.find((row) => row.id === id)?.pool?.round !== round) return
   const target = conversations.value.find((item) => item.id === id && item.pool)
   if (!target?.pool) return
   const endedAt = new Date().toISOString()
@@ -278,7 +283,7 @@ function reset(): void {
         @pin="(ids, pinned) => conversations.forEach((c) => { if (ids.includes(c.id)) c.pinned = pinned })"
         @archive="(ids) => { conversations = conversations.filter((c) => !ids.includes(c.id)) }"
         @delete="(ids) => { conversations = conversations.filter((c) => !ids.includes(c.id)); if (openedFinished && ids.includes(openedFinished.id)) openedFinished = null }"
-        @stop-pool-worker="(_projectId, id) => finishWorker(id, 'aborted')"
+        @stop-pool-worker="(_projectId, id, round) => finishWorker(id, 'aborted', round)"
         @stop-all-pool="stopAll"
         @leave-pool="leaveOpen = true"
         @open-settings="productWould('Open Settings')"

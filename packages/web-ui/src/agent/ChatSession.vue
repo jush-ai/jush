@@ -378,9 +378,9 @@ const emit = defineEmits<{
    */
   deleteUnsent: [id: string]
   abortSubagents: []
-  abortSubagent: [id: string]
+  abortSubagent: [id: string, round: number]
   /** Stop a running pool worker from an `agent:` link or Board cell in pool mode. */
-  abortPoolWorker: [conversationId: string]
+  abortPoolWorker: [conversationId: string, round: number]
   /** An `agent:` link or a Board cell names pool worker `number`, as it renders. */
   findPoolWorker: [number: number]
   abortTerminal: [id: string]
@@ -585,11 +585,12 @@ const deleteAsked = ref(false)
  */
 function titleSheetEntries(listed: { pinned: boolean }) {
   if (props.poolMember) {
+    const { round } = props.poolMember
     return poolRowEntries(
-      { id: props.conversation.id, running: props.conversation.phase === 'running' },
+      { id: props.conversation.id, round, running: props.conversation.phase === 'running' },
       {
         open: () => undefined,
-        stop: () => fromTitleSheet(() => emit('abortPoolWorker', props.conversation.id)),
+        stop: (id, observed) => fromTitleSheet(() => emit('abortPoolWorker', id, observed)),
         copyId: () => fromTitleSheet(() => void copyId(props.conversation.id)),
         delete: () => fromTitleSheet(() => (deleteAsked.value = true)),
       },
@@ -904,7 +905,7 @@ const windowsArea = ref<InstanceType<typeof SessionWindows> | null>(null)
 /** On a phone, the list of windows the top bar's Tabs button opens. */
 const windowListOpen = ref(false)
 const agentsWindow = useAgentsWindow(() => shownAgents.value, {
-  stop: (id) => emit('abortSubagent', id),
+  stop: (id, round) => emit('abortSubagent', id, round),
   stopAll: () => emit('abortSubagents'),
 }, () => props.conversation, () => props.conversation.load === 'ready' && !props.catchingUp)
 /** The child the Agents window shows; none shows it empty. */
@@ -1021,26 +1022,20 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
 // the pool worker conversation directly in Worker Pool mode).
 provideMessageAgents(() => {
   if (props.poolMode) {
-    const members = props.poolAgents ?? []
     return {
       find: (number) => {
         if (number !== 0) {
           emit('findPoolWorker', number)
         }
-        return findPoolAgent(members, number)
+        return findPoolAgent(props.poolAgents ?? [], number)
       },
       open: (number) => {
-        const entry = members.find((candidate) => candidate.number === number)
+        const entry = props.poolAgents?.find((candidate) => candidate.number === number)
         if (entry) {
           emit('openConversation', { conversationId: entry.conversationId, node: null, blockId: null })
         }
       },
-      stop: (number) => {
-        const entry = members.find((candidate) => candidate.number === number)
-        if (entry?.running) {
-          emit('abortPoolWorker', entry.conversationId)
-        }
-      },
+      stop: (id, round) => emit('abortPoolWorker', id, round),
     }
   }
   return {
@@ -1060,14 +1055,7 @@ provideMessageAgents(() => {
         stage.value.minimize('agents')
       }
     },
-    // Stop Agent in the link's menu stops it as its tab's does; the
-    // conversation's own agent has no tab to stop.
-    stop: (number) => {
-      const agent = shownAgents.value.find((candidate) => candidate.number === number)
-      if (agent) {
-        emit('abortSubagent', agent.id)
-      }
-    },
+    stop: (id, round) => emit('abortSubagent', id, round),
   }
 })
 // The page is told which child the Agents window shows, which a receipt's name

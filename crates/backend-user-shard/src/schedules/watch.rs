@@ -17,11 +17,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use jush_backend_database::schedules::{RunCause, StoredSchedule, WatchOutput};
+use jush_backend_database::schedules::{Occurrence, RunCause, StoredSchedule, WatchOutput, WatchSample};
 use jush_backend_device_access::access::ConversationDevice;
 use jush_backend_device_access::root_of;
 use jush_backend_device_access::shells::agent_env_number;
-use jush_backend_page_sync::Part;
 use jush_backend_runners::device_key::device_of;
 use jush_runner_client::{CommandSelection, ContextSource, EnvironmentOptions, RemoteDevice, RemoteShellEnvironment};
 use jush_command_protocol::{AGENT_ENV, CommandCaller, CommandContext, Viewable};
@@ -31,14 +30,15 @@ use jush_device_interface::{
 };
 use jush_shared_types::{NodeId, Sequence, StreamKind, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
-use jush_web_api_protocol::schedules::{RunNote, RunState, Trigger};
+use jush_web_api_protocol::schedules::{RunNote, Trigger};
 use futures_util::future::LocalBoxFuture;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use super::Pending;
 use super::message::{CUT_BYTES, Output, last_bytes};
-use super::runs::{Fired, Payload, Unrunnable};
+use super::runs::Unrunnable;
 use crate::shard::Shard;
 
 /// How long a watch's command may run.
@@ -51,6 +51,29 @@ enum Checked {
     Unrunnable(Unrunnable),
     TimedOut,
     Failed(String),
+}
+
+impl Checked {
+    fn sample(self, schedule: &StoredSchedule, at: Timestamp) -> Option<WatchSample> {
+        let error = |note| WatchSample::Error { at, note };
+        Some(match self {
+            Checked::Output(now, digest) => {
+                let change = schedule.watch.as_ref()
+                    .filter(|before| before.digest != digest || before.exit != now.exit)
+                    .map(|before| {
+                        let before = Output { stdout: before.stdout.clone(), exit: before.exit };
+                        let extra = super::message::Extra::Change { before, now: now.clone() };
+                        super::message::text(&schedule.name, &schedule.time_zone, &schedule.prompt, RunCause::Change, at, &extra)
+                    });
+                let output = WatchOutput { stdout: now.stdout, digest, exit: now.exit, checked_at: at };
+                WatchSample::Output { output, change }
+            }
+            Checked::Unrunnable(Unrunnable::Gone) => return None,
+            Checked::Unrunnable(Unrunnable::Offline { name, .. }) => error(RunNote::Offline { device: name }),
+            Checked::TimedOut => error(RunNote::CommandTimedOut),
+            Checked::Failed(message) => error(RunNote::CommandFailed { message }),
+        })
+    }
 }
 
 /// A watch's jobs have no page that follows them.
@@ -117,6 +140,7 @@ async fn run_command(
     options.commands = Some(commands);
     let environment = RemoteShellEnvironment::new(options);
     let request = ExecRequest {
+        block: None,
         script,
         cwd,
         caller: JobCaller {
@@ -182,140 +206,38 @@ async fn run_command(
     // A command over its time, or of a dropped check, is stopped, and every
     // one let go of.
     cancel.cancel();
-    environment.dispose_all().await;
+    environment.stop_jobs(jush_device_interface::CommandWait::Saved).await;
     checked
 }
 
 impl Shard {
-    /// Whether the watch's check runs now, which the scheduler does not
-    /// start again.
-    pub(crate) fn schedule_checking(&self, id: &jush_shared_types::ScheduleId) -> bool {
-        self.schedules()
-            .pending
-            .borrow()
-            .get(id)
-            .is_some_and(|pending| pending.check.is_some())
-    }
-
-    /// Runs the watch's check in a task of its own, which a pause, an edit
-    /// of the trigger or a deletion stops; the scheduler starts it again
-    /// only after it ends.
-    pub(crate) fn start_watch(&self, schedule: StoredSchedule) {
-        let mut pending = self.schedules().pending.borrow_mut();
-        let entry = pending.entry(schedule.id.clone()).or_default();
-        if entry.check.is_some() {
-            return;
-        }
-        let generation = entry.generation;
+    /// The check owns its slot only until a committed change drops the
+    /// guard. A canceled check can't clear or postpone its replacement.
+    pub(super) fn start_watch(&self, schedule: StoredSchedule) {
         let stop = CancellationToken::new();
-        entry.check = Some(stop.clone().drop_guard());
-        drop(pending);
+        self.schedules().pending.borrow_mut().insert(schedule.id.clone(), Pending::Checking(stop.clone().drop_guard()));
         let shard = self.this();
         self.tasks().spawn_local(async move {
-            shard.check_watch(&schedule, generation, &stop).await;
-            if shard.schedule_current(&schedule.id, generation) {
-                let now = shard.services().control.now();
-                shard.schedules().tried.borrow_mut().insert(schedule.id.clone(), now);
-            }
-            let done = {
-                let mut pending = shard.schedules().pending.borrow_mut();
-                pending
-                    .get_mut(&schedule.id)
-                    .filter(|entry| entry.generation == generation)
-                    .and_then(|entry| entry.check.take())
-            };
-            // Its own guard: the check is over, nothing to stop.
-            if let Some(done) = done {
-                done.disarm();
-            }
+            shard.check_watch(&schedule, &stop).await;
+            if stop.is_cancelled() { return }
+            let now = shard.services().control.now();
+            let done = shard.schedules().pending.borrow_mut().insert(schedule.id, Pending::Tried(now));
+            if let Some(Pending::Checking(guard)) = done { guard.disarm(); }
             shard.rearm_schedules();
         });
     }
 
-    async fn check_watch(&self, schedule: &StoredSchedule, generation: u64, stop: &CancellationToken) {
-        let Trigger::Change { command, .. } = &schedule.trigger else {
-            return;
-        };
-        let control = &self.services().control;
+    async fn check_watch(&self, schedule: &StoredSchedule, stop: &CancellationToken) {
+        let Trigger::Change { command, .. } = &schedule.trigger else { return };
         let checked = self.run_watch_command(schedule, command.clone(), stop).await;
-        let now = control.now();
-        if !self.schedule_current(&schedule.id, generation) {
-            return;
-        }
-        let note = match checked {
-            Checked::Output(output, digest) => {
-                if let Err(error) = self.compare(schedule, output, digest, generation, now).await {
-                    tracing::warn!(event = "schedule_watch.record_failed", schedule = %schedule.id, what = "output", %error, "a watch's output was not recorded");
-                }
-                return;
-            }
-            Checked::Unrunnable(Unrunnable::Offline(device)) => (RunState::Skipped, RunNote::Offline { device }),
-            // `runnable_after_return` waited for it already.
-            Checked::Unrunnable(Unrunnable::Returning { device, .. }) => (
-                RunState::Skipped,
-                RunNote::Offline { device: device.to_string() },
-            ),
-            // Its conversation is archived or gone, which keeps it from waking or deletes
-            // the schedule: nothing to record.
-            Checked::Unrunnable(Unrunnable::Gone) => return,
-            Checked::TimedOut => (RunState::Failed, RunNote::CommandTimedOut),
-            Checked::Failed(message) => (RunState::Failed, RunNote::CommandFailed { message }),
-        };
-        let mut run = super::runs::skipped(schedule, RunCause::Change, now, note.1);
-        run.state = note.0;
-        match control.insert_schedule_run(run).await {
-            Ok(()) => self.mark(Part::Metadata(schedule.conversation.clone())),
-            Err(error) => tracing::warn!(event = "schedule_watch.record_failed", schedule = %schedule.id, what = "run", %error, "a watch's run was not recorded"),
-        }
-    }
-
-    /// Compares a check's output with the last one recorded: the first only
-    /// records it, the same one moves its time, and a changed one fires a
-    /// run, unless the day's limit was reached, which keeps the old one so
-    /// the change fires the next day.
-    async fn compare(
-        &self,
-        schedule: &StoredSchedule,
-        output: Output,
-        digest: Vec<u8>,
-        generation: u64,
-        now: Timestamp,
-    ) -> Result<(), jush_backend_database::StorageError> {
-        let control = &self.services().control;
-        let record = WatchOutput {
-            stdout: output.stdout.clone(),
-            digest,
-            exit: output.exit,
-            checked_at: now,
-        };
-        let Some(before) = &schedule.watch else {
-            return control.set_watch_output(schedule.id.clone(), Some(record)).await;
-        };
-        if before.digest == record.digest && before.exit == output.exit {
-            return control.set_watch_output(schedule.id.clone(), Some(record)).await;
-        }
-        if self.limit_reached(schedule, now).await?.is_some() {
-            return self.count_held_back(schedule, 1).await;
-        }
-        // Read anew after the wait: a change since drops this check.
-        if !self.schedule_current(&schedule.id, generation) {
-            return Ok(());
-        }
-        control.set_watch_output(schedule.id.clone(), Some(record)).await?;
-        let fired = Fired {
-            cause: RunCause::Change,
-            task: None,
-            at: now,
-            payload: Payload::Change {
-                before: Output {
-                    stdout: before.stdout.clone(),
-                    exit: before.exit,
-                },
-                now: output,
-            },
-        };
-        self.fire(schedule, fired).await;
-        Ok(())
+        if stop.is_cancelled() { return }
+        let at = self.services().control.now();
+        let Some(sample) = checked.sample(schedule, at) else { return };
+        // The command may no longer give this answer. Retry only the save,
+        // until a pause, edit or shutdown stops this check.
+        jush_agent_store::retry_handoff(stop.cancelled(), || self.register(schedule, Occurrence::Watch(sample.clone())), |error| {
+            tracing::warn!(event = "schedule_watch.record_failed", schedule = %schedule.id, %error, "a sample waits to be recorded");
+        }).await;
     }
 
     fn hold_watch_rpc(
@@ -408,6 +330,7 @@ impl Shard {
         let device = device.and_then(|device| DeviceId::try_from(device.to_owned()).ok());
         let cwd = placement.map(|placement| placement.directory);
         let run = async |admitted: &ConversationDevice| {
+            if stop.is_cancelled() { return Checked::Unrunnable(Unrunnable::Gone) }
             let watch_call = format!("watch-{}", uuid::Uuid::new_v4().simple());
             let admitted_device = device_of(&admitted.device.key())
                 .and_then(|id| DeviceId::try_from(id.to_owned()).ok());

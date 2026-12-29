@@ -48,6 +48,8 @@
 //! - Agent messages and command reports use all three boundaries.
 //! - No provider receives input while it streams.
 
+pub(super) mod opening;
+
 use std::rc::Rc;
 
 use jush_agent_store::{Kind, StoreError, changes, media, media::ModelView};
@@ -72,8 +74,7 @@ use super::{
     ErrorReport, SessionEvent, SessionShared, TurnError,
     cancel::{CancelReason, TurnCancel},
     compaction::{self, ThresholdCheck, Trigger},
-    core::{SendNow, SessionCore, TurnStage, WaitStart, with_request_id},
-    input::Take,
+    core::{InputBoundary, SendNow, SessionCore, TurnStage, WaitStart, with_request_id},
     media::model_view,
     persist, reports,
     runtime::{
@@ -81,6 +82,20 @@ use super::{
         ToolOutcome,
     },
 };
+
+/// The session and stop signal for one turn. Only this module can pair
+/// them. The worker can't commit an edit or take the opening input as
+/// an action of its own. This isn't proof of assignment admission.
+pub(crate) struct Turn<'a> {
+    session: &'a Rc<SessionShared>,
+    cancel: &'a TurnCancel,
+}
+
+impl Turn<'_> {
+    pub(crate) fn parts(&self) -> (&Rc<SessionShared>, &TurnCancel) {
+        (self.session, self.cancel)
+    }
+}
 
 /// How many consecutive compactions one turn runs while responses stay at or
 /// over the threshold without an intervening response below it.
@@ -102,27 +117,12 @@ const MAX_FILTERED_RESUMES: u32 = 3;
 /// "Continue from where you left off.".
 pub(super) const FILTERED_REASON: &str = "The provider's safety filters stopped your previous reply.";
 
-pub(super) async fn run(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<(), TurnError> {
-    run_turn(s, cancel, true).await
-}
-
-/// An accepted edit's replacement turn: its first request carries the model
-/// it was prepared with, and a switch that waited for the edit lands at the
-/// next continuation boundary.
-pub(super) async fn run_replacement(
-    s: &Rc<SessionShared>,
-    cancel: &TurnCancel,
-) -> Result<(), TurnError> {
-    run_turn(s, cancel, false).await
-}
-
-/// The turn's requests and tool rounds; a recorded switch lands before each
-/// request, except the first when `switch_first` is false.
-async fn run_turn(
-    s: &Rc<SessionShared>,
-    cancel: &TurnCancel,
-    mut switch_first: bool,
-) -> Result<(), TurnError> {
+/// Preflight only after the opening has established the history and model.
+/// An edit keeps its prepared model for the first request. A pending switch
+/// can land at the next boundary.
+async fn run_turn(turn: Turn<'_>, mut switch_first: bool) -> Result<(), TurnError> {
+    let (s, cancel) = turn.parts();
+    compaction::preflight(s, cancel).await?;
     let mut consecutive_auto_compactions = 0;
     let mut filtered = 0;
     // The turn's first request follows its new input; each later one
@@ -142,11 +142,11 @@ async fn run_turn(
         switch_first = true;
         // A message sent now during a compaction or a save ends the turn
         // once that is done.
-        if ends_for_message(s).await? {
+        if ends_for_message(&turn).await? {
             return Ok(());
         }
-        write_inputs(s, "before_request").await?;
-        let before = s.read(|core| core.inputs.arrivals());
+        turn.take_input(InputBoundary::BeforeRequest).await?;
+        let before = s.read(SessionCore::arrivals);
         // A session copy sends one request, whose answer is its summary.
         let resumes = filtered < MAX_FILTERED_RESUMES && !s.read(|core| core.one_request);
         let streamed = stream(s, cancel, continues, resumes).await?;
@@ -206,12 +206,10 @@ async fn run_turn(
             // the boundary after them writes them. The human steers wait for
             // the next request, pending, so Steer and Recall still reach
             // them while the tools run.
-            if s.update(|core| core.write_inputs(Take::AgentMessages, "after_stream")) {
-                persist::flush(s).await?;
-            }
+            turn.take_input(InputBoundary::AfterStream).await?;
         }
-        let executed = run_tools(s, cancel, recover, before).await?;
-        if ends_for_message(s).await? {
+        let executed = run_tools(&turn, recover, before).await?;
+        if ends_for_message(&turn).await? {
             return Ok(());
         }
         if let Some(trigger) = reached
@@ -268,7 +266,7 @@ async fn run_turn(
         // Input that arrived during the round asks the provider once more;
         // the human steers among it are written before that request.
         if s.update(|core| core.arrived_since(before)) {
-            write_inputs_after_step(s).await?;
+            turn.take_input(InputBoundary::AfterStep).await?;
             again = WaitStart::InputArrived;
             s.read(|core| core.log_continued("input_arrived"));
             continue;
@@ -293,7 +291,7 @@ async fn estimate(s: &SessionShared, cancel: &TurnCancel) -> Result<u64, TurnErr
 /// Gives every selection the session holds the facts its entry states for
 /// its model now (`crates/shared-types/src/model.rs`), before anything reads
 /// them for a request: its thresholds, its replay or a switch's compaction.
-pub(super) async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
+async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
     let held = s.read(SessionCore::held_models);
     let mut current = Vec::with_capacity(held.len());
     for model in &held {
@@ -310,7 +308,7 @@ pub(super) async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Res
 /// then the switch becomes current and the runtimes it replaced are closed.
 /// Returns whether it compacted; a switch whose compaction failed stays
 /// recorded.
-pub(super) async fn apply_switch(
+async fn apply_switch(
     s: &Rc<SessionShared>,
     cancel: &TurnCancel,
 ) -> Result<bool, TurnError> {
@@ -327,34 +325,16 @@ pub(super) async fn apply_switch(
     Ok(compacted)
 }
 
-/// Writes the waiting input into the turn: human steers, command reports
-/// and agent messages. An agent message written is saved at once.
-async fn write_inputs(s: &SessionShared, boundary: &'static str) -> Result<(), TurnError> {
-    write_taken(s, Take::Everything, boundary).await
-}
-
-/// Writes the waiting input but the human steers, which stay pending until
-/// the request that carries them.
-async fn write_inputs_after_step(s: &SessionShared) -> Result<(), TurnError> {
-    write_taken(s, Take::AllButSteers, "after_step").await
-}
-
-async fn write_taken(s: &SessionShared, take: Take, boundary: &'static str) -> Result<(), TurnError> {
-    if s.update(|core| core.write_inputs(take, boundary)) {
-        persist::flush(s).await?;
-    }
-    Ok(())
-}
-
 /// Takes what the user sent now at this boundary: a queued message ends the
 /// turn here, once the waiting input but the human steers is written, and
 /// true says so; the steers join the message's turn. A steer goes on as any
 /// input that arrived.
-async fn ends_for_message(s: &SessionShared) -> Result<bool, TurnError> {
+async fn ends_for_message(turn: &Turn<'_>) -> Result<bool, TurnError> {
+    let s = turn.session;
     match s.update(SessionCore::take_send_now) {
         Some(SendNow::Message) => {
             s.update(SessionCore::yield_turn);
-            write_taken(s, Take::AllButSteers, "yield").await?;
+            turn.take_input(InputBoundary::Yield).await?;
             Ok(true)
         }
         Some(SendNow::Steer) | None => Ok(false),
@@ -372,9 +352,9 @@ async fn sent_now(s: &SessionShared) {
 
 /// Writes the waiting input but the human steers when some arrived since
 /// `arrivals` was read: the boundary after a step of tool calls.
-async fn write_inputs_since(s: &SessionShared, arrivals: u64) -> Result<(), TurnError> {
-    if s.update(|core| core.arrived_since(arrivals)) {
-        write_inputs_after_step(s).await?;
+async fn write_inputs_since(turn: &Turn<'_>, arrivals: u64) -> Result<(), TurnError> {
+    if turn.session.update(|core| core.arrived_since(arrivals)) {
+        turn.take_input(InputBoundary::AfterStep).await?;
     }
     Ok(())
 }
@@ -892,19 +872,6 @@ async fn read(
                 if std::mem::take(&mut holding) {
                     s.release_events();
                 }
-                // The response's end, without a call to run, ends the turn
-                // unless the turn goes on: its text completes, and the closing
-                // save follows before the phase goes idle.
-                //
-                // The events wait for that end, or for the turn to go on
-                // (`run_turn`), so a page never sees the finished text of a
-                // running turn that has nothing more to run.
-                let answered = matches!(event, ProviderEvent::Response(_))
-                    && s.read(|core| core.transcript.pending_tool_calls().is_empty());
-                if answered {
-                    s.hold_events();
-                    holding = true;
-                }
                 let completes_text = !matches!(
                     event,
                     ProviderEvent::TextDelta(_) | ProviderEvent::ThinkingSignature(_)
@@ -948,7 +915,12 @@ async fn read(
                         if step.status != OpaqueStatus::Running
                             && !matches!(step.view, OpaqueView::Reasoning)
                             && !core.transcript.updates_ended_opaque(step));
-                    core.apply_event(event);
+                    // The bus publishes this update on return. Hold the
+                    // final text for the closing save or the continuation.
+                    if core.apply_event(event) {
+                        s.hold_events();
+                        holding = true;
+                    }
                     if step_ended {
                         core.start_waiting(WaitStart::StepEnded);
                     }
@@ -987,12 +959,8 @@ fn complete_text(s: &SessionShared) {
 /// `requested` is how many inputs had arrived when the round's request was
 /// sent: what arrived since waits for the model, and moves a call's command
 /// to the background once it has run a while.
-async fn run_tools(
-    s: &Rc<SessionShared>,
-    cancel: &TurnCancel,
-    defer_input: bool,
-    requested: u64,
-) -> Result<bool, TurnError> {
+async fn run_tools(turn: &Turn<'_>, defer_input: bool, requested: u64) -> Result<bool, TurnError> {
+    let (s, cancel) = turn.parts();
     let calls = s.read(|core| core.transcript.pending_tool_calls());
     if calls.is_empty() {
         return Ok(false);
@@ -1022,7 +990,7 @@ async fn run_tools(
                 step.push(next);
             }
         }
-        let before = s.read(|core| core.inputs.arrivals());
+        let before = s.read(SessionCore::arrivals);
         let ran = if jush_provider_common::offers(&tools, &step[0].tool_name) {
             let (model, request_limits) =
                 s.read(|core| (core.model.clone(), core.request_limits()));
@@ -1045,6 +1013,7 @@ async fn run_tools(
                 .iter()
                 .zip(&handles)
                 .map(|(call, handle)| ToolInvocation {
+                    block: call.id.clone(),
                     tool_use_id: call.tool_use_id.clone(),
                     tool_name: call.tool_name.clone(),
                     turn: turn.clone(),
@@ -1074,14 +1043,16 @@ async fn run_tools(
                     }
                     Ok(None) => break Ok(()),
                     Err(stopped) => {
-                        // The backend's shutdown leaves the calls' commands
-                        // running, which the calls see as they are dropped
-                        // (`crates/agent-session/src/core.rs`).
+                        // Drop the calls first so Stop cancels their commands
+                        // now, not after registration. Shutdown leaves them
+                        // running. Both need their numbers for the call results.
                         if cancel.reason() == Some(CancelReason::Shutdown) {
                             for handle in &handles {
                                 handle.keep_running();
                             }
                         }
+                        drop(returned);
+                        futures_util::future::join_all(handles.iter().map(CallCommand::registered)).await;
                         break Err(stopped);
                     }
                 }
@@ -1095,7 +1066,7 @@ async fn run_tools(
         };
         ran?;
         if !defer_input {
-            write_inputs_since(s, before).await?;
+            write_inputs_since(turn, before).await?;
         }
     }
     s.update(|core| core.set_stage(TurnStage::Preparing));
@@ -1230,18 +1201,15 @@ async fn record_result(
         }
         view => view,
     };
+    // A checkpoint must see either the executing call or its watch.
     s.update(|core| {
         core.media.absorb(held);
+        if let Some(ToolEffect::Running { command, service }) = outcome.effect {
+            reports::watch_running(s, core, command, service);
+        }
         core.complete_tool_call(&call.tool_use_id, output, outcome.is_error, view);
     });
     if ran {
         relist_later_calls(s, &call.tool_use_id).await;
-    }
-    match outcome.effect {
-        Some(ToolEffect::Running { command, service }) => {
-            s.update(|core| core.watch_command(command.clone(), service));
-            reports::start_watch(s, &command);
-        }
-        None => {}
     }
 }

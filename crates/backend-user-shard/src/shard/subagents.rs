@@ -13,16 +13,48 @@
 //! time. A change of a profile also reaches live subagent conversations
 //! (`crates/backend-user-shard/src/conversation/agents.rs`).
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
 use jush_backend_accounts::subagents::{self, ContextRefusal, ProfileTextError};
 use jush_backend_database::StorageError;
-use jush_backend_database::subagents::ProfileRefusal as Stored;
+use jush_backend_database::subagents::{ProfileRefusal as Stored, SubagentChange};
 use jush_backend_device_access::transition::ChangeRefusal;
 use jush_backend_page_sync::Part;
 use jush_web_api_protocol::conversations::ModelSettings;
-use jush_web_api_protocol::ids::ProfileId;
+use jush_web_api_protocol::ids::{ConversationId, ProfileId};
 use jush_web_api_protocol::subagents::{NewProfile, ProfilePatch, SubagentProfile, SubagentsPatch};
+use tokio::sync::Notify;
 
 use super::Shard;
+
+/// A save asks for fresh reads, not a replay of its values. Only a read
+/// that starts after the save can satisfy it. An active family reads its
+/// workflow independently of other families, which may be on slow devices.
+#[derive(Default)]
+pub(super) struct ProfileUpdates(RefCell<HashMap<Refresh, Pass>>);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Refresh {
+    Commands,
+    RetryCommands,
+    LiveRoots,
+    Family(ConversationId),
+}
+
+enum Pass {
+    Queued(Rc<Notify>),
+    Reading(Rc<Notify>),
+}
+
+impl Pass {
+    fn done(&self) -> Rc<Notify> {
+        match self {
+            Self::Queued(done) | Self::Reading(done) => done.clone(),
+        }
+    }
+}
 
 /// Why a profile was not written.
 #[derive(Debug, thiserror::Error)]
@@ -47,21 +79,14 @@ pub enum ProfileRefusal {
 impl Shard {
     /// Sets what `patch` names of the user's Subagents switch and limits.
     pub async fn patch_subagents(&self, patch: SubagentsPatch) -> Result<(), StorageError> {
-        let switch_changed = patch.enabled.is_some();
-        self.services()
-            .control
-            .set_subagents(self.user().clone(), patch)
-            .await?;
-        if switch_changed
-            && let Err(error) = self.agent().adopt_subagents().await
-        {
-            tracing::error!(
-                event = "subagent_commands.switch_failed",
-                %error,
-                "the open conversations could not update their subagent commands"
-            );
+        let switch = patch.enabled.is_some();
+        let change = self.services().control.set_subagents(self.user().clone(), patch).await?;
+        if switch && let Some(done) = self.refresh_commands(change) {
+            done.notified().await;
         }
-        self.mark_subagents();
+        if change != SubagentChange::Unchanged {
+            self.mark_subagents();
+        }
         Ok(())
     }
 
@@ -81,12 +106,12 @@ impl Shard {
             profile.context_limit,
         )?;
         profile.model = checked.map(|(model, _)| model);
-        let created = self
+        let (created, change) = self
             .services()
             .control
             .create_profile(self.user().clone(), profile, enabled)
             .await??;
-        self.profiles_changed();
+        self.profiles_changed(change);
         Ok(created)
     }
 
@@ -122,28 +147,21 @@ impl Shard {
         if let Some(Some(_)) = patch.model {
             patch.model = Some(model.map(|(model, _)| model));
         }
-        let changed = self
+        let (profile, change) = self
             .services()
             .control
             .patch_profile(self.user().clone(), id, move |stored| {
                 subagents::merge(stored, patch, window)
             })
             .await??;
-        self.profiles_changed();
-        Ok(changed)
+        self.profiles_changed(change);
+        Ok(profile)
     }
 
     /// Deletes the user's profile `id`.
     pub async fn delete_profile(&self, id: ProfileId) -> Result<(), ProfileRefusal> {
-        let deleted = self
-            .services()
-            .control
-            .delete_profile(self.user().clone(), id)
-            .await?;
-        if !deleted {
-            return Err(Stored::NotFound.into());
-        }
-        self.profiles_changed();
+        let change = self.services().control.delete_profile(self.user().clone(), id).await??;
+        self.profiles_changed(change);
         Ok(())
     }
 
@@ -185,14 +203,93 @@ impl Shard {
         self.services().sync.mark(self.user(), Part::Subagents);
     }
 
-    /// The user's profiles changed: the pages read them again, and the live
-    /// children of the open conversations take their setups as they are now.
-    fn profiles_changed(&self) {
-        self.mark_subagents();
-        self.agent().profiles_changed();
-        let shard = self.this();
-        self.tasks().spawn_local(async move {
-            shard.refresh_all_live_subagent_profiles().await;
-        });
+    fn profiles_changed(&self, change: SubagentChange) {
+        if change != SubagentChange::Unchanged {
+            self.mark_subagents();
+        }
+        // The command set depends on whether spawning is possible, not on
+        // individual names or models. A live member that takes a different
+        // setup refreshes its own commands with that setup.
+        self.refresh_commands(change);
+        // Even a repeat save can retry a failed setup write or pick up a
+        // workflow file that changed on the device.
+        self.request_refresh(Refresh::LiveRoots);
+    }
+
+    /// Even a repeat of a committed switch waits for its command update.
+    /// With no update pending, only a failed read or install needs a retry.
+    fn refresh_commands(&self, change: SubagentChange) -> Option<Rc<Notify>> {
+        if change == SubagentChange::Availability {
+            return Some(self.request_refresh(Refresh::Commands));
+        }
+        if let Some(pass) = self.profile_updates.0.borrow().get(&Refresh::Commands) {
+            return Some(pass.done());
+        }
+        self.agent().commands_need_retry().then(|| self.request_refresh(Refresh::RetryCommands))
+    }
+
+    pub(crate) async fn refresh_live_subagent_profiles(&self, root: &ConversationId) {
+        self.request_refresh(Refresh::Family(root.clone())).notified().await;
+    }
+
+    /// The caller can wait for this pass on the shard before yielding. A
+    /// later save queues at most one further pass, never a competing read.
+    fn request_refresh(&self, key: Refresh) -> Rc<Notify> {
+        let mut updates = self.profile_updates.0.borrow_mut();
+        if let Some(Pass::Queued(done)) = updates.get(&key) {
+            return done.clone();
+        }
+        let done = Rc::new(Notify::new());
+        if updates.insert(key.clone(), Pass::Queued(done.clone())).is_none() {
+            let shard = self.this();
+            self.tasks().spawn_local(async move { shard.run_refresh(key).await });
+        }
+        done
+    }
+
+    async fn run_refresh(&self, key: Refresh) {
+        loop {
+            let done = {
+                let mut updates = self.profile_updates.0.borrow_mut();
+                let pass = updates.get_mut(&key).expect("queued a read");
+                let done = pass.done();
+                *pass = Pass::Reading(done.clone());
+                done
+            };
+            let result = match &key {
+                Refresh::Commands => self.agent().adopt_toolset().await,
+                Refresh::RetryCommands => self.agent().retry_commands().await,
+                Refresh::LiveRoots => Ok(self.refresh_live_roots().await),
+                Refresh::Family(root) => Ok(self.read_live_subagent_profiles(root).await),
+            };
+            if let Err(error) = result {
+                tracing::error!(
+                    event = "subagent_commands.switch_failed",
+                    %error,
+                    "the open conversations could not update their subagent commands"
+                );
+            }
+            done.notify_waiters();
+            let mut updates = self.profile_updates.0.borrow_mut();
+            if matches!(updates.get(&key), Some(Pass::Reading(_))) {
+                updates.remove(&key);
+                return;
+            }
+        }
+    }
+
+    async fn refresh_live_roots(&self) {
+        let Ok(live) = self.services().control.live_subagents_for_user(self.user().clone()).await else {
+            return;
+        };
+        // A pool worker can outlive its original root. It then follows its
+        // own workflow, just as it does on a change of the workflow file.
+        let roots: HashSet<_> = live.into_iter()
+            .map(|sub| sub.root_conversation_id.unwrap_or(sub.conversation_id))
+            .collect();
+        for root in roots {
+            self.request_refresh(Refresh::Family(root));
+            tokio::task::yield_now().await;
+        }
     }
 }

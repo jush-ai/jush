@@ -1718,7 +1718,7 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
             subagent_origin(sender, conversation)
         }
         (Some(sender), _) if sender.conversation.as_ref().is_some_and(|conversation| conversation.wakes) => {
-            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that conversation; send to it with `jush conversation send` only what it needs before then.".to_owned()
+            "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. The sender asked Jush for the main agent\u{2019}s last answer when this work ends. Use `jush conversation send` only for earlier updates.".to_owned()
         }
         (Some(sender), _) if sender.conversation.is_some() => {
             "A message from an agent of another conversation of the user. Follow the real user\u{2019}s task and constraints. Your answers reach that conversation only by `jush conversation send`.".to_owned()
@@ -1755,7 +1755,7 @@ fn subagent_origin(sender: &Sender, conversation: &SenderConversation) -> String
     };
     if conversation.wakes {
         format!(
-            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. When the work it asks for ends, the last answer of this conversation\u{2019}s main agent goes back to that agent; send to it with {answer} only what it needs before then."
+            "A message from agent {number} of another conversation of the user. Follow the real user\u{2019}s task and constraints. The sender asked Jush for the main agent\u{2019}s last answer when this work ends. A stopped or reassigned sender gets no automatic reply. Use {answer} only for earlier updates."
         )
     } else {
         format!(

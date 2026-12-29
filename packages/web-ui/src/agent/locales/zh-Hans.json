@@ -213,6 +213,11 @@
     "sendToNew": "新对话",
     "sendFailed": "无法发送到对话"
   },
+  "stopFailed": "无法停止",
+  "stopSave": {
+    "title": "无法确认是否已保存",
+    "message": "“{title}”中的任务已停止，但在 Jush 重新启动后仍可能运行。"
+  },
   "subagents": {
     "mainAgent": "主智能体",
     "agentNumber": "智能体 {number}",

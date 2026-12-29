@@ -1259,6 +1259,7 @@ fn session_copy(
         // cached.
         account: core.account.clone(),
         turn_speed: None,
+        assignment_progress: None,
         one_request: true,
         // The summary request belongs to the turn the pass runs in, which
         // its usage ledger row names.

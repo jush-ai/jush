@@ -37,7 +37,6 @@
     "askSideQuestion": "Não foi possível perguntar",
     "sendFollowUp": "Não foi possível enviar a pergunta de acompanhamento",
     "retrySideQuestion": "Não foi possível tentar novamente",
-    "stopSideQuestion": "Não foi possível parar",
     "deleteSideQuestion": "Não foi possível excluir",
     "foldSideQuestion": "Não foi possível alterar a pergunta paralela"
   },

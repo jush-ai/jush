@@ -27,7 +27,7 @@ const choices = shallowReactive(new WeakMap<ChatSessionState, string | null>())
  */
 export function useAgentsWindow(
   agents: () => readonly SubagentRecord[],
-  actions: { stop: (id: string) => void; stopAll: () => void },
+  actions: { stop: (id: string, round: number) => void; stopAll: () => void },
   conversation?: () => ChatSessionState,
   live?: () => boolean,
 ): { activeId: WritableComputedRef<string | null>; window: ComputedRef<OwnWindow> } {
@@ -69,7 +69,7 @@ export function useAgentsWindow(
         return []
       }
       return [
-        ...agentMenu({ number: agent.number, running: agent.phase === 'running' }, { stop: () => actions.stop(id) }),
+        ...agentMenu({ number: agent.number, run: agent }, { stop: actions.stop }),
         [{ icon: X, label: t('subagents.closeTab'), disabled: agent.phase === 'running', run: () => close(id) }],
       ]
     }

@@ -95,6 +95,17 @@ impl ActivityGate {
         }))
     }
 
+    /// Whether another handle, lease, reservation, or observer still
+    /// needs this gate's identity. An idle gate can still be shared.
+    pub fn is_shared(&self) -> bool {
+        Arc::strong_count(&self.0) > 1 || self.0.state.receiver_count() != 0
+    }
+
+    /// Whether this lease keeps a reservation on this gate from entering.
+    pub fn issued(&self, lease: &GateLease) -> bool {
+        Arc::ptr_eq(&self.0, &lease.gate)
+    }
+
     /// Holds a lease once no reservation holds or waits for the gate ahead of
     /// this call.
     pub async fn enter(&self, purpose: Purpose) -> GateLease {

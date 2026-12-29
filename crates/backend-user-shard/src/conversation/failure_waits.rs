@@ -45,7 +45,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
-use jush_agent_session::{AgentSession, TakenInput};
+use jush_agent_session::{AgentSession, AutomaticResume, TakenInput};
 use jush_agent_transcript::INTERRUPTED_CODE;
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
@@ -110,6 +110,11 @@ impl FailureWaits {
     /// start.
     pub(crate) fn clear(&self) {
         self.waits.borrow_mut().clear();
+    }
+
+    /// Deleting a conversation also deletes its wait row by cascade.
+    pub(crate) fn forget(&self, conversation: &ConversationId) {
+        self.waits.borrow_mut().remove(conversation);
     }
 
     /// Lets go of the timer `number` of `conversation` as it fires, so that it
@@ -408,10 +413,7 @@ impl Shard {
             for conversation in waiting {
                 // Counted among the tree's openers, so the shard's close waits
                 // for it before the agent shuts down.
-                let _opening = self.tree_openers().token();
-                if self.is_closing() {
-                    return;
-                }
+                let Some(_opening) = self.use_trees() else { return };
                 self.look_at_failure(&conversation).await;
             }
             tokio::select! {
@@ -425,12 +427,14 @@ impl Shard {
     /// for, once the change is done, whose turn on the conversation's settings
     /// the opening of its tree waits for.
     pub(crate) fn follow_model_change(&self, conversation: &ConversationId) {
-        if self.is_closing() || self.failure_waits().of(conversation).is_none() {
+        if self.failure_waits().of(conversation).is_none() {
             return;
         }
+        let Some(opening) = self.use_trees() else { return };
         let shard = self.this();
         let conversation = conversation.clone();
-        self.tree_openers().spawn_local(async move {
+        self.tasks().spawn_local(async move {
+            let _opening = opening;
             shard.look_at_failure(&conversation).await;
         });
     }
@@ -488,7 +492,7 @@ impl Shard {
     /// The time `wait` came: takes its row when it is `stored`, then has the
     /// conversation's failed turn go on. A turn that took nothing resumes when
     /// the user's preference says so. Answers how it settled, as
-    /// [`go_on`](Self::go_on) does, or `resumed`.
+    /// [`go_on`](Self::go_on) does, or `queued` for admission.
     async fn end_failure_wait(&self, conversation: &ConversationId, wait: FailureWait, stored: bool) -> &'static str {
         // The row stays for the next start.
         let Some(_place) = self.opening().await else {
@@ -518,8 +522,8 @@ impl Shard {
                 return "failed";
             }
         }
-        match self.resume_unfinished_turn(conversation, |failed| failed.id == error, None).await {
-            Ok(true) => "resumed",
+        match self.resume_unfinished_turn(conversation, AutomaticResume::AtRetry(&error)).await {
+            Ok(true) => "queued",
             Ok(false) => "skipped",
             Err(why) => {
                 tracing::warn!(event = "failed_turn_wait.resume_failed", %conversation, turn = %error, %why, "a failed turn was not resumed as its failure passed");
@@ -565,23 +569,10 @@ impl Shard {
         Ok(subagent.is_none_or(|subagent| subagent.outcome != Some(SubagentOutcome::Aborted)))
     }
 
-    /// Resumes the conversation's unfinished turn, as the user's Resume would.
-    ///
-    /// The conversation's tree opens if it is closed, the backend prepares the
-    /// Resume as it prepares the user's, and the root resumes only while it rests
-    /// with a last turn whose record `ended` accepts. `reason`, when given, is
-    /// what the resume tells the model before "Continue from where you left
-    /// off.".
-    ///
-    /// Answers whether the turn resumed; false when the backend would refuse the
-    /// user's Resume, as for an archived conversation, the last turn did not
-    /// end as `ended` expects, or the conversation is a subagent's that was
-    /// stopped, which does not come back by itself.
+    /// Restore the tree and prepare the action as for a user resume. The
+    /// session checks the triggering event against its current history.
     pub(crate) async fn resume_unfinished_turn(
-        &self,
-        conversation: &ConversationId,
-        ended: impl Fn(&ErrorBlock) -> bool,
-        reason: Option<&str>,
+        &self, conversation: &ConversationId, event: AutomaticResume<'_>,
     ) -> Result<bool, String> {
         self.restore_tree(conversation).await?;
         let _files = self
@@ -603,20 +594,7 @@ impl Shard {
         let Some(tree) = self.agent().tree(&root_of(conversation)) else {
             return Ok(false);
         };
-        let session = tree.root().session();
-        let unchanged = session.phase() == SessionPhase::Idle
-            && session
-                .failed_turn()
-                .is_some_and(|failed| ended(&failed));
-        if !unchanged {
-            return Ok(false);
-        }
-        // The action reports its course to the conversation's pages as
-        // events; a refusal means the session is closing.
-        session
-            .resume(reason)
-            .map_err(|refusal| refusal.to_string())?;
-        Ok(true)
+        tree.root().session().resume_automatically(event).map_err(|refusal| refusal.to_string())
     }
 }
 
@@ -653,7 +631,7 @@ async fn failure_wait_timer(
     // handle, which the shard's close no longer aborts: the close waits for
     // it before the agent shuts down, and it opens nothing once the close
     // began.
-    let _opening = live.tree_openers().token();
+    let Some(_opening) = live.use_trees() else { return };
     live.failure_waits().release(&conversation, number);
     let turn = wait.error.clone();
     let outcome = live.end_failure_wait(&conversation, wait, stored).await;

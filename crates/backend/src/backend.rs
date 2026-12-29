@@ -608,36 +608,6 @@ impl Backend {
         // when it starts, and the next start withdraws the requests.
         start_step("credential_requests", services.control.withdraw_credential_requests()).await;
         start_step("expired_credentials", services.control.expire_all_user_credentials()).await;
-        // Reconcile any stale running subagent conversations not waiting to
-        // resume in `interrupted_turns` and not holding live `running_commands`
-        // for runner adoption (e.g. after an unclean crash). Any stale subagent
-        // marked aborted also gets a persisted completion wake for its spawner.
-        start_step("stale_subagents", async {
-            let mut keep_running = std::collections::HashSet::new();
-            let owners = services.control.interrupted_turn_owners().await?;
-            for owner in owners {
-                for mark in services.control.interrupted_turns(owner).await? {
-                    keep_running.insert(mark.conversation);
-                }
-            }
-            for running in services.control.all_running_subagents().await? {
-                if keep_running.contains(&running.conversation_id) {
-                    continue;
-                }
-                let has_cmds = services
-                    .conversations
-                    .read(&running.conversation_id, jush_backend_database::tree::has_running_commands)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false);
-                if has_cmds {
-                    keep_running.insert(running.conversation_id);
-                }
-            }
-            services.control.reconcile_stale_subagents(keep_running).await
-        })
-        .await;
         // Each root's turn the last shutdown interrupted goes on, in the
         // background, as the user's Resume would, and so do the subagents it
         // interrupted while their root rested, unless the user turned that

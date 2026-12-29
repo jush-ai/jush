@@ -212,15 +212,7 @@ function cellMenu(row: BoardRow, column: BoardColumn, cell: BoardCellValue | und
     if (agent) {
       const api = agents()
       if (api) {
-        groups.push(
-          ...agentMenu(
-            { number: agent.number, running: agent.run?.phase === 'running' },
-            {
-              open: () => api.open(agent.number),
-              stop: () => api.stop(agent.number),
-            },
-          ),
-        )
+        groups.push(...agentMenu(agent, { open: () => api.open(agent.number), stop: api.stop }))
       }
     }
     const copyItems = []

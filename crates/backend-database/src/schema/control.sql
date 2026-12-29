@@ -471,12 +471,21 @@ CREATE TABLE schedules (
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
   agent_id         TEXT,
-  unread           INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1))
+  unread           INTEGER NOT NULL DEFAULT 0 CHECK (unread IN (0, 1)),
+  -- Match json_extract's syntax and exact ID comparison. Reserve the empty
+  -- key for unreadable JSON so the schedule reader can report it without
+  -- blocking the upgrade. An empty source never matched a conversation.
+  finish_source TEXT GENERATED ALWAYS AS (
+    CASE WHEN json_error_position(trigger) <> 0 THEN ''
+         WHEN json_extract(trigger, '$.kind') = 'done' THEN nullif(json_extract(trigger, '$.conversation'), '') END
+  ) VIRTUAL
 ) STRICT;
 CREATE INDEX schedules_by_conversation ON schedules (conversation_id, created_at);
+CREATE INDEX schedules_by_finish ON schedules (finish_source, since)
+  WHERE paused = 0 AND finish_source IS NOT NULL;
 -- Each schedule's runs: what fired it, when, its state with a note as JSON,
 -- schedule run note format 1, the `RunNote` of the web contract, the start
--- of its agent's last answer, the turn its message started, whether its
+-- of its answer, the input ID that opens or joins a turn, whether its
 -- agent notified, which makes it end Notified, the repeat's task that
 -- started it, null for a single trigger's, and the node of the agent its
 -- message reached, null for the main agent.
@@ -491,9 +500,24 @@ CREATE TABLE schedule_runs (
   turn_id     TEXT,
   notified    INTEGER NOT NULL CHECK (notified IN (0, 1)),
   task_id     TEXT,
-  agent_id    TEXT
+  agent_id    TEXT,
+  -- schedule_runs.input: run input format 1. A running run keeps the
+  -- message it owes until the conversation saves a receipt.
+  input       TEXT CHECK (input IS NULL OR (state = 'running' AND turn_id IS NOT NULL))
 ) STRICT;
 CREATE INDEX schedule_runs_by_schedule ON schedule_runs (schedule_id, at);
+CREATE INDEX schedule_runs_running ON schedule_runs (schedule_id, at) WHERE state = 'running';
+-- An accepted subscription occurrence until its run takes over. The run
+-- ID also identifies that input on recovery.
+CREATE TABLE pending_finishes (
+  run_id      TEXT PRIMARY KEY,
+  schedule_id TEXT NOT NULL REFERENCES schedules (id) ON DELETE CASCADE,
+  since       INTEGER NOT NULL,
+  source_id   TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  end_id      TEXT NOT NULL,
+  at          INTEGER NOT NULL,
+  UNIQUE (schedule_id, source_id, end_id)
+) STRICT;
 -- The wakes a message to another conversation asked for (`jush conversation
 -- send --wake-when-done`), each kept until its sender is woken: the
 -- recipient and the message's block there, the sending conversation and
@@ -510,11 +534,18 @@ CREATE TABLE pending_wakes (
   notice       TEXT,
   recipient_node TEXT,
   wake_kind    TEXT NOT NULL DEFAULT 'conversation' CHECK (wake_kind IN ('conversation', 'subagent')),
+  sender_round INTEGER CHECK (sender_round >= 1),
+  report TEXT CHECK (report IN ('prepare', 'ready', 'unproven')),
+  dispatch_site TEXT,
+  -- A requested wake can know the end before it has copied attachments.
+  end_id TEXT,
+  reply_generation INTEGER CHECK (reply_generation >= 1 AND (reply_generation IS NULL) = (sender_round IS NULL OR wake_kind != 'conversation')),
   PRIMARY KEY (recipient_id, message_id)
 ) STRICT;
 CREATE INDEX pending_wakes_by_sender ON pending_wakes (sender_id);
 -- A URL's calls, each kept as it is taken, with its delivery ID: pending
--- until a run takes it, so a restart loses none; taken; or held, for one a
+-- until its run hands it off, claimed by run_id in the meantime; taken;
+-- or held, for one a
 -- paused schedule or its daily limit answered and one a pause or an edit
 -- dropped. A pending call keeps its method, its headers as JSON and its
 -- body; the others keep only what dedupes a repeated delivery ID, for an
@@ -528,9 +559,11 @@ CREATE TABLE schedule_calls (
   method      TEXT,
   headers     TEXT,
   body        BLOB,
+  run_id      TEXT REFERENCES schedule_runs (id) ON DELETE CASCADE,
   CHECK ((state = 'pending') = (method IS NOT NULL AND headers IS NOT NULL AND body IS NOT NULL))
 ) STRICT;
 CREATE INDEX schedule_calls_by_state ON schedule_calls (schedule_id, state, id);
+CREATE INDEX schedule_calls_by_run ON schedule_calls (run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX schedule_calls_by_delivery ON schedule_calls (schedule_id, delivery_id)
   WHERE delivery_id IS NOT NULL;
 
@@ -625,19 +658,26 @@ CREATE TABLE conversations (
 CREATE INDEX conversations_sidebar ON conversations (user_id, archived_at, pinned, sort_order);
 CREATE INDEX conversations_project ON conversations (target_project_id);
 CREATE INDEX conversations_of_workspace ON conversations (workspace_id);
+CREATE INDEX conversations_workspace_device ON conversations (workspace_id, target_device_id)
+  WHERE archived_at IS NULL;
 
 -- Each job of a command that runs, with its device, whose runner's hello
 -- names the job, and its conversation, whose tree takes the command up
--- again (`storage.md` § Command outputs). Written before the job starts and
--- deleted with the command's end; written before then too while the job's
--- start waits for its device, with sent 0, until it is sent.
+-- again. Only a waiting job has permission to start. Consume it before
+-- sending anything to the runner. Remove the row after saving the result.
 CREATE TABLE running_jobs (
   job_id          TEXT PRIMARY KEY,
   device_id       TEXT NOT NULL REFERENCES devices (id) ON DELETE CASCADE,
   conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
-  sent            INTEGER NOT NULL DEFAULT 1 CHECK (sent IN (0, 1))
+  round INTEGER CHECK (round >= 1),
+  delegation TEXT NOT NULL DEFAULT 'current' CHECK (delegation IN ('current', 'expired', 'unproven')),
+  command_id TEXT,
+  -- running_jobs.dispatch: job dispatch format 1
+  dispatch TEXT NOT NULL DEFAULT '{"kind":"sent"}',
+  reply_generation INTEGER CHECK (reply_generation >= 1)
 ) STRICT;
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
+CREATE INDEX running_jobs_of_round ON running_jobs (conversation_id, round);
 
 -- A device attached to a conversation, which goes by its device's name; the
 -- row id keeps the order of devices attached at one time.
@@ -1230,16 +1270,16 @@ CREATE TABLE project_board_rows (
 CREATE INDEX project_board_rows_order ON project_board_rows (project_id, workflow_id, position);
 
 -- Subagent metadata linking an independent agent conversation to its
--- originating top-level conversation, immediate spawner, project, and workflow
+-- originating top-level conversation, private parent, project, and workflow
 -- (`crates/backend-database/src/subagent_conversations.rs`).
 CREATE TABLE subagent_conversations (
   conversation_id         TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   root_conversation_id    TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
-  spawner_conversation_id TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  private_parent_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
   project_id              TEXT COLLATE NOCASE REFERENCES projects (id) ON DELETE SET NULL,
   workflow_id             TEXT,
   number                  INTEGER NOT NULL CHECK (number >= 1),
-  started_by_block_id     TEXT,
+  private_origin          TEXT,
   forked_from_number      INTEGER CHECK (forked_from_number >= 1),
   profile                 TEXT,
   can_spawn               INTEGER NOT NULL DEFAULT 0 CHECK (can_spawn IN (0, 1)),
@@ -1251,6 +1291,9 @@ CREATE TABLE subagent_conversations (
   ended_at                INTEGER,
   outcome                 TEXT CHECK (outcome IN ('completed', 'aborted', 'error')),
   error                   TEXT,
+  -- A stopped turn can leave its round running, and several rounds can
+  -- continue the same requests. Only the same generation may answer.
+  reply_generation INTEGER NOT NULL DEFAULT 1 CHECK (reply_generation >= 1),
   CHECK ((ended_at IS NULL) = (outcome IS NULL)),
   CHECK (error IS NULL OR outcome = 'error')
 ) STRICT;
@@ -1263,9 +1306,38 @@ CREATE INDEX subagent_conversations_project_number
 CREATE INDEX subagent_conversations_project_workflow
   ON subagent_conversations (project_id, workflow_id, ended_at, number)
   WHERE project_id IS NOT NULL;
-CREATE INDEX subagent_conversations_spawner_live
-  ON subagent_conversations (spawner_conversation_id)
-  WHERE ended_at IS NULL AND spawner_conversation_id IS NOT NULL;
+CREATE INDEX subagent_conversations_private_parent
+  ON subagent_conversations (private_parent_id) WHERE private_parent_id IS NOT NULL;
 CREATE INDEX subagent_conversations_live
   ON subagent_conversations (ended_at)
   WHERE ended_at IS NULL;
+
+-- A return address outlives its caller's current assignment. The initial
+-- message stays here until the assignment ends. A direct round has no
+-- caller; an unproven legacy address is for inspection only.
+CREATE TABLE subagent_rounds (
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES subagent_conversations (conversation_id) ON DELETE CASCADE,
+  round           INTEGER NOT NULL CHECK (round >= 1),
+  caller_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
+  caller_round    INTEGER CHECK (caller_round >= 1),
+  origin          TEXT,
+  first_input     TEXT,
+  prompt          TEXT,
+  source          TEXT NOT NULL CHECK (source IN ('dispatch', 'direct', 'wake', 'unproven')),
+  PRIMARY KEY (conversation_id, round)
+) STRICT;
+CREATE INDEX subagent_rounds_by_caller ON subagent_rounds (caller_id, caller_round)
+  WHERE caller_id IS NOT NULL;
+
+-- A runner can repeat an invocation while its job is outstanding. One job
+-- can issue several commands, even from the very same shell call.
+CREATE TABLE delegation_receipts (
+  job_id          TEXT NOT NULL REFERENCES running_jobs (job_id) ON DELETE CASCADE,
+  invocation_id   TEXT NOT NULL,
+  -- Deleting the target must not let a retry create its replacement.
+  target_id       TEXT NOT NULL COLLATE NOCASE,
+  number          INTEGER NOT NULL,
+  operation       TEXT NOT NULL CHECK (operation IN ('spawn', 'reopen', 'appending', 'append', 'abort')),
+  target_round    INTEGER CHECK (target_round >= 1),
+  PRIMARY KEY (job_id, invocation_id)
+) STRICT;

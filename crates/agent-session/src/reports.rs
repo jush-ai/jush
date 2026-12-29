@@ -54,7 +54,7 @@ use jush_agent_store::{CommandWatch, Watch};
 use jush_shared_types::{CommandId, ReportEvent};
 use tokio_util::task::AbortOnDropHandle;
 
-use super::{SessionShared, input::Opens};
+use super::{SessionShared, core::SessionCore, input::Opens};
 use crate::SessionRuntime;
 
 /// The commands the session's calls left running, in the order they were
@@ -68,22 +68,45 @@ pub(super) struct Watched {
 }
 
 struct WatchedCommand {
-    command: CommandId,
-    watch: Watch,
+    rule: CommandWatch,
     /// The task that watches it, which goes with the entry.
     task: Option<AbortOnDropHandle<()>>,
 }
 
 impl Watched {
-    /// Watches `command` from now on as `watch` says, in place of a watch of
-    /// it before.
+    /// Replacing a watch moves it to the end. Keep the last occurrence in
+    /// that order without searching all earlier watches for every command.
+    pub(super) fn restored(saved: &[CommandWatch], interrupted: &[jush_agent_transcript::PendingCall]) -> Self {
+        let mut seen = HashSet::new();
+        let mut commands: Vec<_> = saved.iter().rev()
+            .filter(|rule| seen.insert(&rule.command_id))
+            .map(|rule| WatchedCommand { rule: rule.clone(), task: None })
+            .collect();
+        commands.reverse();
+        for call in interrupted {
+            let Some(command) = &call.command else { continue };
+            if seen.insert(command) {
+                // A lost service opens no turn, even if the crash came
+                // before the tool could register its watch.
+                let service = jush_shared_types::ShellCommand::starts_service(&call.input);
+                commands.push(WatchedCommand {
+                    rule: CommandWatch { command_id: command.clone(), watch: Watch::started(service) },
+                    task: None,
+                });
+            }
+        }
+        Self { commands, ..Self::default() }
+    }
+
+    /// A command interrupted by shutdown needs a watch in the checkpoint
+    /// but no task until the session resumes.
     pub(super) fn add(&mut self, command: CommandId, watch: Watch) {
-        self.remove(&command);
-        self.commands.push(WatchedCommand {
-            command,
-            watch,
-            task: None,
-        });
+        self.install(CommandWatch { command_id: command, watch }, None);
+    }
+
+    fn install(&mut self, rule: CommandWatch, task: Option<AbortOnDropHandle<()>>) {
+        self.remove(&rule.command_id);
+        self.commands.push(WatchedCommand { rule, task });
     }
 
     /// Has `commands` end with the node's work.
@@ -96,46 +119,34 @@ impl Watched {
         self.ending.iter().cloned().collect()
     }
 
-    /// Keeps the task that watches `command`; a command no longer watched
-    /// drops it, which stops it.
-    pub(super) fn set_task(&mut self, command: &CommandId, task: AbortOnDropHandle<()>) {
-        if let Some(watched) = self.find(command) {
-            watched.task = Some(task);
-        }
-    }
-
     /// Records that `command`'s silence was reported, so that only its end
     /// wakes the node from now on.
     fn silenced(&mut self, command: &CommandId) {
         if let Some(watched) = self.find(command) {
-            watched.watch = Watch::Silenced;
+            watched.rule.watch = Watch::Silenced;
         }
     }
 
     /// Stops watching `command`, and its task with it.
     pub(super) fn remove(&mut self, command: &CommandId) {
-        self.commands.retain(|watched| &watched.command != command);
+        self.commands.retain(|watched| &watched.rule.command_id != command);
     }
 
     /// How `command` wakes the node, while it is watched.
     pub(super) fn get(&self, command: &CommandId) -> Option<Watch> {
-        self.commands
-            .iter()
-            .find(|watched| &watched.command == command)
-            .map(|watched| watched.watch)
+        self.watches().find(|rule| &rule.command_id == command).map(|rule| rule.watch)
     }
 
     /// Whether `command` ends with the node's work.
-    fn is_ending(&self, command: &CommandId) -> bool {
+    pub(super) fn is_ending(&self, command: &CommandId) -> bool {
         self.ending.contains(command)
     }
 
     /// The commands watched whose end the node waits for.
     fn awaited_now(&self) -> impl Iterator<Item = &CommandId> {
-        self.commands
-            .iter()
-            .filter(|watched| watched.watch != Watch::Service && !self.is_ending(&watched.command))
-            .map(|watched| &watched.command)
+        self.watches()
+            .filter(|rule| rule.watch != Watch::Service && !self.is_ending(&rule.command_id))
+            .map(|rule| &rule.command_id)
     }
 
     /// Ends every watch and keeps the commands, as a disposed session's
@@ -148,10 +159,7 @@ impl Watched {
 
     /// The commands watched, in the order they were left running.
     pub(super) fn commands(&self) -> Vec<CommandId> {
-        self.commands
-            .iter()
-            .map(|watched| watched.command.clone())
-            .collect()
+        self.watches().map(|rule| rule.command_id.clone()).collect()
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -170,47 +178,56 @@ impl Watched {
 
     /// Each command watched with how it wakes the node, as the checkpoint
     /// keeps it.
-    pub(super) fn watches(&self) -> Vec<CommandWatch> {
-        self.commands
-            .iter()
-            .map(|watched| CommandWatch {
-                command_id: watched.command.clone(),
-                watch: watched.watch,
-            })
-            .collect()
+    pub(super) fn watches(&self) -> impl ExactSizeIterator<Item = &CommandWatch> + Clone {
+        self.commands.iter().map(|watched| &watched.rule)
     }
 
     fn find(&mut self, command: &CommandId) -> Option<&mut WatchedCommand> {
         self.commands
             .iter_mut()
-            .find(|watched| &watched.command == command)
+            .find(|watched| &watched.rule.command_id == command)
     }
 }
 
-/// Starts the task that watches `command`, which the session watches, and gives
-/// it to the session.
-pub(super) fn start_watch(s: &Rc<SessionShared>, command: &CommandId) {
-    let Some(watch) = s.read(|core| core.watched.get(command)) else {
+/// Register the command and its task in the update that completes the
+/// call. Stopping a turn leaves the command running, but closing a session
+/// keeps only its watch.
+pub(super) fn watch_running(s: &Rc<SessionShared>, core: &mut SessionCore, command: CommandId, service: bool) {
+    let rule = CommandWatch { command_id: command, watch: Watch::started(service) };
+    let task = (!core.disposing).then(|| start_watch(s, core, &rule));
+    core.watched.install(rule, task);
+}
+
+/// Install the tasks in place, without looking up each command again or
+/// publishing the list for every task.
+pub(super) fn resume_watches(s: &Rc<SessionShared>) {
+    if s.read(|core| core.disposing || core.watched.is_empty()) {
         return;
-    };
-    let silence = s.config.silence;
-    s.read(|core| {
-        session_log!(
-            core,
-            info,
-            event = "command_watch.started",
-            node = %core.id,
-            turn = core.running_turn().map(tracing::field::display),
-            command = %command,
-            wakes = if watch == Watch::Unreported { "end_and_silence" } else { "end" },
-            silence_ms = u64::try_from(silence.as_millis()).unwrap_or(u64::MAX),
-            "a command was watched for its end"
-        );
+    }
+    s.update(|core| {
+        for index in 0..core.watched.commands.len() {
+            let task = start_watch(s, core, &core.watched.commands[index].rule);
+            core.watched.commands[index].task = Some(task);
+        }
     });
-    let task = tokio::task::spawn_local(
-        watch_command(Rc::downgrade(s), command.clone(), watch, silence).instrument(s.span.clone()),
+}
+
+fn start_watch(s: &Rc<SessionShared>, core: &SessionCore, rule: &CommandWatch) -> AbortOnDropHandle<()> {
+    let silence = s.config.silence;
+    session_log!(
+        core,
+        info,
+        event = "command_watch.started",
+        node = %core.id,
+        turn = core.running_turn().map(tracing::field::display),
+        command = %rule.command_id,
+        wakes = if rule.watch == Watch::Unreported { "end_and_silence" } else { "end" },
+        silence_ms = u64::try_from(silence.as_millis()).unwrap_or(u64::MAX),
+        "a command was watched for its end"
     );
-    s.update(|core| core.watched.set_task(command, AbortOnDropHandle::new(task)));
+    AbortOnDropHandle::new(tokio::task::spawn_local(
+        watch_command(Rc::downgrade(s), rule.command_id.clone(), rule.watch, silence).instrument(s.span.clone()),
+    ))
 }
 
 /// Reports `command`'s silence once, if it is not a service and has
@@ -231,13 +248,16 @@ async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: 
         loop {
             let silent = next_silence(&*runtime, &command, silence);
             tokio::select! {
+                biased;
                 () = &mut ended => {
                     over = true;
                     break;
                 }
                 () = silent => {}
             }
-            if report(&session, &command).await {
+            // A failed take-up may still be retrying. Without a live
+            // command a silence timer cannot tell us that it ended.
+            if runtime.quiet(&command).is_some() && report(&session, &command).await {
                 if let Some(s) = session.upgrade() {
                     s.update(|core| core.watched.silenced(&command));
                 }

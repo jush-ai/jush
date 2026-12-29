@@ -27,15 +27,16 @@ use std::sync::Arc;
 
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, StoredSubagent, Switched};
 use jush_agent_store::{
-    Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
+    AssignmentProgress, Checkpoint, CheckpointState, CheckpointUpdate, ClosePhase, EarlierRows, Kind, NodeClose, NodeRecord, NodeSetup, Reprofile,
     Placement, Rows, SavedVersions, SideOf, StoreError, StoredPrefix, SwitchedBefore, Work, media::BlobStore, turn_of, work_of,
 };
 use jush_runner_client::decode_output;
 use jush_conversation_lane_protocol::{BlockVersions, PAGE_BLOCKS, PageAt, TurnSpeed, page};
 use jush_web_api_protocol::conversations::{CompactionSummary, EndedCommand, TranscriptQuery};
 use jush_shared_types::{
-    Block, BlockId, CommandEnd, CommandId, CompletionId, INSTRUCTIONS_SOURCE, InstructionEntry,
-    ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, Timestamp, ToolCallBlock, TurnId, is_blank,
+    AgentMessage, Block, BlockId, CommandEnd, CommandId, CompletionId, INSTRUCTIONS_SOURCE, InstructionEntry,
+    ModelSelection, NodeId, QueuedMessage, Sequence, SessionPhase, ShellToolView, ShellViewStatus, Timestamp,
+    ToolCallBlock, ToolCallStatus, ToolView, TurnId, is_blank,
 };
 use futures_util::future::LocalBoxFuture;
 use jush_web_api_protocol::ids::{ConversationId, ShareToken};
@@ -46,7 +47,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
 
 use super::StorageError;
-use super::columns::{count, decode, instant, json, to_json};
+use super::columns::{count, decode, instant, integer, json, to_json};
 use super::command_outputs::{self, OutputRow};
 use super::contents;
 use super::records::{self, Codec, Stored, record_of};
@@ -709,7 +710,6 @@ impl AgentTreeStore for SqliteTreeStore {
                     script: row.script,
                     service: row.service,
                     started: row.started,
-                    unsent: row.unsent,
                 })
                 .collect())
         })
@@ -1154,10 +1154,19 @@ fn write_checkpoint(
             .changed_blocks
             .iter()
             .any(|(_, block)| is_output(block));
-    transaction.execute(
+    let written = transaction.execute(
         "UPDATE nodes SET state = ?2, cut = ?3, output_revision = output_revision + ?4 WHERE id = ?1",
         params![node.as_str(), to_json(&update.state), replaced, i64::from(output)],
     )?;
+    if written != 1 {
+        return Ok(Err(StoreError::Failed(format!("the checkpoint of node {node} was not saved"))));
+    }
+    for input in &update.withdrawn_schedules {
+        transaction.execute(
+            "INSERT INTO schedule_withdrawals (node_id, input_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+            params![node.as_str(), input.as_str()],
+        )?;
+    }
     for round in completions {
         transaction.execute(
             "UPDATE nodes SET delivered = 1 WHERE id = ?1 AND parent_id = ?2 AND round = ?3",
@@ -1232,10 +1241,26 @@ fn checkpoint(connection: &Connection, node: &NodeId) -> Result<Option<Checkpoin
     let path = Path::read(connection, node.as_str())?;
     let start = last_of(connection, node, &path, Kind::WindowStart, path.len())?.unwrap_or(0);
     let window = count(start)..path.len();
+    let mut transcript = path_blocks(connection, node, &path, window.clone())?;
+    // An older start named only the provider's call ID. A model can
+    // reuse one, so never take a command another block already names.
+    for block in &mut transcript {
+        let Block::ToolCall(call) = block else { continue };
+        if call.status != ToolCallStatus::Executing || call.view.is_some() { continue }
+        let unbound = connection.prepare_cached(
+            "SELECT command_id FROM running_commands WHERE node_id = ?1 AND tool_use_id = ?2
+             AND NOT EXISTS (SELECT 1 FROM blocks WHERE command = running_commands.command_id)
+             ORDER BY started_at DESC LIMIT 1",
+        )?.query_row(params![node.as_str(), call.tool_use_id], |row| row.get::<_, String>(0)).optional()?;
+        if let Some(command) = unbound {
+            let command = decode("running_commands", "command_id", CommandId::try_from(command))?;
+            call.view = Some(ToolView::Shell(ShellToolView::named(command, ShellViewStatus::Running)));
+        }
+    }
     Ok(Some(Checkpoint {
         state: json("nodes", "state", &state)?,
         start,
-        transcript: path_blocks(connection, node, &path, window.clone())?,
+        transcript,
         versions: path_versions(connection, &path, window)?,
     }))
 }
@@ -1446,42 +1471,142 @@ pub(crate) fn path_blocks(
     Ok(blocks)
 }
 
-/// The `text`, `error`, `response` and `user` blocks of `node`'s path after
-/// the message that opened `turn`, or after the steer of that id, through the
-/// next message or to the path's end, which tell how the turn ended; none when
-/// the path holds neither.
-///
-/// It reads an agent that has ended, which no session holds
-/// (`AgentSession::turn_blocks` reads a live one).
-pub fn turn_blocks(connection: &Connection, node: &NodeId, turn: &TurnId) -> Result<Option<Vec<Block>>, StorageError> {
-    let path = Path::read(connection, node.as_str())?;
-    let at = match turn_position(connection, node, turn)? {
-        Some(at) => Some(at),
+/// The end named by the execution, not a later end on the same path.
+pub fn saved_turn(db: &Connection, node: &NodeId, id: &BlockId) -> Result<Option<EndedTurn>, StorageError> {
+    let Some(at) = block_position(db, node, id)? else { return Ok(None) };
+    let (_, turn) = path_end(db, node.as_str(), 0..count(at + 1), SessionPhase::Idle)?;
+    Ok(turn.filter(|turn| turn.id == *id && turn.executed()))
+}
+
+fn block_position(db: &Connection, node: &NodeId, id: &BlockId) -> Result<Option<usize>, StorageError> {
+    Transcript::Agent(node.clone()).block_index(db, id, i64::MAX as usize)
+}
+
+/// What a saved path and its checkpoint prove about an admitted input.
+pub enum InputResult {
+    Pending,
+    Missing,
+    Ended(EndedTurn),
+}
+
+/// Compare a requested message and its recipient's end in one snapshot.
+/// A request kept after rest, or recovered without a bound end, also
+/// needs evidence that the checkpoint has no work left. A message to a
+/// former child node has no position in the root's path.
+pub fn message_result(
+    db: &Connection, root: &NodeId, child: Option<&NodeId>, message: &BlockId, end: Option<&BlockId>,
+) -> Result<InputResult, StorageError> {
+    let node = child.unwrap_or(root);
+    let Some(at) = block_position(db, node, message)? else {
+        let waiting = node_state(db, node)?.is_some_and(|state| {
+            state.agent_inputs.iter().any(|input| input.message.id == *message)
+        });
+        return Ok(if waiting { InputResult::Pending } else { InputResult::Missing });
+    };
+    let turn = match end {
+        // A named end was already saved. If it is gone, waiting for
+        // another answer cannot put that version back.
+        Some(id) => match saved_turn(db, root, id)? {
+            Some(turn) => turn,
+            None => return Ok(InputResult::Missing),
+        },
         None => {
-            let steer = decode("blocks", "id", BlockId::try_from(turn.as_str().to_owned()))?;
-            let length = decode("path_runs", "length", usize::try_from(path.len()))?;
-            Transcript::Agent(node.clone()).block_index(connection, &steer, length)?
+            let facts = summary(db)?;
+            if facts.has_pending_work { return Ok(InputResult::Pending) }
+            let Some(turn) = facts.saved_end() else { return Ok(InputResult::Pending) };
+            turn.clone()
         }
     };
-    let Some(at) = at else {
-        return Ok(None);
+    if child.is_some() { return Ok(InputResult::Ended(turn)) }
+    let Some(last) = block_position(db, root, &turn.id)?.filter(|last| *last > at) else {
+        return Ok(InputResult::Pending);
     };
-    let from = count(at + 1);
-    let end = match next_of(connection, node, &path, Kind::User, from)? {
-        Some(next) => count(next + 1),
-        None => path.len(),
+    // Only a live rest can group several questions. Without a binding, a
+    // restart must stop at the next independent question. Even a live rest
+    // can't make an interruption before that question an answer.
+    let path = Path::read(db, root.as_str())?;
+    let later = count(at + 1);
+    if end.is_none() || next_of(db, root, &path, Kind::Error, later)?.is_some_and(|error| error < last) {
+        let mut asking = blocks_of(db, root, &path, &[Kind::Asking], count(at)..count(last))?.into_iter();
+        let Some((_, message)) = asking.next() else { return Ok(InputResult::Pending) };
+        for (position, block) in asking {
+            if turn_of(&block) == turn_of(&message) || work_of(&block).is_none() { continue }
+            let (_, prior) = path_end(db, root.as_str(), count(at)..count(position), SessionPhase::Idle)?;
+            if let Some(prior) = prior {
+                if !prior.executed() { return Ok(InputResult::Pending) }
+                if end.is_none() { return Ok(InputResult::Ended(prior)) }
+            }
+            break;
+        }
+    }
+    Ok(InputResult::Ended(turn))
+}
+
+/// A schedule's message may open a turn or join one as a steer. A block
+/// on a replaced branch is still a receipt, never permission to redeliver.
+pub(crate) fn received_schedule(db: &Connection, node: &NodeId, input: &TurnId) -> Result<bool, StorageError> {
+    let written: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'user' AND turn_id = ?2)
+             OR EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'steer' AND id = ?2)
+             OR EXISTS(SELECT 1 FROM schedule_withdrawals WHERE node_id = ?1 AND input_id = ?2)",
+        params![node.as_str(), input.as_str()], |row| row.get(0),
+    )?;
+    Ok(written || node_state(db, node)?.is_some_and(|state| state.queue.iter().any(|item| item.id == *input)))
+}
+
+/// A run only gets text written after its own message, through the end
+/// of the turn that took it. Another turn can already be running.
+pub fn scheduled_result(db: &Connection, node: &NodeId, input: &TurnId) -> Result<InputResult, StorageError> {
+    let Some(state) = node_state(db, node)? else { return Ok(InputResult::Missing) };
+    if state.queue.iter().any(|item| item.id == *input) { return Ok(InputResult::Pending) }
+    let (at, turn) = match turn_position(db, node, input)? {
+        Some(at) => (at, input.clone()),
+        None => {
+            let id = decode("blocks", "id", BlockId::try_from(input.as_str().to_owned()))?;
+            let Some(at) = block_position(db, node, &id)? else { return Ok(InputResult::Missing) };
+            let Some(Block::Steer(steer)) = agent_blocks(db, node, at..at + 1)?.pop() else {
+                return Ok(InputResult::Missing);
+            };
+            (at, steer.turn_id)
+        }
     };
-    let kinds = [Kind::Text, Kind::Error, Kind::Response, Kind::User];
-    Ok(Some(blocks_of(connection, node, &path, &kinds, from..end)?.into_iter().map(|(_, block)| block).collect()))
+    let through = after_turn(db, node, count(at), &turn)?;
+    if through.is_none() && state.phase != SessionPhase::Idle { return Ok(InputResult::Pending) }
+    let range = count(at)..through.unwrap_or(i64::MAX);
+    let (_, end) = path_end(db, node.as_str(), range, SessionPhase::Idle)?;
+    Ok(match end {
+        Some(end) => InputResult::Ended(end),
+        None => InputResult::Missing,
+    })
+}
+
+/// The first input of different work. A Resume after a tool call has a
+/// fresh turn ID, but the response before that call isn't its answer.
+fn after_turn(db: &Connection, node: &NodeId, at: i64, turn: &TurnId) -> Result<Option<i64>, StorageError> {
+    let mut next = db.prepare_cached(&format!(
+        "SELECT {POSITION}, blocks.turn_id, blocks.type = 'resume' FROM {PATH_ROWS}
+          WHERE run.node_id = ?1 AND run.start + run.length > ?2
+            AND blocks.idx > run.first + (?2 - run.start) AND blocks.turn_id != ?3
+          ORDER BY run.start, blocks.idx LIMIT 1"
+    ))?;
+    let (mut cursor, mut current) = (at, turn.to_string());
+    loop {
+        let row = next.query_row(params![node.as_str(), cursor, current], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, bool>(2)?))
+        }).optional()?;
+        match row {
+            None => return Ok(None),
+            Some((position, _, false)) => return Ok(Some(position)),
+            Some((position, resumed, true)) => (cursor, current) = (position, resumed),
+        }
+    }
 }
 
 /// Whether `node`'s current path holds the block `id`, read from the store,
 /// as an agent that has ended has it (`SessionStore::position` reads a live
 /// one's).
 pub fn holds_block(connection: &Connection, node: &NodeId, id: &BlockId) -> Result<bool, StorageError> {
-    let path = Path::read(connection, node.as_str())?;
-    let length = decode("path_runs", "length", usize::try_from(path.len()))?;
-    Ok(Transcript::Agent(node.clone()).block_index(connection, id, length)?.is_some())
+    Ok(block_position(connection, node, id)?.is_some())
 }
 
 /// The blocks at the positions `range` of `node`'s current path, all of
@@ -1489,12 +1614,6 @@ pub fn holds_block(connection: &Connection, node: &NodeId, id: &BlockId) -> Resu
 pub fn agent_blocks(connection: &Connection, node: &NodeId, range: Range<usize>) -> Result<Vec<Block>, StorageError> {
     let path = Path::read(connection, node.as_str())?;
     path_blocks(connection, node, &path, count(range.start)..count(range.end))
-}
-
-/// Whether this conversation database still holds any `running_commands` rows
-/// (used at startup to keep waiting subagents alive for runner adoption).
-pub fn has_running_commands(connection: &Connection) -> Result<bool, StorageError> {
-    Ok(connection.query_row("SELECT EXISTS(SELECT 1 FROM running_commands)", [], |row| row.get(0))?)
 }
 
 /// The last `limit` blocks of `node`'s current path, in order.
@@ -1505,24 +1624,154 @@ pub fn agent_tail_blocks(connection: &Connection, node: &NodeId, limit: usize) -
     path_blocks(connection, node, &path, start..end)
 }
 
-/// All non-empty assistant `Block::Text` texts on `node`'s current path whose
-/// `created_at` is at or after `since`, in order.
-pub fn agent_texts_since(
-    connection: &Connection,
-    node: &NodeId,
-    since: Timestamp,
-) -> Result<Vec<String>, StorageError> {
-    let path = Path::read(connection, node.as_str())?;
-    let rows = blocks_of(connection, node, &path, &[Kind::Text], 0..path.len())?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(_, block)| match block {
-            Block::Text(text) if text.created_at >= since && !text.text.trim().is_empty() => {
-                Some(text.text)
+/// What the current path proves about one assignment. A saved end of a
+/// previous assignment never completes its successor. A legacy assignment
+/// lacks an input ID, so only that format still needs the old time boundary.
+pub struct RoundState {
+    pub facts: SummaryFacts,
+    pub written: String,
+    pub started: bool,
+}
+
+// A turn can span two reports. When a failed turn goes on, the input
+// that opens the next round already has the previous turn's ID.
+const ROUND_INPUT: &str = "(blocks.turn_id = ?2 OR (blocks.id = ?2 AND blocks.type IN ('agent_message', 'wakeup')))";
+
+pub fn round_state(
+    db: &Connection, node: &NodeId, round: u64, input: Option<&TurnId>, started_at: Timestamp, commands: &running::CommandEvidence,
+) -> Result<RoundState, StorageError> {
+    let (mut facts, assignment) = summary_waiting_on(db, |command| commands.belongs(command))?;
+    let path = Path::read(db, node.as_str())?;
+    let mut from = match input {
+        Some(input) => round_start(db, node, input)?,
+        None => Some(0),
+    };
+    // A resume can reuse a turn ID. Admission alone can't make the old
+    // failure the next round's result.
+    if let Some(saved) = assignment && facts.last_turn.as_ref().is_some_and(|end| saved.end() == Some(&end.id)) {
+        if saved.address.round != round {
+            facts.last_turn = None;
+        } else if from.is_none() && let Some(planned) = input && !planned.is_dispatch() && planned != &saved.first {
+            // A crash can leave only the queue to run in an admitted round.
+            // Never replace an opening edited off the selected path.
+            let written: bool = db.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND {ROUND_INPUT})"),
+                params![node.as_str(), planned.as_str()], |row| row.get(0),
+            )?;
+            if !written { from = round_start(db, node, &saved.first)? }
+        }
+    }
+    // Replacing an input on the current path doesn't undo its delivery.
+    let started = match (input, from) {
+        (Some(input), None) => db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM blocks WHERE node_id = ?1 AND type = 'user' AND turn_id = ?2)",
+            params![node.as_str(), input.as_str()], |row| row.get(0),
+        )?,
+        _ => true,
+    };
+    let end = match (&facts.last_turn, from) {
+        (Some(turn), Some(first)) if input.is_some() || turn.created_at >= started_at => {
+            let transcript = Transcript::Agent(node.clone());
+            transcript.block_index(db, &turn.id, path.len() as usize)?
+                .map(|at| count(at)).filter(|&at| at >= first)
+        }
+        _ => None,
+    };
+    // A turn that failed before it could ask the model may have input but
+    // no terminal block. Never present the preceding answer as its result.
+    let end = match end {
+        Some(at) if facts.last_turn.as_ref().is_some_and(|last| last.outcome == Terminal::Response)
+            && next_of(db, node, &path, Kind::Input, at + 1)?.is_some() => None,
+        other => other,
+    };
+    let written = if let (Some(first), Some(end)) = (from, end) {
+        report_text(db, node, &path, first..end, input.is_none().then_some(started_at))?
+    } else {
+        facts.last_turn = None;
+        String::new()
+    };
+    Ok(RoundState { facts, written, started })
+}
+
+fn round_start(db: &Connection, node: &NodeId, input: &TurnId) -> Result<Option<i64>, StorageError> {
+    if let Some(at) = turn_position(db, node, input)? { return Ok(Some(count(at))) }
+    // An explicit wake or resume need not have a user block.
+    Ok(db.query_row(
+        &format!("SELECT min({POSITION}) FROM {PATH_ROWS} WHERE run.node_id = ?1 AND {ROUND_INPUT}"),
+        params![node.as_str(), input.as_str()], |row| row.get(0),
+    )?)
+}
+
+/// The old tree kept the end in the node's record, not necessarily in a
+/// terminal block of its path. Read the work it had already closed.
+pub(crate) fn legacy_report(db: &Connection, node: &NodeId, since: Timestamp) -> Result<String, StorageError> {
+    let path = Path::read(db, node.as_str())?;
+    report_text(db, node, &path, 0..path.len(), Some(since))
+}
+
+fn report_text(
+    db: &Connection, node: &NodeId, path: &Path, range: Range<i64>, since: Option<Timestamp>,
+) -> Result<String, StorageError> {
+    let mut written = String::new();
+    for (_, block) in blocks_of(db, node, path, &[Kind::Text], range)? {
+        if let Block::Text(text) = block && !text.text.trim().is_empty()
+            && since.is_none_or(|start| text.created_at >= start)
+        {
+            if !written.is_empty() {
+                written.push_str("\n\n");
             }
-            _ => None,
-        })
-        .collect())
+            written.push_str(&text.text);
+        }
+    }
+    Ok(written)
+}
+
+/// A saved input still needs a session to process it. A block on any
+/// branch is a receipt, even if the user later edited it away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Absent,
+    Queued,
+    Written,
+    Conflict,
+}
+
+pub fn delivery(
+    db: &Connection, node: &NodeId, message: &BlockId, report: Option<&AgentMessage>,
+) -> Result<Delivery, StorageError> {
+    checked_delivery(db, node, message, |saved| report.is_none_or(|expected| same_message(saved, expected)))
+}
+
+pub(crate) fn same_message(mut saved: AgentMessage, expected: &AgentMessage) -> bool {
+    // Old receipts kept the dispatch site. New ones omit it: the
+    // block belongs to the caller, not the author of the report.
+    if saved.origin.is_none() {
+        saved.origin.clone_from(&expected.origin);
+    }
+    saved == *expected
+}
+
+pub(crate) fn checked_delivery(
+    db: &Connection, node: &NodeId, message: &BlockId, matches: impl FnOnce(AgentMessage) -> bool,
+) -> Result<Delivery, StorageError> {
+    let receipt = |saved, delivery| if matches(saved) { delivery } else { Delivery::Conflict };
+    let stored = db.query_row(
+        "SELECT format, dictionary, body FROM blocks WHERE node_id = ?1 AND id = ?2 LIMIT 1",
+        params![node.as_str(), message.as_str()], |row| Stored::of(row, 0),
+    ).optional()?;
+    if let Some(stored) = stored {
+        return Ok(match Codec::new(db).block("blocks", &stored)? {
+            Block::AgentMessage(block) => receipt(block.message, Delivery::Written),
+            _ => Delivery::Conflict,
+        });
+    }
+    let state: Option<String> = db.query_row("SELECT state FROM nodes WHERE id = ?1", [node.as_str()], |row| row.get(0)).optional()?;
+    let Some(state) = state else { return Ok(Delivery::Absent) };
+    let state: CheckpointState = json("nodes", "state", &state)?;
+    Ok(match state.agent_inputs.into_iter().find(|input| input.message.id == *message) {
+        Some(input) => receipt(input.message, Delivery::Queued),
+        None => Delivery::Absent,
+    })
 }
 
 /// Hands each block at the positions `range` of `node`'s path to `take` in
@@ -1849,12 +2098,6 @@ fn close_columns(close: Option<&NodeClose>) -> (Option<&'static str>, Option<i64
     }
 }
 
-/// A count as the INTEGER column holds it: an agent's number counts spawns,
-/// a round reopens and a revision saves, so none comes near `i64::MAX`.
-fn integer(value: u64) -> i64 {
-    i64::try_from(value).expect("a count fits the column")
-}
-
 /// What a conversation's summary is built from: the root's phase and output
 /// revision, the kind of its latest terminal block and its latest ended
 /// turn, read without loading the transcript, the speed its checkpoint
@@ -1873,6 +2116,12 @@ pub struct SummaryFacts {
 }
 
 impl SummaryFacts {
+    /// An interruption marks an unfinished turn. Restore can write that
+    /// marker even before a reader gets to the old checkpoint.
+    pub fn saved_end(&self) -> Option<&EndedTurn> {
+        self.last_turn.as_ref().filter(|end| self.phase == SessionPhase::Idle && end.executed())
+    }
+
     /// The facts of a conversation that has no tree yet: idle, revision 0,
     /// no attachment.
     pub const EMPTY: Self = Self {
@@ -1894,8 +2143,9 @@ pub enum Terminal {
     Abort,
 }
 
-/// The root's latest ended turn.
+/// A terminal block and its answer, read together on one saved path.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct EndedTurn {
     /// The terminal block that ended it: a turn that a Resume continues
     /// ends anew, with another block.
@@ -1910,6 +2160,12 @@ pub struct EndedTurn {
     /// The Markdown of its last text that is not blank; none when it gave
     /// none.
     pub answer: Option<String>,
+}
+
+impl EndedTurn {
+    fn executed(&self) -> bool {
+        self.error_code.as_deref() != Some(jush_agent_store::INTERRUPTED_CODE)
+    }
 }
 
 /// One block row as the summary walks the transcript back: its kind, its
@@ -1996,6 +2252,12 @@ pub fn output_revision(connection: &Connection) -> Result<u64, StorageError> {
 /// The summary facts of the tree `connection` holds; the empty facts when it
 /// has no root yet.
 pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
+    summary_waiting_on(connection, |_| true).map(|(facts, _)| facts)
+}
+
+fn summary_waiting_on(
+    connection: &Connection, waits: impl Fn(&CommandId) -> bool,
+) -> Result<(SummaryFacts, Option<AssignmentProgress>), StorageError> {
     let root: Option<(String, String, i64)> = connection
         .query_row(
             "SELECT id, state, output_revision FROM nodes WHERE parent_id IS NULL",
@@ -2005,23 +2267,51 @@ pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
         .optional()?;
     let last_attachment = conversation_attachments::last(connection)?;
     let Some((id, state, revision)) = root else {
-        return Ok(SummaryFacts {
+        return Ok((SummaryFacts {
             last_attachment,
             ..SummaryFacts::EMPTY
-        });
+        }, None));
     };
     let state: CheckpointState = json("nodes", "state", &state)?;
+    let (last, last_turn) = path_end(connection, &id, 0..i64::MAX, state.phase)?;
+    let has_pending_work = !state.queue.is_empty()
+        || !state.agent_inputs.is_empty()
+        || state.reports.iter().any(|report| waits(&report.command_id))
+        || state
+            .watches
+            .iter()
+            .any(|watch| watch.watch != jush_agent_store::Watch::Service && waits(&watch.command_id));
+    Ok((SummaryFacts {
+        phase: state.phase,
+        revision: decode("nodes", "output_revision", u64::try_from(revision))?,
+        last,
+        last_turn,
+        turn_speed: state.turn_speed,
+        last_attachment,
+        has_pending_work,
+    }, state.assignment_progress))
+}
+
+/// Bound the same walk by the end an execution named or by the input a
+/// caller is waiting for. Later turns and inactive branches cannot supply
+/// either the outcome or the text.
+fn path_end(
+    connection: &Connection, id: &str, range: Range<i64>, phase: SessionPhase,
+) -> Result<(Option<Terminal>, Option<EndedTurn>), StorageError> {
     // A failed `compact` ends no turn, and a stop that a Resume continued
     // ended the turn only until the Resume.
     let mut rows = connection.prepare_cached(&format!(
         "SELECT blocks.idx, blocks.type, blocks.turn_id,
                 blocks.type IN ('response', 'error', 'abort') AND blocks.outside_turn = 0 AND blocks.resumed = 0,
                 blocks.format, blocks.dictionary, CASE blocks.type WHEN 'text' THEN blocks.body END
-           FROM {PATH_ROWS} WHERE run.node_id = ?1 ORDER BY run.start DESC, blocks.idx DESC"
+           FROM {PATH_ROWS} WHERE run.node_id = ?1 AND run.start < ?3 AND run.start + run.length > ?2
+             AND blocks.idx >= run.first + (?2 - run.start)
+             AND blocks.idx < run.first + min(run.length, ?3 - run.start)
+           ORDER BY run.start DESC, blocks.idx DESC"
     ))?;
     let codec = Codec::new(connection);
     // A text is joined only when the walk reaches it.
-    let rows = rows.query_map(params![id], |row| {
+    let rows = rows.query_map(params![id, range.start, range.end], |row| {
         let body: Option<Vec<u8>> = row.get(6)?;
         Ok((
             WalkRow {
@@ -2051,27 +2341,9 @@ pub fn summary(connection: &Connection) -> Result<SummaryFacts, StorageError> {
         }
         Ok(walked)
     });
-    let walk = walk(rows, state.phase)?;
-    let last_turn = match walk.end {
-        Some(end) => Some(ended_turn(connection, &id, end, walk.answer)?),
-        None => None,
-    };
-    let has_pending_work = !state.queue.is_empty()
-        || !state.agent_inputs.is_empty()
-        || !state.reports.is_empty()
-        || state
-            .watches
-            .iter()
-            .any(|watch| watch.watch != jush_agent_store::Watch::Service);
-    Ok(SummaryFacts {
-        phase: state.phase,
-        revision: decode("nodes", "output_revision", u64::try_from(revision))?,
-        last: walk.last,
-        last_turn,
-        turn_speed: state.turn_speed,
-        last_attachment,
-        has_pending_work,
-    })
+    let walk = walk(rows, phase)?;
+    let end = walk.end.map(|end| ended_turn(connection, id, end, walk.answer)).transpose()?;
+    Ok((walk.last, end))
 }
 
 /// Walks the root's block rows back from its last one, until it knows the latest
@@ -2899,6 +3171,18 @@ pub fn ended_commands(connection: &Connection) -> Result<Vec<EndedCommand>, Stor
         });
     }
     Ok(ended)
+}
+
+/// A live job may outlast the session's in-memory transcript window.
+/// Its command still identifies the original call, including after an edit.
+pub fn job_call(db: &Connection, node: &NodeId, job: &str) -> Result<Option<BlockId>, StorageError> {
+    let command = db.query_row(
+        "SELECT command_id FROM running_commands WHERE node_id = ?1 AND job_id = ?2",
+        params![node.as_str(), job], |row| row.get::<_, String>(0),
+    ).optional()?;
+    let Some(command) = command else { return Ok(None) };
+    let command = decode("running_commands", "command_id", CommandId::try_from(command))?;
+    Ok(command_call(db, &command)?.filter(|(owner, _)| owner == node).map(|(_, call)| call.id))
 }
 
 /// The call that started the command `command`, with the node that ran it, on

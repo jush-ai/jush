@@ -1,5 +1,6 @@
 import { h } from 'vue'
 import { Archive, ArrowDownUp, ArrowRight, ChevronsDownUp, ChevronsUpDown, Copy, FolderInput, History, ListChecks, LogOut, NotebookPen, Pin, PinOff, Square, SquarePen, TextCursorInput, Trash2 } from '@lucide/vue'
+import { stopAssignment } from '../agent/agent-menu'
 import type { ContextMenuEntry, ContextMenuGroup } from '../ui/context-menu'
 import { namedKeyCap, shortcutFor } from '../ui/shortcut'
 import { t } from './locales/text'
@@ -195,10 +196,10 @@ export function poolFolderEntries(
 
 /** A pool worker conversation row's context menu commands: no Pin, Archive or Move To. */
 export function poolRowEntries(
-  target: { id: string; running: boolean },
+  target: { id: string; round: number; running: boolean },
   actions: {
     open: () => void
-    stop?: () => void
+    stop: (id: string, round: number) => void
     copyId: () => void
     delete: () => void
   },
@@ -213,11 +214,11 @@ export function poolRowEntries(
       run: actions.open,
     })
   }
-  if (target.running && actions.stop) {
+  if (target.running) {
     first.push({
       icon: Square,
       label: t('pool.stop'),
-      run: actions.stop,
+      ...stopAssignment(target.id, target.round, actions.stop),
     })
   }
   first.push({

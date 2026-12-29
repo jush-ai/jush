@@ -739,11 +739,11 @@ impl<H: DeviceResolver> Tree<H> {
     /// Stops what every live side question runs and ends their shells, as
     /// a transition of the device the conversation cannot work without does
     /// (`Tree::interrupt`); each closes once quiescent.
-    pub(super) async fn interrupt_sides(&self, hold: &str) {
+    pub(super) async fn interrupt_sides(&self, hold: &str, until: jush_device_interface::CommandWait) {
         let sides: Vec<Rc<Side<H>>> = self.sides.borrow().values().cloned().collect();
         for side in sides {
             side.node.session().stop_running(hold).await;
-            side.node.end_shells().await;
+            side.node.end_shells(until).await;
         }
     }
 

@@ -47,8 +47,11 @@
 //! Cloud reset, records its intent and checks its completion instead.
 //!
 //! The log of the backend, the runners and the pages, with its database, its
-//! writer thread and the `tracing` layer that feeds it, lives here too. The crate holds no domain's policy: the
-//! domains above it decide and it stores.
+//! writer thread and the `tracing` layer that feeds it, lives here too.
+//!
+//! Callers supply facts such as a watch sample. Storage owns the conditions
+//! on a write, such as counting a schedule's runs in the same transaction
+//! that admits the next one.
 //!
 //! # Schemas and migrations
 //!
@@ -120,6 +123,7 @@ pub mod forks;
 pub mod instructions;
 pub mod legacy_subagents;
 pub mod subagent_conversations;
+pub mod delegation;
 pub mod failure_waits;
 pub mod idle_compactions;
 pub mod interrupted_turns;

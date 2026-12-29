@@ -33,7 +33,7 @@ use std::{fmt, str::FromStr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, is_blank};
+use crate::{BlockId, MAX_SAFE_INTEGER, NodeId, Timestamp, TurnId, is_blank};
 
 /// A message between agents. The supervisor supplies the sender from the
 /// invoking node, so a model cannot impersonate another sender.
@@ -76,6 +76,33 @@ pub struct AgentMessage {
     pub origin: Option<BlockId>,
 }
 
+// A dispatch and an append must still be distinguishable from messages
+// that can start a new assignment after a queue is restored.
+const DISPATCH_PREFIX: &str = "dispatch:";
+const APPEND_PREFIX: &str = "agent:";
+
+impl TurnId {
+    pub fn dispatch(nonce: &str) -> Self {
+        Self::try_from(format!("{DISPATCH_PREFIX}{nonce}")).expect("a dispatch ID is not empty")
+    }
+
+    pub fn is_dispatch(&self) -> bool {
+        self.as_str().starts_with(DISPATCH_PREFIX)
+    }
+}
+
+impl AgentMessage {
+    pub fn append_id(job: &str, invocation: &str) -> BlockId {
+        BlockId::try_from(format!("{APPEND_PREFIX}{job}:{invocation}")).expect("an append ID is not empty")
+    }
+
+    /// The checkpoint format identifies a message to an existing
+    /// assignment by the same prefix that `append_id` writes.
+    pub fn is_append(&self) -> bool {
+        matches!(self.event, AgentMessageEvent::Message {}) && self.id.as_str().starts_with(APPEND_PREFIX)
+    }
+}
+
 /// Who sent an agent message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,9 +137,8 @@ pub struct SenderConversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub title: Option<String>,
-    /// The sending agent wakes when the turn this message starts or joins
-    /// ends (`jush conversation send --wake-when-done`), with that turn's
-    /// last answer.
+    /// The sender asked for the last answer (`--wake-when-done`). The
+    /// request is registered separately, after delivery.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[garde(skip)]
     pub wakes: bool,

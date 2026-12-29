@@ -4,7 +4,10 @@ import { agentName, type AgentRun, type SubagentPhase, type SubagentRecord } fro
 import { t } from './locales/text'
 
 /** The subset of a run needed by agent marks, links, and Board cells. */
-export type MessageAgentRun = Pick<AgentRun, 'phase' | 'sessionPhase' | 'startedAt' | 'endedAt'>
+export type MessageAgentRun = Pick<AgentRun, 'phase' | 'sessionPhase' | 'startedAt' | 'endedAt'> & {
+  id: string
+  round?: number
+}
 
 /**
  * An agent a message links as `agent:<number>`: a subagent or project pool
@@ -19,6 +22,8 @@ export interface MessageAgent {
 
 /** One project pool worker resolved for `agent:<number>` links and Board cells. */
 export interface PoolAgentView {
+  /** Only a live worker can be stopped. History has no current round. */
+  round?: number
   number: number
   conversationId: string
   title: string
@@ -42,11 +47,8 @@ export interface MessageAgents {
   find(number: number): MessageAgent | null
   /** A click on the link of agent `number`. */
   open(number: number): void
-  /**
-   * Stop Agent in the link's menu: agent `number` and its subtree, while it
-   * runs.
-   */
-  stop(number: number): void
+  /** Stop the assignment the menu showed, not another one with the same number. */
+  stop(id: string, round: number): void
 }
 
 /**
@@ -87,6 +89,8 @@ export function findPoolAgent(agents: readonly PoolAgentView[], number: number):
     number,
     description: entry.title,
     run: {
+      id: entry.conversationId,
+      round: entry.round,
       phase,
       sessionPhase: entry.working ? 'running' : 'idle',
       startedAt: entry.startedAt,

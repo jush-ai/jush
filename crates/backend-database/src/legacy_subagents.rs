@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use jush_shared_types::{BlockId, CompletionOutcome, ModelSelection, NodeId, Timestamp, WorkflowChoice};
+use jush_shared_types::{BlockId, ModelSelection, NodeId, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ use super::conversation_index::{TargetColumns, conversation_by_id, inherit_devic
 use super::conversations::ConversationStores;
 use super::selection::Selection;
 use super::subagent_conversations::{
-    SubagentOutcome, insert_subagent_completion_wake_in, subagent_by_id_in,
+    SubagentOutcome, subagent_by_id_in,
 };
 use super::update::Update;
 use super::{DatabaseKind, SchemaFit, schema, schema_fit, sqlite, tree};
@@ -341,12 +341,14 @@ async fn extract_one_parent(
             if !dest.exists() {
                 copy_node_to_new_db(&p_path, &old_node_id, &child_id, &dest, preserve_running)?;
             }
-            if preserve_running
-                && let Ok(conn) = Connection::open_with_flags(
-                    &dest,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-            {
+            // A previous attempt can have committed the copy before the
+            // control transaction. A file alone isn't proof of that copy.
+            let conn = Connection::open_with_flags(
+                &dest, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.query_row("SELECT 1 FROM nodes WHERE id = ?1 AND number = 0 AND parent_id IS NULL",
+                [child_id.as_str()], |_| Ok(()))?;
+            if preserve_running {
                 let mut stmt = conn.prepare("SELECT job_id FROM running_commands")?;
                 let child_jobs: Vec<String> = stmt
                     .query_map([], |row| row.get::<_, String>(0))?
@@ -355,16 +357,10 @@ async fn extract_one_parent(
                     jobs.insert(child_id.clone(), child_jobs);
                 }
             }
-            if needs_written
-                && let Ok(since) = Timestamp::from_millisecond(started_at)
-                && let Ok(conn) = Connection::open_with_flags(
-                    &dest,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                )
-                && let Ok(child_node) = NodeId::try_from(child_id.as_str().to_owned())
-                && let Ok(parts) = tree::agent_texts_since(&conn, &child_node, since)
-            {
-                texts.insert(child_id, parts.join("\n\n"));
+            if needs_written {
+                let since = decode("nodes", "started_at", Timestamp::from_millisecond(started_at))?;
+                let child_node = decode("nodes", "id", NodeId::try_from(child_id.as_str().to_owned()))?;
+                texts.insert(child_id, tree::legacy_report(&conn, &child_node, since)?);
             }
             if let Some(update) = &update
                 && per_child > 0
@@ -402,7 +398,7 @@ async fn extract_one_parent(
             let (wf_kind, wf_id_col, wf_wt) = workflow_columns(&parent.workflow);
 
             let mut max_number = 0u64;
-            let mut needs_wake: Vec<(ConversationId, CompletionOutcome, String)> = Vec::new();
+            let mut needs_wake: Vec<(ConversationId, String)> = Vec::new();
             for node in &nodes {
                 max_number = max_number.max(node.number);
                 let already_exists: bool = tx.query_row(
@@ -503,8 +499,8 @@ async fn extract_one_parent(
 
                 tx.execute(
                     "INSERT OR IGNORE INTO subagent_conversations (
-                        conversation_id, root_conversation_id, spawner_conversation_id,
-                        project_id, workflow_id, number, started_by_block_id, forked_from_number,
+                        conversation_id, root_conversation_id, private_parent_id,
+                        project_id, workflow_id, number, private_origin, forked_from_number,
                         profile, can_spawn, web_search, context_limit, instructions,
                         round, started_at, ended_at, outcome, error
                      ) VALUES (
@@ -544,7 +540,8 @@ async fn extract_one_parent(
                     if let Some(child_jobs) = running_jobs_by_child.get(&node.child_conv_id) {
                         for job_id in child_jobs {
                             tx.execute(
-                                "UPDATE running_jobs SET conversation_id = ?1
+                                "UPDATE running_jobs SET conversation_id = ?1,
+                                    round = (SELECT round FROM subagent_conversations WHERE conversation_id = ?1)
                                  WHERE job_id = ?2 AND conversation_id = ?3",
                                 params![node.child_conv_id.as_str(), job_id, parent.id.as_str()],
                             )?;
@@ -599,13 +596,8 @@ async fn extract_one_parent(
                 // finish or settle.
                 if !preserve_running
                     && (was_running || !node.delivered)
-                    && let Some(outcome) = outcome
+                    && outcome.is_some()
                 {
-                    let completion_outcome = match outcome {
-                        SubagentOutcome::Completed => CompletionOutcome::Completed,
-                        SubagentOutcome::Aborted => CompletionOutcome::Aborted,
-                        SubagentOutcome::Error => CompletionOutcome::Failed,
-                    };
                     let written = written_by_child
                         .get(&node.child_conv_id)
                         .cloned()
@@ -615,15 +607,26 @@ async fn extract_one_parent(
                         .filter(|part| !part.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n\n");
-                    needs_wake.push((node.child_conv_id.clone(), completion_outcome, content));
+                    needs_wake.push((node.child_conv_id.clone(), content));
                 }
             }
 
+            // The parent's round is known only after all nodes are inserted.
+            for node in &nodes {
+                tx.execute(
+                    "INSERT OR IGNORE INTO subagent_rounds (conversation_id, round, caller_id, caller_round, origin, source)
+                     SELECT child.conversation_id, child.round, child.private_parent_id, parent.round, child.private_origin, 'dispatch'
+                       FROM subagent_conversations child
+                       LEFT JOIN subagent_conversations parent ON parent.conversation_id = child.private_parent_id
+                      WHERE child.conversation_id = ?1",
+                    [node.child_conv_id.as_str()],
+                )?;
+            }
             // Enqueue completion wakes after all child rows are inserted so
             // escalation walks the complete spawner chain cleanly.
-            for (child_id, completion_outcome, content) in needs_wake {
+            for (child_id, content) in needs_wake {
                 if let Some(sub) = subagent_by_id_in(&tx, &child_id)? {
-                    insert_subagent_completion_wake_in(&tx, &sub, completion_outcome, content, now)?;
+                    super::delegation::report_in(&tx, &sub, content, now)?;
                 }
             }
 
@@ -970,7 +973,7 @@ fn copy_node_to_new_db(
         if preserve_running {
             let mut stmt = tx.prepare(
                 "SELECT command_id, device_id, job_id, tool_use_id, started_at, places, title,
-                        turn_id, unsent, script, service
+                        turn_id, script, service
                  FROM src.running_commands
                  WHERE node_id = ?1",
             )?;
@@ -985,9 +988,8 @@ fn copy_node_to_new_db(
                         row.get::<_, String>(5)?,
                         row.get::<_, String>(6)?,
                         row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, String>(9)?,
-                        row.get::<_, i64>(10)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, i64>(9)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1001,7 +1003,6 @@ fn copy_node_to_new_db(
                 places,
                 title,
                 turn_id,
-                unsent,
                 script,
                 service,
             ) in rows
@@ -1011,8 +1012,8 @@ fn copy_node_to_new_db(
                 tx.execute(
                     "INSERT OR IGNORE INTO main.running_commands (
                         command_id, node_id, device_id, job_id, tool_use_id, started_at, places,
-                        title, turn_id, unsent, script, service
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        title, turn_id, script, service
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         command_id,
                         child_conv_id.as_str(),
@@ -1023,7 +1024,6 @@ fn copy_node_to_new_db(
                         remapped_places,
                         title,
                         turn_id,
-                        unsent,
                         script,
                         service,
                     ],

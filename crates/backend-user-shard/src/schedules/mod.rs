@@ -30,13 +30,12 @@ use std::time::Duration;
 
 use base64::Engine;
 use jush_backend_database::StorageError;
-use jush_agent_session::EndedTurn;
 use jush_agent_store::Placement;
-use jush_backend_database::schedules::{RunCause, StoredRun, StoredSchedule};
+use jush_backend_database::schedules::{Occurrence, RunCause, StoredRun, StoredSchedule};
 use jush_backend_database::tree;
 use jush_backend_page_sync::Part;
 use jush_backend_providers::vault::seal::Row;
-use jush_shared_types::{NodeId, ScheduleId, ScheduleRunId, Timestamp};
+use jush_shared_types::{NodeId, ScheduleId, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use jush_web_api_protocol::schedules::{
     ConversationSchedule, LastRun, MonthDay, NEW_NAME, RUNS_SHOWN, Repeat, RepeatUnit, ScheduleAgent,
@@ -44,6 +43,7 @@ use jush_web_api_protocol::schedules::{
 };
 use rand::RngCore;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::shard::Shard;
 use plan::{Plan, PlanError};
@@ -58,31 +58,20 @@ pub(crate) struct Schedules {
     wake: Notify,
     /// What each schedule has under way.
     pending: RefCell<HashMap<ScheduleId, Pending>>,
-    /// When each change watch last tried its command, recorded or not, as
-    /// for an offline device, from which its next check counts.
-    tried: RefCell<HashMap<ScheduleId, Timestamp>>,
     /// Active change-watch checks running on a device, keyed by each check's
     /// unique `tool_use_id` so a background process left behind by an earlier
     /// check cannot regain RPC access when a later check starts.
     active_watches: RefCell<HashSet<(ConversationId, DeviceId, NodeId, String)>>,
-    /// The runs whose message is on its way to their agent, which knows
-    /// nothing of it yet.
-    carried: RefCell<HashSet<ScheduleRunId>>,
+    /// A change during a check asks for another pass, not another writer.
+    checks: RefCell<HashMap<runs::Check, bool>>,
 }
 
-/// What a schedule has under way in the shard: a URL's burst waiting out its
-/// quiet, and a change watch's check.
-///
-/// Pausing the schedule, editing its trigger or deleting it drops both, which
-/// stops their tasks, and moves its generation on, so what either finishes after
-/// is not recorded. The shard's end drops them all.
-#[derive(Default)]
-struct Pending {
-    generation: u64,
-    burst: Option<hooks::Burst>,
-    /// Stops the check under way when dropped: its command ends on its
-    /// device, and its task records nothing.
-    check: Option<tokio_util::sync::DropGuard>,
+/// A committed pause or replacement drops the timer or cancels the check.
+enum Pending {
+    Burst(hooks::Burst),
+    Checking(tokio_util::sync::DropGuard),
+    /// Count the interval from the last attempt even on an offline device.
+    Tried(Timestamp),
 }
 
 /// Why a change of a schedule was refused.
@@ -168,28 +157,9 @@ pub(crate) fn new_task(prompt: String) -> Task {
 }
 
 impl Shard {
-    /// Whether work the schedule started at `generation` may still record
-    /// what it found: nothing paused it, edited its trigger or deleted it
-    /// since.
-    fn schedule_current(&self, id: &ScheduleId, generation: u64) -> bool {
-        self.schedules()
-            .pending
-            .borrow()
-            .get(id)
-            .is_some_and(|pending| pending.generation == generation)
-    }
-
-    /// Drops what the schedule has under way, its burst's wait and its
-    /// watch's check, and moves its generation on.
     fn drop_pending(&self, id: &ScheduleId) {
-        let (burst, check) = {
-            let mut pending = self.schedules().pending.borrow_mut();
-            let entry = pending.entry(id.clone()).or_default();
-            entry.generation += 1;
-            (entry.burst.take(), entry.check.take())
-        };
-        // Dropped outside the borrow: each stops its task.
-        drop((burst, check));
+        let pending = self.schedules().pending.borrow_mut().remove(id);
+        drop(pending);
     }
 
     /// The scheduler's wake-up.
@@ -384,7 +354,7 @@ impl Shard {
             Trigger::Change { every_minutes, .. } => {
                 let due = Timestamp::truncate(self.watch_due(schedule, *every_minutes));
                 // At its limit it waits for the next day.
-                Some(match self.limit_reached(schedule, now).await? {
+                Some(match self.services().control.schedule_limit_reached(schedule, now).await? {
                     Some(tomorrow) => tomorrow.max(due),
                     None => due,
                 })
@@ -448,26 +418,32 @@ impl Shard {
             unread: false,
             paused: true,
             since: now,
-            conversation_held: false,
+            hold: None,
             has_secret: false,
             watch: None,
             created_at: now,
             updated_at: now,
         };
-        self.save_schedule(defaults, patch, Save::Create).await
+        self.save_schedule(defaults, patch, Save::Create).await?.ok_or(ScheduleError::NotFound)
     }
 
-    /// `jush schedule edit`; with `new_secret`, a URL trigger's secret is
-    /// replaced, and the old one stops working at once.
-    pub async fn change_schedule(
+    /// On conflict, replay the edit, not a list of tasks copied from the
+    /// losing revision. A page changes only the switch; a command can edit
+    /// a particular task or replace the URL secret.
+    pub async fn change_schedule<E: From<ScheduleError>>(
         &self,
         conversation: &ConversationId,
         id: &ScheduleId,
-        patch: SchedulePatch,
         new_secret: bool,
-    ) -> Result<(ScheduleDto, Option<String>), ScheduleError> {
-        let stored = self.stored_schedule(conversation, id).await?;
-        self.save_schedule(stored, patch, Save::Edit { new_secret }).await
+        edit: impl Fn(&StoredSchedule) -> Result<SchedulePatch, E>,
+    ) -> Result<(ScheduleDto, Option<String>), E> {
+        loop {
+            let stored = self.stored_schedule(conversation, id).await?;
+            let patch = edit(&stored)?;
+            if let Some(saved) = self.save_schedule(stored, patch, Save::Edit { new_secret }).await? {
+                return Ok(saved);
+            }
+        }
     }
 
     /// Applies `patch` to `schedule`, checks the whole, and writes it.
@@ -476,15 +452,21 @@ impl Shard {
         mut schedule: StoredSchedule,
         patch: SchedulePatch,
         save: Save,
-    ) -> Result<(ScheduleDto, Option<String>), ScheduleError> {
+    ) -> Result<Option<(ScheduleDto, Option<String>)>, ScheduleError> {
         let new = matches!(save, Save::Create);
         // Turning a schedule off or on changes nothing the checks below read,
         // so a schedule a later time zone or holiday table no longer takes can
         // still be turned off.
         let only_paused = !new && patch == SchedulePatch { paused: patch.paused, ..SchedulePatch::default() };
         let control = &self.services().control;
-        let now = control.now();
         let before = schedule.clone();
+        let mut now = control.now();
+        // Two edits can fit in one clock tick. An old activation must
+        // never become current again when a switch goes off and back on.
+        if !new {
+            let last = before.updated_at.max(before.since);
+            if last >= now { now = Timestamp::from_millisecond(last.as_millisecond() + 1).unwrap_or(now); }
+        }
         if let Some(name) = patch.name {
             schedule.name = name.into_string();
         }
@@ -573,12 +555,6 @@ impl Shard {
         {
             schedule.since = now;
         }
-        // A pause or another trigger drops what was pending, before the
-        // change is written, so nothing from before it fires.
-        let drops = !new && ((schedule.paused && !before.paused) || before.trigger != schedule.trigger);
-        if drops {
-            self.drop_pending(&schedule.id);
-        }
         let url = matches!(schedule.trigger, Trigger::Url {});
         let mut secret_shown = None;
         let replaced = matches!(save, Save::Edit { new_secret: true });
@@ -596,34 +572,21 @@ impl Shard {
             None
         };
         schedule.updated_at = now;
-        control.put_schedule(schedule.clone(), secret).await?;
-        if drops {
-            control.drop_pending_calls(schedule.id.clone()).await?;
+        if !control.put_schedule(schedule.clone(), (!new).then_some(&before), secret).await? { return Ok(None) }
+        if !new && (schedule.since != before.since || schedule.paused != before.paused) {
+            self.drop_pending(&schedule.id);
         }
-        // A watch whose command changed, or that was turned on, records its
-        // output first: a change while it was off fires nothing.
-        if let (Trigger::Change { command: old, .. }, Trigger::Change { command, .. }) =
-            (&before.trigger, &schedule.trigger)
-            && (old != command || (before.paused && !schedule.paused))
-        {
-            control.set_watch_output(schedule.id.clone(), None).await?;
-        }
-        self.schedules().tried.borrow_mut().remove(&schedule.id);
         self.schedules_changed(&schedule.conversation);
         let stored = self.stored_schedule(&schedule.conversation, &schedule.id).await?;
-        Ok((self.schedule_dto(stored).await?, secret_shown))
+        Ok(Some((self.schedule_dto(stored).await?, secret_shown)))
     }
 
     fn seal_schedule(&self, id: &ScheduleId, plaintext: &[u8]) -> Vec<u8> {
         self.services().vault.key().seal(Row::ScheduleSecret(id.as_str()), plaintext)
     }
 
-    /// The schedule's URL secret, opened; none for a schedule that has none.
-    /// It checks a call of the URL; the agent is shown it once, when it is made.
-    pub(crate) async fn schedule_secret(&self, id: &ScheduleId) -> Result<Option<String>, StorageError> {
-        let Some(sealed) = self.services().control.schedule_secret(id.clone()).await? else {
-            return Ok(None);
-        };
+    /// Only the creator sees the secret. A call uses it to verify the proof.
+    fn open_schedule_secret(&self, id: &ScheduleId, sealed: &[u8]) -> Result<String, StorageError> {
         let corrupt = |reason: String| StorageError::Corrupt {
             table: "schedules",
             column: "secret",
@@ -633,19 +596,19 @@ impl Shard {
             .services()
             .vault
             .key()
-            .open(Row::ScheduleSecret(id.as_str()), &sealed)
+            .open(Row::ScheduleSecret(id.as_str()), sealed)
             .map_err(|_| corrupt("a sealed secret does not open".into()))?;
-        String::from_utf8(bytes).map(Some).map_err(|error| corrupt(error.to_string()))
+        String::from_utf8(bytes).map_err(|error| corrupt(error.to_string()))
     }
 
     /// `jush schedule delete`, and the user's Delete: the schedule goes with
     /// its runs' records.
     pub async fn delete_schedule(&self, conversation: &ConversationId, id: &ScheduleId) -> Result<(), ScheduleError> {
         let schedule = self.stored_schedule(conversation, id).await?;
-        self.forget_schedule(&schedule.id);
         if !self.services().control.delete_schedule(schedule.id.clone()).await? {
             return Err(ScheduleError::NotFound);
         }
+        self.forget_schedule(&schedule.id);
         self.schedules_changed(conversation);
         Ok(())
     }
@@ -655,10 +618,7 @@ impl Shard {
     /// last try go.
     fn forget_schedule(&self, id: &ScheduleId) {
         self.drop_pending(id);
-        let gone = self.schedules().pending.borrow_mut().remove(id);
-        drop(gone);
         self.services().hook_limits.forget(id);
-        self.schedules().tried.borrow_mut().remove(id);
     }
 
     /// The ids of the conversation's schedules, which its deletion reads
@@ -704,16 +664,8 @@ impl Shard {
             return Err(ScheduleError::NoMessage);
         }
         let at = self.services().control.now();
-        self.fire(
-            &schedule,
-            runs::Fired {
-                cause: jush_backend_database::schedules::RunCause::Now,
-                at,
-                task: task.map(|task| task.id.clone()),
-                payload: runs::Payload::None,
-            },
-        )
-        .await;
+        let due = message::due(&schedule, task.map(|task| task.id.as_str()), RunCause::Now, at);
+        if !self.register(&schedule, Occurrence::Now(due)).await? { return Err(ScheduleError::NotFound) }
         Ok(schedule)
     }
 
@@ -722,13 +674,7 @@ impl Shard {
     /// themselves, and what they had under way drops, as a pause drops it.
     pub(crate) async fn schedules_held(&self, conversation: &ConversationId) {
         for schedule in &self.schedules_held_with(conversation).await {
-            self.drop_pending(&schedule.id);
-            // Its watch looks at once when it goes on, for the output it
-            // compares with from then on.
-            self.schedules().tried.borrow_mut().remove(&schedule.id);
-            if let Err(error) = self.services().control.drop_pending_calls(schedule.id.clone()).await {
-                tracing::warn!(event = "schedules.calls_not_dropped", schedule = %schedule.id, %error, "a held schedule's pending calls stay");
-            }
+            if schedule.hold.is_some() { self.drop_pending(&schedule.id); }
             self.schedules_changed(&schedule.conversation);
         }
         self.schedules_changed(conversation);
@@ -738,6 +684,7 @@ impl Shard {
     /// them again, counting from now, which the restore wrote with it.
     pub(crate) async fn schedules_released(&self, conversation: &ConversationId) {
         for schedule in &self.schedules_held_with(conversation).await {
+            self.follow_runs(&schedule.conversation);
             self.schedules_changed(&schedule.conversation);
         }
         self.schedules_changed(conversation);
@@ -752,39 +699,33 @@ impl Shard {
         })
     }
 
-    /// Fires the schedules of the user as their times come, until the shard
-    /// closes.
-    ///
-    /// It settles the runs a run of the backend before left running, then fires
-    /// what is due, starts the change watches whose time came, and sleeps until
-    /// the nearest next time or a change of the schedules. A time that passed
-    /// while the backend was down fires once.
+    /// One clock per user. A failed scan must not sleep forever, and
+    /// one bad schedule must not hide another schedule's earlier deadline.
     pub(crate) async fn follow_schedules(self: Rc<Self>) {
-        self.settle_left_runs().await;
-        self.resume_pending_calls().await;
+        let mut delay = Duration::from_secs(1);
         loop {
-            let next = match self.fire_due().await {
-                Ok(next) => next,
-                Err(error) => {
-                    // The next change or the next start reads them again.
-                    tracing::warn!(event = "schedules.read_failed", user = %self.user(), %error, "the schedules were not read");
-                    None
-                }
-            };
-            let now = self.services().control.now();
-            let wait = next.map(|next| {
-                Duration::try_from(next.to_jiff().duration_since(now.to_jiff())).unwrap_or(Duration::ZERO)
+            let (mut next, failed) = self.fire_due().await.unwrap_or_else(|error| {
+                tracing::warn!(event = "schedules.read_failed", user = %self.user(), %error, "the schedules were not read");
+                (None, true)
             });
+            if failed {
+                let retry = Instant::now() + delay;
+                next = Some(next.map_or(retry, |at| at.min(retry)));
+                // Like other storage handoffs, check at least once a minute
+                // during a long outage. A change always wakes us sooner.
+                delay = (delay * 2).min(Duration::from_secs(60));
+            } else {
+                delay = Duration::from_secs(1);
+            }
             tokio::select! {
                 () = async {
-                    match wait {
-                        Some(wait) => tokio::time::sleep(wait).await,
+                    match next {
+                        Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
                 } => {}
                 () = self.schedules().wake.notified() => {}
                 () = self.closed() => {
-                    // The shard ends: its bursts' waits and its checks stop.
                     let pending = std::mem::take(&mut *self.schedules().pending.borrow_mut());
                     drop(pending);
                     return;
@@ -793,61 +734,74 @@ impl Shard {
         }
     }
 
-    /// Fires every schedule whose time came, and answers the nearest next
-    /// time.
-    async fn fire_due(&self) -> Result<Option<Timestamp>, StorageError> {
+    async fn fire_due(&self) -> Result<(Option<Instant>, bool), StorageError> {
         let control = &self.services().control;
-        let now = control.now();
-        let mut nearest: Option<Timestamp> = None;
-        let mut keep = |at: Timestamp| nearest = Some(nearest.map_or(at, |nearest| nearest.min(at)));
-        for schedule in control.schedules(self.user().clone()).await? {
-            if !schedule.on() {
-                continue;
-            }
-            match &schedule.trigger {
-                Trigger::Time { timing } => {
-                    let Ok(plan) = Plan::new(timing, &schedule.time_zone, schedule.since.to_jiff())
-                    else {
-                        continue;
-                    };
-                    let last = control.schedule_last_fired(schedule.id.clone()).await?;
-                    let mut after = last.unwrap_or(schedule.since).to_jiff();
-                    // Each task due runs as its own run, once for its
-                    // latest missed time; in time order, so the last fired
-                    // is the latest.
-                    for (due, task) in plan.due(after, now.to_jiff()) {
-                        self.fire(&schedule, runs::Fired::time(Timestamp::truncate(due), task.map(str::to_owned)))
-                            .await;
-                        after = after.max(due);
-                    }
-                    if let Some(next) = plan.next_after(after) {
-                        keep(Timestamp::truncate(next));
-                    }
+        let schedules = control.schedules(self.user().clone()).await?;
+        let mut failed = false;
+        let calls = if schedules.iter().any(|s| s.on() && matches!(s.trigger, Trigger::Url {})) {
+            control.waiting_calls(self.user().clone()).await.unwrap_or_else(|error| {
+                tracing::warn!(event = "schedule_calls.failed", user = %self.user(), %error, "the waiting calls were not read");
+                failed = true;
+                HashMap::new()
+            })
+        } else { HashMap::new() };
+        let mut nearest: Option<Instant> = None;
+        for schedule in schedules.iter().filter(|s| s.on()) {
+            match self.fire_one(schedule, calls.get(&schedule.id).copied()).await {
+                Ok(Some(at)) => nearest = Some(nearest.map_or(at, |next| next.min(at))),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(event = "schedule_run.start_failed", schedule = %schedule.id, %error, "a trigger waits to be checked again");
+                    failed = true;
                 }
-                Trigger::Change { every_minutes, .. } => {
-                    if self.schedule_checking(&schedule.id) {
-                        continue;
-                    }
-                    let due = Timestamp::truncate(self.watch_due(&schedule, *every_minutes));
-                    let held = self.limit_reached(&schedule, now).await?;
-                    match held {
-                        // The limit holds back the command only once it is
-                        // due; until then nothing was skipped.
-                        Some(tomorrow) if due <= now => {
-                            self.count_held_back(&schedule, 0).await?;
-                            keep(tomorrow);
-                        }
-                        Some(_) => keep(due),
-                        None if due <= now => self.start_watch(schedule.clone()),
-                        None => keep(due),
-                    }
-                }
-                // A URL fires when it is called, a when-done trigger as its
-                // conversation rests (`fire_done`).
-                Trigger::Url {} | Trigger::Done { .. } => {}
             }
         }
-        Ok(nearest)
+        Ok((nearest, failed))
+    }
+
+    async fn fire_one(&self, schedule: &StoredSchedule, calls: Option<i64>) -> Result<Option<Instant>, StorageError> {
+        let control = &self.services().control;
+        let now = control.now();
+        let start = Instant::now();
+        let deadline = |at: Timestamp| {
+            start + Duration::try_from(at.to_jiff().duration_since(now.to_jiff())).unwrap_or(Duration::ZERO)
+        };
+        match &schedule.trigger {
+            Trigger::Time { timing } => {
+                let Ok(plan) = Plan::new(timing, &schedule.time_zone, schedule.since.to_jiff()) else { return Ok(None) };
+                let last = control.schedule_last_fired(schedule.id.clone()).await?;
+                let after = last.unwrap_or(schedule.since).max(schedule.since);
+                let due: Vec<_> = plan.due(after.to_jiff(), now.to_jiff()).into_iter()
+                    .map(|(at, task)| message::due(schedule, task, RunCause::Time, Timestamp::truncate(at))).collect();
+                let mut through = after;
+                if let Some(latest) = due.last() {
+                    through = latest.at;
+                    self.register(schedule, Occurrence::Time { after, due }).await?;
+                }
+                Ok(plan.next_after(through.to_jiff()).map(Timestamp::truncate).map(deadline))
+            }
+            Trigger::Change { every_minutes, .. } => {
+                if matches!(self.schedules().pending.borrow().get(&schedule.id), Some(Pending::Checking(_))) {
+                    return Ok(None);
+                }
+                let due = Timestamp::truncate(self.watch_due(schedule, *every_minutes));
+                if due > now { return Ok(Some(deadline(due))) }
+                if let Some(tomorrow) = self.services().control.schedule_limit_reached(schedule, now).await? {
+                    self.register(schedule, Occurrence::WatchLimit { at: now }).await?;
+                    return Ok(Some(deadline(tomorrow)));
+                }
+                // This scan can predate a pause or replacement. Unlike a
+                // clock, the command can have effects before registration.
+                if let Some(current) = control.schedule(schedule.id.clone()).await?
+                    && current.on() && current.since == schedule.since && current.watch == schedule.watch
+                {
+                    self.start_watch(current);
+                }
+                Ok(None)
+            }
+            Trigger::Url {} => self.url_due(schedule, calls, now).await,
+            Trigger::Done { .. } => Ok(None),
+        }
     }
 
     /// Whether `watched` runs when `conversation` finishes, through the
@@ -886,59 +840,14 @@ impl Shard {
         Ok(false)
     }
 
-    /// `conversation` finished working, its last turn ending at `end`: runs
-    /// each schedule that waits for it, unless the day's limit holds it back.
-    pub(crate) fn fire_done(&self, conversation: &ConversationId, end: EndedTurn, error: Option<String>) {
-        let shard = self.this();
-        let conversation = conversation.clone();
-        self.tasks().spawn_local(async move {
-            if let Err(error) = shard.fire_done_now(conversation.clone(), end, error).await {
-                tracing::warn!(event = "schedule.done_not_fired", user = %shard.user(), %conversation, %error, "the schedules waiting for a conversation to finish were not run");
-            }
-        });
-    }
-
-    async fn fire_done_now(
-        &self,
-        conversation: ConversationId,
-        end: EndedTurn,
-        error: Option<String>,
-    ) -> Result<(), StorageError> {
-        let control = &self.services().control;
-        let waiting: Vec<StoredSchedule> = control
-            .schedules(self.user().clone())
-            .await?
-            .into_iter()
-            .filter(|schedule| matches!(&schedule.trigger, Trigger::Done { conversation: of } if *of == conversation))
-            .filter(StoredSchedule::on)
-            .collect();
-        if waiting.is_empty() {
-            return Ok(());
-        }
-        let title = control.conversation(conversation.clone()).await?.and_then(|record| record.title);
-        let finished = message::Finished { conversation, title, end, error };
-        let now = control.now();
-        for schedule in waiting {
-            if self.limit_reached(&schedule, now).await?.is_some() {
-                self.count_held_back(&schedule, 1).await?;
-                continue;
-            }
-            let fired = runs::Fired {
-                cause: RunCause::Done,
-                at: now,
-                task: None,
-                payload: runs::Payload::Done(finished.clone()),
-            };
-            self.fire(&schedule, fired).await;
-        }
-        Ok(())
-    }
-
     /// When a change watch next runs its command: an interval after its
     /// last try, recorded or not, and at once before its first.
     fn watch_due(&self, schedule: &StoredSchedule, every_minutes: u32) -> jiff::Timestamp {
         let recorded = schedule.watch.as_ref().map(|watch| watch.checked_at);
-        let tried = self.schedules().tried.borrow().get(&schedule.id).copied();
+        let tried = match self.schedules().pending.borrow().get(&schedule.id) {
+            Some(Pending::Tried(at)) => Some(*at),
+            _ => None,
+        };
         match recorded.max(tried) {
             Some(last) => Plan::every(every_minutes, last.to_jiff())
                 .next_after(last.to_jiff())
@@ -946,77 +855,15 @@ impl Shard {
             None => schedule.since.to_jiff(),
         }
     }
-
-    /// When the schedule's daily limit is reached, the start of the next
-    /// day, from which it runs again; none while runs are left today or it
-    /// has no limit.
-    async fn limit_reached(
-        &self,
-        schedule: &StoredSchedule,
-        now: Timestamp,
-    ) -> Result<Option<Timestamp>, StorageError> {
-        let Some(limit) = schedule.max_runs_per_day else {
-            return Ok(None);
-        };
-        let Ok(zone) = plan::zone(&schedule.time_zone) else {
-            return Ok(None);
-        };
-        let (today, tomorrow) = plan::day_bounds(now.to_jiff(), &zone);
-        let ran = self
-            .services()
-            .control
-            .schedule_runs_since(schedule.id.clone(), Timestamp::truncate(today))
-            .await?;
-        Ok((ran >= limit).then(|| Timestamp::truncate(tomorrow)))
-    }
-
-    /// Counts a trigger the daily limit held back in the day's one skipped
-    /// run, *Skipped, the limit of 10 runs a day was reached, 7 calls
-    /// since*, made by the first and grown by each later one.
-    async fn count_held_back(&self, schedule: &StoredSchedule, calls: u32) -> Result<(), StorageError> {
-        let control = &self.services().control;
-        let now = control.now();
-        let Some(limit) = schedule.max_runs_per_day else {
-            return Ok(());
-        };
-        let Ok(zone) = plan::zone(&schedule.time_zone) else {
-            return Ok(());
-        };
-        let (today, _) = plan::day_bounds(now.to_jiff(), &zone);
-        match control
-            .schedule_limit_run(schedule.id.clone(), Timestamp::truncate(today))
-            .await?
-        {
-            Some(mut run) => {
-                if let Some(jush_web_api_protocol::schedules::RunNote::Limit { calls: count, .. }) = &mut run.note {
-                    *count += calls;
-                }
-                control.update_schedule_run(run).await?;
-            }
-            None => {
-                control
-                    .insert_schedule_run(runs::skipped(
-                        schedule,
-                        runs::cause_of(&schedule.trigger),
-                        now,
-                        jush_web_api_protocol::schedules::RunNote::Limit { limit, calls },
-                    ))
-                    .await?;
-            }
-        }
-        self.mark(Part::Metadata(schedule.conversation.clone()));
-        Ok(())
-    }
 }
 
-/// Opens the shard of every user who has a schedule, whose scheduler
-/// then fires what a backend that was down missed and waits for the next
-/// times.
+/// Open users with schedules or outstanding requests for a reply. Neither
+/// recovery should have to wait for someone to open a page.
 pub async fn start_schedulers(
     control: &jush_backend_database::control::ControlService,
     shards: &crate::shard::Shards,
 ) -> Result<(), StorageError> {
-    for user in control.users_with_schedules().await? {
+    for user in control.users_with_schedules_or_wakes().await? {
         // The shard's first call starts its scheduler; a shard that cannot
         // be reached starts it on its next call.
         if let Err(error) = shards.of(&user).call(|_, _| async {}).await {

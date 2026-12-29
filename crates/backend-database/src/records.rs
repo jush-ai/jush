@@ -132,11 +132,7 @@ fn left_running(block: &Value) -> Option<&'static str> {
     if block["type"] != "tool_call" || block["status"] == "executing" || view["kind"] != "shell" || view["status"] != "running" {
         return None;
     }
-    let service = block["input"]
-        .as_str()
-        .and_then(|input| serde_json::from_str::<Value>(input).ok())
-        .and_then(|input| input["service"].as_bool())
-        .unwrap_or_default();
+    let service = block["input"].as_str().is_some_and(jush_shared_types::ShellCommand::starts_service);
     Some(if service { "service" } else { "command" })
 }
 

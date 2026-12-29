@@ -213,6 +213,11 @@
     "sendToNew": "새 대화",
     "sendFailed": "대화로 보낼 수 없음"
   },
+  "stopFailed": "중지할 수 없습니다",
+  "stopSave": {
+    "title": "저장 여부를 확인할 수 없음",
+    "message": "‘{title}’의 작업을 중지했지만 Jush를 다시 시작하면 이 작업이 실행될 수 있습니다."
+  },
   "subagents": {
     "mainAgent": "메인 에이전트",
     "agentNumber": "에이전트 {number}",

@@ -60,13 +60,34 @@ use std::{
 };
 
 use jush_conversation_lane_protocol::{JobModel, JobPhase, Subagent, TurnSpeed, Versions};
-use jush_device_interface::{CommandMedium, Seen, UnsentStart, WholeOutput};
+use jush_device_interface::{CommandMedium, Seen, WholeOutput};
 use jush_shared_types::{
     AgentAccount, AgentMessage, AgentMessageEvent, Block, BlockId, CommandEnd, CommandId, CommandReport, CompletionId, ModelSelection, NodeId,
     OperationId, QueuedMessage, Sequence, SessionPhase, Timestamp, TurnId, UserContentBlock,
 };
 use futures_util::future::LocalBoxFuture;
 use serde::{Deserialize, Serialize};
+
+/// Retry only an idempotent handoff, never the action that produced it.
+/// Don't interrupt a write in flight. A minute bounds the delay after a
+/// long storage outage. The owner decides what to retry and when to quit.
+pub async fn retry_handoff<T, E, F: Future<Output = Result<T, E>>>(
+    closed: impl Future<Output = ()>, mut attempt: impl FnMut() -> F, failed: impl Fn(&E),
+) -> Option<T> {
+    use std::time::Duration;
+    tokio::pin!(closed);
+    let mut delay = Duration::from_secs(1);
+    loop {
+        match attempt().await {
+            Ok(value) => return Some(value),
+            Err(error) => failed(&error),
+        }
+        tokio::select! {
+            _ = &mut closed => return None,
+            _ = tokio::time::sleep(delay) => delay = (delay * 2).min(Duration::from_secs(60)),
+        }
+    }
+}
 
 /// One node's checkpoint: what its session saves and restores from, and the
 /// blob namespace its media live in.
@@ -318,6 +339,27 @@ pub trait AgentTreeStore {
     ) -> LocalBoxFuture<'a, Result<Option<Seen>, StoreError>>;
 }
 
+/// Which commands a member still waits for. Job ownership wins even
+/// when two rounds started in the same millisecond. Commands without a
+/// surviving index entry have only their original start time.
+#[derive(Debug, Clone)]
+pub struct CommandScope {
+    pub since: Timestamp,
+    pub jobs: BTreeMap<String, (bool, Option<CommandId>)>,
+}
+
+impl CommandScope {
+    pub fn includes(&self, job: &str, started: Timestamp) -> bool {
+        self.jobs.get(job).map_or(started >= self.since, |(included, _)| *included)
+    }
+
+    /// A result can replace its running command before the watch that
+    /// needs it is saved. The index still knows the assignment then.
+    pub fn previous(&self) -> impl Iterator<Item = &CommandId> {
+        self.jobs.values().filter_map(|(included, command)| command.as_ref().filter(|_| !included))
+    }
+}
+
 /// A command the conversation records running.
 ///
 /// It holds its job on its device, the `shell` call that started it, that call's
@@ -344,9 +386,6 @@ pub struct RunningCommand {
     pub service: bool,
     pub started: Timestamp,
     pub place: Seen,
-    /// What it starts once its device is back, while its start waits for it
-    /// and was never sent (`crates/backend-device-access/src/access.rs`).
-    pub unsent: Option<UnsentStart>,
 }
 
 /// What a conversation holds of an ended command: the title of the call
@@ -640,6 +679,9 @@ impl ClosePhase {
     }
 }
 
+/// An error with this code records an unfinished turn, not a model result.
+pub const INTERRUPTED_CODE: &str = "interrupted";
+
 /// The state row of a node's checkpoint: everything the session saves
 /// beside its transcript rows.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
@@ -649,6 +691,10 @@ pub struct CheckpointState {
     /// under a running turn.
     #[garde(skip)]
     pub phase: SessionPhase,
+    /// Older checkpoints can't prove which assignment wrote an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(dive)]
+    pub assignment_progress: Option<AssignmentProgress>,
     /// The queued messages, in the order they run.
     #[garde(dive)]
     pub queue: Vec<QueuedMessage>,
@@ -720,6 +766,76 @@ impl Watch {
     }
 }
 
+/// A queue can run in a round whose planned opening never reached the
+/// transcript. Count from its first request, even if the turn yielded
+/// before answering, or from a failure before it could ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AssignmentProgress {
+    #[garde(dive)]
+    pub address: ReplyAddress,
+    #[garde(skip)]
+    pub first: TurnId,
+    #[garde(skip)]
+    pub step: AssignmentStep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum AssignmentStep {
+    Request,
+    End(BlockId),
+    /// A timer had fired when this queue was saved. It gives the queue
+    /// no permission to run, but the old failure can't take it on restore.
+    QueueAfterRetry(BlockId),
+}
+
+impl AssignmentProgress {
+    pub fn end(&self) -> Option<&BlockId> {
+        match &self.step {
+            AssignmentStep::Request => None,
+            AssignmentStep::End(id) | AssignmentStep::QueueAfterRetry(id) => Some(id),
+        }
+    }
+}
+
+/// The member's address when a turn or sending command started. A stop can
+/// end the right to reply without ending the round, and a requested reply
+/// can continue the same work in a later round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplyAddress {
+    #[garde(range(min = 1))]
+    pub round: u64,
+    #[garde(range(min = 1))]
+    pub generation: u64,
+}
+
+impl ReplyAddress {
+    /// A timer can continue an open round or open the very next one for
+    /// the new result. It can't skip rounds as a requested reply can.
+    pub fn resumes(self, failed: Self) -> bool {
+        self.generation == failed.generation && matches!(self.round.checked_sub(failed.round), Some(0 | 1))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum ReplyScope {
+    Conversation,
+    Assignment(ReplyAddress),
+    Closed,
+}
+
+impl ReplyScope {
+    pub fn accepts(&self, asked: Option<ReplyAddress>) -> bool {
+        match self {
+            Self::Conversation => asked.is_none(),
+            Self::Assignment(now) => asked.is_some_and(|then| then.generation == now.generation && then.round <= now.round),
+            Self::Closed => false,
+        }
+    }
+}
+
 /// An agent message the session admitted and has not yet written into its
 /// transcript (`crates/agent-session/src/input.rs`). Its id and
 /// body live only in the message.
@@ -734,6 +850,11 @@ pub struct PendingAgentInput {
     pub model: ModelSelection,
     #[garde(dive)]
     pub message: AgentMessage,
+    /// Only a member's requested reply needs this proof. Older checkpoints
+    /// have none, even for a member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(dive)]
+    pub reply_to: Option<ReplyAddress>,
 }
 
 /// The receipt of an accepted edit.
@@ -961,6 +1082,9 @@ impl Kind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckpointUpdate {
     pub state: CheckpointState,
+    /// A waiting schedule message can disappear without leaving a block.
+    /// Keep its receipt with the removal, outside the session's live state.
+    pub withdrawn_schedules: Vec<TurnId>,
     /// The changed blocks by position, ascending.
     pub changed_blocks: Vec<(usize, Block)>,
     /// How many blocks the path has.

@@ -44,6 +44,9 @@ use crate::JobCaller;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RpcInvocation {
+    /// The original shell job, from the relay's job table, never the process.
+    #[serde(default)]
+    pub job_id: String,
     /// The leaf's path, root first.
     pub path: Vec<String>,
     /// The command line as the process wrote it, the root's name first.

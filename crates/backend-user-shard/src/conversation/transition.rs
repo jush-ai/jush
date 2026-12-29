@@ -541,11 +541,11 @@ impl Shard {
             .delete_project(self.user().clone(), id.clone(), conversations.clone())
             .await?;
         drop(holds);
-        match deleted {
-            ProjectDeletion::Deleted => {}
+        let change = match deleted {
+            ProjectDeletion::Deleted(change) => change,
             ProjectDeletion::Missing => return Err(ChangeRefusal::ProjectNotFound),
             ProjectDeletion::Changed => return Err(ChangeRefusal::TurnInFlight),
-        }
+        };
         for (conversation, devices) in &released {
             self.archived(conversation);
             self.mark(Part::Conversation(conversation.clone()));
@@ -556,21 +556,16 @@ impl Shard {
         // subagent/pool worker owned by it (including any started with `--cwd`
         // elsewhere) without waking archived conversations.
         self.subagents().set_active_pool_project(id.clone(), None);
-        if let Ok(running) = control.running_subagents_for_project(id.clone()).await {
-            let worker_ids: Vec<ConversationId> = running
-                .iter()
-                .map(|row| row.subagent.conversation_id.clone())
-                .collect();
-            let _ = self.abort_project_live_subagents(&id, None, None, false).await;
-            for worker_id in &worker_ids {
-                if let Ok(Some(record)) = control.conversation(worker_id.clone()).await
-                    && let Ok(devices) = device.release_devices(&record).await
-                {
-                    device.tell_release(worker_id, &devices, true);
-                }
-                self.mark(Part::Conversation(worker_id.clone()));
-                self.mark(Part::Metadata(worker_id.clone()));
+        let worker_ids: Vec<_> = change.stopped.iter().map(|closed| closed.member.conversation_id.clone()).collect();
+        self.delegation().apply_scope_change(change).await;
+        for worker_id in worker_ids {
+            if let Ok(Some(record)) = control.conversation(worker_id.clone()).await
+                && let Ok(devices) = device.release_devices(&record).await
+            {
+                device.tell_release(&worker_id, &devices, true);
             }
+            self.mark(Part::Conversation(worker_id.clone()));
+            self.mark(Part::Metadata(worker_id));
         }
         self.mark(Part::ConversationOrder);
         self.mark(Part::Projects);

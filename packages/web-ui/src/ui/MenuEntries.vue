@@ -12,9 +12,13 @@ import type { ContextMenuEntry, ContextMenuGroup } from './context-menu'
  * the next: a context menu's, and the same rows wherever else they are
  * offered, such as a strip's More menu or a phone's title sheet.
  */
-defineProps<{
+const props = defineProps<{
   groups: readonly ContextMenuGroup[]
 }>()
+
+// Entries refresh while the menu is open. An action can become unavailable,
+// but it must not start acting on a different job under the pointer.
+const targets = new Set(props.groups.flatMap((group) => group.map((entry) => entry.target)))
 
 const menuRoot = inject(menuRootKey, null)
 
@@ -38,7 +42,7 @@ function choose(entry: ContextMenuEntry): unknown {
       :icon="entry.icon"
       :label="entry.label"
       :shortcut="entry.shortcut"
-      :disabled="entry.disabled"
+      :disabled="entry.disabled || (entry.target !== undefined && !targets.has(entry.target))"
       :disabled-reason="entry.disabledReason"
       :is-danger="entry.danger"
       :operation="entry.operation"

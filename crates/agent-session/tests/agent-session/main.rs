@@ -308,18 +308,20 @@ fn gated_tool(name: &str) -> ((String, Invoke), Releases, oneshot::Receiver<()>)
     let releases: Releases = Rc::default();
     let gate = releases.clone();
     let invoke = tool(name, move |call| {
-        if let Some(command) = call.input["commandId"].as_str() {
-            call.command.started(StartedCommand {
-                command: CommandId::try_from(command).unwrap(),
-                service: call.input["service"].as_bool().unwrap_or(false),
-            });
-        }
-        if let Some(started) = started.borrow_mut().take() {
-            let _ = started.send(());
-        }
+        let started = started.borrow_mut().take();
         let (release, released) = oneshot::channel();
         gate.borrow_mut().push(release);
         Box::pin(async move {
+            if let Some(command) = call.input["commandId"].as_str() {
+                let started = StartedCommand {
+                    command: CommandId::try_from(command).unwrap(),
+                    service: call.input["service"].as_bool().unwrap_or(false),
+                };
+                call.command.register(std::future::ready(Ok(started))).await.unwrap();
+            }
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
             let _ = released.await;
             Ok(output("finished"))
         })
@@ -547,7 +549,7 @@ async fn restore_configured(
         clock,
         config,
     };
-    AgentSession::restore(checkpoint, root(), Box::new(provider.clone()), deps, &[]).await.unwrap()
+    AgentSession::restore(checkpoint, root(), Box::new(provider.clone()), deps, Vec::new()).await.unwrap()
 }
 
 
@@ -592,6 +594,16 @@ fn gated_turn(events: Vec<ProviderEvent>) -> (Turn, oneshot::Sender<()>) {
             .boxed_local()
     }));
     (turn, release)
+}
+
+fn assert_asked_answer(session: &AgentSession, store: &MemoryTreeStore, expected: &str) {
+    let last = session.take_turn_ends_asked_by_user().pop().unwrap();
+    let saved = store.path(&root());
+    let [.., Block::Text(text), Block::Response(response)] = saved.as_slice() else {
+        panic!("expected a saved answer, got {:?}", kinds(&saved));
+    };
+    assert_eq!(last.id, response.id);
+    assert_eq!(text.text, expected);
 }
 
 /// A schedule's run's message, under `id`.

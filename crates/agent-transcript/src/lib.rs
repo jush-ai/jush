@@ -28,7 +28,7 @@ pub use cut::{
     fork_prefix, is_leftover, last_answer, last_assistant_text, last_failure, last_turn,
     resume_point, resume_point_within, rewind, side_end, turn_record, unwind,
 };
-pub use jush_agent_store::turn_of;
+pub use jush_agent_store::{INTERRUPTED_CODE, turn_of};
 pub use earlier::{Earlier, UserInput, user_input};
 pub use ids::{IdSource, RandomIds};
 pub use journal::{DirtyRows, PatchBatch};
@@ -54,9 +54,6 @@ pub(crate) fn gone_text(kind: ModelMediaKind, cause: &GoneCause) -> String {
 /// What the error record of a turn the session was shut down under says.
 pub const INTERRUPTED_TURN_MESSAGE: &str =
     "The agent session was shut down while this turn was running.";
-
-/// The code of that record.
-pub const INTERRUPTED_CODE: &str = "interrupted";
 
 /// Whether `block` is the record that says why its turn is unfinished after
 /// a shutdown or crash.

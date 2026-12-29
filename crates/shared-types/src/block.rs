@@ -1557,6 +1557,15 @@ pub struct ShellCommand {
     pub script: String,
 }
 
+impl ShellCommand {
+    /// How a saved call asked its command to report, including older
+    /// calls that didn't have all the fields needed to show the script.
+    pub fn starts_service(input: &str) -> bool {
+        serde_json::from_str::<serde_json::Value>(input).ok()
+            .and_then(|input| input["service"].as_bool()).unwrap_or_default()
+    }
+}
+
 impl ToolCallBlock {
     /// What the call ran, read from the input text it keeps, when it is a
     /// `shell` call that started a command or was suppressed as a repeat;

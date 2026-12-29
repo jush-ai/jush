@@ -213,6 +213,11 @@
     "sendToNew": "Neuer Chat",
     "sendFailed": "Senden an Chat nicht möglich"
   },
+  "stopFailed": "Stoppen nicht möglich",
+  "stopSave": {
+    "title": "Speichern nicht bestätigt",
+    "message": "Die Aufgabe in „{title}“ wurde gestoppt. Nach einem Neustart von Jush wird sie möglicherweise ausgeführt."
+  },
   "subagents": {
     "mainAgent": "Hauptagent",
     "agentNumber": "Agent {number}",

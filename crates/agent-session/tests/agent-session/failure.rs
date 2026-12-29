@@ -1,5 +1,6 @@
 //! What a root's failed turn does with the input that arrives after it.
 
+use jush_agent_session::Notice;
 use super::*;
 
 fn answer(text: &str) -> Turn {
@@ -35,7 +36,7 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     session.send(text("build it"), turn("t1")).unwrap().await.unwrap_err();
     let failure = session.failed_turn().expect("the turn failed").id;
 
-    let first = session.accept_agent_message(agent_message("one")).await.unwrap();
+    let first = session.accept_agent_message(Notice::Message, agent_message("one")).await.unwrap();
     assert_eq!(first, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     let blocks = session.transcript().blocks;
@@ -43,7 +44,7 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     assert_eq!(provider.requests().len(), 1, "the failed turn holds the message");
 
     session.failure_passed(&BlockId::try_from("another-failure").unwrap(), TakenInput::GoesOn);
-    let second = session.accept_agent_message(agent_message("two")).await.unwrap();
+    let second = session.accept_agent_message(Notice::Message, agent_message("two")).await.unwrap();
     assert_eq!(second, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "another failure passing ends no hold");
@@ -52,7 +53,7 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     session.settled().await;
     assert_eq!(provider.requests().len(), 1, "what the hold wrote starts nothing by itself");
 
-    let third = session.accept_agent_message(agent_message("three")).await.unwrap();
+    let third = session.accept_agent_message(Notice::Message, agent_message("three")).await.unwrap();
     assert_eq!(third, jush_agent_session::AgentMessageDelivery::Woke);
     until(|| provider.requests().len() == 2).await;
     session.settled().await;
@@ -62,11 +63,11 @@ async fn a_message_after_a_failure_that_passed_opens_a_turn() {
     }
     assert!(session.failed_turn().is_none());
 
-    session.accept_agent_message(agent_message("four")).await.unwrap();
+    session.accept_agent_message(Notice::Message, agent_message("four")).await.unwrap();
     until(|| provider.requests().len() == 3).await;
     session.settled().await;
     assert!(session.failed_turn().is_some());
-    session.accept_agent_message(agent_message("five")).await.unwrap();
+    session.accept_agent_message(Notice::Message, agent_message("five")).await.unwrap();
     session.settled().await;
     assert_eq!(provider.requests().len(), 3, "the new failure holds again");
 
@@ -98,7 +99,7 @@ async fn restored_interrupted_turn_holds_waiting_input_for_restart_resume() {
     let _handle = session.send(text("work"), turn("t1")).unwrap();
     until(|| provider.requests().len() == 1).await;
     // Arrives while the turn runs and stays in the checkpoint on shutdown.
-    let admitted = session.accept_agent_message(agent_message("waiting")).await.unwrap();
+    let admitted = session.accept_agent_message(Notice::Message, agent_message("waiting")).await.unwrap();
     assert_eq!(admitted, jush_agent_session::AgentMessageDelivery::Woke);
     session.dispose().await.unwrap();
 
@@ -149,8 +150,7 @@ async fn a_users_turn_that_a_schedule_joined_stays_theirs_when_it_resumes_after_
     let (restored, _) = restore_session(checkpoint, &store, &provider, test_runtime(Vec::new()), clock).await;
     restored.resume(Some("Jush resumed this turn.")).unwrap().await.unwrap();
 
-    let last = restored.take_turn_ends_asked_by_user().pop().unwrap();
-    assert_eq!(last.end.answer.as_deref(), Some("done"));
+    assert_asked_answer(&restored, &store, "done");
 }
 
 /// An interrupted turn holds command reports and agent messages on restore
@@ -206,7 +206,7 @@ async fn interrupted_turn_holds_reports_until_passed_and_then_wakes_on_message()
     assert_eq!(provider.requests().len(), 2, "report on interrupted turn stays held");
 
     let failure = restored.failed_turn().expect("interrupted failure remains").id;
-    let held = restored.accept_agent_message(agent_message("before-pass")).await.unwrap();
+    let held = restored.accept_agent_message(Notice::Message, agent_message("before-pass")).await.unwrap();
     assert_eq!(held, jush_agent_session::AgentMessageDelivery::HeldByFailure);
     restored.settled().await;
     assert_eq!(provider.requests().len(), 2);
@@ -216,7 +216,7 @@ async fn interrupted_turn_holds_reports_until_passed_and_then_wakes_on_message()
     restored.settled().await;
     assert_eq!(provider.requests().len(), 2, "passing the hold starts nothing by itself");
 
-    let woke = restored.accept_agent_message(agent_message("after-pass")).await.unwrap();
+    let woke = restored.accept_agent_message(Notice::Message, agent_message("after-pass")).await.unwrap();
     assert_eq!(woke, jush_agent_session::AgentMessageDelivery::Woke);
     until(|| provider.requests().len() == 3).await;
     restored.settled().await;
@@ -233,7 +233,7 @@ async fn duplicate_agent_message_delivery_tracks_each_message() {
 
     let earlier = agent_message("earlier");
     assert_eq!(
-        session.accept_agent_message(earlier.clone()).await.unwrap(),
+        session.accept_agent_message(Notice::Message, earlier.clone()).await.unwrap(),
         jush_agent_session::AgentMessageDelivery::Woke
     );
     until(|| provider.requests().len() == 1).await;
@@ -244,20 +244,20 @@ async fn duplicate_agent_message_delivery_tracks_each_message() {
 
     // Duplicate of the earlier answered message is not held by the later failure.
     assert_eq!(
-        session.accept_agent_message(earlier).await.unwrap(),
+        session.accept_agent_message(Notice::Message, earlier).await.unwrap(),
         jush_agent_session::AgentMessageDelivery::Woke
     );
 
     // A message written into the failed turn remains held even if re-sent after `failure_passed`.
     let held = agent_message("held");
     assert_eq!(
-        session.accept_agent_message(held.clone()).await.unwrap(),
+        session.accept_agent_message(Notice::Message, held.clone()).await.unwrap(),
         jush_agent_session::AgentMessageDelivery::HeldByFailure
     );
     session.settled().await;
     session.failure_passed(&failure, TakenInput::Stays);
     assert_eq!(
-        session.accept_agent_message(held).await.unwrap(),
+        session.accept_agent_message(Notice::Message, held).await.unwrap(),
         jush_agent_session::AgentMessageDelivery::HeldByFailure
     );
     assert_eq!(provider.requests().len(), 2);
@@ -303,7 +303,7 @@ async fn agent_message_during_compaction_over_failed_turn_is_held() {
     until(|| provider.requests().len() == 3).await;
 
     let delivery = session
-        .accept_agent_message(agent_message("during-compact"))
+        .accept_agent_message(Notice::Message, agent_message("during-compact"))
         .await
         .unwrap();
     assert_eq!(delivery, jush_agent_session::AgentMessageDelivery::HeldByFailure);

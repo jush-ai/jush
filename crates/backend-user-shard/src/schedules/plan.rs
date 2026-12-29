@@ -251,20 +251,6 @@ impl Plan {
     }
 }
 
-/// The start of the local day that holds `now`, from which a daily limit
-/// counts, and the next one, when it starts again.
-pub(crate) fn day_bounds(now: Timestamp, zone: &TimeZone) -> (Timestamp, Timestamp) {
-    let date = now.to_zoned(zone.clone()).date();
-    let start = |date: Date| {
-        zone.to_ambiguous_zoned(date.to_datetime(Time::midnight()))
-            .compatible()
-            .map(|zoned| zoned.timestamp())
-            .unwrap_or(now)
-    };
-    let tomorrow = date.tomorrow().unwrap_or(date);
-    (start(date), start(tomorrow))
-}
-
 impl TaskPlan {
     fn new(repeat: &Repeat, task: &Task) -> Result<Self, PlanError> {
         let working = matches!(task.day, MonthDay::WorkingDay { .. })

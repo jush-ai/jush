@@ -5173,8 +5173,8 @@ export const useConversations = defineStore('conversations', () => {
     stopAll,
     abortSubagents: (conversation: Conversation) =>
       action(conversation, (runtime) => runtime.abortSubagents()),
-    abortSubagent: (conversation: Conversation, id: string) =>
-      action(conversation, (runtime) => runtime.abortSubagent(id)),
+    abortSubagent: (conversation: Conversation, id: string, round: number) =>
+      action(conversation, (runtime) => runtime.abortSubagent(id, round)),
     showSubagent,
     /** The metadata of the conversation `id` as the page shows it; null while it holds none. */
     metadataOf: (id: string): ConversationMetadata | null =>

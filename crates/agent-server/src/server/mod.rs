@@ -15,7 +15,7 @@ mod workflow_commands;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -35,10 +35,10 @@ use jush_agent_transcript::{ForkEnd, IdSource};
 
 use jush_provider_common::{Ahead, ProviderRuntime};
 use jush_device_interface::{CommandSet, RegisterError};
-use jush_shared_gates::KeyedSerialGate;
+use jush_shared_gates::{KeyedPermit, KeyedSerialGate};
 use jush_shared_types::{BlockId, Clock, ModelSelection, NodeId, SessionPhase, UserContentBlock};
 use futures_util::future::{LocalBoxFuture, join_all};
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 pub use connection::{Connection, Follows, FrameRx, Outgoing};
 pub use content::{ContentError, ContentResolver, FileReference, ResolvedFiles, resolve_content};
@@ -47,6 +47,7 @@ pub use tree::{AskError, KeptAgents, Limits, Setup, SetupFor, SideCard, Tree, Wa
 use tree::OpenError;
 
 use crate::Node;
+use crate::node::AssembleError;
 
 /// Where the agent gets a conversation's model selection and the provider
 /// runtimes its sessions infer with.
@@ -125,6 +126,8 @@ pub enum RestoreError {
     /// The tree did not open, with why.
     #[error("the tree did not open: {0}")]
     Open(String),
+    #[error("the tree did not open: {0}")]
+    Read(StoreError),
     #[error("the restored tree did not continue: {0}")]
     Continue(#[from] StoreError),
 }
@@ -257,8 +260,9 @@ pub struct AgentServer<H: DeviceResolver> {
     /// Serializes opening, closing and evicting a conversation's tree, so two
     /// opens of one conversation build one tree.
     opening: KeyedSerialGate<NodeId>,
-    /// The disposals of trees that stayed detached and quiescent.
-    evictions: TaskTracker,
+    /// The opens that must finish restoring their work before shutdown
+    /// can take a snapshot. Includes both connections and headless opens.
+    openings: TaskTracker,
     next_connection: Cell<u64>,
     /// The command sets the nodes of every tree share.
     command_sets: commands::NodeCommandSets,
@@ -266,6 +270,9 @@ pub struct AgentServer<H: DeviceResolver> {
     /// affects node commands changes, so trees/children/sides assembling in
     /// flight reconcile once attached.
     commands_epoch: Cell<u64>,
+    /// Live roots whose last command refresh was incomplete. A later
+    /// settings save retries just these, not every idle conversation.
+    incomplete_commands: RefCell<HashSet<NodeId>>,
 }
 
 impl<H: DeviceResolver> AgentServer<H> {
@@ -274,10 +281,11 @@ impl<H: DeviceResolver> AgentServer<H> {
             deps,
             trees: RefCell::new(HashMap::new()),
             opening: KeyedSerialGate::new(),
-            evictions: TaskTracker::new(),
+            openings: TaskTracker::new(),
             next_connection: Cell::new(0),
             command_sets: commands::NodeCommandSets::default(),
             commands_epoch: Cell::new(0),
+            incomplete_commands: RefCell::default(),
         })
     }
 
@@ -302,26 +310,34 @@ impl<H: DeviceResolver> AgentServer<H> {
     }
 
     /// Refreshes every live tree's commands from the latest product toolset
-    /// and subagent state, as a plugin or feature switch asks
-    /// (`crates/plugin-host/src/lib.rs`).
+    /// and subagent state. Queue one tree's reads at a time so a change
+    /// can't put every idle conversation ahead of a foreground request.
     pub async fn adopt_toolset(self: &Rc<Self>) -> Result<(), String> {
-        self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            tree.refresh_commands(self).await?;
-        }
-        Ok(())
+        self.refresh_roots(self.live_roots()).await
     }
 
-    /// Re-evaluates commands on every live tree after the user's Subagents
-    /// settings change.
-    pub async fn adopt_subagents(self: &Rc<Self>) -> Result<(), String> {
+    /// Whether a settings save has an incomplete command pass to retry.
+    pub fn commands_need_retry(&self) -> bool {
+        !self.incomplete_commands.borrow().is_empty()
+    }
+
+    /// Retries the live trees that could not read or install their commands.
+    pub async fn retry_commands(self: &Rc<Self>) -> Result<(), String> {
+        let roots = self.incomplete_commands.borrow().iter().cloned().collect();
+        self.refresh_roots(roots).await
+    }
+
+    async fn refresh_roots(self: &Rc<Self>, roots: Vec<NodeId>) -> Result<(), String> {
         self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            tree.refresh_commands(self).await?;
+        let mut result = Ok(());
+        for root in roots {
+            if let Some(tree) = self.tree(&root)
+                && let Err(error) = tree.refresh_commands(self).await
+            {
+                result = Err(format!("{root}: {error}"));
+            }
         }
-        Ok(())
+        result
     }
 
     /// Re-evaluates commands on `root`'s live tree after its workflow, target,
@@ -400,24 +416,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         .await
     }
 
-    /// Whether new subagents may be spawned in `root`'s conversation now.
-    pub(crate) async fn spawning_allowed(&self, root: &NodeId) -> bool {
-        let Ok(settings) = self.deps.subagents.current().await else {
-            return false;
-        };
-        let Ok(profiles) = self.deps.subagents.conversation_profiles(root).await else {
-            return false;
-        };
-        match profiles {
-            jush_agent_tools::ConversationProfiles::Off
-            | jush_agent_tools::ConversationProfiles::Unavailable { .. } => false,
-            jush_agent_tools::ConversationProfiles::Settings => settings.enabled,
-            jush_agent_tools::ConversationProfiles::Workflow(workflow) => {
+    /// A missing answer withholds spawning, like Off, but needs another
+    /// read when settings are saved again.
+    async fn spawning_allowed(&self, root: &NodeId) -> Option<bool> {
+        use jush_agent_tools::ConversationProfiles;
+        let settings = self.deps.subagents.current().await.ok()?;
+        match self.deps.subagents.conversation_profiles(root).await.ok()? {
+            ConversationProfiles::Unavailable { .. } => None,
+            ConversationProfiles::Off => Some(false),
+            ConversationProfiles::Settings => Some(settings.enabled),
+            ConversationProfiles::Workflow(workflow) => Some(
                 !workflow.profiles.is_empty()
                     || (workflow.user_profiles
                         && settings.enabled
-                        && settings.profiles.iter().any(|profile| profile.enabled))
-            }
+                        && settings.profiles.iter().any(|profile| profile.enabled)),
+            ),
         }
     }
 
@@ -515,11 +528,12 @@ impl<H: DeviceResolver> AgentServer<H> {
     /// It continues as a restored tree does, and once it is quiescent the idle
     /// rule evicts it. A tree that is live already is left as it is.
     pub async fn restore(self: &Rc<Self>, root: &NodeId) -> Result<(), RestoreError> {
-        let _turn = self.opening.acquire(root.clone()).await;
-        let (tree, continuation) = self
-            .live_or_open(root)
-            .await
-            .map_err(|error| RestoreError::Open(error.to_string()))?;
+        let _turn = self.open_turn(root).await.map_err(|error| RestoreError::Open(error.to_string()))?;
+        let (tree, continuation) = self.live_or_open(root).await.map_err(|error| match error {
+            OpenError::Assemble(AssembleError::Store(error)
+                | AssembleError::Restore(jush_agent_session::RestoreError::Store(error))) => RestoreError::Read(error),
+            other => RestoreError::Open(other.to_string()),
+        })?;
         if let Some(continuation) = continuation {
             tree.continue_restored(continuation).await?;
         }
@@ -540,6 +554,16 @@ impl<H: DeviceResolver> AgentServer<H> {
             }
         }
         Err(unknown())
+    }
+
+    /// No await separates checking admission from joining the openers on
+    /// this shard. Count the wait for the previous opener as well.
+    async fn open_turn(&self, root: &NodeId) -> Result<(TaskTrackerToken, KeyedPermit<NodeId>), OpenError> {
+        if self.openings.is_closed() {
+            return Err(OpenError::Closing);
+        }
+        let opening = self.openings.token();
+        Ok((opening, self.opening.acquire(root.clone()).await))
     }
 
     /// The conversation `root`'s live tree, or its tree opened from the store.
@@ -626,31 +650,25 @@ impl<H: DeviceResolver> AgentServer<H> {
         }
     }
 
-    /// The user saved, deleted or renamed one of their subagent profiles:
-    /// each open tree refreshes its root setup and commands in case an active
-    /// workflow or profile changed.
-    pub fn profiles_changed(self: &Rc<Self>) {
-        self.bump_commands_epoch();
-        let trees: Vec<_> = self.trees.borrow().values().cloned().collect();
-        for tree in trees {
-            let server = self.clone();
-            tokio::task::spawn_local(async move {
-                if let Err(error) = tree.refresh_commands(&server).await {
-                    tracing::error!(
-                        event = "subagent_commands.profiles_refresh_failed",
-                        conversation = %tree.root().id(),
-                        %error,
-                        "the open conversation could not refresh its subagent commands after a profile change"
-                    );
-                }
-            });
-        }
-    }
-
     /// Gives `wake` to the root session of the conversation `root`'s open tree.
     pub async fn wake(&self, root: &NodeId, wake: Wake<'_>) -> Result<WakeReceipt, String> {
         let tree = self.tree(root).ok_or("the conversation's tree is not open")?;
         tree.wake(wake).await
+    }
+
+    /// Before replacing a stopped assignment, make its cancellation durable.
+    /// A closed tree need not start a provider to drain its old queue.
+    pub async fn finish_stop(&self, root: &NodeId) -> Result<(), StoreError> {
+        let _turn = self.opening.acquire(root.clone()).await;
+        if let Some(tree) = self.tree(root) {
+            return tree.root().session().flush().await;
+        }
+        let store = (self.deps.stores)(root);
+        let session = store.session_store(root);
+        if let Some(mut checkpoint) = session.load().await? {
+            tree::cancel_input(&*session, &mut checkpoint).await?;
+        }
+        Ok(())
     }
 
     /// Aborts the root session and all shells of `root`'s open tree, if open.
@@ -681,7 +699,7 @@ impl<H: DeviceResolver> AgentServer<H> {
             return Ok(live.commands());
         }
         let toolset = self.toolset().await?;
-        let spawning = self.spawning_allowed(root).await;
+        let spawning = self.spawning_allowed(root).await.unwrap_or(false);
         let role = if node == root {
             crate::node::NodeRole::Root
         } else {
@@ -822,17 +840,21 @@ impl<H: DeviceResolver> AgentServer<H> {
         self.trees.borrow().keys().cloned().collect()
     }
 
-    /// Stops every live tree at once, then disposes each and waits for the
-    /// evictions under way: no agent runs on while a close waits for another.
+    /// Seals the set of trees whose work the product marks for restart.
+    pub async fn close_openings(&self) {
+        self.openings.close();
+        self.openings.wait().await;
+    }
+
+    /// Stops all trees before waiting for any one. An eviction keeps its
+    /// tree listed and holds the same opening order until disposal ends.
     pub async fn shutdown(&self) {
-        let trees: Vec<Rc<Tree<H>>> = self.trees.borrow().values().cloned().collect();
-        for tree in &trees {
-            tree.stop();
+        self.close_openings().await;
+        let roots = self.live_roots();
+        for root in &roots {
+            if let Some(tree) = self.tree(root) { tree.stop() }
         }
-        let roots: Vec<NodeId> = self.trees.borrow().keys().cloned().collect();
         join_all(roots.iter().map(|root| self.close_tree(root))).await;
-        self.evictions.close();
-        self.evictions.wait().await;
     }
 
     /// Disposes the conversation's live tree, under its opening order, whatever
@@ -857,27 +879,12 @@ impl<H: DeviceResolver> AgentServer<H> {
             let live = trees.get(root).is_some_and(|live| Rc::ptr_eq(live, tree));
             if live {
                 trees.remove(root);
+                self.incomplete_commands.borrow_mut().remove(root);
             }
             live
         };
         if removed {
             (self.deps.status_changed)(root);
         }
-    }
-
-    /// Disposes a tree whose idle time ran out, unless it was attached again
-    /// or became busy meanwhile.
-    fn evict(self: &Rc<Self>, root: NodeId) {
-        let server = self.clone();
-        self.evictions.spawn_local(async move {
-            let _turn = server.opening.acquire(root.clone()).await;
-            let Some(tree) = server.tree(&root) else {
-                return;
-            };
-            if tree.is_attached() || !tree.is_quiescent() {
-                return;
-            }
-            server.dispose_tree(&root, &tree).await;
-        });
     }
 }

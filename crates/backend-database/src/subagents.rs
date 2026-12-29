@@ -36,7 +36,18 @@ pub(crate) const DEFAULT_MAX_LIVE: NonZeroU32 = NonZeroU32::new(10).expect("10 i
 /// Maximum subagents' default. A setting's default, not a fixed limit.
 pub(crate) const DEFAULT_MAX_DEPTH: NonZeroU32 = NonZeroU32::MIN;
 
+/// What changed in the transaction that saved the settings or a profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubagentChange {
+    Unchanged,
+    Details,
+    /// The user switched Subagents, or gained a first enabled profile or
+    /// lost the last one while Subagents was on.
+    Availability,
+}
+
 /// A user's switch and limits, as `user_subagents` holds them.
+#[derive(PartialEq, Eq)]
 struct Switches {
     enabled: bool,
     max_live: SubagentLimit,
@@ -98,7 +109,9 @@ impl ControlService {
 
     /// Sets what `patch` names of `user`'s switch and limits, keeping the
     /// rest; the read and the write are one transaction.
-    pub async fn set_subagents(&self, user: UserId, patch: SubagentsPatch) -> Result<(), StorageError> {
+    pub async fn set_subagents(
+        &self, user: UserId, patch: SubagentsPatch,
+    ) -> Result<SubagentChange, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let stored = stored_switches(&transaction, &user)?.unwrap_or_default();
@@ -107,6 +120,9 @@ impl ControlService {
                 max_live: patch.max_live.unwrap_or(stored.max_live),
                 max_depth: patch.max_depth.unwrap_or(stored.max_depth),
             };
+            if switches == stored {
+                return Ok(SubagentChange::Unchanged);
+            }
             transaction.execute(
                 "INSERT INTO user_subagents
                    (user_id, enabled, max_live, max_live_unlimited, max_depth, max_depth_unlimited)
@@ -124,7 +140,11 @@ impl ControlService {
                 ],
             )?;
             transaction.commit()?;
-            Ok(())
+            Ok(if switches.enabled != stored.enabled {
+                SubagentChange::Availability
+            } else {
+                SubagentChange::Details
+            })
         })
         .await
     }
@@ -136,7 +156,7 @@ impl ControlService {
         user: UserId,
         profile: NewProfile,
         enabled: bool,
-    ) -> Result<Result<SubagentProfile, ProfileRefusal>, StorageError> {
+    ) -> Result<Result<(SubagentProfile, SubagentChange), ProfileRefusal>, StorageError> {
         let id = ProfileId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
@@ -171,8 +191,9 @@ impl ControlService {
                     created.enabled,
                 ],
             )?;
+            let change = profile_change(&transaction, &user, &created.id, enabled)?;
             transaction.commit()?;
-            Ok(Ok(created))
+            Ok(Ok((created, change)))
         })
         .await
     }
@@ -185,14 +206,17 @@ impl ControlService {
         user: UserId,
         id: ProfileId,
         change: impl FnOnce(SubagentProfile) -> SubagentProfile + Send + 'static,
-    ) -> Result<Result<SubagentProfile, ProfileRefusal>, StorageError> {
+    ) -> Result<Result<(SubagentProfile, SubagentChange), ProfileRefusal>, StorageError> {
         self.call(move |connection, _| {
             let transaction = connection.transaction()?;
             let Some(stored) = stored_profile(&transaction, &user, &id)? else {
                 return Ok(Err(ProfileRefusal::NotFound));
             };
-            let changed = change(stored);
-            if name_taken(&transaction, &user, &changed.name, Some(&id))? {
+            let changed = change(stored.clone());
+            if changed == stored {
+                return Ok(Ok((stored, SubagentChange::Unchanged)));
+            }
+            if changed.name != stored.name && name_taken(&transaction, &user, &changed.name, Some(&id))? {
                 return Ok(Err(ProfileRefusal::Exists));
             }
             transaction.execute(
@@ -213,23 +237,49 @@ impl ControlService {
                     changed.context_limit,
                 ],
             )?;
+            let effect = profile_change(&transaction, &user, &id, stored.enabled != changed.enabled)?;
             transaction.commit()?;
-            Ok(Ok(changed))
+            Ok(Ok((changed, effect)))
         })
         .await
     }
 
-    /// Deletes `user`'s profile `id`; false when the user has none of that
-    /// id.
-    pub async fn delete_profile(&self, user: UserId, id: ProfileId) -> Result<bool, StorageError> {
+    /// Deletes `user`'s profile `id`, if the user has it.
+    pub async fn delete_profile(
+        &self, user: UserId, id: ProfileId,
+    ) -> Result<Result<SubagentChange, ProfileRefusal>, StorageError> {
         self.call(move |connection, _| {
-            let deleted = connection.execute(
-                "DELETE FROM subagent_profiles WHERE user_id = ?1 AND id = ?2",
+            let transaction = connection.transaction()?;
+            let enabled = transaction.query_row(
+                "DELETE FROM subagent_profiles WHERE user_id = ?1 AND id = ?2 RETURNING enabled",
                 params![user.as_str(), id.as_str()],
-            )?;
-            Ok(deleted > 0)
+                |row| row.get(0),
+            ).optional()?;
+            let Some(enabled) = enabled else { return Ok(Err(ProfileRefusal::NotFound)) };
+            let effect = profile_change(&transaction, &user, &id, enabled)?;
+            transaction.commit()?;
+            Ok(Ok(effect))
         })
         .await
+    }
+}
+
+/// Only the first enabled profile and the last one to go can change whether
+/// a workflow offers any user profile.
+fn profile_change(
+    connection: &Connection, user: &UserId, id: &ProfileId, enabled_changed: bool,
+) -> Result<SubagentChange, StorageError> {
+    if enabled_changed
+        && connection.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM subagent_profiles WHERE user_id = ?1 AND id <> ?2 AND enabled)",
+            params![user.as_str(), id.as_str()],
+            |row| row.get::<_, bool>(0),
+        )?
+        && stored_switches(connection, user)?.unwrap_or_default().enabled
+    {
+        Ok(SubagentChange::Availability)
+    } else {
+        Ok(SubagentChange::Details)
     }
 }
 

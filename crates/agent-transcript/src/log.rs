@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use super::{
     PatchBatch, is_interruption, reply_markdown::named_pictures,
-    cut::{ended_turn_answer, ends_turn},
+    cut::ends_turn,
     earlier::Earlier,
     journal::{DirtyRows, Journal, patch_index},
 };
@@ -31,15 +31,17 @@ use crate::IdSource;
 /// A tool call the provider requested that has no result yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingCall {
+    pub id: BlockId,
+    /// Registration can outlive the call even if the command already ended.
+    pub command: Option<jush_shared_types::CommandId>,
     pub tool_use_id: String,
     pub tool_name: String,
     /// The call's input as the JSON text the provider supplied.
     pub input: String,
 }
 
-/// The end of a turn that is the user's to hear of, as it ended: the request it
-/// answers, the block that ended it, whether it failed, and the Markdown of
-/// its last text that is not blank.
+/// Which request an execution answered, so a client that showed the end
+/// can suppress a second notification. The answer stays in the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedEnd {
     /// The turn of the latest `user` block before the end, which a turn that
@@ -47,9 +49,6 @@ pub struct AskedEnd {
     /// answers too.
     pub request: Option<TurnId>,
     pub id: BlockId,
-    pub at: Timestamp,
-    pub failed: bool,
-    pub answer: Option<String>,
 }
 
 pub struct TranscriptLog {
@@ -576,15 +575,16 @@ impl TranscriptLog {
     }
 
     /// The stopped marker a Stop leaves.
-    pub fn push_abort(&mut self, model: &ModelSelection) {
+    pub fn push_abort(&mut self, model: &ModelSelection) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Abort(AbortBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
             is_resumed: false,
         }));
+        id
     }
 
     pub fn push_error(
@@ -595,10 +595,10 @@ impl TranscriptLog {
         diagnostics: Option<ProviderErrorDiagnostics>,
         outside_turn: bool,
         account: Option<String>,
-    ) {
+    ) -> BlockId {
         let (id, created_at) = self.stamp();
         self.append(Block::Error(ErrorBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
@@ -609,6 +609,7 @@ impl TranscriptLog {
             device: None,
             account,
         }));
+        id
     }
 
     /// Whether a `user` block of the turn `turn` exists: the turn began.
@@ -895,7 +896,7 @@ impl TranscriptLog {
 
     /// Ends a request with the usage its provider reported, at the times
     /// it left and its first output came.
-    pub fn push_response(&mut self, model: &ModelSelection, usage: Option<TokenUsage>, times: RequestTimes) {
+    pub fn push_response(&mut self, model: &ModelSelection, usage: Option<TokenUsage>, times: RequestTimes) -> BlockId {
         let RequestTimes {
             sent_at,
             first_sent_at,
@@ -903,7 +904,7 @@ impl TranscriptLog {
         } = times;
         let (id, created_at) = self.stamp();
         self.append(Block::Response(ResponseBlock {
-            id,
+            id: id.clone(),
             created_at,
             request: None,
             model: model.clone(),
@@ -912,6 +913,7 @@ impl TranscriptLog {
             first_output_at,
             usage,
         }));
+        id
     }
 
     /// Every call still executing, in order.
@@ -921,6 +923,11 @@ impl TranscriptLog {
             .filter_map(|block| match block {
                 Block::ToolCall(call) if call.status == ToolCallStatus::Executing => {
                     Some(PendingCall {
+                        id: call.id.clone(),
+                        command: match &call.view {
+                            Some(ToolView::Shell(view)) => Some(view.command_id.clone()),
+                            _ => None,
+                        },
                         tool_use_id: call.tool_use_id.clone(),
                         tool_name: call.tool_name.clone(),
                         input: call.input.clone(),
@@ -1074,7 +1081,6 @@ impl TranscriptLog {
         let index = self.len();
         self.journal.add(index, &block, self.versions.get(&index).copied());
         self.blocks.push(block);
-        self.note_end();
     }
 
     /// Decides, as an input of a turn arrives, whether the turn is the user's
@@ -1098,16 +1104,11 @@ impl TranscriptLog {
         })
     }
 
-    /// Keeps the end of a turn the user is to hear of, as it just arrived.
-    fn note_end(&mut self) {
-        let Some(end) = self.blocks.last() else {
-            return;
-        };
-        let failed = match end {
-            Block::Response(_) => false,
-            Block::Error(_) if ends_turn(end) => true,
-            _ => return,
-        };
+    /// Only the execution knows which response was its final one. A Stop
+    /// can settle other work but never announces an answer to the user.
+    pub fn note_end(&mut self, id: &BlockId) {
+        let Some(end) = self.find(id) else { return };
+        if !matches!(end, Block::Response(_) | Block::Error(_)) || !ends_turn(end) { return }
         // A log restored within a turn decides by what it holds.
         if self.asking.is_none() {
             self.asking = self.held_turn();
@@ -1115,15 +1116,8 @@ impl TranscriptLog {
         if !self.asking.as_ref().is_some_and(|(_, asked)| *asked) {
             return;
         }
-        let answer = ended_turn_answer(&self.blocks).and_then(|(_, text)| text).map(|text| text.text.clone());
         let request = crate::earlier::last_request(&self.blocks).or(self.earlier.last_request()).cloned();
-        self.asked_ends.push(AskedEnd {
-            request,
-            id: end.id().clone(),
-            at: end.created_at(),
-            failed,
-            answer,
-        });
+        self.asked_ends.push(AskedEnd { request, id: id.clone() });
     }
 
     /// Takes the ends of turns the user is to hear of since the last take, in

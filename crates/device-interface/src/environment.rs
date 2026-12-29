@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use jush_shared_types::{TurnId, 
-    BinaryStdout, CommandId, EditedFile, NodeId, OutputView, PathChange, Sequence, StreamKind,
+    BinaryStdout, BlockId, CommandId, EditedFile, NodeId, OutputView, PathChange, Sequence, StreamKind,
     StreamView,
 };
 use jush_command_protocol::Viewable;
@@ -30,6 +30,14 @@ pub const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 /// ordinary clip to reach the tools that decide what to do with it, and a
 /// bound on a runaway producer.
 pub const DEFAULT_BINARY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Deletion needs the device to be done. A caller handing on results
+/// also needs the save to have finished.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CommandWait {
+    Device,
+    Saved,
+}
 
 /// A node's commands on one device. Its handles belong to it: a command id
 /// another environment made is unknown here. Every status it answers is the
@@ -105,7 +113,8 @@ pub trait ShellEnvironment {
     /// Ends each of its commands whose start still waits for its device, as
     /// the user's Stop does, whatever turn started it: none of them ever
     /// runs (`crates/backend-device-access/src/access.rs`). A command that
-    /// started runs on.
+    /// started runs on unless its call stopped it. Wait for those stop
+    /// requests to be recorded before acknowledging the user's Stop.
     fn stop_waiting(&self) -> LocalBoxFuture<'_, ()>;
 
     /// Takes up `taken`, a command that still ran when the backend last
@@ -116,8 +125,8 @@ pub trait ShellEnvironment {
     /// waits until the environment follows none.
     fn detach_all(&self) -> LocalBoxFuture<'_, ()>;
 
-    /// Stops every command that runs, and waits until each has ended.
-    fn dispose_all(&self) -> LocalBoxFuture<'_, ()>;
+    /// Stops every command that runs and waits for `until`.
+    fn stop_jobs(&self, until: CommandWait) -> LocalBoxFuture<'_, ()>;
 
     fn owns_command(&self, command: &CommandId) -> bool;
 
@@ -153,6 +162,9 @@ pub trait PageFeed {
 /// One exec, with every rule an environment enforces in its type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecRequest {
+    /// The executing call to bind at registration. A change watch has
+    /// no call, and a recovered job is already registered.
+    pub block: Option<BlockId>,
     pub script: String,
     /// The directory the job starts in: its node's working directory, or
     /// none for the conversation's, the device's own
@@ -213,24 +225,29 @@ pub struct TakenUp {
     pub service: bool,
     pub running: Duration,
     pub seen: Seen,
-    /// What it was asked to start, while its start still waits for its
-    /// device and was never sent (`crates/backend-device-access/src/access.rs`): it waits again, and is sent once its runner connects.
-    pub unsent: Option<UnsentStart>,
 }
 
-/// What a command whose start waits for its device, a paired device whose
-/// runner is away, was asked to run, which its record keeps until the start
-/// is sent, so a backend that starts again sends it once the runner
-/// connects (`crates/backend-device-access/src/access.rs`).
+/// What the backend may do with a device job. The runner, not this
+/// permission, says whether the job actually ran and how it ended.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UnsentStart {
-    #[garde(skip)]
-    pub script: String,
-    #[garde(skip)]
-    pub cwd: Option<String>,
-    #[garde(dive)]
-    pub viewable: Viewable,
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum JobDispatch {
+    Waiting {
+        #[garde(skip)]
+        cwd: Option<String>,
+        #[garde(dive)]
+        viewable: Viewable,
+    },
+    Sent,
+    Stopping,
+    Cancelled,
+}
+
+impl JobDispatch {
+    /// A start may have reached the runner. Only follow it by ID.
+    pub fn sent(&self) -> bool {
+        matches!(self, Self::Sent | Self::Stopping)
+    }
 }
 
 /// A command's status and its output since the last look.

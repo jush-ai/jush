@@ -29,7 +29,7 @@ use super::control::ControlService;
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
-use super::schedules::count_from_now_in;
+use super::schedules::{count_from_now_in, hold_calls_in};
 use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
 /// A conversation as the index holds it.
@@ -320,17 +320,22 @@ pub enum Creation {
 /// at one moment, a project's conversations, keeps that order too.
 const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.pinned DESC, conversations.sort_order, conversations.id";
 
-///
 /// `root` is the conversation a subagent is archived with ([`ARCHIVED_AT`]):
 /// none for a worker of its project's active worker pool, which belongs to the
 /// project ([`OWN_SUBAGENTS`](super::subagent_conversations::OWN_SUBAGENTS)).
-pub(crate) const CONVERSATION_FROM: &str = "conversations
+macro_rules! conversation_from {
+    ($source:literal) => {
+        concat!($source, "
      LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
      LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
        AND p_pool.deleted_at IS NULL
        AND p_pool.pool_workflow_id = sc.workflow_id
      LEFT JOIN conversations root ON root.id = sc.root_conversation_id
-       AND p_pool.id IS NULL";
+       AND p_pool.id IS NULL")
+    };
+}
+
+pub(crate) const CONVERSATION_FROM: &str = conversation_from!("conversations");
 
 /// [`ARCHIVED_AT`] as a literal, for the constants made of it.
 macro_rules! archived_at {
@@ -369,7 +374,9 @@ const CONVERSATION_COLUMNS: &str = concat!(
      sc.workflow_id AS pool_workflow_id,
      sc.number AS pool_number,
      sc.profile AS pool_profile,
-     sc.spawner_conversation_id AS pool_spawner_conversation_id,
+     sc.round AS pool_round,
+     (SELECT caller_id FROM subagent_rounds
+       WHERE conversation_id = sc.conversation_id AND round = sc.round AND source != 'unproven') AS pool_spawner_conversation_id,
      sc.ended_at AS pool_ended_at,
      sc.outcome AS pool_outcome,
      sc.error AS pool_error"
@@ -1319,6 +1326,7 @@ fn pool_from_joined_row(row: &Row<'_>) -> Result<Option<PoolMemberSummary>, Stor
         workflow_id,
         number: decode(TABLE, "number", u64::try_from(number))?,
         profile,
+        round: decode(TABLE, "round", u64::try_from(row.get::<_, i64>("pool_round")?))?,
         spawner_conversation_id: spawner_conv
             .map(|id| decode(TABLE, "spawner_conversation_id", ConversationId::try_from(id)))
             .transpose()?,
@@ -1422,17 +1430,31 @@ impl ControlService {
     /// conversation runs nowhere.
     pub async fn device_workspaces(&self, device: DeviceId) -> Result<Vec<WorkspaceId>, StorageError> {
         self.call(move |connection, _| {
+            // One live target suffices per workspace. With many conversations
+            // on one device, stale statistics can otherwise choose a full
+            // scan for each workspace. Read the attachment list at most once.
+            // Only a Cloud target has a null device ID.
+            let by_target = conversation_from!("conversations INDEXED BY conversations_workspace_device");
             let mut statement = connection.prepare_cached(&format!(
-                "SELECT DISTINCT conversations.workspace_id FROM {CONVERSATION_FROM}
-                 WHERE conversations.user_id = (SELECT user_id FROM devices WHERE id = ?1)
-                   AND {ARCHIVED_AT} IS NULL
-                   AND (conversations.target_device_id = ?1
-                        OR conversations.id IN (SELECT conversation_id FROM conversation_devices WHERE device_id = ?1)
-                        OR (conversations.target_kind = 'cloud' AND EXISTS (
-                              SELECT 1 FROM devices
-                              WHERE devices.id = ?1 AND devices.user_id = conversations.user_id
-                                AND devices.kind = 'managed' AND devices.machine = 'cloud')))
-                 ORDER BY conversations.workspace_id"
+                "WITH device AS (SELECT user_id, kind, machine FROM devices WHERE id = ?1),
+                 targets(id) AS (
+                   SELECT ?1 UNION ALL SELECT NULL FROM device WHERE kind = 'managed' AND machine = 'cloud'
+                 )
+                 SELECT w.id FROM workspaces w INDEXED BY workspaces_order
+                 WHERE w.user_id = (SELECT user_id FROM device) AND (
+                   EXISTS (
+                     SELECT 1 FROM targets CROSS JOIN {by_target}
+                     WHERE conversations.workspace_id = w.id AND conversations.target_device_id IS targets.id
+                       AND conversations.user_id = w.user_id
+                       AND conversations.archived_at IS NULL AND {ARCHIVED_AT} IS NULL
+                   ) OR w.id IN (
+                     SELECT conversations.workspace_id FROM conversation_devices d INDEXED BY conversation_devices_device
+                     CROSS JOIN {CONVERSATION_FROM}
+                     WHERE d.device_id = ?1 AND conversations.id = d.conversation_id
+                       AND conversations.user_id = (SELECT user_id FROM device)
+                       AND conversations.archived_at IS NULL AND {ARCHIVED_AT} IS NULL
+                   )
+                 ) ORDER BY w.id"
             ))?;
             let mut rows = statement.query(params![device.as_str()])?;
             let mut workspaces = Vec::new();
@@ -1624,7 +1646,7 @@ pub(crate) fn archive_in(connection: &Connection, id: &ConversationId, now: Time
         "UPDATE conversations SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
         params![id.as_str(), now.as_millisecond()],
     )?;
-    Ok(())
+    hold_calls_in(connection, id)
 }
 
 /// Restores the conversation `id`. One whose project was deleted while it

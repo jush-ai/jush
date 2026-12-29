@@ -16,10 +16,11 @@ use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
+    BlockId, CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
     ShellToolView, ToolView, TurnId,
 };
-use futures_util::{future::LocalBoxFuture, stream::LocalBoxStream};
+use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
+use jush_device_interface::ShellError;
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -63,7 +64,43 @@ impl SystemPrompt {
     }
 }
 
+/// Why an accepted action asks to run. An append or automatic report
+/// continues an assignment but cannot start one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnSource {
+    Dispatch,
+    User,
+    Wake,
+    Reply(jush_agent_store::ReplyAddress),
+    /// No address is valid only for a local turn. A member needs the
+    /// exact round, not just a generation that still accepts replies.
+    AfterFailure(Option<jush_agent_store::ReplyAddress>),
+    Continuation,
+}
+
+/// Who admitted the turn. A local turn has no assignment to continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnAdmission {
+    Local,
+    Assignment(jush_agent_store::ReplyAddress),
+}
+
 pub trait SessionRuntime {
+    /// Only the coordinator's turn, and for a report this node's path
+    /// lease, can authorize assignment input. A session copy has neither.
+    fn holds_assignment(&self, _turn: &super::AssignmentPermit, _path: Option<&GateLease>) -> bool { false }
+
+    /// A read, safe to abandon when the session no longer needs the answer.
+    fn reply_scope(&self) -> LocalBoxFuture<'_, Result<jush_agent_store::ReplyScope, String>> {
+        Box::pin(async { Ok(jush_agent_store::ReplyScope::Closed) })
+    }
+
+    /// Enter the turn before running it. Only the assignment owner can
+    /// admit a member's turn for a requested reply.
+    fn begin_turn(&self, _turn: TurnId, _source: TurnSource) -> LocalBoxFuture<'_, Result<TurnAdmission, String>> {
+        Box::pin(async { Ok(TurnAdmission::Local) })
+    }
+
     /// Waits for the tree's admission and holds it while one action runs.
     fn enter_action(&self) -> LocalBoxFuture<'_, GateLease>;
 
@@ -347,6 +384,8 @@ pub struct NewContext {
 /// One call of a tool.
 #[derive(Debug, Clone)]
 pub struct ToolInvocation {
+    /// The executing block saved before dispatch, unique across requests.
+    pub block: BlockId,
     /// The provider's id of the call, which the pages' view of a command
     /// the call starts names.
     pub tool_use_id: String,
@@ -379,9 +418,11 @@ pub struct ToolInvocation {
 #[derive(Debug, Clone, Default)]
 pub struct CallCommand(Rc<CallCommandState>);
 
+type Registration = Shared<LocalBoxFuture<'static, Result<StartedCommand, ShellError>>>;
+
 #[derive(Debug, Default)]
 struct CallCommandState {
-    started: RefCell<Option<StartedCommand>>,
+    registration: RefCell<Option<Registration>>,
     keep: Cell<bool>,
 }
 
@@ -404,14 +445,19 @@ pub struct CommandLook {
 }
 
 impl CallCommand {
-    /// The call started `started`.
-    pub fn started(&self, started: StartedCommand) {
-        self.0.started.replace(Some(started));
+    /// A stop or shutdown can interrupt the call before it hears its
+    /// command number. Share the registration, never the execution.
+    pub async fn register(
+        &self, start: impl Future<Output = Result<StartedCommand, ShellError>> + 'static,
+    ) -> Result<CommandId, ShellError> {
+        let registration = start.boxed_local().shared();
+        self.0.registration.replace(Some(registration.clone()));
+        Ok(registration.await?.command)
     }
 
     /// The command the call started, once it did.
     pub fn command(&self) -> Option<StartedCommand> {
-        self.0.started.borrow().clone()
+        self.0.registration.borrow().as_ref()?.peek()?.as_ref().ok().cloned()
     }
 
     /// Whether the call ends with the backend's shutdown, which leaves its
@@ -422,6 +468,13 @@ impl CallCommand {
 
     pub(crate) fn keep_running(&self) {
         self.0.keep.set(true);
+    }
+
+    pub(crate) async fn registered(&self) {
+        let registration = self.0.registration.borrow().clone();
+        if let Some(registration) = registration {
+            let _ = registration.await;
+        }
     }
 }
 

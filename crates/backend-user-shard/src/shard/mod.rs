@@ -58,7 +58,7 @@ use futures_util::future::LocalBoxFuture;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 use tracing::Instrument as _;
 
 use crate::conversation::subscription_cli::{SubscriptionCli, SubscriptionsMachine};
@@ -126,14 +126,16 @@ pub struct Shard {
     suggested_replies: SuggestedReplies,
     /// What keeps the user's search index in step with the conversations.
     search: SearchIndexer,
-    /// What opens a conversation's tree: the conversation lanes being
-    /// served and the restores of trees with no page attached. The close
-    /// ends them before the agent shuts down, so no tree opens and no frame
-    /// reaches one after.
-    tree_openers: TaskTracker,
+    /// Operations that span more than opening a tree: a lane, a first
+    /// send, or taking up work after a restart. Drain them while they can
+    /// still open the trees they need.
+    tree_users: TaskTracker,
     /// The pages' synchronization channels being served, which the close
     /// ends first, so no page is sent what the steps after it change.
     sync_channels: TaskTracker,
+    /// Hold the list through reading, sending, and removing a saved
+    /// message. Different conversations can show the same project list.
+    pub(crate) saved_lists: KeyedSerialGate<String>,
     /// Fork requests, one at a time per destination id in lowercase.
     forks: KeyedSerialGate<String>,
     /// The forks and deletions of the user's conversations, one at a time:
@@ -182,10 +184,13 @@ pub struct Shard {
     restart_resumes: RestartResumes,
     /// Runtime state for independent subagent conversations.
     subagents: crate::conversation::agents::SubagentRuntime,
+    profile_updates: subagents::ProfileUpdates,
     idle_compactions: IdleCompactions,
     /// The turns its conversations' trees work on, and the agents' own
     /// notifications, for the user's push notifications.
     pub(crate) notifications: Notifications,
+    pub(crate) rest: crate::conversation::rest::Rest,
+    pub(crate) delegation: crate::conversation::delegation::State,
     /// The messages ACP clients sent, whose turns' ends they show.
     pub(crate) shown_turns: crate::acp::ShownTurns,
     /// The videos' jobs borrowers of the user's lent entries asked for.
@@ -194,6 +199,7 @@ pub struct Shard {
     media_jobs: media_jobs::MediaJobs,
     /// Pending auto-revocation timers for offline ephemeral paired devices.
     ephemeral_expiry: adoption::EphemeralExpiry,
+    job_openings: adoption::JobOpenings,
     /// Per-device lifecycle serialization across runner reconnect, in-place
     /// replacement, revocation, and ephemeral auto-revocation.
     device_gates: KeyedSerialGate<DeviceId>,
@@ -204,6 +210,7 @@ impl Shard {
     fn census(&self) -> Census {
         let mut census = Census {
             shards: 1,
+            conversation_slots: u64::try_from(self.conversations.slot_count()).unwrap_or(u64::MAX),
             runners_online: u64::try_from(self.devices.links().len()).unwrap_or(u64::MAX),
             ..Census::default()
         };
@@ -212,7 +219,11 @@ impl Shard {
                 continue;
             };
             census.live_trees += 1;
-            census.live_sessions += u64::try_from(tree.nodes().len()).unwrap_or(u64::MAX);
+            for node in tree.nodes() {
+                census.live_sessions += 1;
+                let held = node.session().with_window(|log| log.blocks().len());
+                census.held_blocks += u64::try_from(held).unwrap_or(u64::MAX);
+            }
             census.running_turns += u64::from(tree.works());
             census.trees_running_commands += u64::from(tree.runs_commands());
         }
@@ -256,9 +267,10 @@ impl Shard {
             search: SearchIndexer::new(&services, &user),
             user,
             this: shard,
+            conversations: Conversations::new(services.lifecycle.idle_window),
             services,
             http,
-            conversations: Conversations::default(),
+            saved_lists: KeyedSerialGate::new(),
             devices,
             pipes: Pipes::new(ARRIVAL),
             commands: CommandRouter::default(),
@@ -268,7 +280,7 @@ impl Shard {
             agent,
             titles,
             suggested_replies,
-            tree_openers: TaskTracker::new(),
+            tree_users: TaskTracker::new(),
             sync_channels: TaskTracker::new(),
             forks: KeyedSerialGate::new(),
             lifecycle: SerialGate::new(),
@@ -289,12 +301,16 @@ impl Shard {
             failure_waits: FailureWaits::default(),
             restart_resumes: RestartResumes::default(),
             subagents: crate::conversation::agents::SubagentRuntime::default(),
+            profile_updates: subagents::ProfileUpdates::default(),
             idle_compactions: IdleCompactions::default(),
             notifications: Notifications::default(),
+            rest: Default::default(),
+            delegation: Default::default(),
             shown_turns: crate::acp::ShownTurns::default(),
             lent_jobs: lent_media::LentJobs::default(),
             media_jobs: media_jobs::MediaJobs::default(),
             ephemeral_expiry: adoption::EphemeralExpiry::default(),
+            job_openings: adoption::JobOpenings::default(),
             device_gates: KeyedSerialGate::new(),
         }
     }
@@ -429,8 +445,10 @@ impl Shard {
         &self.search
     }
 
-    pub(crate) fn tree_openers(&self) -> &TaskTracker {
-        &self.tree_openers
+    /// Checking and registering are one step on the shard thread. A
+    /// tracker alone would still accept a token after its wait returned.
+    pub(crate) fn use_trees(&self) -> Option<TaskTrackerToken> {
+        (!self.is_closing()).then(|| self.tree_users.token())
     }
 
     pub(crate) fn sync_channels(&self) -> &TaskTracker {
@@ -454,8 +472,8 @@ impl Shard {
     /// 1. The synchronization channels close.
     /// 2. The idle watches stop, and a retirement already running finishes.
     /// 3. Title requests are aborted.
-    /// 4. The conversation lanes end, and so do the restores of trees with no
-    ///    page attached.
+    /// 4. The conversation lanes and admitted sends end. Then the agent
+    ///    server finishes opening trees, including those without a page.
     /// 5. Open file transfers and user streams end, and stay closed.
     /// 6. The agent turns are aborted, and the commands they watched run on.
     /// 7. A reset or transition of the Cloud finishes, and a running Cloud keeps
@@ -487,11 +505,15 @@ impl Shard {
         self.cloud.stop();
         self.titles.close();
         self.suggested_replies.abort_all();
-        self.tree_openers.close();
-        closed("the tree openings ended", self.tree_openers.wait()).await;
+        closed("the tree openings ended", async {
+            self.tree_users.close();
+            self.tree_users.wait().await;
+            self.agent.close_openings().await;
+        }).await;
         let _transfers_closed = closed("the transfers ended", self.conversations.end_transfers()).await;
         closed("the working trees were marked", self.mark_working_trees()).await;
         closed("the agents were disposed", self.agent.shutdown()).await;
+        self.conversations.finish_checkpoints();
         closed("the Cloud closed", self.cloud_shard().close_cloud()).await;
         closed("the devices were shut down", self.devices.shut_down(&self.services.control)).await;
         self.tasks.close();
@@ -519,6 +541,10 @@ pub struct Census {
     pub live_trees: u64,
     /// The agent sessions of those trees, the roots' and their children's.
     pub live_sessions: u64,
+    /// Transcript blocks in those sessions' windows, not their full paths.
+    pub held_blocks: u64,
+    /// Conversation slots retained by device access, in use or cached.
+    pub conversation_slots: u64,
     /// The trees that work: a turn runs or waits to run, or a child is live.
     pub running_turns: u64,
     /// The trees with a command running.
@@ -532,6 +558,8 @@ impl std::ops::AddAssign for Census {
         self.shards += other.shards;
         self.live_trees += other.live_trees;
         self.live_sessions += other.live_sessions;
+        self.held_blocks += other.held_blocks;
+        self.conversation_slots += other.conversation_slots;
         self.running_turns += other.running_turns;
         self.trees_running_commands += other.trees_running_commands;
         self.runners_online += other.runners_online;
@@ -934,7 +962,11 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         });
                         // Hydrate live subagent runtime indices from SQLite on
                         // first open so restart/cold-start checks stay accurate.
-                        shard.tasks.spawn_local(shard.clone().hydrate_subagent_runtime());
+                        let owner = shard.clone();
+                        shard.tasks.spawn_local(async move {
+                            owner.delegation().recover().await;
+                            tokio::join!(owner.recover_wakes(), owner.recover_runs());
+                        });
                         // The search index follows the user's changes from
                         // the shard's first call until it closes.
                         shard.tasks.spawn_local(shard.clone().follow_for_search());
@@ -963,12 +995,6 @@ async fn serve(mut queue: mpsc::Receiver<Message>, services: Arc<Services>) {
                         shard
                             .tasks
                             .spawn_local(shard.clone().follow_schedules());
-                        // And the notices of wakes an earlier start did not
-                        // deliver.
-                        let waking = shard.clone();
-                        shard
-                            .tasks
-                            .spawn_local(async move { waking.deliver_undelivered_wakes().await });
                         // And the media jobs an earlier start kept, which
                         // end whether or not their calls come back.
                         shard

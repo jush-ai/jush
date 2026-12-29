@@ -95,11 +95,14 @@ pub(super) async fn change(
 ) -> Result<StatusCode, ApiError> {
     let conversation = ConversationId::try_from(conversation).map_err(|_| refused(ScheduleError::NotFound))?;
     let id = ScheduleId::try_from(id).map_err(|_| refused(ScheduleError::NotFound))?;
-    let patch = SchedulePatch { paused: Some(change.paused), ..SchedulePatch::default() };
     state
         .shards
         .of(&user.id)
-        .call(move |shard, _| async move { shard.change_schedule(&conversation, &id, patch, false).await })
+        .call(move |shard, _| async move {
+            shard.change_schedule(&conversation, &id, false, |_| {
+                Ok(SchedulePatch { paused: Some(change.paused), ..SchedulePatch::default() })
+            }).await
+        })
         .await?
         .map_err(refused)?;
     Ok(StatusCode::NO_CONTENT)

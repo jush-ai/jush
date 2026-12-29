@@ -29,11 +29,13 @@ use jush_backend_device_access::attachment_commands;
 use jush_backend_device_access::device_commands::conversation_of;
 use jush_backend_device_access::root_of;
 use jush_agent_server::Wake;
+use jush_agent_session::Notice;
+use jush_shared_gates::{GateLease, Purpose};
 use jush_device_interface::{Call, GroupBuilder, LeafBuilder, RpcError, RpcPort, TypedRpc};
 use jush_shared_types::output::{self, Cell, Table};
 use jush_shared_types::{AgentMessage, AgentMessageEvent, BlockId, NodeId, Sender as AgentSender, SenderConversation, Timestamp};
 use jush_web_api_protocol::devices::DeviceKind;
-use jush_backend_database::wakes::{PendingWake, WakeKind};
+use jush_backend_database::wakes::{PendingWake, WakeState};
 use jush_backend_database::workspaces::WorkspaceRecord;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, WorkspaceId};
 use jush_web_api_protocol::search::{RESULTS_MAX, SearchText};
@@ -42,6 +44,7 @@ use jush_web_api_protocol::text::Trimmed;
 use futures_util::future::LocalBoxFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tracing::Instrument;
 
 use super::cost_report::{ConversationCost, CostArgs, cost};
 use super::failure_waits::FailureLook;
@@ -63,9 +66,9 @@ const PROJECTS_SUMMARY: &str = "List the user's projects of every workspace: id,
 
 const LIST_SUMMARY: &str = "List the user's conversations of every workspace, active and archived, newest change first, twenty to a page: id, title, workspace, project, status as the sidebar shows it (running, compacting, resuming, awaiting_commands, interrupted, error, stopped, completed or idle), when it was archived and the time of the last change. --archived lists only archived conversations, last archived first. With words, only those the app's Search finds with them in the title or the messages, fifty at most, which stderr says when more match. A conversation's id goes to `history --conversation` and `cost --conversation` to read it, and to `send` for an unarchived one; stderr names the next page.";
 
-const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. An attachment it names as <attachment id=\"a3\" /> goes along. A busy recipient takes it into its running turn; an idle one wakes, at the latest when its provider's limit resets. Returns once it is accepted, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you wake when the work it starts there ends, with how its main agent's last turn ended and its answer.";
+const SEND_SUMMARY: &str = "Send a message to the main agent of another conversation of the user that is not archived, by its id from list, or with --agent to another of its agents. An attachment it names as <attachment id=\"a3\" /> goes along. A busy recipient takes it into its running turn; an idle one wakes, at the latest when its provider's limit resets. Returns once the message is saved, without waiting for an answer: the recipient answers, if it does, by sending to this conversation; with --wake-when-done, you get the outcome and last answer when that work ends. A stopped or reassigned subagent gets no reply. Retry only if the command says the message was not sent. No result leaves delivery unknown.";
 
-const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. An attachment it names as <attachment id=\"a3\" /> goes along. It starts in this conversation's device and directory, or in --project's, with this conversation's model and workflow, and is titled from the brief unless --title names it. Returns once the brief is taken, with the new conversation's id; with --wake-when-done, you wake when its first turn ends, with how it ended and its last answer.";
+const NEW_SUMMARY: &str = "Start a new conversation of the user for a separate piece of work, which runs on its own in the user's sidebar: the brief on stdin is its first message, a message from this conversation, so its agent can answer with send. An attachment it names as <attachment id=\"a3\" /> goes along. It starts in this conversation's device and directory, or in --project's, with this conversation's model and workflow, and is titled from the brief unless --title names it. Returns once the brief is saved, with the new conversation's id; with --wake-when-done, you get the outcome and last answer when its first turn ends. A stopped or reassigned subagent gets no reply.";
 
 /// The input of `jush conversation rename`.
 #[derive(Deserialize, JsonSchema)]
@@ -87,7 +90,7 @@ struct SendArgs {
     message: String,
     /// Send to that subagent of the conversation, by its number there, instead of its main agent; one that has ended goes on with your message
     agent: Option<u64>,
-    /// Wake this agent when the work the message starts ends, with how the main agent's last turn there ended and its answer; to wake each time the conversation finishes, `jush schedule create --when-done`
+    /// Wake for the outcome and last answer, except for a stopped or reassigned subagent. For every finish, use `jush schedule create --when-done`
     #[serde(rename = "wake-when-done")]
     wake_when_done: Option<bool>,
 }
@@ -103,7 +106,7 @@ struct NewArgs {
     title: Option<String>,
     /// The project it starts in, by its id from `jush conversation projects`; this conversation's device and directory when absent
     project: Option<ProjectId>,
-    /// Wake this agent when the conversation's first turn ends, with how it ended and its last answer; to wake each time it finishes, `jush schedule create --when-done`
+    /// Wake for the first turn's outcome and answer, except for a stopped or reassigned subagent. For every finish, use `jush schedule create --when-done`
     #[serde(rename = "wake-when-done")]
     wake_when_done: Option<bool>,
 }
@@ -209,28 +212,34 @@ async fn rename(shard: Rc<Shard>, call: Call<RenameArgs>, port: RpcPort) -> Resu
     Ok(0)
 }
 
-/// Sends the message to the agent of the conversation `call` names, its main
-/// agent unless `--agent` names another, as an agent's message from the
-/// calling agent (`jush agent send`), and answers once it is in the
-/// recipient's checkpoint.
+/// Only failures before delivery are safe to retry. In particular, a
+/// failure to write the result to the caller isn't a rejected message.
 async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let here = conversation_of(&call.invocation)?;
     let content = call.args.message.trim();
     if content.is_empty() {
         return Err(refused("the message is empty"));
     }
-    let target = call.args.conversation.clone();
-    let control = &shard.services().control;
-    let recipient = match control.conversation(target.clone()).await.map_err(failed)? {
-        Some(record) if record.owner == *shard.user() => record,
-        // Another user's conversation is none of the caller's.
-        _ => return Err(failed(format!("no conversation {target} (see `jush conversation list`)"))),
+    let (sender, target, shown) = address(&shard, &call, &port).await.map_err(|error| match error {
+        RpcError::Failed(reason) => failed(DeliveryError::Unsent(reason)),
+        other => other,
+    })?;
+    let receipt = deliver(&shard, &sender, &target, content).await.map_err(failed)?;
+    let sent = match receipt.waits_until {
+        Some(until) => delivered(&shown, until),
+        None => format!("Sent to {shown}."),
     };
+    port.stdout(format!("{sent}{}\n", sender.wake_note())).await?;
+    Ok(0)
+}
+
+async fn address(
+    shard: &Shard, call: &Call<SendArgs>, port: &RpcPort,
+) -> Result<(Sender, ConversationId, String), RpcError> {
+    let here = conversation_of(&call.invocation)?;
+    let control = &shard.services().control;
+    let recipient = shard.active_recipient(&call.args.conversation).await.map_err(failed)?;
     if recipient.id == here {
         return Err(failed("this is the sending conversation; `jush agent send` reaches its agents"));
-    }
-    if recipient.archived() {
-        return Err(failed(format!("conversation {target} is archived, and only the user restores it")));
     }
     let sending = control
         .conversation(here.clone())
@@ -238,37 +247,26 @@ async fn send(shard: Rc<Shard>, call: Call<SendArgs>, port: RpcPort) -> Result<u
         .map_err(failed)?
         .ok_or_else(|| failed("the sending conversation is gone"))?;
     let wakes = call.args.wake_when_done == Some(true);
-    let sender = sender_of(&shard, &call, &sending, wakes, &port).await?;
+    let sender = sender_of(shard, call, &sending, wakes, port).await?;
     let name = Finished::name_of(&recipient.id, recipient.title.as_deref());
-    let root = root_of(&recipient.id);
-    let control = &shard.services().control;
     // The main agent is agent 0.
     let asked = call.args.agent.filter(|number| *number != 0);
-    let (target_conv, to) = match asked {
-        None => (recipient.id.clone(), root.clone()),
+    let target_conv = match asked {
+        None => recipient.id.clone(),
         Some(number) => {
             let (sub, _) = control
                 .subagent_by_root_number(recipient.id.clone(), number)
                 .await
                 .map_err(failed)?
                 .ok_or_else(|| failed(format!("{name} has no agent {number}")))?;
-            let target_node = root_of(&sub.conversation_id);
-            (sub.conversation_id, target_node)
+            sub.conversation_id
         }
     };
-    let receipt = deliver(&shard, &sender, &target_conv, &to, content)
-        .await
-        .map_err(failed)?;
     let shown = match asked {
         None => name,
         Some(number) => format!("agent {number} of {name}"),
     };
-    let sent = match receipt.waits_until {
-        Some(until) => delivered(&shown, until),
-        None => format!("Sent to {shown}."),
-    };
-    port.stdout(format!("{sent}{}\n", woken(wakes))).await?;
-    Ok(0)
+    Ok((sender, target_conv, shown))
 }
 
 /// The calling agent of `sending` as the sender of a message to another
@@ -299,28 +297,46 @@ async fn sender_of<A>(
         Some(sub) => (sub.number, sending.title.clone().unwrap_or_default(), sub.round),
         None => (0, "root session".to_owned(), 1),
     };
-    let mut sender = AgentSender {
+    let agent = AgentSender {
         id: caller.node.clone(),
         number,
         description,
         round,
-        conversation: None,
+        conversation: Some(SenderConversation { id: root, title: sending.title.clone(), wakes }),
     };
-    let origin = tree.root().session().call_block(&caller.tool_use_id);
-    sender.conversation = Some(SenderConversation {
-        id: root_of(&sending.id),
-        title: sending.title.clone(),
-        wakes,
-    });
-    Ok(Sender { sending: sending.id.clone(), node: caller.node.clone(), agent: sender, origin })
+    Ok(Sender {
+        sending: sending.id.clone(), agent, job: call.invocation.job_id.clone(),
+        reply_generation: sending.subagent.as_ref().map(|member| member.reply_generation),
+        origin: tree.root().session().call_block(&caller.tool_use_id),
+    })
 }
 
 /// Who sends a message to another conversation, as [`sender_of`] checked it.
 struct Sender {
     sending: ConversationId,
-    node: NodeId,
     agent: AgentSender,
+    job: String,
+    reply_generation: Option<u64>,
     origin: Option<BlockId>,
+}
+
+impl Sender {
+    fn asks_for_reply(&self) -> bool {
+        self.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes)
+    }
+
+    fn assignment(&self) -> Option<jush_agent_store::ReplyAddress> {
+        Some(jush_agent_store::ReplyAddress { round: self.agent.round, generation: self.reply_generation? })
+    }
+
+    fn wake_note(&self) -> &'static str {
+        if !self.asks_for_reply() { return "" }
+        if self.assignment().is_some() {
+            " This agent wakes when that work ends, unless stopped or reassigned."
+        } else {
+            " This agent wakes when the work the message starts there ends."
+        }
+    }
 }
 
 /// What the shard tells of a message from outside a conversation's tree.
@@ -342,10 +358,19 @@ pub(crate) fn delivered(shown: &str, until: Timestamp) -> String {
 }
 
 impl Shard {
-    /// Wakes the agent `node` of the conversation with the message `message`
-    /// builds for the agent that takes it (`AgentServer::wake`): an agent's
-    /// message to another conversation, and the notice of its end
-    /// (`wakes.rs`).
+    pub(super) async fn open_for_input(&self, conversation: &ConversationId) -> Result<(), String> {
+        let root = root_of(conversation);
+        if self.agent().tree(&root).is_none() {
+            if self.is_closing() {
+                return Err("the backend is shutting down".into());
+            }
+            self.restore_tree(conversation).await?;
+        }
+        Ok(())
+    }
+
+    /// Delivers an ordinary message or an append. A requested reply and
+    /// an automatic report go through their respective assignment gates.
     ///
     /// Opens the conversation's tree, as an open does, when the tree is
     /// closed. Answers the agent that took it once the message is in its
@@ -353,22 +378,28 @@ impl Shard {
     pub(crate) async fn wake_agent(
         &self,
         conversation: &ConversationId,
-        _node: &NodeId,
+        notice: Notice<'_>,
         message: &dyn Fn(&NodeId) -> AgentMessage,
     ) -> Result<Delivery, String> {
-        self.subagents().clear_direct_turn_intent(conversation);
+        // Even after opening, admission may have to look up a message
+        // before the current window. Shutdown must see the resulting turn.
+        let sending = self.use_trees().ok_or("the backend is shutting down")?;
+        self.open_for_input(conversation).await?;
         let root = root_of(conversation);
-        if self.agent().tree(&root).is_none() {
-            // Counted before the open, so the close waits for it before the
-            // agent shuts down.
-            let _opening = self.tree_openers().token();
-            if self.is_closing() {
-                return Err("the backend is shutting down".into());
-            }
-            self.restore_tree(conversation).await?;
-        }
         let resuming = self.settle_failure_hold(conversation).await;
-        let receipt = self.agent().wake(&root, Wake::Notice(message)).await?;
+        let message = message(&root);
+        let receipt = if notice.ordinary(&message) {
+            let receiving = self.hold_for_delivery(conversation).await?;
+            // The session finishes a started write even if the RPC goes
+            // away. Keep both holds until it has published or refused it.
+            let shard = self.this();
+            self.tasks().spawn_local(async move {
+                let _held = (sending, receiving);
+                shard.agent().wake(&root, Wake::Notice(Notice::Message, message)).await
+            }.in_current_span()).await.expect("the shard finishes delivery")?
+        } else {
+            self.agent().wake(&root, Wake::Notice(notice, message)).await?
+        };
         // A turn that failed as the message came may hold it before the shard
         // looked at its failure.
         let waits_until = if receipt.held && !resuming {
@@ -380,6 +411,36 @@ impl Shard {
             None
         };
         Ok(Delivery { node: receipt.node, waits_until })
+    }
+
+    /// An archive may have won during the attachment copy or the open.
+    /// Check under its gate, not just when resolving the address. A private
+    /// member can be archived with its root even when addressed directly.
+    async fn hold_for_delivery(&self, to: &ConversationId) -> Result<(GateLease, Option<GateLease>), String> {
+        let hold = |id: &ConversationId| self.conversations().slot(id).file_gate()
+            .try_enter(Purpose::Demand).ok_or_else(|| format!("conversation {id} is being closed"));
+        let recipient = hold(to)?;
+        let record = self.active_recipient(to).await?;
+        let parent = if record.pool.is_none()
+            && let Some(root) = record.subagent.as_ref().and_then(|member| member.root_conversation_id.as_ref())
+        {
+            let parent = hold(root)?;
+            self.active_recipient(root).await?;
+            Some(parent)
+        } else {
+            None
+        };
+        Ok((recipient, parent))
+    }
+
+    async fn active_recipient(&self, id: &ConversationId) -> Result<ConversationRecord, String> {
+        let record = self.services().control.conversation(id.clone()).await.map_err(|error| error.to_string())?
+            .filter(|record| record.owner == *self.user())
+            .ok_or_else(|| format!("no conversation {id} (see `jush conversation list`)"))?;
+        if record.archived() {
+            return Err(format!("conversation {id} is archived, and only the user restores it"));
+        }
+        Ok(record)
     }
 
     /// Gives `to` the attachments of `from` that `text`, a message between
@@ -399,9 +460,8 @@ impl Shard {
             .map_err(|error| format!("the attachments the message names were not carried: {error}"))
     }
 
-    /// [`Self::carry_attachments`] for a report, a notice or the answer a
-    /// schedule's run brings, which has no caller to refuse and goes as it was
-    /// written when they are not carried.
+    /// A requested reply or a subscription answer still goes through when
+    /// copying fails. Unlike a report, it won't retry the copy.
     pub(crate) async fn carry_attachments_of_notice(
         &self,
         from: &ConversationId,
@@ -412,13 +472,21 @@ impl Shard {
             Ok(carried) => carried,
             Err(error) => {
                 tracing::warn!(event = "attachment.carry_failed", conversation = %from, to_conversation = %to, %error, "a notice goes without the attachments it names");
-                text
+                jush_backend_database::conversation_attachments::without_files(&text)
             }
         }
     }
 }
 
-/// Wakes the agent `node` of the user's conversation `to` with `content`, an
+#[derive(Debug, thiserror::Error)]
+enum DeliveryError {
+    #[error("message not sent. You can retry after fixing the problem: {0}")]
+    Unsent(String),
+    #[error("the message was delivered. Don't send it again: {0}")]
+    NoReply(String),
+}
+
+/// Wakes the root of the user's conversation `to` with `content`, an
 /// agent's message from `sender`, as `send` and `new` deliver one, keeps the
 /// wake it asks for with the agent that took it (`wakes.rs`), and answers
 /// that agent.
@@ -426,8 +494,8 @@ impl Shard {
 /// The wake is kept once the message is admitted, so a message the
 /// recipient holds on neither its path nor its queue was removed; the check
 /// after keeping it settles a rest that came first.
-async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &NodeId, content: &str) -> Result<Delivery, String> {
-    let content = shard.carry_attachments(&sender.sending, to, content).await?;
+async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &str) -> Result<Delivery, DeliveryError> {
+    let content = shard.carry_attachments(&sender.sending, to, content).await.map_err(DeliveryError::Unsent)?;
     let id = BlockId::try_from(uuid::Uuid::new_v4().to_string()).expect("a UUID is not empty");
     let timestamp = shard.services().clock.now();
     let message = |recipient: &NodeId| AgentMessage {
@@ -439,43 +507,43 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, node: &Nod
         event: AgentMessageEvent::Message {},
         origin: sender.origin.clone(),
     };
-    let receipt = shard.wake_agent(to, node, &message).await?;
-    if sender.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes) {
-        let wake = PendingWake {
-            recipient: to.clone(),
-            message: id.clone(),
-            recipient_node: (receipt.node != root_of(to)).then(|| receipt.node.clone()),
-            sender: sender.sending.clone(),
-            sender_node: sender.node.clone(),
-            notice: None,
-            kind: WakeKind::Conversation,
-        };
-        shard
-            .services()
-            .control
-            .keep_wake(wake.clone())
-            .await
-            .map_err(|error| format!("the message was delivered, but its wake was not kept: {error}"))?;
-        shard.check_kept_wake(&wake).await;
-    }
+    let receipt = shard.wake_agent(to, Notice::Message, &message).await.map_err(DeliveryError::Unsent)?;
     tracing::info!(
         event = "agent_message.sent",
         conversation = %sender.sending,
-        from_node = %sender.node,
+        from_node = %sender.agent.id,
         to_conversation = %to,
         kind = "conversation",
         message = %id,
         waits_until_ms = receipt.waits_until.map(|until| until.as_millisecond()),
         "an agent's message to another conversation was accepted"
     );
+    if sender.asks_for_reply() {
+        let wake = PendingWake {
+            recipient: to.clone(),
+            message: id.clone(),
+            recipient_node: (receipt.node != root_of(to)).then(|| receipt.node.clone()),
+            sender: sender.sending.clone(),
+            sender_node: sender.agent.id.clone(),
+            reply_to: sender.assignment(),
+            state: WakeState::Waiting,
+        };
+        let kept = shard.services().control.keep_wake(wake.clone(), sender.job.clone())
+            .await
+            .map_err(|error| DeliveryError::NoReply(format!("the request for a reply could not be saved: {error}")))?;
+        if !kept {
+            tracing::info!(event = "wake.revoked", sender = %wake.sender, message = %id, reason = "sending_job_changed");
+            return Err(DeliveryError::NoReply("the sending job can no longer request a reply".to_owned()));
+        }
+        shard.check_kept_wake(wake);
+    }
     Ok(receipt)
 }
 
 /// Starts a conversation of the user with the brief, where the calling
 /// conversation works or in the project `--project` names, and answers once
 /// the brief is taken. Once the conversation exists, a step that fails after
-/// it names it, so the agent sends the brief again with `send` rather than
-/// starting another.
+/// it names it. Suggest sending the brief only if it never arrived.
 async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let here = conversation_of(&call.invocation)?;
     let content = call.args.message.trim().to_owned();
@@ -558,8 +626,9 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
         created => return Err(failed(format!("the conversation was not created: {created:?}"))),
     };
     let unsent = |step: &str, reason: String| {
+        let reply = if wakes { " --wake-when-done" } else { "" };
         failed(format!(
-            "started conversation {id}, but {step}: {reason}; send it the brief with `jush conversation send {id}`"
+            "started conversation {id}, but {step}: {reason}; send it the brief with `jush conversation send {id}{reply}`"
         ))
     };
     // A new conversation in a linked worktree reads a workflow from the
@@ -589,21 +658,19 @@ async fn new(shard: Rc<Shard>, call: Call<NewArgs>, port: RpcPort) -> Result<u8,
     {
         tracing::warn!(event = "conversation.title_failed", conversation = %id, %error, "a started conversation was not titled");
     }
-    deliver(&shard, &sender, &record.id, &root_of(&record.id), &content)
+    deliver(&shard, &sender, &record.id, &content)
         .await
-        .map_err(|reason| unsent("the brief was not delivered", reason))?;
+        .map_err(|error| match error {
+            DeliveryError::Unsent(reason) => unsent("the brief was not delivered", reason),
+            DeliveryError::NoReply(_) => failed(format!("started conversation {id}; {error}")),
+        })?;
     let shown = match title {
         Some(title) => Some(title.to_owned()),
         None => control.conversation(record.id.clone()).await.ok().flatten().and_then(|record| record.title),
     };
     let name = Finished::name_of(&record.id, shown.as_deref());
-    port.stdout(format!("Started {name}.{}\n", woken(wakes))).await?;
+    port.stdout(format!("Started {name}.{}\n", sender.wake_note())).await?;
     Ok(0)
-}
-
-/// What `send` and `new` add when the message wakes its sender.
-fn woken(wakes: bool) -> &'static str {
-    if wakes { " This agent wakes when the work the message starts there ends." } else { "" }
 }
 
 /// Where `starting` works, as a new conversation is to start there: its

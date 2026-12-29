@@ -217,12 +217,7 @@ impl Shard {
     /// Serves an ACP client's connection until the client leaves or the shard
     /// closes.
     pub async fn serve_acp(self: Rc<Self>, mut client: AcpClient) {
-        // Counted before any wait, as a conversation lane is: the shard's
-        // close ends it before the agents shut down.
-        let _serving = self.tree_openers().token();
-        if self.is_closing() {
-            return;
-        }
+        let Some(_serving) = self.use_trees() else { return };
         let mut sessions = Sessions {
             shard: self.clone(),
             peer: Peer(client.replies),

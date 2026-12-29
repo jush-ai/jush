@@ -570,7 +570,7 @@ async fn store(
 
 /// Gives `to` the attachments of `from` that the tags in `text`, a message
 /// from `from`'s agent to `to`'s, name, and answers `text` with the numbers
-/// they have in `to`. A tag that names none of `from`'s stays as it is.
+/// they have in `to`. A tag without a file becomes an unavailable marker.
 ///
 /// The same bytes keep one number, so the same message carried again reads the
 /// same. The bytes are not read.
@@ -580,9 +580,11 @@ pub async fn carry(
     to: &ConversationId,
     text: &str,
 ) -> Result<String, String> {
-    let named = conversation_attachments::tagged(text);
+    let message = conversation_attachments::tagged(text);
+    let named = message.numbers();
+    let mut numbers = BTreeMap::new();
     if named.is_empty() {
-        return Ok(text.to_owned());
+        return Ok(message.renumbered(&numbers));
     }
     let rows = shard
         .conversation_db(from)
@@ -592,9 +594,8 @@ pub async fn carry(
         .unwrap_or_default();
     // A write to a deleted conversation would create its database again.
     if rows.is_empty() || shard.control().conversation(to.clone()).await.map_err(|error| error.to_string())?.is_none() {
-        return Ok(text.to_owned());
+        return Ok(message.renumbered(&numbers));
     }
-    let mut numbers = BTreeMap::new();
     for row in rows {
         shard.blobs().keep(&row.blob).await;
         let attachment = Unnumbered {
@@ -622,7 +623,7 @@ pub async fn carry(
         );
         numbers.insert(row.number, stored.number);
     }
-    Ok(conversation_attachments::renumbered(text, &numbers))
+    Ok(message.renumbered(&numbers))
 }
 
 /// An attachment's record before the conversation gives it its number.

@@ -73,46 +73,82 @@ impl FromStr for AttachmentNumber {
     }
 }
 
-/// The attachments a message to another agent names: those of each tag
-/// `<attachment id="a3" />` in `text`, with or without other attributes, on a
-/// line of its own, within one or in code.
-///
-/// A reply shows fewer (`shares::named_attachments`): an agent that asks
-/// another to look at a file writes its tag within a sentence.
-pub fn tagged(text: &str) -> BTreeSet<AttachmentNumber> {
-    tag_numbers(text).map(|(_, number)| number).collect()
+/// The attachment tags of one outgoing message. Choose the files and
+/// rewrite their numbers from the same, nonoverlapping spans.
+pub struct Tagged<'a> {
+    text: &'a str,
+    tags: Vec<Tag>,
 }
 
-/// `text` with the number in each tag that [`tagged`] reads replaced by the
-/// one `numbers` gives for it; a tag whose number it does not hold stays.
-pub fn renumbered(text: &str, numbers: &BTreeMap<AttachmentNumber, AttachmentNumber>) -> String {
-    let mut written = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (place, number) in tag_numbers(text) {
-        if let Some(number) = numbers.get(&number) {
-            written.push_str(&text[copied..place.start]);
-            written.push_str(&number.to_string());
-            copied = place.end;
+struct Tag {
+    span: Range<usize>,
+    /// Repeated IDs and overlapping tags have no single reference.
+    id: Option<(Range<usize>, AttachmentNumber)>,
+}
+
+/// A reply shows fewer tags (`shares::named_attachments`): a message to
+/// another agent can name a file within a sentence, with other attributes
+/// or even in code.
+pub fn tagged(text: &str) -> Tagged<'_> {
+    let mut tags: Vec<Tag> = Vec::new();
+    for (start, opening) in text.rmatch_indices("<attachment") {
+        let at = start + opening.len();
+        // Replacing a tag inside a quoted attribute can turn a malformed
+        // outer tag into a valid reference. Read from the right so we can
+        // also recognize that outer span with each inner tag opaque.
+        let Some(mut tag) = tag_at(text, start, at, &[]).or_else(|| {
+            tags.last()?;
+            tag_at(text, start, at, &tags)
+        }) else { continue };
+        while let Some(inner) = tags.last() && inner.span.start < tag.span.end {
+            tag.span.end = tag.span.end.max(inner.span.end);
+            tag.id = None;
+            tags.pop();
         }
+        tags.push(tag);
     }
-    written.push_str(&text[copied..]);
-    written
+    Tagged { text, tags }
 }
 
-/// The number each attachment tag in `text` names, and where it stands.
-fn tag_numbers(text: &str) -> impl Iterator<Item = (Range<usize>, AttachmentNumber)> {
-    text.match_indices("<attachment")
-        .filter_map(|(start, opening)| tag_number(text, start + opening.len()))
+impl Tagged<'_> {
+    /// The distinct files to look up in the sending conversation.
+    pub fn numbers(&self) -> BTreeSet<AttachmentNumber> {
+        self.tags.iter().filter_map(|tag| tag.id.as_ref().map(|(_, number)| *number)).collect()
+    }
+
+    /// A number not carried could name a different file at the destination,
+    /// even one uploaded later, so replace the whole tag on a miss.
+    pub fn renumbered(self, numbers: &BTreeMap<AttachmentNumber, AttachmentNumber>) -> String {
+        let mut written = String::with_capacity(self.text.len());
+        let mut copied = 0;
+        for tag in self.tags.into_iter().rev() {
+            if let Some((place, number)) = tag.id && let Some(number) = numbers.get(&number) {
+                written.push_str(&self.text[copied..place.start]);
+                written.push_str(&number.to_string());
+                copied = place.end;
+            } else {
+                written.push_str(&self.text[copied..tag.span.start]);
+                written.push_str("[Attachment unavailable]");
+                copied = tag.span.end;
+            }
+        }
+        written.push_str(&self.text[copied..]);
+        written
+    }
 }
 
-/// The number in the `id` of the tag whose attributes start at `at`; none
-/// when what stands there is no attachment's self-closing tag.
-fn tag_number(text: &str, mut at: usize) -> Option<(Range<usize>, AttachmentNumber)> {
+/// A message that must go on without any files.
+pub fn without_files(text: &str) -> String {
+    tagged(text).renumbered(&BTreeMap::new())
+}
+
+fn tag_at(text: &str, start: usize, mut at: usize, mut nested: &[Tag]) -> Option<Tag> {
     let mut id = None;
+    let mut repeated = false;
     loop {
         let rest = text[at..].trim_start();
-        if rest.starts_with("/>") {
-            return id;
+        if let Some(after) = rest.strip_prefix("/>") {
+            return Some(Tag { span: start..text.len() - after.len(), id: (!repeated).then_some(id?) });
         }
         // White space sets each attribute off.
         if rest.len() == text.len() - at {
@@ -120,11 +156,17 @@ fn tag_number(text: &str, mut at: usize) -> Option<(Range<usize>, AttachmentNumb
         }
         let name_end = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))?;
         let (name, rest) = rest.split_at(name_end);
-        let (value, rest) = rest.strip_prefix("=\"")?.split_once('"')?;
-        at = text.len() - rest.len();
+        let value = rest.strip_prefix("=\"")?;
+        let begin = text.len() - value.len();
+        let mut end = begin + value.find('"')?;
+        while let Some((inner, more)) = nested.split_last() && inner.span.start < end {
+            end = inner.span.end + text[inner.span.end..].find('"')?;
+            nested = more;
+        }
+        at = end + 1;
         if name == "id" {
-            let end = at - 1;
-            id = Some((end - value.len()..end, value.parse().ok()?));
+            repeated = id.is_some();
+            id = Some((begin..end, text[begin..end].parse().ok()?));
         }
     }
 }
@@ -186,7 +228,8 @@ pub struct StoredAttachment {
 }
 
 /// Writes `rows` in `transaction`, the caller's, which gives their numbers
-/// or copies them; a number that has a row keeps it.
+/// or copies them. A retried fork can meet its previous copy, but a number
+/// that doesn't name the expected blob isn't a successful write.
 pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Result<(), StorageError> {
     let mut insert = transaction.prepare_cached(
         "INSERT INTO attachments (number, name, media_type, size, width, height, blob, node_id, source_device, source_path)
@@ -194,7 +237,7 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
          ON CONFLICT (number) DO NOTHING",
     )?;
     for StoredAttachment { row, node } in rows {
-        insert.execute(params![
+        let written = insert.execute(params![
             column(row.number.0),
             row.name,
             row.media_type,
@@ -206,6 +249,13 @@ pub fn insert(transaction: &Transaction<'_>, rows: &[StoredAttachment]) -> Resul
             row.source.as_ref().map(|source| source.device.as_str()),
             row.source.as_ref().map(|source| source.path.as_str()),
         ])?;
+        if written == 0 && read(transaction, row.number)?.is_none_or(|stored| stored.blob != row.blob) {
+            return Err(StorageError::Corrupt {
+                table: TABLE,
+                column: "number",
+                reason: format!("{} does not name the file being stored", row.number),
+            });
+        }
     }
     Ok(())
 }

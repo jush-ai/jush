@@ -37,7 +37,6 @@
     "askSideQuestion": "Frage konnte nicht gestellt werden",
     "sendFollowUp": "Nachfrage konnte nicht gesendet werden",
     "retrySideQuestion": "Wiederholen nicht möglich",
-    "stopSideQuestion": "Stoppen nicht möglich",
     "deleteSideQuestion": "Löschen nicht möglich",
     "foldSideQuestion": "Nebenfrage konnte nicht geändert werden"
   },

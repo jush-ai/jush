@@ -13,6 +13,7 @@ use jush_web_api_protocol::ids::{ConversationId, UserId};
 use super::StorageError;
 use super::columns::decode;
 use super::control::ControlService;
+use super::delegation::Assignments;
 
 /// A conversation a shutdown marked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,13 @@ pub struct InterruptedTurn {
     pub conversation: ConversationId,
     /// Its root's turn ran; false when only its subagents worked.
     pub root: bool,
+}
+
+impl Assignments<'_> {
+    /// A mark belongs to the same conversation as the work it keeps alive.
+    pub async fn marked(&self, user: UserId) -> Result<Vec<ConversationId>, StorageError> {
+        Ok(self.0.interrupted_turns(user).await?.into_iter().map(|mark| mark.conversation).collect())
+    }
 }
 
 impl ControlService {

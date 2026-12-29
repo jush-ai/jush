@@ -16,6 +16,8 @@ mod from_0_1_65_dev_jush;
 mod from_0_1_65_dev_comments_on;
 mod from_0_1_65_dev_subagent_web_search;
 mod from_0_1_65_dev_skydive;
+mod from_0_3_6564;
+mod from_0_3_6564_dev_jobs;
 
 pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
@@ -68,5 +70,13 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_1_65_dev_skydive.sql"),
         migration: from_0_1_65_dev_skydive::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564.sql"),
+        migration: from_0_3_6564::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6564_dev_jobs.sql"),
+        migration: from_0_3_6564_dev_jobs::MIGRATION,
     },
 ];

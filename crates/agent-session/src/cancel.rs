@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use jush_shared_types::QueuedMessage;
 
-use super::TurnError;
+use super::{SessionShared, TurnError};
 
 /// Why an action was stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +54,8 @@ pub(crate) struct TurnCancel {
     /// The first reason wins.
     reason: RefCell<Option<CancelReason>>,
     /// Set once the action recorded how it ended: whether another `abort`
-    /// would stop something then.
-    recorded: watch::Sender<Option<bool>>,
+    /// would stop something then, and the stop's place in the save order.
+    recorded: watch::Sender<Option<(bool, u64)>>,
     /// The message the stop gave back, once it recorded the stop.
     given_back: RefCell<Option<QueuedMessage>>,
 }
@@ -118,19 +118,18 @@ impl TurnCancel {
 
     /// The action recorded how it ended; `can_abort_again` says whether
     /// another `abort` would stop something at that moment.
-    pub(crate) fn acknowledge(&self, can_abort_again: bool) {
-        self.recorded.send_replace(Some(can_abort_again));
+    pub(crate) fn acknowledge(&self, session: &SessionShared, can_abort_again: bool) {
+        let position = if self.is_cancelled() { session.core.borrow_mut().persist.stopped() } else { 0 };
+        self.recorded.send_replace(Some((can_abort_again, position)));
     }
 
     /// Waits until the action recorded how it ended, and answers whether
     /// another `abort` would then have stopped something.
-    pub(crate) async fn recorded(&self) -> bool {
+    pub(crate) async fn recorded(&self) -> (bool, u64) {
         let mut recorded = self.recorded.subscribe();
         // The sender lives in `self`, which outlives this wait, so the wait
         // ends only when the action acknowledged.
-        match recorded.wait_for(Option::is_some).await {
-            Ok(again) => *again == Some(true),
-            Err(_) => false,
-        }
+        recorded.wait_for(Option::is_some).await.expect("the action holds the sender")
+            .expect("the action recorded the stop")
     }
 }

@@ -644,6 +644,18 @@ impl Devices {
         self.slot(device).rest()
     }
 
+    /// Work due at startup can precede the first hello after a crash,
+    /// when no clean shutdown recorded the device. Do not extend a later
+    /// disconnection or count an unseen device as online on the page.
+    pub fn reconnect_wait(&self, device: &DeviceId) -> Option<Duration> {
+        let slot = self.slot(device);
+        if slot.identity().is_none() {
+            self.returning.until.checked_duration_since(Instant::now())
+        } else {
+            slot.rest()
+        }
+    }
+
     /// Resolves once `device`'s runner is connected, or after `rest`, the
     /// rest of the wait `returning` answered, whichever comes first.
     pub async fn returned(&self, device: &DeviceId, rest: Duration) {

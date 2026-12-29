@@ -1,6 +1,7 @@
 import { toRaw } from 'vue'
 import { defineStore } from 'pinia'
 import { reportError } from '@jush-ai/web-ui/infra/errors'
+import { reportStopFailure } from '@jush-ai/web-ui/agent/stop-failure'
 import type { ClientContent } from '@jush-ai/protocol'
 import type { DraftMessage, MessageFiles } from '@jush-ai/web-ui/agent/comments/comments'
 import type { NewSideQuestion, ReplyAsking, ShownSideQuestion } from '@jush-ai/web-ui/agent/comments/asks'
@@ -212,7 +213,7 @@ export const useSideQuestions = defineStore('sideQuestions', () => {
       try {
         await stopSideQuestion(conversation.id, id)
       } catch (error) {
-        reportError(t('failures.stopSideQuestion'), error, { site: 'failures.stopSideQuestion', conversation: conversation.id, userVisible: true })
+        reportStopFailure(error, conversation.id)
       }
     })
   }
