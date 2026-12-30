@@ -12,13 +12,13 @@
 //! touches no transcript row. The work's tabs are the
 //! entry's, so the page draws the work as soon as the conversation is listed.
 //!
-//! The persisted facts come from a read-only connection, so listing hundreds of
-//! conversations takes no writer from a running one.
+//! The store shares just the saved facts a list needs. A live tree, its
+//! children, and a pending resume can all change without a checkpoint.
 
 use jush_backend_database::StorageError;
 use jush_backend_database::columns::decode;
 use jush_backend_database::conversation_index::ConversationRecord;
-use jush_backend_database::tree::{self, EndedTurn, SummaryFacts, Terminal};
+use jush_backend_database::tree::{self, EndedTurn, ListFacts, SummaryFacts, Terminal};
 use jush_shared_types::{ModelSelection, SessionPhase};
 use jush_web_api_protocol::conversations::{
     ConversationMetadata, ConversationShares, ConversationStatus, ConversationSummary, EndedCommand, LastTurn, ModelSettings,
@@ -71,7 +71,7 @@ impl Shard {
 
     /// Where the conversation `id` stands, as its sidebar row shows it, and
     /// what its summary reads of its database.
-    async fn standing(&self, id: &ConversationId) -> (ConversationStatus, SummaryFacts) {
+    async fn standing(&self, id: &ConversationId) -> (ConversationStatus, ListFacts) {
         let has_live_children = self.has_live_children(id).await;
         let live = match self.agent().tree(&root_of(id)) {
             Some(tree) => Some((
@@ -84,9 +84,9 @@ impl Shard {
             None if has_live_children => Some((LiveRun::of(true, true), SessionPhase::Idle)),
             None => None,
         };
-        let facts = self.summary_facts(id).await;
+        let facts = readable_facts(id, self.services().conversations.list_facts(id).await);
         let resuming = self.restart_resumes().contains(id);
-        (status(live, resuming, &facts), facts)
+        (status(live, resuming, facts), facts)
     }
 
     /// Where the conversation `id` stands, as its sidebar row shows it.
@@ -246,27 +246,24 @@ impl Shard {
         }
     }
 
-    /// The facts of the conversation `id`'s checkpoint an entry and its
-    /// metadata show.
-    ///
-    /// A conversation whose database cannot be opened, as one a build that
-    /// does not know its schema made, is shown without its facts: it alone
-    /// fails to open, and the user's other conversations and pages work on
-    /// (`crates/backend-database/src/lib.rs`).
+    /// Reads the full checkpoint facts for the metadata and attachment cursors.
     pub(crate) async fn summary_facts(&self, id: &ConversationId) -> SummaryFacts {
-        match self.services().conversations.read(id, tree::summary).await {
-            Ok(facts) => facts.unwrap_or(SummaryFacts::EMPTY),
-            Err(error) => {
-                tracing::error!(
-                    event = "conversation_summary.read_failed",
-                    conversation = %id,
-                    error = &error as &dyn std::error::Error,
-                    "a conversation's database could not be read for its summary"
-                );
-                SummaryFacts::EMPTY
-            }
-        }
+        readable_facts(id, self.services().conversations.read(id, tree::summary).await)
     }
+}
+
+/// A database this build cannot read leaves only its conversation without
+/// facts. The fallback belongs to this response, not to the store.
+fn readable_facts<T: From<SummaryFacts>>(id: &ConversationId, read: Result<Option<T>, impl std::error::Error + 'static>) -> T {
+    read.unwrap_or_else(|error| {
+        tracing::error!(
+            event = "conversation_summary.read_failed",
+            conversation = %id,
+            error = &error as &dyn std::error::Error,
+            "a conversation's database could not be read for its summary"
+        );
+        None
+    }).unwrap_or_else(|| SummaryFacts::EMPTY.into())
 }
 
 /// The work `read` gives, or an empty one when the conversation's stored
@@ -335,7 +332,7 @@ impl LiveRun {
 /// restart interrupted; interrupted when its checkpoint was saved in a turn
 /// and no tree is live; else what its latest terminal block says. `live` is
 /// how the live tree runs, and its root's phase.
-fn status(live: Option<(LiveRun, SessionPhase)>, resuming: bool, facts: &SummaryFacts) -> ConversationStatus {
+fn status(live: Option<(LiveRun, SessionPhase)>, resuming: bool, facts: ListFacts) -> ConversationStatus {
     match live {
         Some((LiveRun::Working, SessionPhase::Compacting)) => return ConversationStatus::Compacting,
         Some((LiveRun::Working, _)) => return ConversationStatus::Running,
