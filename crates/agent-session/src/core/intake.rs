@@ -234,8 +234,9 @@ impl SessionShared {
     /// A stop can commit while a response streams, before the session gets
     /// its cancellation. A failed read authorizes neither use nor withdrawal.
     async fn check_replies(&self, cancel: &TurnCancel) -> Result<(), TurnError> {
-        if !self.read(|core| core.inputs.has_scoped_reply()) { return Ok(()) }
-        self.retry_check(&cancel.child_token()).await;
+        if self.read(|core| core.inputs.has_scoped_reply()) {
+            self.retry_check(&cancel.child_token()).await;
+        }
         cancel.check()
     }
 

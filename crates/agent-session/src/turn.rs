@@ -539,12 +539,8 @@ async fn stream(
                     );
                 });
             }
-            let report = ErrorReport::from(&failure);
-            s.update(|core| {
-                core.set_last_failure_retry_after(failure.retry_after);
-                core.record_failure(&report);
-            });
-            return Err(TurnError::Failed(Box::new(report)));
+            s.update(|core| core.set_last_failure_retry_after(failure.retry_after));
+            return Err(TurnError::Failed(Box::new(ErrorReport::from(&failure))));
         }
         let unwound_blocks = s.read(|core| core.transcript.len().saturating_sub(start));
         drop_attempt(s, start).await?;
@@ -807,14 +803,8 @@ pub(super) async fn system_prompt(
     model: &ModelSelection,
     cancel: &TurnCancel,
 ) -> Result<SystemPrompt, TurnError> {
-    match cancel.guard(s.runtime.system_prompt(model)).await? {
-        Ok(prompt) => Ok(prompt),
-        Err(message) => {
-            let report = ErrorReport::agent(AgentCode::PromptUnavailable, message);
-            s.update(|core| core.record_failure(&report));
-            Err(TurnError::Failed(Box::new(report)))
-        }
-    }
+    cancel.guard(s.runtime.system_prompt(model)).await?
+        .map_err(|message| TurnError::refused(AgentCode::PromptUnavailable, message))
 }
 
 /// Applies a run's events as they arrive.
