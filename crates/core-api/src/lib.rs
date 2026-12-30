@@ -16,6 +16,16 @@
 //! through the lookup the vault already uses. The mount decides who calls;
 //! a route decides only what the caller's core does.
 
+/// Both the backend and the standalone core run a SQLite writer for each
+/// open conversation. Much of what one thread allocates another frees.
+/// Zig's musl allocator keeps small blocks mapped and searches only two
+/// lists for free blocks before mapping more. Use the same allocator for
+/// both processes, including SQLite's `malloc`, so they can reuse and
+/// release memory as conversations close.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // The text of the pages the routes render, one catalogue per language.
 rust_i18n::i18n!("locales", fallback = "en");
 

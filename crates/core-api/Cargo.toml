@@ -89,3 +89,8 @@ typed-path = "0.12"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
 rust-i18n = "4.2.4"
+
+# The allocator also serves SQLite. Leave background threads off: the
+# allocator does not support them on musl.
+[target.'cfg(target_env = "musl")'.dependencies]
+tikv-jemallocator = { version = "0.6", default-features = false, features = ["unprefixed_malloc_on_supported_platforms"] }
