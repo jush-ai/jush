@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use jush_agent_store::{AgentTreeStore, RunningCommand, SessionStore, StoredCommand, StoredOutput, Switched};
 use jush_agent_store::{
@@ -44,7 +45,7 @@ use jush_agent_store::media::block_blobs;
 use crate::path::{self, PATH_LENGTH, PATH_ROWS, POSITION, Path, RUN_NODE, Segment};
 use crate::shares;
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter};
 
 use super::StorageError;
 use super::columns::{count, decode, instant, integer, json, to_json};
@@ -133,6 +134,12 @@ enum Prefix<'a> {
     Shared(&'a StoredPrefix),
 }
 
+/// Take the write lock before reading the path. Upgrading a read snapshot
+/// in WAL mode can fail with SQLITE_BUSY without waiting for the writer.
+fn write_transaction(connection: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    connection.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 /// The node `record` with its first checkpoint `initial` in one
 /// transaction, after the rows of `prefix`.
 fn create_in(
@@ -142,7 +149,11 @@ fn create_in(
     initial: &CheckpointUpdate,
     completions: &[CompletionId],
 ) -> Result<Result<Option<TranscriptChange>, StoreError>, StorageError> {
-    let transaction = connection.transaction()?;
+    let transaction = match prefix {
+        // BEGIN IMMEDIATE would also take a write lock on the attached source.
+        Prefix::Copied("source", _) => connection.transaction()?,
+        _ => write_transaction(connection)?,
+    };
     if node_by_id(&transaction, &record.id)?.is_some() {
         return Ok(Err(StoreError::Failed(format!("node {} already exists", record.id))));
     }
@@ -481,7 +492,7 @@ impl AgentTreeStore for SqliteTreeStore {
             let changed = self
                 .db
                 .call(move |connection| {
-                    let transaction = connection.transaction()?;
+                    let transaction = write_transaction(connection)?;
                     let named: Vec<i64> = transaction
                         .prepare(
                             "SELECT DISTINCT named.content FROM blocks JOIN block_contents AS named ON named.record = blocks.record
@@ -519,7 +530,7 @@ impl AgentTreeStore for SqliteTreeStore {
             let found = self
                 .db
                 .call(move |connection| {
-                    let transaction = connection.transaction()?;
+                    let transaction = write_transaction(connection)?;
                     let Some(state) = node_state(&transaction, &node)? else {
                         return Ok(false);
                     };
@@ -709,10 +720,11 @@ impl SessionStore for SqliteSessionStore {
         let node = self.node.clone();
         Box::pin(async move {
             let completions = update.carried_completions()?;
+            let started = Instant::now();
             let change = self
                 .db
                 .call(move |connection| {
-                    let transaction = connection.transaction()?;
+                    let transaction = write_transaction(connection)?;
                     let before = node_version_of(&transaction, &node)?;
                     if let Err(refused) =
                         write_checkpoint(&transaction, &node, &update, &completions)?
@@ -729,6 +741,18 @@ impl SessionStore for SqliteSessionStore {
                     Ok(Ok(change))
                 })
                 .await
+                .inspect_err(|error| {
+                    if let StorageError::Sqlite(error) = error {
+                        tracing::warn!(
+                            event = "checkpoint.save_failed",
+                            node = %self.node,
+                            ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            sqlite_code = error.sqlite_extended_error_code(),
+                            %error,
+                            "SQLite could not save a checkpoint"
+                        );
+                    }
+                })
                 .map_err(store_error)??;
             (self.saved)(&self.node, change);
             Ok(())
@@ -872,7 +896,7 @@ impl SessionStore for SqliteSessionStore {
             let switched = self
                 .db
                 .call(move |connection| {
-                    let transaction = connection.transaction()?;
+                    let transaction = write_transaction(connection)?;
                     let before = node_version_of(&transaction, &node)?;
                     let mut path = Path::read(&transaction, node.as_str())?;
                     let Some(at) = path.switch(&transaction, count(position), version)? else {
