@@ -20,7 +20,7 @@ mod moves;
 mod resumed;
 mod uploads;
 
-pub use moves::{Carried, PairPlace, PipeChannel, PipePairs};
+pub use moves::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
 pub use uploads::{UPLOADS_AT_ONCE, UploadBody, causes};
 
 use bytes::Bytes;
@@ -285,6 +285,7 @@ impl PipeClient {
             pairs: self.pairs(),
             sink: &mut sink,
             path,
+            carried: CarriedBytes::default(),
         }
         .run(body);
         // The backend's close, which says how the pipe ended, and its word of
@@ -414,6 +415,40 @@ struct Sending<'a> {
     sink: &'a mut watch::Receiver<Option<wire::PipeSink>>,
     /// Where each way the bytes go is said.
     path: Option<watch::Sender<PipePath>>,
+    carried: CarriedBytes,
+}
+
+/// The pipe's bytes each way carried, as they go on the wire: after the
+/// blocks' encoding, without framing.
+#[derive(Default)]
+struct CarriedBytes {
+    relay: u64,
+    direct: u64,
+    /// Those of `relay` that a channel carried first and lost before the
+    /// sink confirmed them.
+    resent: u64,
+}
+
+/// Says how a pipe between two devices that may talk directly went, however
+/// it ended: only such a pipe has its sink named.
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        let CarriedBytes { relay, direct, resent } = self.carried;
+        if relay + direct == 0 {
+            return;
+        }
+        if let Some(sink) = &*self.sink.borrow() {
+            tracing::info!(
+                event = "pipe.carried",
+                pipe = %self.pipe,
+                sink = %sink.sink,
+                relay_bytes = relay,
+                direct_bytes = direct,
+                resent_bytes = resent,
+                "a pipe between two devices stopped sending"
+            );
+        }
+    }
 }
 
 /// Where a stream pipe's source sends.
@@ -452,7 +487,7 @@ impl Sending<'_> {
                 Sink,
                 Placed(Box<dyn PairPlace>),
                 Ready(bool),
-                Granted(Result<(), moves::LeftChannel>),
+                Taken(Result<(), moves::LeftChannel>),
                 Pairs,
             }
             if let (Way::Relay, Some(place), None, true) = (&way, &place, &readying, pairs_live) {
@@ -464,9 +499,9 @@ impl Sending<'_> {
                 }));
             }
             let heard = {
-                let granted = async {
+                let taking = async {
                     match &mut way {
-                        Way::Direct(source) => source.granted().await,
+                        Way::Direct(source) => source.taken().await,
                         Way::Relay => std::future::pending().await,
                     }
                 };
@@ -481,7 +516,7 @@ impl Sending<'_> {
                     }
                     placed = async { placing.as_mut().expect("placing").await }, if placing.is_some() => Heard::Placed(placed),
                     ready = async { readying.as_mut().expect("readying").await }, if readying.is_some() => Heard::Ready(ready),
-                    granted = granted => Heard::Granted(granted),
+                    taken = taking => Heard::Taken(taken),
                     changed = self.pairs.changed(), if pairs_watched => {
                         if changed.is_err() {
                             pairs_watched = false;
@@ -504,10 +539,13 @@ impl Sending<'_> {
                     match &mut way {
                         Way::Relay => self.binary(bytes).await?,
                         Way::Direct(source) => {
+                            let length = bytes.len() as u64;
                             if let Err(left) = source.send(bytes).await {
                                 self.relay(left, place.as_deref()).await?;
                                 way = Way::Relay;
                                 direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
+                            } else {
+                                self.carried.direct += length;
                             }
                         }
                     }
@@ -558,8 +596,8 @@ impl Sending<'_> {
                         None => direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE,
                     }
                 }
-                Heard::Granted(Ok(())) => {}
-                Heard::Granted(Err(left)) => {
+                Heard::Taken(Ok(())) => {}
+                Heard::Taken(Err(left)) => {
                     self.relay(left, place.as_deref()).await?;
                     way = Way::Relay;
                     direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
@@ -579,6 +617,7 @@ impl Sending<'_> {
         for start in (0..bytes.len()).step_by(wire::STREAM_PIPE_MESSAGE_BYTES) {
             let end = (start + wire::STREAM_PIPE_MESSAGE_BYTES).min(bytes.len());
             self.socket.binary(bytes.slice(start..end)).await?;
+            self.carried.relay += (end - start) as u64;
         }
         Ok(())
     }
@@ -600,7 +639,9 @@ impl Sending<'_> {
         }
         self.moved(PipePath::Relay, left.at).await?;
         for bytes in left.again {
+            let length = bytes.len() as u64;
             self.binary(bytes).await?;
+            self.carried.resent += length;
         }
         Ok(())
     }

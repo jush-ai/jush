@@ -4,12 +4,13 @@
 //! - The Listen On runner opens the channel with the forward's header.
 //! - The Connect To runner connects to the forward's address.
 //! - Each side carries its TCP connection's bytes both ways.
-//! - A side whose program ended its writing says `{ end: true }`, and the other
-//!   ends its own writing to its program, as TCP's half-close does.
+//! - A side whose program ended its writing ends its half of the channel, and
+//!   the other ends its own writing to its program, as TCP's half-close does.
+//! - A side whose connection broke resets its half, and the other's breaks too.
 //! - The channel closes once both sides have ended.
 
 use bytes::BytesMut;
-use jush_runner_protocol::direct::{MESSAGE_BYTES, WriteEnd};
+use jush_runner_protocol::direct::MESSAGE_BYTES;
 use jush_runner_protocol::forward::DEADLINE;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -19,7 +20,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
 
-use crate::operation::{Input, Operations, Output};
+use crate::operation::Operations;
 use crate::pair_channel::PairChannel;
 
 /// The one line a forwarded connection ends with, written when it is
@@ -67,22 +68,22 @@ impl PairChannel {
     /// Carries `tcp`'s bytes both ways, as a forwarded connection's channel, until both sides ended, either side
     /// failed or the channel went; then the channel closes.
     pub async fn splice(self, tcp: TcpStream) {
-        let Self {
-            mut input,
-            output,
-            took,
-            cancel,
-            abort,
-            granted: _,
-        } = self;
         // A connection that ends otherwise than by both sides' clean end,
-        // here or by its caller going, closes its channel at once, rather
-        // than once what it holds drained, which a program that stopped
+        // here or by its caller going, resets its channel as it is dropped,
+        // rather than once what it holds drained, which a program that stopped
         // reading never lets happen.
-        let aborting = abort.drop_guard();
+        let Self {
+            mut sending,
+            mut receiving,
+            counted: _counted,
+        } = self;
         let ending = Ending::new();
         let ending = &ending;
         let (mut reader, mut writer) = tcp.into_split();
+        // It says after this side's end that everything arrived. Before it, the
+        // other side stopped, which is noticed while this side's program is
+        // quiet too.
+        let arriving = sending.arrived();
         let reading = async {
             let mut buffer = BytesMut::with_capacity(MESSAGE_BYTES);
             loop {
@@ -90,8 +91,7 @@ impl PairChannel {
                 let read = reader.read_buf(&mut buffer).await;
                 match read {
                     Ok(0) => {
-                        let end = serde_json::to_string(&WriteEnd { end: true }).expect("an end serializes");
-                        let sent = output.send(Output::Text(end)).await.is_ok();
+                        let sent = sending.end();
                         if !sent {
                             ending.ended("failed", "channel_closed");
                         }
@@ -100,7 +100,7 @@ impl PairChannel {
                     Ok(_) => {
                         let chunk = buffer.split().freeze();
                         let bytes = chunk.len() as u64;
-                        if output.send(Output::Binary(chunk)).await.is_err() {
+                        if sending.write(chunk).await.is_err() {
                             ending.ended("failed", "channel_closed");
                             return false;
                         }
@@ -119,9 +119,9 @@ impl PairChannel {
             }
         };
         let writing = async {
-            while let Some(message) = input.recv().await {
-                match message {
-                    Input::Bytes(bytes) => {
+            loop {
+                match receiving.read_chunk(MESSAGE_BYTES).await {
+                    Ok(Some(bytes)) => {
                         if let Err(error) = writer.write_all(&bytes).await {
                             tracing::debug!(
                                 event = "forwarded_connection.write_failed",
@@ -132,25 +132,37 @@ impl PairChannel {
                             return false;
                         }
                         ending.bytes_out.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                        took.report(bytes.len());
                     }
-                    Input::End => {
+                    Ok(None) => {
                         // A program that went already needs no end.
                         let _ = writer.shutdown().await;
                         return true;
                     }
-                    Input::Watch(_) | Input::Watched(_) => {}
+                    // The channel went before the other side ended its writing.
+                    Err(_) => {
+                        ending.ended("failed", "channel_closed");
+                        return false;
+                    }
                 }
             }
-            // The channel went before the other side ended its writing.
-            ending.ended("failed", "channel_closed");
-            false
         };
-        tokio::pin!(reading, writing);
-        let (mut read, mut written) = (false, false);
-        while !(read && written) {
+        tokio::pin!(reading, writing, arriving);
+        // The channel counts until what this side sent arrived: a peer that
+        // carries none closes, and what is on its way would go with it.
+        let (mut read, mut written, mut arrived) = (false, false, None);
+        while !(read && written && arrived.is_some()) {
             tokio::select! {
-                () = cancel.cancelled() => return,
+                all = &mut arriving, if arrived.is_none() => {
+                    if !all {
+                        ending.ended("failed", "channel_closed");
+                    }
+                    if !read {
+                        return;
+                    }
+                    // What came before the peer ended, which may be all, is
+                    // still written to this side's program.
+                    arrived = Some(all);
+                }
                 ended = &mut reading, if !read => {
                     if !ended {
                         return;
@@ -165,8 +177,9 @@ impl PairChannel {
                 }
             }
         }
-        ending.ended("completed", "both_ended");
-        aborting.disarm();
+        if arrived == Some(true) {
+            ending.ended("completed", "both_ended");
+        }
     }
 }
 
@@ -208,9 +221,8 @@ pub(crate) async fn serve(
     channel: PairChannel,
 ) {
     // A channel that goes while the target is connected to ends the try.
-    let gone = channel.cancel.clone();
     let connected = tokio::select! {
-        () = gone.cancelled() => return,
+        _ = channel.sending.arrived() => return,
         connected = operations.forward(forward, from) => connected,
     };
     match connected {

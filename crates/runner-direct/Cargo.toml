@@ -14,6 +14,9 @@ bench = false
 [dependencies]
 jush-live-view-protocol = { path = "../live-view-protocol" }
 jush-runner-protocol = { path = "../runner-protocol" }
+# The digest of a pair's keys and the keys themselves, from the one provider
+# the workspace builds.
+aws-lc-rs = "1"
 bytes.workspace = true
 futures-util.workspace = true
 garde.workspace = true
@@ -21,8 +24,14 @@ garde.workspace = true
 # (`crates/runner-direct/src/lib.rs`): up, broadcast and
 # point-to-point, on every platform a runner runs on.
 if-addrs = "0.15"
+# QUIC between two runners, iroh's, with BBR version 3
+# (`crates/runner-direct/src/runner_peer.rs`).
+noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "runtime-tokio", "rustls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 serde.workspace = true
 serde_json.workspace = true
+# The size of a UDP socket's buffers.
+socket2 = "0.6"
 # WebRTC data channels, sans IO: ICE, DTLS and SCTP. Its aws-lc-rs crypto is
 # the one provider the workspace builds.
 thiserror.workspace = true
@@ -34,5 +43,6 @@ tracing.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-# An interface's type, which tells a tunnel on Windows (`addresses.rs`).
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Foundation"] }
+# An interface's type, which tells a tunnel on Windows (`addresses.rs`), and
+# the timers' resolution (`fine_timers.rs`).
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Foundation", "Win32_Media"] }

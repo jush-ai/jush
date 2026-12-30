@@ -33,7 +33,7 @@ pub const VIDEO_QUEUE_BYTES: usize = 2 * 1024 * 1024;
 /// peer holds sockets and a thread of the runner.
 pub const MAX_PEERS: usize = 8;
 /// The most channels one peer keeps open; another is refused with `busy`. A
-/// peer's channels share one SCTP association, whose streams are limited.
+/// page's peer's share one SCTP association, whose streams are limited.
 pub const MAX_CHANNELS: usize = 64;
 /// How long the page waits for a peer to connect, and the runner keeps one
 /// that has not.
@@ -223,6 +223,9 @@ pub struct Introduction {
 )]
 pub enum Introduced {
     Page {
+        /// The page's offer.
+        #[garde(length(min = 1))]
+        sdp: String,
         #[garde(dive)]
         page: Introduction,
         /// The page's peer for live views, whose association runs without
@@ -233,6 +236,9 @@ pub enum Introduced {
         live: bool,
     },
     Runner {
+        /// The offering runner's end of the peer.
+        #[garde(dive)]
+        end: crate::pairs::PairEnd,
         #[garde(length(min = 1))]
         device: String,
         /// The pair's route, which the answering runner may not have heard
@@ -241,6 +247,30 @@ pub enum Introduced {
         #[garde(skip)]
         route: crate::pairs::PairRoute,
     },
+}
+
+/// A runner's answer to an offer, to a page's in kind and to a runner's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PeerAnswer {
+    Page {
+        #[garde(length(min = 1))]
+        sdp: String,
+    },
+    Runner {
+        /// The answering runner's end of the peer.
+        #[garde(dive)]
+        end: crate::pairs::PairEnd,
+    },
+}
+
+/// A credit on a page's channel that grants it
+/// (`crates/runner-direct/src/channel.rs`): the receiver lets the sender send
+/// `grant` bytes more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub grant: u32,
 }
 
 /// Why a runner did not answer an offer.

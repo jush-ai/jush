@@ -291,7 +291,7 @@ pub async fn serve(
     // The pipes between two devices move to this connection's pairs while it
     // lasts.
     registered.pipes.set_pairs(Some(pairing.clone()));
-    let forwarding = crate::forward::Forwarding::new(listed, pairing.clone(), registered.pipes.clone());
+    let forwarding = crate::forward::Forwarding::new(listed, &pairing, registered.pipes.clone());
     let device_requests = crate::device_requests::DeviceRequests::new(
         registered.pipes.clone(),
         transport.control.clone(),
@@ -989,7 +989,6 @@ impl Owner<'_> {
             Inbound::DirectOffer {
                 id,
                 peer,
-                sdp,
                 introduction,
                 stun,
             } => {
@@ -1001,7 +1000,7 @@ impl Owner<'_> {
                     // this runner's own peer with it stands
                     // (`crates/runner-direct/src/pairs.rs`).
                     let runner = match &introduction {
-                        jush_runner_protocol::direct::Introduced::Runner { device, route } => Some((device.clone(), *route)),
+                        jush_runner_protocol::direct::Introduced::Runner { device, route, .. } => Some((device.clone(), *route)),
                         jush_runner_protocol::direct::Introduced::Page { .. } => None,
                     };
                     let answers = match (&runner, &pairing) {
@@ -1009,7 +1008,7 @@ impl Owner<'_> {
                         _ => true,
                     };
                     let answered = if answers {
-                        direct.offer(peer.clone(), sdp, introduction, stun).await
+                        direct.offer(peer.clone(), introduction, stun).await
                     } else {
                         Err(jush_runner_direct::Refused {
                             code: jush_runner_protocol::direct::OfferRefusal::Busy,
@@ -1020,11 +1019,11 @@ impl Owner<'_> {
                     // after it follow until the peer ends.
                     let (reply, mut candidates) = match answered {
                         Ok(answered) => {
-                            if let (Some((device, route)), Some(pairing)) = (&runner, &pairing) {
-                                pairing.adopt(device, *route, peer.clone(), answered.link);
+                            if let (Some((device, route)), Some(pairing), Some(link)) = (&runner, &pairing, answered.link) {
+                                pairing.adopt(device, *route, peer.clone(), link);
                             }
                             (
-                                wire::Outbound::DirectAnswer { id, sdp: answered.sdp },
+                                wire::Outbound::DirectAnswer { id, answer: answered.answer },
                                 Some(answered.candidates),
                             )
                         }

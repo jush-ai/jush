@@ -218,6 +218,7 @@ strip = true
 [patch.crates-io]
 chromiumoxide = { path = "vendor/chromiumoxide/chromiumoxide" }
 chromiumoxide_cdp = { path = "vendor/chromiumoxide/chromiumoxide_cdp" }
+noq-proto = { path = "vendor/noq/noq-proto" }
 sctp-proto = { path = "vendor/sctp-proto/sctp-proto" }
 str0m = { path = "vendor/str0m/str0m" }
 argmax = { path = "vendor/argmax/argmax" }

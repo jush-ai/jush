@@ -42,7 +42,8 @@ use jush_device_interface::{
     DeviceError, DeviceErrorKind, DeviceIdentity, DeviceKey, JobCaller, ProcessEnd, ProcessOutput,
     RpcError, RpcInvocation, RpcPort, SpawnError, SpawnErrorKind,
 };
-use jush_runner_protocol::direct::{DialRefusal, Introduced, OfferRefusal, StunUrl, WindowControl};
+use jush_runner_protocol::direct::{DialRefusal, Introduced, OfferRefusal, PeerAnswer, StunUrl, WindowControl};
+use jush_runner_protocol::pairs::PairEnd;
 use jush_runner_protocol::forward::{Forward, ForwardRunState};
 use jush_runner_protocol::wire::{LinkedWorktree, 
     self, ArtifactOwner, FileRead, FsResult, GitResult, DeviceArtifact, DeviceDownload, DeviceLogLine, Inbound, Outbound,
@@ -212,13 +213,13 @@ pub enum ForwardEvent {
     /// policy answers with [`Link::forward_opened`] under `id`.
     Open { id: String, forward: String },
     /// The runner asks to be introduced to `device`'s runner as peer
-    /// `peer` with its offer `sdp`; the policy answers with
+    /// `peer`, of which `end` is its own; the policy answers with
     /// [`Link::direct_dialed`] under `id`.
     Dial {
         id: String,
         peer: String,
         device: String,
-        sdp: String,
+        end: PairEnd,
     },
     /// The runner's peer `peer` with another runner ended.
     Closed { peer: String },
@@ -565,11 +566,11 @@ pub enum PeerEvent {
     Ping(u32),
 }
 
-/// What a runner said to a page's offer (`crates/runner-direct/src/lib.rs`).
+/// What a runner said to an offer (`crates/runner-direct/src/lib.rs`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DirectAnswer {
     /// The runner's answer, with its candidates.
-    Answer(String),
+    Answer(PeerAnswer),
     /// The runner did not answer, for this reason.
     Refused(OfferRefusal, String),
 }
@@ -1278,17 +1279,15 @@ impl Link {
     pub async fn direct_offer(
         &self,
         peer: &str,
-        sdp: String,
         introduction: Introduced,
         stun: Vec<StunUrl>,
     ) -> Result<DirectAnswer, DeviceError> {
         self.withdraw_controls(peer);
-        let page = matches!(&introduction, Introduced::Page { page, live: false } if page.peer == peer);
+        let page = matches!(&introduction, Introduced::Page { page, live: false, .. } if page.peer == peer);
         let answer = self
             .call(Expected::DirectOffer, |id| Inbound::DirectOffer {
                 id,
                 peer: peer.to_owned(),
-                sdp,
                 introduction,
                 stun,
             })
@@ -1366,10 +1365,11 @@ impl Link {
     }
 
     /// The other runner's answer to this runner's `direct_dial` under `id`,
-    /// or why the backend did not introduce them.
-    pub fn direct_dialed(&self, id: String, answered: Result<String, (DialRefusal, String)>) {
+    /// with the STUN servers this one asks, or why the backend did not
+    /// introduce them.
+    pub fn direct_dialed(&self, id: String, answered: Result<(PairEnd, Vec<StunUrl>), (DialRefusal, String)>) {
         let message = match answered {
-            Ok(sdp) => Inbound::DirectDialed { id, sdp },
+            Ok((end, stun)) => Inbound::DirectDialed { id, end, stun },
             Err((code, message)) => Inbound::DirectDialRefused { id, code, message },
         };
         self.post(&message);
@@ -1383,8 +1383,8 @@ impl Link {
 
     /// Tells the runner every forward it is an end of, and the STUN
     /// servers it asks when it offers a peer to another runner.
-    pub fn forwards(&self, forwards: Vec<Forward>, stun: Vec<StunUrl>) {
-        self.post(&Inbound::Forwards { forwards, stun });
+    pub fn forwards(&self, forwards: Vec<Forward>) {
+        self.post(&Inbound::Forwards { forwards });
     }
 
     /// Asks the runner to try `forward`'s port again.
@@ -1765,8 +1765,8 @@ impl Link {
                 self.0.pongs.send_replace(());
             }
             Outbound::Revoke {} => self.revoke(),
-            Outbound::DirectAnswer { id, sdp } => {
-                let answer = Answer::Direct(DirectAnswer::Answer(sdp));
+            Outbound::DirectAnswer { id, answer } => {
+                let answer = Answer::Direct(DirectAnswer::Answer(answer));
                 self.answer(&id, Expected::DirectOffer, answer);
             }
             Outbound::DirectControl { stream_id, peer, control } => self.direct_control(stream_id, peer, control),
@@ -1787,12 +1787,12 @@ impl Link {
                 id,
                 peer,
                 device,
-                sdp,
+                end,
             } => self.0.policy.forward_event(ForwardEvent::Dial {
                 id,
                 peer,
                 device,
-                sdp,
+                end,
             }),
             Outbound::DirectClosed { peer } => {
                 self.0.policy.forward_event(ForwardEvent::Closed { peer });

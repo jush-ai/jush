@@ -1,14 +1,55 @@
 //! Two runners of one user that talk directly (`crates/runner-direct/src/pairs.rs`):
-//! the pair's one WebRTC peer, which either runner may have offered and on
+//! the pair's one QUIC connection, which either runner may have offered and on
 //! which either opens channels, and what each channel carries: a forwarded
 //! connection (`crate::forward`), or a pipe's bytes between two moves
 //! (`crates/runner-protocol/src/wire/pipe_frames.rs`).
+//!
+//! A channel is one bidirectional stream. The runner that opened it writes its
+//! [`PairHeader`] first, as JSON behind its length in two bytes, most
+//! significant first. What follows depends on the header:
+//!
+//! - A forward's bytes go both ways, and each side's end is its half's end.
+//! - A pipe's bytes go from the opening runner. The other one writes back how
+//!   many it took so far, each time as eight bytes, most significant first.
+//! - A verdict has nothing after it, and the other runner ends its half once it
+//!   read it.
+//!
+//! A half that is reset, rather than ended, failed.
+//!
+//! The probes of a measurement (`crates/runner-direct/src/measure.rs`) go as
+//! datagrams: [`PROBE`] and the probe's id in four bytes, which the other
+//! runner sends back behind [`PROBE_ANSWER`].
 
 use std::time::Duration;
 
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+/// The first byte of a probe's datagram, and of its answer's.
+pub const PROBE: u8 = 0;
+pub const PROBE_ANSWER: u8 = 1;
+
+/// A runner's end of a peer with another runner, which the backend passes on
+/// with the offer or the answer: what the other needs to find it, and to know
+/// it by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PairEnd {
+    /// The ICE credentials its checks carry.
+    #[garde(length(min = 4, max = 256))]
+    pub ice_ufrag: String,
+    #[garde(length(min = 22, max = 256))]
+    pub ice_password: String,
+    /// The SHA-256 digest, in lowercase hex, of the public key it proves in
+    /// QUIC's handshake.
+    #[garde(pattern("^[0-9a-f]{64}$"))]
+    pub key: String,
+    /// The candidates it has already, as `candidate:` lines; the ones it finds
+    /// later follow on their own.
+    #[garde(inner(length(min = 1, max = crate::direct::CANDIDATE_CHARS)))]
+    pub candidates: Vec<String>,
+}
 
 /// How long a pair's peer stays once the last connection between the pair
 /// ended (`crates/runner-direct/src/pairs.rs`).
@@ -68,7 +109,7 @@ pub enum PairHeader {
         forward: String,
     },
     /// The bytes of pipe `pipe`, whose source is the opening runner, from
-    /// byte `at` on, until the channel's `{ end: true }`.
+    /// byte `at` on, until its half ends.
     Pipe {
         #[garde(length(min = 1))]
         pipe: String,
@@ -100,14 +141,4 @@ pub enum PairRoute {
     /// Directly once the peer connects, unmeasured: a device's route is
     /// Prefer P2P.
     Direct,
-}
-
-/// A credit on a channel that grants it (`crates/runner-direct/src/channel.rs`):
-/// the receiver lets the sender send `grant` bytes more. On a pipe's channel it
-/// also confirms that the receiver took them, which the sender then never sends
-/// again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    pub grant: u32,
 }

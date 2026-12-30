@@ -25,7 +25,7 @@ use axum::http::StatusCode;
 use jush_runner_client::{DirectAnswer, PeerEvent};
 use jush_backend_runners::command_context::{Reported, reported};
 use jush_backend_user_shard::shard::lane::{Lane, LaneClose, LaneEnd, LaneMessage, LaneReader};
-use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, Introduction, OfferRefusal};
+use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, Introduction, OfferRefusal, PeerAnswer};
 use jush_web_api_protocol::devices::{DeviceKind, DirectMessage, DirectPeer, DirectRequest, Unanswered};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, UserId};
@@ -366,7 +366,8 @@ impl Signaling {
                     color_scheme,
                 };
                 let link = shard.devices().link(&device)?;
-                let offer = link.direct_offer(&peer, sdp, Introduced::Page { page: introduction, live }, stun);
+                let introduced = Introduced::Page { sdp, page: introduction, live };
+                let offer = link.direct_offer(&peer, introduced, stun);
                 let answered = match tokio::time::timeout(ANSWER_TIMEOUT, offer).await {
                     Ok(Ok(answer)) => Ok(answer),
                     Ok(Err(_)) => return None,
@@ -379,7 +380,9 @@ impl Signaling {
             .flatten()?;
         let (answered, switched) = answered;
         let message = match answered {
-            Ok(DirectAnswer::Answer(sdp)) => DirectMessage::Answer { peer: which, sdp },
+            Ok(DirectAnswer::Answer(PeerAnswer::Page { sdp })) => DirectMessage::Answer { peer: which, sdp },
+            // An answer to a runner is none to a page.
+            Ok(DirectAnswer::Answer(PeerAnswer::Runner { .. })) => return None,
             Ok(DirectAnswer::Refused(code, _)) => {
                 // The runner's own words are not logged: its code says why.
                 let reason = match code {

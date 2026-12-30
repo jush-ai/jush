@@ -166,7 +166,7 @@ pub trait Operations: Send + Sync + 'static {
     /// this runner is, carrying its bytes from `at` on
     /// (`crates/runner-process/src/pipes/moves.rs`). A channel no reader of
     /// the pipe takes closes.
-    fn pipe(&self, from: String, pipe: String, at: u64, channel: crate::PairChannel);
+    fn pipe(&self, from: String, pipe: String, at: u64, channel: crate::PipeIn);
 }
 
 /// What the other side sends on a channel after its header.
@@ -187,7 +187,7 @@ pub(crate) enum Input {
 pub(crate) fn text_input(kind: crate::channel::Kind, data: &[u8]) -> Option<Input> {
     use crate::channel::Kind;
     match kind {
-        Kind::Write | Kind::Pair => serde_json::from_slice::<WriteEnd>(data)
+        Kind::Write => serde_json::from_slice::<WriteEnd>(data)
             .ok()
             .filter(|end| end.end)
             .map(|_| Input::End),

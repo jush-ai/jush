@@ -2,20 +2,22 @@
 //!
 //! The runner asks each STUN server the backend names, from each of the peer's
 //! sockets that can reach it, for the address the internet sees that socket at,
-//! and offers each new one to the page.
+//! and offers each new one to the other side.
 //!
 //! - A socket on `127.0.0.1` asks only a server on loopback, as a test's is. A
 //!   socket on the local network asks only a server off it.
 //! - A request goes again after 0.5, 1 and 2 seconds without an answer, then
 //!   the socket gives up on that server. The peer goes on with what it has.
+//!
+//! The requests go out through the peer, which owns its sockets.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use jush_runner_protocol::direct::StunUrl;
-use tokio::net::UdpSocket;
+use str0m::Candidate;
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 /// The waits before each resend of an unanswered request; after the last,
@@ -98,11 +100,31 @@ fn ipv4(value: &[u8], xor: bool) -> Option<SocketAddr> {
     Some(SocketAddr::from((std::net::Ipv4Addr::from(ip), port)))
 }
 
+/// A request for the peer to send, from its socket at `base` to `server`.
+#[derive(Clone)]
+pub(crate) struct Asking {
+    pub(crate) base: SocketAddr,
+    pub(crate) server: SocketAddr,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl Asking {
+    /// The request could not go. A route that is down now may be up at the
+    /// resend.
+    pub(crate) fn unsent(&self, error: &std::io::Error) {
+        tracing::debug!(
+            event = "stun.failed",
+            step = "send",
+            server = %self.server,
+            %error,
+            "a STUN request could not go"
+        );
+    }
+}
+
 /// One socket's request to one server, until it is answered or given up.
 struct Request {
-    socket: Arc<UdpSocket>,
-    server: SocketAddr,
-    bytes: Vec<u8>,
+    asking: Asking,
     /// How many resends went.
     resent: usize,
     next: Instant,
@@ -139,31 +161,35 @@ pub(crate) async fn resolve(servers: Vec<StunUrl>) -> Vec<SocketAddr> {
 }
 
 impl Gathering {
-    /// Sends a request from each of `sockets` to each of `servers` it can
-    /// reach.
-    pub(crate) async fn start(&mut self, servers: &[SocketAddr], sockets: &[Arc<UdpSocket>]) {
+    /// A request from each of the sockets at `bases` to each of `servers` it
+    /// can reach, to be sent now.
+    pub(crate) fn start(&mut self, servers: &[SocketAddr], bases: &[SocketAddr]) -> Vec<Asking> {
         let now = Instant::now();
-        for socket in sockets {
-            let Ok(base) = socket.local_addr() else {
-                continue;
-            };
+        let mut out = Vec::new();
+        for base in bases {
             for server in servers {
                 if base.ip().is_loopback() != server.ip().is_loopback() {
                     continue;
                 }
                 let mut id = TransId::default();
                 id.copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..12]);
-                let request = Request {
-                    socket: socket.clone(),
+                let asking = Asking {
+                    base: *base,
                     server: *server,
                     bytes: binding_request(&id),
-                    resent: 0,
-                    next: now + RESENDS[0],
                 };
-                send(&request).await;
-                self.pending.insert(id, request);
+                out.push(asking.clone());
+                self.pending.insert(
+                    id,
+                    Request {
+                        asking,
+                        resent: 0,
+                        next: now + RESENDS[0],
+                    },
+                );
             }
         }
+        out
     }
 
     /// When the next resend is due; none while nothing waits.
@@ -171,10 +197,11 @@ impl Gathering {
         self.pending.values().map(|request| request.next).min()
     }
 
-    /// Sends again each request whose wait passed, and gives up those that
-    /// waited the last time.
-    pub(crate) async fn resend(&mut self) {
+    /// Each request whose wait passed, to be sent again now; those that waited
+    /// the last time are given up.
+    pub(crate) fn resend(&mut self) -> Vec<Asking> {
         let now = Instant::now();
+        let mut out = Vec::new();
         let mut given_up = Vec::new();
         for (id, request) in &mut self.pending {
             if request.next > now {
@@ -184,7 +211,7 @@ impl Gathering {
             match RESENDS.get(request.resent) {
                 Some(wait) => {
                     request.next = now + *wait;
-                    send(request).await;
+                    out.push(request.asking.clone());
                 }
                 None => given_up.push(*id),
             }
@@ -194,11 +221,12 @@ impl Gathering {
                 tracing::debug!(
                     event = "stun.failed",
                     step = "no_answer",
-                    server = %request.server,
+                    server = %request.asking.server,
                     "a STUN server did not answer"
                 );
             }
         }
+        out
     }
 
     /// The address a server saw the socket at `destination` at, when
@@ -207,7 +235,7 @@ impl Gathering {
     pub(crate) fn answer(&mut self, destination: SocketAddr, contents: &[u8]) -> Option<SocketAddr> {
         let (id, mapped) = binding_success(contents)?;
         let request = self.pending.get(&id)?;
-        if request.socket.local_addr().ok() != Some(destination) {
+        if request.asking.base != destination {
             return None;
         }
         self.pending.remove(&id);
@@ -215,15 +243,33 @@ impl Gathering {
     }
 }
 
-async fn send(request: &Request) {
-    if let Err(error) = request.socket.send_to(&request.bytes, request.server).await {
-        // A route that is down now may be up at the resend.
-        tracing::debug!(
-            event = "stun.failed",
-            step = "send",
-            server = %request.server,
-            %error,
-            "a STUN request could not go"
-        );
+/// Offers the address a STUN server saw the socket at `base` at, `mapped`, to
+/// the other side when it is new: `add` gives it to the peer, which answers its
+/// line, or none for one it had. Whether the address is one ICE takes.
+pub(crate) fn offer_public(
+    mapped: SocketAddr,
+    base: SocketAddr,
+    found: &mpsc::UnboundedSender<String>,
+    add: impl FnOnce(Candidate) -> Option<String>,
+) -> bool {
+    match Candidate::server_reflexive(mapped, base, "udp") {
+        // A candidate the peer had already, such as the same address another
+        // server named, is not offered again.
+        Ok(candidate) => {
+            if let Some(line) = add(candidate) {
+                // A side that went no longer needs it.
+                let _ = found.send(line);
+            }
+            true
+        }
+        Err(error) => {
+            tracing::debug!(
+                event = "direct_address.not_offered",
+                address = %mapped,
+                %error,
+                "an address is not offered"
+            );
+            false
+        }
     }
 }

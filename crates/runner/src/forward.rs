@@ -23,7 +23,6 @@ use std::sync::Arc;
 use bytes::Bytes;
 use jush_runner_direct::{Pairs, Path, connect_target};
 use jush_runner_process::pipes::{PipeClient, report_pipe};
-use jush_runner_protocol::direct::StunUrl;
 use jush_runner_protocol::forward::{DEADLINE, Forward, ForwardRunState};
 use jush_runner_protocol::pairs::{PairHeader, PairReason};
 use jush_runner_protocol::wire::{Inbound, Outbound, PipePath, PipeRef};
@@ -71,7 +70,7 @@ pub struct Forwarding {
 }
 
 enum Event {
-    Forwards { forwards: Vec<Forward>, stun: Vec<StunUrl> },
+    Forwards(Vec<Forward>),
     Retry(String),
     Connect { forward: String, input: PipeRef, output: PipeRef },
     Counted { forward: String, direct: bool, opened: bool },
@@ -86,7 +85,7 @@ pub fn forward_list() -> (watch::Sender<Arc<Vec<Listed>>>, ForwardList) {
 impl Forwarding {
     /// The forwards of the connection whose pairs `pairing` keeps, with
     /// `pipes` for the relay; what the backend lists goes to `listed`.
-    pub fn new(listed: watch::Sender<Arc<Vec<Listed>>>, pairing: Arc<Pairing>, pipes: PipeClient) -> Self {
+    pub fn new(listed: watch::Sender<Arc<Vec<Listed>>>, pairing: &Pairing, pipes: PipeClient) -> Self {
         let (events, received) = mpsc::unbounded_channel();
         let replies = pairing.replies.clone();
         let serving = Serving {
@@ -97,7 +96,6 @@ impl Forwarding {
             pairs: pairing.pairs().clone(),
             backend: pairing.backend.clone(),
             replies: replies.clone(),
-            pairing,
             pipes,
             tasks: JoinSet::new(),
             generations: 0,
@@ -112,7 +110,7 @@ impl Forwarding {
     /// Takes a message of the backend's about forwards: whether it was one.
     pub fn handle(&self, message: Inbound) -> Result<(), Inbound> {
         let event = match message {
-            Inbound::Forwards { forwards, stun } => Event::Forwards { forwards, stun },
+            Inbound::Forwards { forwards } => Event::Forwards(forwards),
             Inbound::ForwardRetry { forward } => Event::Retry(forward),
             Inbound::ForwardConnect {
                 forward,
@@ -161,7 +159,6 @@ struct Serving {
     sender: mpsc::UnboundedSender<Event>,
     listed: watch::Sender<Arc<Vec<Listed>>>,
     listeners: HashMap<String, Listener>,
-    pairing: Arc<Pairing>,
     pairs: Arc<Pairs<RunnerDial>>,
     backend: Backend,
     replies: Replies,
@@ -200,7 +197,7 @@ impl Serving {
 
     async fn handle(&mut self, event: Event) {
         match event {
-            Event::Forwards { forwards, stun } => self.forwards(forwards, stun).await,
+            Event::Forwards(forwards) => self.forwards(forwards).await,
             Event::Retry(forward) => {
                 let in_use = self
                     .listeners
@@ -248,8 +245,7 @@ impl Serving {
     /// listens or connects, ends its generation, with its listener and its
     /// connections; a new one, or a new generation, listens; and the pairs
     /// whose other runner came online try a peer again.
-    async fn forwards(&mut self, forwards: Vec<Forward>, stun: Vec<StunUrl>) {
-        self.pairing.stun(stun);
+    async fn forwards(&mut self, forwards: Vec<Forward>) {
         let before = self.listed.borrow().clone();
         let mut listed = Vec::with_capacity(forwards.len());
         for forward in forwards {

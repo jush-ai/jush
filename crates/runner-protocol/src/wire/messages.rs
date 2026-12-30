@@ -874,14 +874,12 @@ pub enum Inbound {
     FsRenew {
         ids: Vec<String>,
     },
-    /// Introduces a page to the runner (`crates/runner-direct/src/lib.rs`): `sdp` is the page's offer for peer `peer`, which replaces
-    /// the peer of that id; `direct_answer` or `direct_refused` answers.
+    /// Introduces a page or another runner to the runner (`crates/runner-direct/src/lib.rs`), with its offer of peer `peer`,
+    /// which replaces the peer of that id; `direct_answer` or `direct_refused` answers.
     DirectOffer {
         id: String,
         #[garde(length(min = 1))]
         peer: String,
-        #[garde(length(min = 1))]
-        sdp: String,
         #[garde(dive)]
         introduction: crate::direct::Introduced,
         /// The STUN servers the runner asks, from its local network
@@ -925,8 +923,12 @@ pub enum Inbound {
     /// candidates; its later ones come as `direct_candidate`.
     DirectDialed {
         id: String,
-        #[garde(length(min = 1))]
-        sdp: String,
+        #[garde(dive)]
+        end: crate::pairs::PairEnd,
+        /// The STUN servers this runner asks now, as the other was told to with
+        /// the offer.
+        #[garde(length(max = crate::direct::MAX_STUN_URLS))]
+        stun: Vec<crate::direct::StunUrl>,
     },
     /// The backend did not introduce this runner to the other.
     DirectDialRefused {
@@ -940,10 +942,6 @@ pub enum Inbound {
     Forwards {
         #[garde(dive)]
         forwards: Vec<crate::forward::Forward>,
-        /// The STUN servers the runner asks, as a page's peer does, when it
-        /// offers a peer to another runner.
-        #[garde(length(max = crate::direct::MAX_STUN_URLS))]
-        stun: Vec<crate::direct::StunUrl>,
     },
     /// The directories of the projects on this runner's device, as the
     /// backend stores them, as the connection begins and whenever one is
@@ -1575,8 +1573,8 @@ pub enum Outbound {
     /// The runner's answer to a `direct_offer`, with its candidates.
     DirectAnswer {
         id: String,
-        #[garde(length(min = 1))]
-        sdp: String,
+        #[garde(dive)]
+        answer: crate::direct::PeerAnswer,
     },
     /// A candidate of peer `peer`'s that the runner found after its
     /// answer, such as the address a STUN server saw it at, for the page.
@@ -1642,8 +1640,8 @@ pub enum Outbound {
         peer: String,
         #[garde(length(min = 1))]
         device: String,
-        #[garde(length(min = 1))]
-        sdp: String,
+        #[garde(dive)]
+        end: crate::pairs::PairEnd,
     },
     /// This runner's probe of the relay path to the other runner of peer
     /// `peer`, which the backend introduced (`crates/runner-direct/src/measure.rs`):

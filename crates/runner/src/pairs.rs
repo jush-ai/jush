@@ -19,9 +19,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use bytes::Bytes;
 use jush_runner_direct::measure::{self, ProbedPath};
-use jush_runner_direct::{Dial, Direct, PairChannel, PairPeer, Pairs, PathGuard, PeerLink, Received};
-use jush_runner_process::pipes::{Carried, PairPlace, PipeChannel, PipePairs};
-use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal, StunUrl};
+use jush_runner_direct::{Dial, Direct, PairChannel, PairPeer, Pairs, PathGuard, PeerLink, PipeIn, PipeOut};
+use jush_runner_process::pipes::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
+use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal};
 use jush_runner_protocol::pairs::{PairHeader, PairReason, PairRoute};
 use jush_runner_protocol::wire::{self, Inbound, Outbound};
 use futures_util::future::BoxFuture;
@@ -146,17 +146,17 @@ struct Meetings {
 /// Where a pipe's channel and its reader meet.
 enum Meeting {
     /// The reader waits for the channel from the pipe's byte `at` on.
-    Reader { at: u64, reader: oneshot::Sender<RunnerPipeChannel> },
+    Reader { at: u64, reader: oneshot::Sender<RunnerSink> },
     /// The channel waits, under its number.
-    Channel(RunnerPipeChannel, u64),
+    Channel(RunnerSink, u64),
 }
 
 impl InboundPipes {
     /// The channel the runner of `from` opened for pipe `pipe` from byte
     /// `at`: its reader takes it, or it waits for one for as long as a peer
     /// takes to connect, and then closes.
-    pub fn arrived(&self, from: String, pipe: String, at: u64, channel: PairChannel, runtime: &tokio::runtime::Handle) {
-        let channel = RunnerPipeChannel::new(channel, at);
+    pub fn arrived(&self, from: String, pipe: String, at: u64, channel: PipeIn, runtime: &tokio::runtime::Handle) {
+        let channel = RunnerSink { channel, at };
         let key = (from, pipe);
         let mut meetings = self.0.lock().expect("the inbound pipes are whole");
         let channel = match meetings.waiting.remove(&key) {
@@ -190,7 +190,7 @@ impl InboundPipes {
 
     /// The channel the runner of `from` opens for pipe `pipe`'s bytes from
     /// `at` on, once it arrives.
-    fn accept(&self, from: String, pipe: String, at: u64) -> oneshot::Receiver<RunnerPipeChannel> {
+    fn accept(&self, from: String, pipe: String, at: u64) -> oneshot::Receiver<RunnerSink> {
         let (reader, accepted) = oneshot::channel();
         let key = (from, pipe);
         let mut meetings = self.0.lock().expect("the inbound pipes are whole");
@@ -213,11 +213,10 @@ impl InboundPipes {
     }
 }
 
-/// This connection's pairs: the peers, the STUN servers their offers ask,
-/// the backend's answers and the pipe channels waiting for their readers.
+/// This connection's pairs: the peers, the backend's answers and the pipe
+/// channels waiting for their readers.
 pub struct Pairing {
     pairs: Arc<Pairs<RunnerDial>>,
-    stun: watch::Sender<Vec<StunUrl>>,
     pub(crate) replies: Replies,
     pub(crate) backend: Backend,
     inbound: InboundPipes,
@@ -239,21 +238,18 @@ impl Pairing {
     ) -> Arc<Self> {
         let replies = Replies::default();
         let backend = Backend { control, closed };
-        let (stun, stunned) = watch::channel(Vec::new());
         let pongs = Pongs::default();
         let pairs = Pairs::new(
             RunnerDial {
                 direct: direct.clone(),
                 backend: backend.clone(),
                 replies: replies.clone(),
-                stun: stunned,
                 pongs: pongs.clone(),
             },
             own,
         );
         Arc::new(Self {
             pairs: Arc::new(pairs),
-            stun,
             replies,
             backend,
             inbound,
@@ -264,11 +260,6 @@ impl Pairing {
 
     pub(crate) fn pairs(&self) -> &Arc<Pairs<RunnerDial>> {
         &self.pairs
-    }
-
-    /// The STUN servers the backend names, which this runner's offers ask.
-    pub fn stun(&self, stun: Vec<StunUrl>) {
-        self.stun.send_replace(stun);
     }
 
     /// Whether this runner answers the runner of `device`'s offer of a peer.
@@ -329,13 +320,13 @@ impl PipePairs for Pairing {
         })
     }
 
-    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn PipeChannel>>> {
+    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>> {
         let accepted = self.inbound.accept(device, pipe, at);
         Box::pin(async move {
             accepted
                 .await
                 .ok()
-                .map(|channel| Box::new(channel) as Box<dyn PipeChannel>)
+                .map(|channel| Box::new(channel) as Box<dyn SinkChannel>)
         })
     }
 }
@@ -362,14 +353,14 @@ impl PairPlace for RunnerPlace {
         })
     }
 
-    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn PipeChannel>>> {
+    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>> {
         Box::pin(async move {
             let peer = self.0.peer.lock().expect("the place is whole").take();
             let opening = async { peer?.open(PairHeader::Pipe { pipe, at }).await };
             // A peer that stopped answering holds the pipe's bytes no longer
             // than a peer takes to connect.
             match tokio::time::timeout(CONNECT_TIMEOUT, opening).await {
-                Ok(Some(channel)) => Some(Box::new(RunnerPipeChannel::new(channel, at)) as Box<dyn PipeChannel>),
+                Ok(Some(channel)) => Some(Box::new(RunnerSource(channel.source())) as Box<dyn SourceChannel>),
                 _ => {
                     self.0.guard.relayed();
                     None
@@ -383,44 +374,45 @@ impl PairPlace for RunnerPlace {
     }
 }
 
-/// A pair's channel that carries a pipe's bytes.
-struct RunnerPipeChannel {
-    channel: PairChannel,
-    at: u64,
-}
+/// A pair's channel that carries a pipe whose source this runner is.
+struct RunnerSource(PipeOut);
 
-impl RunnerPipeChannel {
-    fn new(channel: PairChannel, at: u64) -> Self {
-        Self { channel, at }
+impl SourceChannel for RunnerSource {
+    fn send(&self, bytes: Bytes) -> BoxFuture<'_, bool> {
+        Box::pin(self.0.send(bytes))
+    }
+
+    fn end(&self) -> BoxFuture<'_, bool> {
+        Box::pin(self.0.end())
+    }
+
+    fn taken(&self) -> watch::Receiver<u64> {
+        self.0.taken()
+    }
+
+    fn gone(&self) -> BoxFuture<'_, ()> {
+        Box::pin(self.0.gone())
     }
 }
 
-impl PipeChannel for RunnerPipeChannel {
+/// A pair's channel that carries a pipe's bytes from `at` on, whose sink this
+/// runner is.
+struct RunnerSink {
+    channel: PipeIn,
+    at: u64,
+}
+
+impl SinkChannel for RunnerSink {
     fn at(&self) -> u64 {
         self.at
     }
 
-    fn send(&self, bytes: Bytes) -> BoxFuture<'_, bool> {
-        Box::pin(async move { self.channel.send(bytes).await.is_ok() })
-    }
-
-    fn end(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async move { self.channel.end().await.is_ok() })
-    }
-
-    fn granted(&self) -> watch::Receiver<u64> {
-        self.channel.granted()
-    }
-
-    fn gone(&self) -> BoxFuture<'_, ()> {
-        Box::pin(self.channel.gone())
-    }
-
     fn receive(&mut self) -> BoxFuture<'_, Option<Carried>> {
         Box::pin(async move {
-            match self.channel.receive().await? {
-                Received::Bytes(bytes) => Some(Carried::Bytes(bytes)),
-                Received::End => Some(Carried::End),
+            match self.channel.receive().await {
+                Ok(Some(bytes)) => Some(Carried::Bytes(bytes)),
+                Ok(None) => Some(Carried::End),
+                Err(_) => None,
             }
         })
     }
@@ -436,7 +428,6 @@ pub(crate) struct RunnerDial {
     direct: Direct,
     backend: Backend,
     replies: Replies,
-    stun: watch::Receiver<Vec<StunUrl>>,
     pongs: Pongs,
 }
 
@@ -517,12 +508,11 @@ impl Dial for RunnerDial {
         let direct = self.direct.clone();
         let backend = self.backend.clone();
         let replies = self.replies.clone();
-        let stun = self.stun.borrow().clone();
         let pongs = self.pongs.clone();
         Box::pin(async move {
             let peer = uuid::Uuid::new_v4().simple().to_string();
             let dialing = direct
-                .dial(peer.clone(), device.clone(), stun)
+                .dial(peer.clone(), device.clone())
                 .await
                 .map_err(|_| Some(PairReason::Busy))?;
             let id = uuid::Uuid::new_v4().simple().to_string();
@@ -531,15 +521,15 @@ impl Dial for RunnerDial {
                 id,
                 peer: peer.clone(),
                 device,
-                sdp: dialing.sdp,
+                end: dialing.end,
             };
             if !backend.send(&offer) {
                 direct.close(&peer);
                 return Err(None);
             }
             let reason = match answered.await {
-                Ok(Inbound::DirectDialed { sdp, .. }) => {
-                    direct.answered(&peer, sdp);
+                Ok(Inbound::DirectDialed { end, stun, .. }) => {
+                    direct.answered(&peer, end, stun);
                     None
                 }
                 Ok(Inbound::DirectDialRefused { code, message, .. }) => {

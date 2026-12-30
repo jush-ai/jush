@@ -68,9 +68,9 @@ use jush_backend_database::devices::DeviceRecord;
 use jush_backend_database::port_forwards::{PortForwardChange, PortForwardRecord, PortForwardRefusal};
 use jush_backend_page_sync::Part;
 use jush_runner_client::{DirectAnswer, ForwardEvent, Link, PeerEvent};
-use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal, Introduced, OfferRefusal};
+use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal, Introduced, OfferRefusal, PeerAnswer};
 use jush_runner_protocol::forward::{DEADLINE, Forward, ForwardRunState};
-use jush_runner_protocol::pairs::PairRoute;
+use jush_runner_protocol::pairs::{PairEnd, PairRoute};
 use jush_web_api_protocol::ids::{DeviceId, PortForwardId};
 use jush_web_api_protocol::port_forwards::{PortForwardDto, PortForwardPatch};
 use tokio_util::sync::CancellationToken;
@@ -259,7 +259,7 @@ impl Shard {
                 continue;
             }
             told.insert(device.id.clone(), forwards.clone());
-            link.forwards(forwards, self.services().stun.clone());
+            link.forwards(forwards);
         }
     }
 
@@ -336,11 +336,11 @@ impl Shard {
                 let device = device.clone();
                 self.tasks().spawn_local(async move { shard.open_forwarded(device, id, forward).await });
             }
-            ForwardEvent::Dial { id, peer, device: other, sdp } => {
+            ForwardEvent::Dial { id, peer, device: other, end } => {
                 let shard = self.clone();
                 let device = device.clone();
                 self.tasks()
-                    .spawn_local(async move { shard.introduce(device, id, peer, other, sdp).await });
+                    .spawn_local(async move { shard.introduce(device, id, peer, other, end).await });
             }
             ForwardEvent::Closed { peer } => {
                 // Only the pair's own runners close their peer.
@@ -409,13 +409,13 @@ impl Shard {
         link.forward_opened(id, Ok((down.wire_ref(), up.wire_ref())));
     }
 
-    /// Introduces `device`'s runner, which offered peer `peer` with `sdp`, to the
-    /// runner of `other`, the other end of one of its forwards, as the signaling
-    /// socket introduces a page.
+    /// Introduces `device`'s runner, which offered peer `peer` with its `end`,
+    /// to the runner of `other`, the other end of one of its forwards, as the
+    /// signaling socket introduces a page.
     ///
     /// It relays each side's candidates to the other until the peer ends, either
     /// connection ends, or the offering runner says it closed.
-    async fn introduce(&self, device: DeviceId, id: String, peer: String, other: String, sdp: String) {
+    async fn introduce(&self, device: DeviceId, id: String, peer: String, other: String, end: PairEnd) {
         let Some(link) = self.devices().link(&device) else {
             return;
         };
@@ -476,12 +476,20 @@ impl Shard {
         let offering_said = link.direct_peer(&peer);
         let answering_said = answering.direct_peer(&peer);
         let introduced = Introduced::Runner {
+            end,
             device: device.to_string(),
             route,
         };
-        let offer = answering.direct_offer(&peer, sdp, introduced, self.services().stun.clone());
+        let offer = answering.direct_offer(&peer, introduced, self.services().stun.clone());
         match tokio::time::timeout(ANSWER_TIMEOUT, offer).await {
-            Ok(Ok(DirectAnswer::Answer(sdp))) => link.direct_dialed(id, Ok(sdp)),
+            Ok(Ok(DirectAnswer::Answer(PeerAnswer::Runner { end }))) => {
+                link.direct_dialed(id, Ok((end, self.services().stun.clone())));
+            }
+            Ok(Ok(DirectAnswer::Answer(PeerAnswer::Page { .. }))) => {
+                link.direct_dialed(id, Err((DialRefusal::Unavailable, "The other runner answered as to a page".into())));
+                self.forget_introduced(&peer, &link, &answering);
+                return;
+            }
             Ok(Ok(DirectAnswer::Refused(code, message))) => {
                 let code = match code {
                     OfferRefusal::Busy => DialRefusal::Busy,

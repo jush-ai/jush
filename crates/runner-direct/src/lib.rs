@@ -5,13 +5,12 @@
 //!
 //! - the peers the backend introduces, offering or answering;
 //! - their UDP sockets on `127.0.0.1` and the local network's addresses;
-//! - ICE, DTLS and SCTP through str0m;
-//! - each channel's work: a page's operation, whose header and answer this
-//!   crate handles and which the runner carries out through [`Operations`], or
-//!   a pair's channel, a byte stream both ways ([`PairChannel`]): a forwarded
-//!   TCP connection, or a pipe's bytes.
-//!
-//! Every channel goes through one flow control.
+//! - a page's peer (`page_peer`): WebRTC through str0m, whose channels carry the
+//!   page's operations, each with its header and answer, which the runner
+//!   carries out through [`Operations`];
+//! - another runner's peer (`runner_peer`): str0m's ICE and QUIC, whose channels
+//!   are byte streams both ways ([`PairChannel`]), a forwarded TCP connection's
+//!   or a pipe's.
 //!
 //! # Why a direct channel
 //!
@@ -38,7 +37,7 @@
 //!   go direct, for a conversation whose primary device is a paired one. A
 //!   Cloud runs beside the backend, so it is never offered one.
 //!
-//! # Why WebRTC
+//! # Why WebRTC for a page
 //!
 //! A server on `localhost` was refused:
 //!
@@ -105,33 +104,41 @@
 
 mod addresses;
 mod channel;
+mod ending;
+mod fine_timers;
 mod forward;
 mod gathering;
 pub mod measure;
 mod operation;
+mod page_peer;
 mod pair_channel;
 mod pairs;
-mod peer;
+mod runner_peer;
+mod sockets;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, MAX_PEERS, OfferRefusal, StunUrl};
-use jush_runner_protocol::pairs::{PairHeader, PairReason};
+use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, MAX_PEERS, OfferRefusal, PeerAnswer, StunUrl};
+use jush_runner_protocol::pairs::{PROBE, PairEnd, PairHeader, PairReason};
+use futures_util::FutureExt as _;
+use noq::Connection;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub use addresses::{Addresses, offered};
 pub use forward::{Forwarded, connect_target, give_up_on};
-pub use pair_channel::{ChannelGone, PairChannel, Received};
+pub use pair_channel::{ChannelGone, PairChannel, PipeIn, PipeOut};
 pub use operation::{
     Answer, ByteStream, DrivesListing, FileRange, FileText, GitBody, GitRead, Listing, Operations, Scope,
     PreparedControl, StreamActivity, StreamRequest, WatchStream,
 };
 pub use pairs::{Dial, Opened, PairPeer, Pairs, Path, PathGuard};
-pub use peer::PeerStatus;
 
-use peer::{Behaviour, LocalOpen, OfferError, Peer, Probing, Remote, Signals};
+use page_peer::PagePeer;
+use runner_peer::{ProbeAnswers, RunnerPeer};
+use sockets::OfferError;
 
 /// The runner's hold on its peers. Dropping it ends the driver, and with it
 /// every peer.
@@ -141,22 +148,43 @@ pub struct Direct {
     peers: watch::Receiver<usize>,
 }
 
-/// A runner's answer to an offer: its SDP, and the candidates it finds
-/// after, such as the address a STUN server saw it at, until the peer ends,
-/// and the peer, on which a runner's peer opens channels too.
+/// A runner's answer to an offer, and the candidates it finds after, such as
+/// the address a STUN server saw it at, until the peer ends.
 pub struct Answered {
-    pub sdp: String,
+    pub answer: PeerAnswer,
+    pub candidates: mpsc::UnboundedReceiver<String>,
+    /// The peer with another runner, on which this one opens channels too; none
+    /// for a page's.
+    pub link: Option<PeerLink>,
+}
+
+/// A runner's offer to another runner: its end of the peer, the candidates it
+/// finds after, and the peer, which connects once the other runner's answer
+/// arrives ([`Direct::answered`]).
+pub struct Dialing {
+    pub end: PairEnd,
     pub candidates: mpsc::UnboundedReceiver<String>,
     pub link: PeerLink,
 }
 
-/// A runner's offer to another runner: its SDP, the candidates it finds
-/// after, and the peer, which connects once the other runner's answer
-/// arrives ([`Direct::answered`]).
-pub struct Dialing {
-    pub sdp: String,
-    pub candidates: mpsc::UnboundedReceiver<String>,
-    pub link: PeerLink,
+/// What the other side says after its offer.
+pub(crate) enum Remote {
+    /// A candidate it found after the offer or the answer.
+    Candidate(String),
+    /// Another runner's answer, to a peer this side offered, and the STUN
+    /// servers the backend names with it.
+    Answer(PairEnd, Vec<StunUrl>),
+}
+
+/// Where a peer with another runner is: connecting, connected, or ended, with
+/// why a direct path failed when it failed
+/// (`crates/runner-protocol/src/forward.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerStatus {
+    Connecting,
+    Connected,
+    /// Ended; why, unless the runner closed it.
+    Ended(Option<PairReason>),
 }
 
 /// What a runner says to an offer it does not answer, or why it made no
@@ -171,33 +199,27 @@ pub struct Refused {
 /// channels on it, and hears where the peer is.
 #[derive(Clone)]
 pub struct PeerLink {
-    local: mpsc::UnboundedSender<LocalOpen>,
     status: watch::Receiver<PeerStatus>,
+    connection: watch::Receiver<Option<Connection>>,
     /// The channels open on the peer now, whichever side opened them.
     channels: Arc<std::sync::atomic::AtomicUsize>,
-    probing: mpsc::UnboundedSender<Probing>,
+    answers: ProbeAnswers,
     verdict: watch::Receiver<Option<bool>>,
 }
 
-/// The peer's probe channel as the path a measurement probes
-/// ([`measure::ProbedPath`]), whose answers come on the receiver
-/// [`PeerLink::probes`] gives with it.
+/// The peer as the path a measurement probes ([`measure::ProbedPath`]), whose
+/// answers come on the receiver [`PeerLink::probes`] gives with it.
 pub struct DirectProbes {
-    probing: mpsc::UnboundedSender<Probing>,
+    connection: watch::Receiver<Option<Connection>>,
 }
 
 impl measure::ProbedPath for DirectProbes {
     fn send(&self, id: u32) {
-        let probe = serde_json::to_vec(&ProbeMessage { id }).expect("a probe serializes");
         // A peer that ended answers nothing, which counts as lost.
-        let _ = self.probing.send(Probing::Send(probe));
+        if let Some(connection) = &*self.connection.borrow() {
+            let _ = connection.send_datagram(runner_peer::probe(PROBE, id));
+        }
     }
-}
-
-/// A probe and its answer on the probe channel, as a page sends one.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct ProbeMessage {
-    id: u32,
 }
 
 impl PeerLink {
@@ -240,24 +262,15 @@ impl PeerLink {
         }
     }
 
-    /// The peer's probe channel for this side's measurement, and the ids
-    /// its probes come back with; while the receiver lives, the probe
-    /// channel's messages come to it instead of going back.
+    /// The connected peer for this side's measurement, and the ids its probes
+    /// come back with, from now on.
     pub fn probes(&self) -> (DirectProbes, mpsc::UnboundedReceiver<u32>) {
-        let (raw, mut heard) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (ids, answered) = mpsc::unbounded_channel();
-        // A peer that ended answers nothing, which counts as lost.
-        let _ = self.probing.send(Probing::Listen(raw));
-        tokio::spawn(async move {
-            while let Some(message) = heard.recv().await {
-                if let Ok(ProbeMessage { id }) = serde_json::from_slice(&message)
-                    && ids.send(id).is_err()
-                {
-                    return;
-                }
-            }
-        });
-        (DirectProbes { probing: self.probing.clone() }, answered)
+        let (answers, answered) = mpsc::unbounded_channel();
+        *self.answers.lock().expect("the answers are whole") = Some(answers);
+        let probes = DirectProbes {
+            connection: self.connection.clone(),
+        };
+        (probes, answered)
     }
 
     /// The other runner's verdict on the peer once it sent one, whether the
@@ -277,31 +290,25 @@ impl PeerLink {
         let Some(channel) = self.open(&PairHeader::Measured { slower }).await else {
             return;
         };
-        // The other runner closes the channel once it read the verdict.
-        let _ = tokio::time::timeout(CONNECT_TIMEOUT, channel.gone()).await;
+        let _ = tokio::time::timeout(CONNECT_TIMEOUT, channel.acknowledged()).await;
     }
 
-    /// Opens a channel that carries what `header` says; none once the peer
-    /// ended.
+    /// Opens a channel that carries what `header` says; none when the peer has
+    /// no room for one, or ended.
     pub async fn open(&self, header: &PairHeader) -> Option<PairChannel> {
-        let (open, named, input, output, cancel, abort, granted) = peer::pair_open(header);
-        self.local.send(open).ok()?;
-        let (id, sender) = named.await.ok()?;
-        Some(PairChannel {
-            input,
-            output,
-            took: pair_channel::Took { id, sender },
-            cancel,
-            abort,
-            granted: Some(granted),
-        })
+        let connection = self.connection.borrow().clone()?;
+        // The other runner may still hold channels this one is done with, such
+        // as a forward's whose target does not read. One past its room would
+        // wait for them, where the relay carries at once.
+        let (sending, receiving) = connection.open_bi().now_or_never()?.ok()?;
+        let mut channel = PairChannel::new(sending, receiving, &self.channels);
+        channel.begin(header).await.then_some(channel)
     }
 }
 
 enum Command {
     Offer {
         peer: String,
-        sdp: String,
         introduced: Introduced,
         stun: Vec<StunUrl>,
         answer: oneshot::Sender<Result<Answered, Refused>>,
@@ -309,7 +316,6 @@ enum Command {
     Dial {
         peer: String,
         device: String,
-        stun: Vec<StunUrl>,
         dialing: oneshot::Sender<Result<Dialing, Refused>>,
     },
     Remote {
@@ -363,14 +369,12 @@ impl Direct {
     pub async fn offer(
         &self,
         peer: String,
-        sdp: String,
         introduced: Introduced,
         stun: Vec<StunUrl>,
     ) -> Result<Answered, Refused> {
         let (answer, answered) = oneshot::channel();
         let command = Command::Offer {
             peer,
-            sdp,
             introduced,
             stun,
             answer,
@@ -379,22 +383,22 @@ impl Direct {
         answered.await.map_err(|_| gone())?
     }
 
-    /// Offers a new peer `peer` to the runner of `device`, which asks the
-    /// STUN servers `stun` for its public addresses; the other runner's
+    /// Offers a new peer `peer` to the runner of `device`; the other runner's
     /// answer arrives through [`Direct::answered`].
-    pub async fn dial(&self, peer: String, device: String, stun: Vec<StunUrl>) -> Result<Dialing, Refused> {
+    pub async fn dial(&self, peer: String, device: String) -> Result<Dialing, Refused> {
         let (dialing, dialed) = oneshot::channel();
-        let command = Command::Dial { peer, device, stun, dialing };
+        let command = Command::Dial { peer, device, dialing };
         self.commands.send(command).map_err(|_| gone())?;
         dialed.await.map_err(|_| gone())?
     }
 
-    /// The other runner's answer to peer `peer`'s offer.
-    pub fn answered(&self, peer: &str, sdp: String) {
+    /// The other runner's answer to peer `peer`'s offer, which then asks the
+    /// STUN servers `stun` for its public addresses.
+    pub fn answered(&self, peer: &str, end: PairEnd, stun: Vec<StunUrl>) {
         // A driver that ended has no peer left to answer.
         let _ = self.commands.send(Command::Remote {
             peer: peer.into(),
-            said: Remote::Answer(sdp),
+            said: Remote::Answer(end, stun),
         });
     }
 
@@ -459,7 +463,7 @@ impl DirectDriver {
         loop {
             tokio::select! {
                 command = self.commands.recv() => match command {
-                    Some(Command::Offer { peer, sdp, introduced, stun, answer }) => {
+                    Some(Command::Offer { peer, introduced, stun, answer }) => {
                         // A new offer replaces the peer of its id.
                         if let Some(replaced) = served.remove(&peer) {
                             replaced.cancel.cancel();
@@ -472,33 +476,32 @@ impl DirectDriver {
                             }));
                             continue;
                         }
-                        let behaviour = match introduced {
-                            Introduced::Page { page, live } => Behaviour::Page {
-                                operations: self.operations.clone(),
-                                introduction: Arc::new(page),
-                                live,
-                            },
-                            Introduced::Runner { device, .. } => Behaviour::Runner {
-                                operations: self.operations.clone(),
-                                device,
-                            },
-                        };
-                        let made = Peer::answer(&sdp, self.addresses.current(), provider.clone(), behaviour, stun).await;
-                        let (made, sdp) = match made {
-                            Ok(made) => made,
-                            Err(error) => {
-                                // The side that asked may have gone.
-                                let _ = answer.send(Err(refusal(error)));
-                                continue;
+                        generation += 1;
+                        let (addresses, operations) = (self.addresses.current(), self.operations.clone());
+                        let answered = match introduced {
+                            Introduced::Page { sdp, page, live } => {
+                                PagePeer::answer(&sdp, addresses, provider.clone(), operations, page, live, stun).map(|(made, sdp)| Answered {
+                                    answer: PeerAnswer::Page { sdp },
+                                    candidates: serve_page(&mut served, &mut tasks, peer, made, generation),
+                                    link: None,
+                                })
+                            }
+                            Introduced::Runner { end, device, .. } => {
+                                RunnerPeer::answer(end, addresses, &provider, operations, device, stun).map(|(made, end)| {
+                                    let (candidates, link) = serve_runner(&mut served, &mut tasks, peer, made, generation);
+                                    Answered {
+                                        answer: PeerAnswer::Runner { end },
+                                        candidates,
+                                        link: Some(link),
+                                    }
+                                })
                             }
                         };
-                        generation += 1;
-                        let (candidates, link) = self.serve(&mut served, &mut tasks, peer, made, generation);
-                        // A side that went before its answer has a peer
-                        // that gives up.
-                        let _ = answer.send(Ok(Answered { sdp, candidates, link }));
+                        // A side that went before its answer has a peer that
+                        // gives up.
+                        let _ = answer.send(answered.map_err(refusal));
                     }
-                    Some(Command::Dial { peer, device, stun, dialing }) => {
+                    Some(Command::Dial { peer, device, dialing }) => {
                         if let Some(replaced) = served.remove(&peer) {
                             replaced.cancel.cancel();
                         }
@@ -510,23 +513,15 @@ impl DirectDriver {
                             }));
                             continue;
                         }
-                        let behaviour = Behaviour::Runner {
-                            operations: self.operations.clone(),
-                            device,
-                        };
-                        let (made, sdp) = match Peer::offer(self.addresses.current(), provider.clone(), behaviour, stun).await {
-                            Ok(made) => made,
-                            Err(error) => {
-                                // The runner that asked may have gone.
-                                let _ = dialing.send(Err(refusal(error)));
-                                continue;
-                            }
-                        };
                         generation += 1;
-                        let (candidates, link) = self.serve(&mut served, &mut tasks, peer, made, generation);
-                        // The runner that asked may have gone; its peer
-                        // then gives up unanswered.
-                        let _ = dialing.send(Ok(Dialing { sdp, candidates, link }));
+                        let made = RunnerPeer::offer(self.addresses.current(), &provider, self.operations.clone(), device);
+                        let dialed = made.map(|(made, end)| {
+                            let (candidates, link) = serve_runner(&mut served, &mut tasks, peer, made, generation);
+                            Dialing { end, candidates, link }
+                        });
+                        // The runner that asked may have gone; its peer then
+                        // gives up unanswered.
+                        let _ = dialing.send(dialed.map_err(refusal));
                     }
                     Some(Command::Remote { peer, said }) => {
                         if let Some(served) = served.get(&peer) {
@@ -563,55 +558,79 @@ impl DirectDriver {
         self.peers.send_replace(0);
     }
 
-    /// Serves `made` as peer `peer` of `generation`: the candidates it finds
-    /// after its offer or answer, where its channels are opened, and where
-    /// it is.
-    fn serve(
-        &self,
-        served: &mut HashMap<String, Served>,
-        tasks: &mut JoinSet<(String, u64)>,
-        peer: String,
-        made: Peer,
-        generation: u64,
-    ) -> (mpsc::UnboundedReceiver<String>, PeerLink) {
-        let cancel = CancellationToken::new();
-        let (remote, heard) = mpsc::unbounded_channel();
-        let (found, candidates) = mpsc::unbounded_channel();
-        let (local, opened) = mpsc::unbounded_channel();
-        let (status, watching) = watch::channel(PeerStatus::Connecting);
-        let channels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (probing, probes) = mpsc::unbounded_channel();
-        let (verdict, verdicts) = watch::channel(None);
-        served.insert(
-            peer.clone(),
-            Served {
-                generation,
-                cancel: cancel.clone(),
-                remote,
-            },
-        );
-        let signals = Signals {
-            remote: heard,
-            found,
-            local: opened,
-            status,
-            channels: channels.clone(),
-            probing: probes,
-            verdict,
-        };
-        tasks.spawn(async move {
-            made.serve(cancel, signals).await;
-            (peer, generation)
-        });
-        let link = PeerLink {
-            local,
-            status: watching,
-            channels,
-            probing,
-            verdict: verdicts,
-        };
-        (candidates, link)
-    }
+}
+
+/// Keeps peer `peer` of `generation` among `served`: what closes it, and where
+/// what the other side says goes.
+fn keep(served: &mut HashMap<String, Served>, peer: &str, generation: u64) -> (CancellationToken, mpsc::UnboundedReceiver<Remote>) {
+    let cancel = CancellationToken::new();
+    let (remote, heard) = mpsc::unbounded_channel();
+    served.insert(
+        peer.to_owned(),
+        Served {
+            generation,
+            cancel: cancel.clone(),
+            remote,
+        },
+    );
+    (cancel, heard)
+}
+
+/// Serves `made`, a page's, as peer `peer` of `generation`: the candidates it
+/// finds after its answer.
+fn serve_page(
+    served: &mut HashMap<String, Served>,
+    tasks: &mut JoinSet<(String, u64)>,
+    peer: String,
+    made: PagePeer,
+    generation: u64,
+) -> mpsc::UnboundedReceiver<String> {
+    let (cancel, remote) = keep(served, &peer, generation);
+    let (found, candidates) = mpsc::unbounded_channel();
+    tasks.spawn(async move {
+        made.serve(cancel, page_peer::Signals { remote, found }).await;
+        (peer, generation)
+    });
+    candidates
+}
+
+/// Serves `made`, another runner's, as peer `peer` of `generation`: the
+/// candidates it finds after its offer or answer, and the runner's hold on it.
+fn serve_runner(
+    served: &mut HashMap<String, Served>,
+    tasks: &mut JoinSet<(String, u64)>,
+    peer: String,
+    made: RunnerPeer,
+    generation: u64,
+) -> (mpsc::UnboundedReceiver<String>, PeerLink) {
+    let (cancel, remote) = keep(served, &peer, generation);
+    let (found, candidates) = mpsc::unbounded_channel();
+    let (status, watching) = watch::channel(PeerStatus::Connecting);
+    let (connection, connected) = watch::channel(None);
+    let (verdict, verdicts) = watch::channel(None);
+    let channels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let answers = ProbeAnswers::default();
+    let signals = runner_peer::Signals {
+        remote,
+        found,
+        status,
+        connection,
+        channels: channels.clone(),
+        answers: answers.clone(),
+        verdict,
+    };
+    tasks.spawn(async move {
+        made.serve(cancel, signals).await;
+        (peer, generation)
+    });
+    let link = PeerLink {
+        status: watching,
+        connection: connected,
+        channels,
+        answers,
+        verdict: verdicts,
+    };
+    (candidates, link)
 }
 
 /// What the other side hears when no peer was made.

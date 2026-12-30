@@ -8,16 +8,16 @@
 //!   0..N        ------------------------------------------->   0..N
 //!   move{direct, at: N}  ------------------------------------>  waits for the
 //!   N..M        ========== direct channel ==================>  channel
-//!   channel gone; G = what the sink granted back
+//!   channel gone; G = what the sink said it took
 //!   move{relay, at: G}   ------------------------------------>  drops G..M
 //!   G..         ------------------------------------------->   G..
 //! ```
 //!
-//! The source keeps what it sent on the channel until the sink grants it back,
-//! which the sink does once its reader took it, so the source holds at most
-//! the channel's window. A pipe that ends on the channel waits for the sink to
-//! grant everything, moves back to the relay at its last byte, and ends there,
-//! so the relay always carries the end.
+//! The source keeps what it sent on the channel until the sink says it took it,
+//! which the sink does once its reader did, so the source holds about the
+//! channel's window at the most. A pipe that ends on the channel waits for the sink to take
+//! everything, moves back to the relay at its last byte, and ends there, so the
+//! relay always carries the end.
 //!
 //! The pairs are the runner's ([`PipePairs`]): this crate knows no peer, only
 //! channels that carry bytes.
@@ -45,7 +45,7 @@ pub trait PipePairs: Send + Sync + 'static {
     /// `at` on, whose sink this runner is, once it arrives; none once this
     /// runner's pairs ended. A channel from an earlier move, which its source
     /// left, is not it.
-    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn PipeChannel>>>;
+    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>>;
 }
 
 /// The pairs of the runner's connection to the backend now, none between
@@ -62,26 +62,31 @@ pub trait PairPlace: Send + Sync {
     /// Opens a channel for pipe `pipe`'s bytes from `at` on, on the peer
     /// [`PairPlace::ready`] found; none when it could not, which puts the
     /// pipe back on the relay.
-    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn PipeChannel>>>;
+    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>>;
     /// The pipe's channel went: it is on the relay.
     fn relayed(&self);
 }
 
-/// A channel of a pair's peer that carries a pipe's bytes.
-pub trait PipeChannel: Send + Sync {
-    /// The pipe's byte its first byte is, as its header says.
-    fn at(&self) -> u64;
+/// A channel of a pair's peer that carries a pipe's bytes, at the pipe's source.
+/// Dropped before [`SourceChannel::end`], it tells the sink that it failed.
+pub trait SourceChannel: Send + Sync {
     /// Sends `bytes` as the channel's window lets it; false once it went.
     fn send(&self, bytes: Bytes) -> BoxFuture<'_, bool>;
     /// Says that the source sent everything; false once it went.
     fn end(&self) -> BoxFuture<'_, bool>;
     /// The bytes the sink took, from the channel's first.
-    fn granted(&self) -> watch::Receiver<u64>;
+    fn taken(&self) -> watch::Receiver<u64>;
     /// Resolves once the channel went.
     fn gone(&self) -> BoxFuture<'_, ()>;
+}
+
+/// A channel of a pair's peer that carries a pipe's bytes, at the pipe's sink.
+pub trait SinkChannel: Send + Sync {
+    /// The pipe's byte its first byte is, as its header says.
+    fn at(&self) -> u64;
     /// The source's next bytes, or its end; none once the channel went.
     fn receive(&mut self) -> BoxFuture<'_, Option<Carried>>;
-    /// The sink's reader took `bytes`, which the channel grants back.
+    /// The sink's reader took `bytes`, which the channel tells its source.
     fn took(&self, bytes: usize);
 }
 
@@ -102,7 +107,7 @@ pub enum Relayed {
     Moved { to: PipePath, at: u64, source: String },
 }
 
-/// The bytes the source keeps on the channel until the sink grants them.
+/// The bytes the source keeps on the channel until the sink took them.
 struct Unconfirmed {
     /// The pipe's byte the channel's first is.
     base: u64,
@@ -124,9 +129,9 @@ impl Unconfirmed {
         self.kept.push_back(bytes);
     }
 
-    /// The sink granted `granted` of the channel's bytes: those go.
-    fn confirm(&mut self, granted: u64) {
-        let confirmed = self.base + granted;
+    /// The sink took the first `taken` of the channel's bytes: those go.
+    fn confirm(&mut self, taken: u64) {
+        let confirmed = self.base + taken;
         while let Some(front) = self.kept.front_mut() {
             let end = self.from + front.len() as u64;
             if end <= confirmed {
@@ -150,10 +155,18 @@ impl Unconfirmed {
     }
 }
 
+/// The most bytes a source sends on a channel before the sink took the first.
+/// A sink comes to the channel only once its reader took everything the relay
+/// brought, and a channel it does not come to in time closes: what was sent
+/// there goes again on the relay, so it is kept to little.
+const BEFORE_TAKEN: u64 = 256 * 1024;
+
 /// A pipe's source on its direct channel.
 pub(crate) struct DirectSource {
-    pub(crate) channel: Box<dyn PipeChannel>,
-    granted: watch::Receiver<u64>,
+    pub(crate) channel: Box<dyn SourceChannel>,
+    taken: watch::Receiver<u64>,
+    /// The bytes it sent on the channel.
+    sent: u64,
     unconfirmed: Unconfirmed,
 }
 
@@ -167,35 +180,49 @@ pub(crate) struct LeftChannel {
 
 impl DirectSource {
     /// The source's bytes from `at` on go over `channel`.
-    pub(crate) fn new(channel: Box<dyn PipeChannel>, at: u64) -> Self {
-        let granted = channel.granted();
+    pub(crate) fn new(channel: Box<dyn SourceChannel>, at: u64) -> Self {
+        let taken = channel.taken();
         Self {
             channel,
-            granted,
+            taken,
+            sent: 0,
             unconfirmed: Unconfirmed::new(at),
         }
     }
 
-    /// Sends `bytes` on the channel; the channel's end when it went.
+    /// Sends `bytes` on the channel, past the first [`BEFORE_TAKEN`] only once
+    /// the sink took some; the channel's end when it went.
     pub(crate) async fn send(&mut self, bytes: Bytes) -> Result<(), LeftChannel> {
         self.unconfirmed.keep(bytes.clone());
+        let held = self.sent >= BEFORE_TAKEN;
+        self.sent += bytes.len() as u64;
+        // A receiver of its own, since what it sees `taken` has still to
+        // confirm.
+        let mut taken = self.taken.clone();
+        let sending = async {
+            if held && taken.wait_for(|taken| *taken > 0).await.is_err() {
+                return false;
+            }
+            self.channel.send(bytes).await
+        };
         let sent = tokio::select! {
-            sent = self.channel.send(bytes) => sent,
+            sent = sending => sent,
             () = self.channel.gone() => false,
         };
         if sent { Ok(()) } else { Err(self.leave()) }
     }
 
-    /// Resolves when the sink granted more, or with the channel's end when it
+    /// Resolves when the sink took more, or with the channel's end when it
     /// went.
-    pub(crate) async fn granted(&mut self) -> Result<(), LeftChannel> {
+    pub(crate) async fn taken(&mut self) -> Result<(), LeftChannel> {
         let changed = tokio::select! {
-            changed = self.granted.changed() => changed.is_ok(),
+            biased;
+            changed = self.taken.changed() => changed.is_ok(),
             () = self.channel.gone() => false,
         };
         if changed {
-            let granted = *self.granted.borrow_and_update();
-            self.unconfirmed.confirm(granted);
+            let taken = *self.taken.borrow_and_update();
+            self.unconfirmed.confirm(taken);
             Ok(())
         } else {
             Err(self.leave())
@@ -203,7 +230,7 @@ impl DirectSource {
     }
 
     /// Ends the channel once the source sent everything, and waits until the
-    /// sink granted it all: then the pipe moves back to the relay at its last
+    /// sink took it all: then the pipe moves back to the relay at its last
     /// byte, with nothing to send again.
     pub(crate) async fn finish(mut self) -> LeftChannel {
         let ended = tokio::select! {
@@ -214,17 +241,17 @@ impl DirectSource {
             return self.leave();
         }
         while !self.unconfirmed.kept.is_empty() {
-            if let Err(left) = self.granted().await {
+            if let Err(left) = self.taken().await {
                 return left;
             }
         }
         self.leave()
     }
 
-    /// Leaves the channel at the last byte the sink granted.
+    /// Leaves the channel at the last byte the sink took.
     fn leave(&mut self) -> LeftChannel {
-        let granted = *self.granted.borrow_and_update();
-        self.unconfirmed.confirm(granted);
+        let taken = *self.taken.borrow_and_update();
+        self.unconfirmed.confirm(taken);
         let unconfirmed = std::mem::replace(&mut self.unconfirmed, Unconfirmed::new(0));
         let (at, again) = unconfirmed.take();
         LeftChannel { at, again }
@@ -236,8 +263,8 @@ enum Following {
     /// The relay, dropping the first `skip` bytes, which it holds already.
     Relay { skip: u64 },
     /// The relay said the bytes go direct: the source's channel is on its way.
-    Awaiting(BoxFuture<'static, Option<Box<dyn PipeChannel>>>),
-    Direct(Box<dyn PipeChannel>),
+    Awaiting(BoxFuture<'static, Option<Box<dyn SinkChannel>>>),
+    Direct(Box<dyn SinkChannel>),
     /// The channel ended or went: the relay says where the pipe goes on.
     Left,
 }
@@ -267,7 +294,7 @@ pub(crate) fn follow(
             /// What the sink heard while it followed.
             enum Heard {
                 Relay(Option<io::Result<Relayed>>),
-                Accepted(Option<Box<dyn PipeChannel>>),
+                Accepted(Option<Box<dyn SinkChannel>>),
                 Carried(Option<Carried>),
             }
             loop {

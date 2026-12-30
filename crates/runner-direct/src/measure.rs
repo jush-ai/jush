@@ -4,9 +4,10 @@
 //! each path, [`PROBE_EVERY`] apart, each lost when not answered within
 //! [`PROBE_LOST`].
 //!
-//! The direct path's probes go on the peer's probe channel, unordered and
-//! never retransmitted, so a loss shows as one; the relay's go over TCP,
-//! which loses none, and count only their round trips.
+//! The direct path's probes go as QUIC datagrams, which are never sent again,
+//! so a loss shows as one; the relay's go over TCP, which loses none, and count
+//! only their round trips. A peer that is connected carries the first probe at
+//! once, so how far the other runner is costs it none.
 
 use std::collections::HashMap;
 use std::time::Duration;

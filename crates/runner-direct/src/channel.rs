@@ -1,36 +1,25 @@
 //! A data channel's reader and writer, with the one flow control every channel
-//! of a peer uses, a page's file operation's and a pair's channel's alike
-//! (`crates/runner-protocol/src/direct.rs`).
+//! of a page's peer uses (`crates/runner-protocol/src/direct.rs`).
 //!
 //! Outgoing: the channel takes its producer's next message only while its queue
 //! holds less than [`QUEUE_BYTES`], or a live view's `video` channel less than
-//! [`VIDEO_QUEUE_BYTES`], so a reader paces what it reads. A credited channel,
-//! a forwarded connection's, also sends a binary message only within the window
-//! the other side granted. The window starts at [`QUEUE_BYTES`] and grows by
-//! each `{ grant }` it receives, whose total its producer can watch: what the
-//! other side's consumer took, which a pipe's source never sends again.
+//! [`VIDEO_QUEUE_BYTES`], so a reader paces what it reads. A credited channel, a
+//! read's that asks for it, also sends a binary message only within the window
+//! the page granted, which starts at [`QUEUE_BYTES`] and grows by each
+//! `{ grant }` it receives.
 //!
-//! Incoming: what comes in goes to the channel's consumer as it arrives. A
-//! credited channel grants the other side what its consumer took, once the
-//! consumer says it took it, so nothing piles up in the runner. Once the other
-//! side's `{ end: true }` came, it grants whatever its consumer took at once,
-//! so the other side learns that everything arrived.
+//! Incoming: what comes in goes to the channel's consumer as it arrives.
 
 use bytes::Bytes;
-use jush_runner_protocol::direct::{QUEUE_BYTES, TRANSFER_IDLE};
+use jush_runner_protocol::direct::{Grant, QUEUE_BYTES, TRANSFER_IDLE};
 #[cfg(doc)]
 use jush_runner_protocol::direct::VIDEO_QUEUE_BYTES;
-use jush_runner_protocol::pairs::Grant;
 use str0m::Rtc;
 use str0m::channel::ChannelId;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::operation::{Input, Output};
-
-/// How many bytes a consumer takes before its channel grants them back in
-/// one message.
-const GRANT_EVERY: usize = QUEUE_BYTES / 4;
 
 /// What a channel's consumer takes after the first message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +36,6 @@ pub(crate) enum Kind {
     Watch,
     /// Nothing more.
     Request,
-    /// A pair's channel (`jush_runner_protocol::pairs`): bytes, their end as
-    /// `{ end: true }`, and the other side's grants.
-    Pair,
 }
 
 /// Where a channel is.
@@ -57,39 +43,12 @@ pub(crate) enum Phase {
     /// The other side opened it; its first message, the header, decides
     /// what it carries.
     Header,
-    /// This side opened it, and it is not open yet.
-    Opening { kind: Kind, input: mpsc::UnboundedSender<Input> },
     /// It carries its operation; the other side's messages go to its
     /// consumer.
     Running { kind: Kind, input: mpsc::UnboundedSender<Input> },
     /// Its operation ended, or it was refused: it closes once its messages
     /// are out.
     Closing,
-}
-
-/// The window of a credited channel.
-pub(crate) struct Credit {
-    /// The bytes this side may still send.
-    window: usize,
-    /// The bytes this side's consumer took and this side has not granted
-    /// back yet.
-    owed: usize,
-    /// The other side ended: what this side's consumer takes is granted at
-    /// once.
-    ended: bool,
-    /// Every byte the other side granted, for this side's producer.
-    granted: Option<watch::Sender<u64>>,
-}
-
-impl Credit {
-    pub(crate) fn new(granted: Option<watch::Sender<u64>>) -> Self {
-        Self {
-            window: QUEUE_BYTES,
-            owed: 0,
-            ended: false,
-            granted,
-        }
-    }
 }
 
 /// One channel, from its open to its close.
@@ -105,14 +64,11 @@ pub(crate) struct Channel {
     room: bool,
     /// Ends the operation: cancelled when the channel goes.
     pub(crate) cancel: CancellationToken,
-    credit: Option<Credit>,
+    /// The bytes a credited channel may still send.
+    credit: Option<usize>,
     /// The most bytes kept queued on the channel: [`QUEUE_BYTES`], but for
     /// a live view's `video` channel.
     queue: usize,
-    /// Cancelled by a forwarded connection that ended before its bytes all
-    /// went: the channel closes at once, what waits for room or for the
-    /// other side's window dropped, rather than once it drained.
-    abort: Option<(CancellationToken, std::pin::Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>)>,
     aborted: bool,
     /// A page can suspend its own timers with a checked window still held
     /// here. Only a blocked reply has a deadline, never a quiet subscription.
@@ -143,7 +99,6 @@ impl Channel {
             cancel: CancellationToken::new(),
             credit: None,
             queue: QUEUE_BYTES,
-            abort: None,
             aborted: false,
             blocked: None,
         }
@@ -159,70 +114,19 @@ impl Channel {
             cancel: CancellationToken::new(),
             credit: None,
             queue: QUEUE_BYTES,
-            abort: None,
             aborted: false,
             blocked: None,
         }
-    }
-
-    /// A channel this side opens, of `kind`, whose first message is
-    /// `first`, if any; credited when `credit` says so, with where the other
-    /// side's grants are counted.
-    pub(crate) fn opening(
-        kind: Kind,
-        first: Option<Output>,
-        input: mpsc::UnboundedSender<Input>,
-        output: mpsc::Receiver<Output>,
-        cancel: CancellationToken,
-        credit: Option<Credit>,
-    ) -> Self {
-        Self {
-            phase: Phase::Opening { kind, input },
-            pending: first,
-            output: Some(output),
-            room: false,
-            cancel,
-            credit,
-            queue: QUEUE_BYTES,
-            abort: None,
-            aborted: false,
-            blocked: None,
-        }
-    }
-
-    /// Closes the channel at once when `abort` is cancelled, whatever it
-    /// still holds.
-    pub(crate) fn abort_on(&mut self, abort: CancellationToken) {
-        let waiting = Box::pin(abort.clone().cancelled_owned());
-        self.abort = Some((abort, waiting));
     }
 
     /// Drops what the channel holds and closes it.
     fn abort_now(&mut self) {
-        self.abort = None;
         self.aborted = true;
         self.blocked = None;
         self.pending = None;
         self.output = None;
         self.room = false;
         self.phase = Phase::Closing;
-    }
-
-    /// Whether its abort was asked for, which it takes at once.
-    fn take_abort(&mut self, context: Option<&mut std::task::Context<'_>>) -> bool {
-        use std::future::Future as _;
-        let Some((abort, waiting)) = &mut self.abort else {
-            return self.aborted;
-        };
-        // Polled, the wait wakes the peer when the abort comes.
-        let asked = match context {
-            Some(context) => waiting.as_mut().poll(context).is_ready(),
-            None => abort.is_cancelled(),
-        };
-        if asked {
-            self.abort_now();
-        }
-        self.aborted
     }
 
     /// The header arrived: the channel carries an operation of `kind`,
@@ -237,29 +141,12 @@ impl Channel {
         self.phase = Phase::Running { kind, input };
         self.output = Some(output);
         self.room = true;
-        self.credit = credit.then(|| Credit::new(None));
+        self.credit = credit.then_some(QUEUE_BYTES);
     }
 
     /// Keeps up to `bytes` queued on the channel rather than [`QUEUE_BYTES`].
     pub(crate) fn queue(&mut self, bytes: usize) {
         self.queue = bytes;
-    }
-
-    /// The channel this side opened is open.
-    pub(crate) fn opened(&mut self) {
-        if let Phase::Opening { kind, input } =
-            std::mem::replace(&mut self.phase, Phase::Closing)
-        {
-            self.phase = Phase::Running { kind, input };
-            self.room = self.pending.is_none();
-        }
-    }
-
-    /// Its consumer took `bytes` of what the other side sent.
-    pub(crate) fn took(&mut self, bytes: usize) {
-        if let Some(credit) = &mut self.credit {
-            credit.owed += bytes;
-        }
     }
 
     /// One message of the other side's after the header: false when the
@@ -282,30 +169,19 @@ impl Channel {
                 *kind = Kind::Request;
                 crate::operation::text_input(Kind::Write, &data)
             }
-            (Kind::Pair | Kind::Write | Kind::Stream, true) => {
+            (Kind::Write | Kind::Stream, true) => {
                 Some(Input::Bytes(Bytes::from(data)))
             }
-            (Kind::Pair | Kind::Request, false) => {
-                if let (Some(credit), Ok(grant)) =
+            (Kind::Request, false) => {
+                if let (Some(window), Ok(grant)) =
                     (&mut self.credit, serde_json::from_slice::<Grant>(&data))
                 {
-                    let Some(window) = credit.window.checked_add(grant.grant as usize) else { return false };
-                    if *kind == Kind::Request && window > QUEUE_BYTES {
-                        return false;
-                    }
-                    credit.window = window;
-                    if let Some(granted) = &credit.granted {
-                        granted.send_modify(|total| *total += u64::from(grant.grant));
-                    }
+                    let granted = window.checked_add(grant.grant as usize).filter(|granted| *granted <= QUEUE_BYTES);
+                    let Some(granted) = granted else { return false };
+                    *window = granted;
                     return true;
                 }
-                let input = crate::operation::text_input(*kind, &data);
-                if matches!(input, Some(Input::End))
-                    && let Some(credit) = &mut self.credit
-                {
-                    credit.ended = true;
-                }
-                input
+                crate::operation::text_input(*kind, &data)
             }
             (_, false) => crate::operation::text_input(*kind, &data),
             (Kind::Watch | Kind::Request, true) => None,
@@ -326,19 +202,13 @@ impl Channel {
     }
 
     /// Writes the channel's waiting messages while its queue and window have
-    /// room, its grants first; a channel whose producer ended is done once
+    /// room; a channel whose producer ended is done once
     /// its queue is empty.
     pub(crate) fn pump(&mut self, rtc: &mut Rtc, id: ChannelId) -> Pumped {
-        if self.take_abort(None) {
+        if self.aborted {
             return Pumped {
                 wrote: false,
                 done: true,
-            };
-        }
-        if matches!(self.phase, Phase::Opening { .. }) {
-            return Pumped {
-                wrote: false,
-                done: false,
             };
         }
         let Some(mut sending) = rtc.channel(id) else {
@@ -348,27 +218,6 @@ impl Channel {
             };
         };
         let mut wrote = false;
-        if let Some(credit) = &mut self.credit
-            && (credit.owed >= GRANT_EVERY.min(QUEUE_BYTES) || (credit.ended && credit.owed > 0))
-        {
-            let grant = Grant {
-                grant: u32::try_from(credit.owed).unwrap_or(u32::MAX),
-            };
-            let text = serde_json::to_string(&grant).expect("a grant serializes");
-            match sending.write(false, text.as_bytes()) {
-                Ok(true) => {
-                    credit.owed -= grant.grant as usize;
-                    wrote = true;
-                }
-                // Every channel's queue together is full: the grant goes
-                // with the next pump.
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::debug!(event = "direct_channel.failed", %error, "a direct channel failed");
-                    return Pumped { wrote, done: true };
-                }
-            }
-        }
         loop {
             if self.pending.is_none()
                 && let Some(output) = &mut self.output
@@ -391,8 +240,8 @@ impl Channel {
             }
             let binary = matches!(message, Output::Binary(_));
             if binary
-                && let Some(credit) = &self.credit
-                && message.len() > credit.window
+                && let Some(window) = self.credit
+                && message.len() > window
             {
                 break;
             }
@@ -407,8 +256,8 @@ impl Channel {
                     {
                         *kind = Kind::Control(jush_runner_protocol::direct::CONTROL_ARGUMENT_BYTES);
                     }
-                    if binary && let Some(credit) = &mut self.credit {
-                        credit.window -= message.len();
+                    if binary && let Some(window) = &mut self.credit {
+                        *window -= message.len();
                     }
                     self.pending = None;
                     wrote = true;
@@ -423,8 +272,7 @@ impl Channel {
         }
         let windowed = self
             .credit
-            .as_ref()
-            .is_none_or(|credit| credit.window >= jush_runner_protocol::direct::MESSAGE_BYTES);
+            .is_none_or(|window| window >= jush_runner_protocol::direct::MESSAGE_BYTES);
         self.room = self.pending.is_none()
             && self.output.is_some()
             && windowed
@@ -448,9 +296,6 @@ impl Channel {
     /// learns that the producer ended; ready when it did either.
     pub(crate) fn poll_output(&mut self, context: &mut std::task::Context<'_>) -> std::task::Poll<()> {
         use std::task::Poll;
-        if !self.aborted && self.take_abort(Some(context)) {
-            return Poll::Ready(());
-        }
         if let Some((deadline, _)) = &mut self.blocked
             && std::future::Future::poll(deadline.as_mut(), context).is_ready()
         {
