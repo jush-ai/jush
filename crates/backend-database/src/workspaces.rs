@@ -268,7 +268,7 @@ impl ControlService {
                              WHERE target_project_id = ?1",
                             params![project.as_str(), into.id.as_str(), id.as_str()],
                         )?;
-                        super::subagent_conversations::merge_project_in(&transaction, project, &into.id)?;
+                        super::subagent_conversations::merge_project_in(&transaction, project, &into.id, now)?;
                         transaction.execute(
                             "UPDATE conversations SET workspace_id = ?2
                              WHERE id IN (SELECT conversation_id FROM subagent_conversations WHERE project_id = ?1)
@@ -304,6 +304,8 @@ impl ControlService {
                 if record.workspace == id {
                     continue;
                 }
+                if record.subagent.is_some() { return Ok(Err(MoveRefusal::ConversationNotFound)) }
+                super::delegation::roles::leaving_home(&transaction, conversation)?;
                 match &record.target {
                     Selection::Project { project_id, device_id, path, .. } => {
                         let into = match super::projects::project_at(&transaction, &id, device_id, path)? {
@@ -376,6 +378,10 @@ fn move_root_subagents_to_project(
         "UPDATE subagent_conversations SET project_id = ?2 WHERE root_conversation_id = ?1",
         params![root.as_str(), into_project.as_str()],
     )?;
+    tx.execute("INSERT INTO pool_enrollments (conversation_id, profile)
+        SELECT m.conversation_id, m.private_profile FROM subagent_conversations m
+        JOIN projects p ON p.id = m.project_id AND p.pool_workflow_id = m.workflow_id
+        WHERE m.root_conversation_id = ?1", [root.as_str()])?;
     // Any subagent targeting a project in the old workspace that is NOT
     // `from_project` must detach to its directory so the composite FK
     // `(target_project_id, workspace_id)` stays valid.

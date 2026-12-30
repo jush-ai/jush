@@ -1,8 +1,7 @@
 //! Identifiers of the records the web app names.
 
-use std::sync::LazyLock;
-
-use regex::Regex;
+pub use jush_shared_types::{ConversationId, NotUuid, ProjectId};
+use jush_shared_types::{UUID_PATTERN, uuid};
 
 jush_shared_types::id!(
     /// A user account's id, which the backend assigns: like every identity, a
@@ -48,11 +47,6 @@ jush_shared_types::id!(
 pub use jush_shared_types::DeviceId;
 
 jush_shared_types::id!(
-    /// A project's id, which the backend assigns.
-    ProjectId
-);
-
-jush_shared_types::id!(
     /// A workspace's id, which the backend assigns.
     WorkspaceId
 );
@@ -73,35 +67,6 @@ jush_shared_types::id!(
     /// An upload's id, which the backend assigns and a frame names the
     /// upload by.
     AttachmentId
-);
-
-/// What a UUID looks like where the web app checks one: RFC 9562 versions 1
-/// to 8, the nil UUID and the max UUID, in either case.
-const UUID_PATTERN: &str = "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$";
-
-/// Why a text is not a conversation id.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("must be a UUID")]
-pub struct NotUuid;
-
-fn uuid(text: &str) -> Result<(), NotUuid> {
-    static PATTERN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(UUID_PATTERN).expect("the UUID pattern compiles"));
-    if PATTERN.is_match(text) {
-        Ok(())
-    } else {
-        Err(NotUuid)
-    }
-}
-
-jush_shared_types::id!(
-    /// A conversation's id, which the web app chooses: a UUID, kept in the
-    /// case it arrived in. No two conversations have ids that differ only in
-    /// case (`crates/backend-database/src/columns.rs`).
-    ConversationId,
-    check = uuid,
-    error = NotUuid,
-    schema = { "type": "string", "pattern": UUID_PATTERN }
 );
 
 jush_shared_types::id!(

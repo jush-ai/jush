@@ -10,29 +10,34 @@ use jush_web_api_protocol::projects::PoolOutcome;
 use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 
 use super::StorageError;
-use super::columns::{decode, instant, json, to_json, workflow_columns};
+use super::columns::{decode, json, to_json, workflow_columns};
 use super::control::ControlService;
 use super::delegation::{self, Assignments, Caller, Dispatch, Opening, RoundId};
-use super::conversation_index::{ConversationRecord, TargetColumns, inherit_devices, target_row, title_row};
+use super::conversation_index::{ConversationRecord, RoleStamp, TargetColumns, inherit_devices, target_row, title_row};
 use super::schedules::count_from_now_in;
 use super::selection::Selection;
 
 const TABLE: &str = "subagent_conversations";
 
 pub(crate) const MEMBERS: &str = "(SELECT sc.*, r.caller_id, r.caller_round, r.origin, r.source, r.first_input
-    FROM subagent_conversations sc JOIN subagent_rounds r USING (conversation_id, round))";
+    FROM members sc LEFT JOIN subagent_rounds r ON r.conversation_id = sc.conversation_id
+      AND sc.started_at IS NOT NULL AND r.round = sc.round)";
 
-/// The ids of the subagents archived, restored and deleted with the
-/// conversation `?1`: all that came from it but the workers of their project's
-/// active worker pool, which belong to the project.
-pub(crate) const OWN_SUBAGENTS: &str = "SELECT sc.conversation_id FROM subagent_conversations sc
-     WHERE sc.root_conversation_id = ?1
-       AND NOT EXISTS (
-         SELECT 1 FROM projects p
-         WHERE p.id = sc.project_id
-           AND p.deleted_at IS NULL
-           AND p.pool_workflow_id = sc.workflow_id
-       )";
+/// Archive and restore follow private links only, not a shared worker's
+/// dormant home or a private team behind it.
+pub(crate) const OWN_SUBAGENTS: &str = "WITH RECURSIVE branch(id) AS (
+    SELECT ?1 UNION SELECT m.conversation_id FROM members m JOIN branch b ON m.private_parent_id = b.id
+      WHERE NOT m.enrolled
+  ) SELECT sc.conversation_id FROM subagent_conversations sc JOIN branch b ON sc.conversation_id = b.id
+    WHERE sc.conversation_id != ?1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeKind {
+    Native,
+    Adopted,
+    Independent,
+    Unproven,
+}
 
 /// Terminal outcome of a subagent conversation round.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,7 +84,16 @@ pub struct SubagentConversationRecord {
     pub caller: Option<Caller>,
     pub first_input: Option<jush_shared_types::TurnId>,
     pub unproven: bool,
-    pub reply_generation: u64,
+    pub role: RoleStamp,
+    pub home: HomeKind,
+    /// The nearest enrolled ancestor or the top-level conversation.
+    pub private_root: Option<ConversationId>,
+    pub own_model: Option<ModelSelection>,
+    pub private_profile: Option<String>,
+    pub private_workflow: Option<String>,
+    pub default_profile: Option<String>,
+    pub enrolled: bool,
+    pub stopped: bool,
     pub project_id: Option<ProjectId>,
     pub workflow_id: Option<String>,
     pub number: u64,
@@ -90,24 +104,36 @@ pub struct SubagentConversationRecord {
     pub context_limit: Option<u64>,
     pub instructions: Option<String>,
     pub round: u64,
-    pub started_at: Timestamp,
+    pub started_at: Option<Timestamp>,
     pub ended_at: Option<Timestamp>,
     pub outcome: Option<SubagentOutcome>,
     pub error: Option<String>,
 }
 
 impl SubagentConversationRecord {
+    pub fn kind(&self) -> jush_shared_types::AgentRoleKind {
+        use jush_shared_types::AgentRoleKind;
+        if self.enrolled { AgentRoleKind::PoolWorker } else { AgentRoleKind::Subagent }
+    }
+
+    pub fn membership(&self) -> delegation::Membership {
+        if self.enrolled && let (Some(project), Some(workflow)) = (&self.project_id, &self.workflow_id) {
+            return delegation::Membership::Pool(project.clone(), workflow.clone());
+        }
+        delegation::Membership::Private
+    }
+
     pub fn id(&self) -> RoundId {
         RoundId { conversation: self.conversation_id.clone(), round: self.round }
     }
 
     pub fn reply_address(&self) -> jush_agent_store::ReplyAddress {
-        jush_agent_store::ReplyAddress { round: self.round, generation: self.reply_generation }
+        jush_agent_store::ReplyAddress { round: self.round, generation: self.role.reply_generation }
     }
 
     pub fn replies(&self) -> jush_agent_store::ReplyScope {
         use jush_agent_store::ReplyScope;
-        if self.unproven || self.outcome == Some(SubagentOutcome::Aborted) { return ReplyScope::Closed }
+        if self.started_at.is_none() || self.unproven || self.stopped { return ReplyScope::Closed }
         ReplyScope::Assignment(self.reply_address())
     }
 
@@ -116,7 +142,7 @@ impl SubagentConversationRecord {
     }
 
     pub fn is_running(&self) -> bool {
-        self.ended_at.is_none()
+        self.started_at.is_some() && self.ended_at.is_none()
     }
 }
 
@@ -254,8 +280,23 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .map(|id| decode(TABLE, "private_origin", BlockId::try_from(id)))
             .transpose()?,
         caller: delegation::caller(row)?,
-        unproven: row.get::<_, String>("source")? == "unproven",
-        reply_generation: decode(TABLE, "reply_generation", u64::try_from(row.get::<_, i64>("reply_generation")?))?,
+        unproven: row.get::<_, Option<String>>("source")?.as_deref() == Some("unproven"),
+        role: RoleStamp::read(row)?,
+        home: match row.get::<_, String>("home_kind")?.as_str() {
+            "native" => HomeKind::Native,
+            "adopted" => HomeKind::Adopted,
+            "independent" => HomeKind::Independent,
+            "unproven" => HomeKind::Unproven,
+            _ => return Err(StorageError::Corrupt { table: TABLE, column: "home_kind", reason: "unknown home".into() }),
+        },
+        own_model: row.get::<_, Option<String>>("own_model")?.map(|m| json(TABLE, "own_model", &m)).transpose()?,
+        private_profile: row.get("private_profile")?,
+        private_workflow: row.get("workflow_id")?,
+        default_profile: row.get("default_profile")?,
+        enrolled: row.get("enrolled")?,
+        private_root: row.get::<_, Option<String>>("private_root")?
+            .map(|id| decode(TABLE, "private_root", ConversationId::try_from(id))).transpose()?,
+        stopped: row.get("stopped")?,
         first_input: row
             .get::<_, Option<String>>("first_input")?
             .map(|id| decode("subagent_rounds", "first_input", jush_shared_types::TurnId::try_from(id)))
@@ -264,13 +305,13 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .get::<_, Option<String>>("project_id")?
             .map(|id| decode(TABLE, "project_id", ProjectId::try_from(id)))
             .transpose()?,
-        workflow_id: row.get("workflow_id")?,
+        workflow_id: row.get("effective_workflow_id")?,
         number: decode(TABLE, "number", u64::try_from(row.get::<_, i64>("number")?))?,
         forked_from_number: row
             .get::<_, Option<i64>>("forked_from_number")?
             .map(|n| decode(TABLE, "forked_from_number", u64::try_from(n)))
             .transpose()?,
-        profile: row.get("profile")?,
+        profile: row.get("effective_profile")?,
         can_spawn: row.get::<_, i64>("can_spawn")? != 0,
         web_search: row.get::<_, i64>("web_search")? != 0,
         context_limit: row
@@ -279,7 +320,8 @@ pub(crate) fn subagent_row(row: &Row<'_>) -> Result<SubagentConversationRecord, 
             .transpose()?,
         instructions: row.get("instructions")?,
         round: decode(TABLE, "round", u64::try_from(row.get::<_, i64>("round")?))?,
-        started_at: instant(row, TABLE, "started_at")?,
+        started_at: row.get::<_, Option<i64>>("started_at")?
+            .map(|ms| decode(TABLE, "started_at", Timestamp::from_millisecond(ms))).transpose()?,
         ended_at: row
             .get::<_, Option<i64>>("ended_at")?
             .map(|ms| decode(TABLE, "ended_at", Timestamp::from_millisecond(ms)))
@@ -306,7 +348,7 @@ pub(crate) fn live_in(connection: &Connection, user_id: &UserId) -> Result<Vec<S
     let mut stmt = connection.prepare(&format!(
         "SELECT sc.* FROM {MEMBERS} sc
          JOIN conversations c ON c.id = sc.conversation_id
-         WHERE c.user_id = ?1 AND sc.ended_at IS NULL"
+         WHERE c.user_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL"
     ))?;
     let mut rows = stmt.query([user_id.as_str()])?;
     let mut out = Vec::new();
@@ -374,12 +416,25 @@ pub(crate) fn allocate_agent_number(
 /// renumbering any existing subagent, advancing `dest_project.next_agent_number`
 /// past all merged numbers.
 pub(crate) fn merge_project_in(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     source_project: &ProjectId,
     dest_project: &ProjectId,
+    now: Timestamp,
 ) -> Result<(), StorageError> {
     if source_project == dest_project {
         return Ok(());
+    }
+    // Both sides keep explicit exceptions in the same workflow. Otherwise
+    // only the side entering a different workflow needs a scope change.
+    let pool = |id: &ProjectId| tx.query_row("SELECT pool_workflow_id FROM projects WHERE id = ?1",
+        [id.as_str()], |row| row.get::<_, Option<String>>(0));
+    let source = pool(source_project)?;
+    let destination = pool(dest_project)?;
+    if source != destination {
+        match destination.as_deref() {
+            Some(workflow) => { delegation::change_scope(tx, source_project, Some(workflow), false, now)?; }
+            None => { delegation::change_scope(tx, dest_project, source.as_deref(), false, now)?; }
+        }
     }
     let source_next: i64 = tx
         .query_row(
@@ -398,25 +453,8 @@ pub(crate) fn merge_project_in(
         "UPDATE subagent_conversations SET project_id = ?2 WHERE project_id = ?1",
         params![source_project.as_str(), dest_project.as_str()],
     )?;
-    let source_pool_wf: Option<String> = tx
-        .query_row(
-            "SELECT pool_workflow_id FROM projects WHERE id = ?1",
-            [source_project.as_str()],
-            |row| row.get(0),
-        )
-        .optional()?
-        .flatten();
-    tx.execute(
-        "UPDATE projects
-         SET next_agent_number = MAX(next_agent_number, ?2),
-             pool_workflow_id = COALESCE(pool_workflow_id, ?3)
-         WHERE id = ?1",
-        params![
-            dest_project.as_str(),
-            source_next.max(source_max + 1),
-            source_pool_wf.as_deref(),
-        ],
-    )?;
+    tx.execute("UPDATE projects SET next_agent_number = MAX(next_agent_number, ?2) WHERE id = ?1",
+        params![dest_project.as_str(), source_next.max(source_max + 1)])?;
     super::board::merge_project_boards_in(tx, source_project, dest_project)?;
     Ok(())
 }
@@ -426,9 +464,11 @@ pub(crate) fn merge_project_in(
 /// conversation's `next_agent_number` so subsequent non-project spawns never
 /// collide with detached rows.
 pub(crate) fn detach_project_in(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     project_id: &ProjectId,
+    now: Timestamp,
 ) -> Result<(), StorageError> {
+    delegation::change_scope(tx, project_id, None, true, now)?;
     let rows: Vec<(String, Option<String>, i64)> = {
         let mut stmt = tx.prepare(
             "SELECT conversation_id, root_conversation_id, number
@@ -586,12 +626,12 @@ impl Assignments<'_> {
                     conversation_id, root_conversation_id, private_parent_id,
                     project_id, workflow_id, number, private_origin, forked_from_number,
                     profile, can_spawn, web_search, context_limit, instructions,
-                    round, started_at, ended_at, outcome, error
+                    home_kind, private_profile, own_model, started_at
                  ) VALUES (
                     ?1, ?2, ?3,
                     ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13,
-                    1, ?14, NULL, NULL, NULL
+                    'native', ?9, ?15, ?14
                  )",
                 params![
                     new.id.as_str(),
@@ -607,11 +647,16 @@ impl Assignments<'_> {
                     i64::from(new.web_search),
                     new.context_limit.and_then(|n| i64::try_from(n).ok()),
                     new.instructions.as_deref(),
-                    now_ms,
+                    now_ms, model_json,
                 ],
             )?;
+            tx.execute("UPDATE conversation_roles SET round = 1 WHERE conversation_id = ?1", [new.id.as_str()])?;
+            if matches!(new.dispatch.scope, delegation::Membership::Pool(..)) {
+                tx.execute("INSERT INTO pool_enrollments (conversation_id, profile) VALUES (?1, ?2)",
+                    params![new.id.as_str(), new.profile])?;
+            }
 
-            delegation::record_dispatch(&tx, &new.id, 1, number, &new.dispatch)?;
+            delegation::record_dispatch(&tx, &new.id, 1, number, &new.dispatch, "spawn")?;
             inherit_devices(&tx, &new.dispatch.caller.conversation, &new.id, now)?;
 
             let subagent = subagent_by_id_in(&tx, &new.id)?.ok_or_else(|| StorageError::Corrupt {
@@ -677,13 +722,31 @@ impl ControlService {
         .await
     }
 
+    /// One view for list and addressing. Shared workers are visible to
+    /// pool peers; their private branches are not. Don't filter finished
+    /// work before deciding whether a number is ambiguous.
+    pub async fn visible_agents(
+        &self, root: ConversationId, pool: Option<(ProjectId, String)>,
+        number: Option<u64>, id: Option<ConversationId>,
+    ) -> Result<Vec<ListedSubagent>, StorageError> {
+        self.read(move |db, _| {
+            let (project, workflow) = pool.unzip();
+            listed_in(db, &format!("(sc.conversation_id IN ({OWN_SUBAGENTS}) OR
+                    (sc.enrolled AND sc.project_id = ?2 AND sc.effective_workflow_id = ?3))
+                   AND (?4 IS NULL OR sc.number = ?4) AND (?5 IS NULL OR sc.conversation_id = ?5)
+                 ORDER BY sc.number, sc.conversation_id"),
+                params![root.as_str(), project.as_ref().map(ProjectId::as_str), workflow,
+                    number.map(super::columns::integer), id.as_ref().map(ConversationId::as_str)])
+        }).await
+    }
+
     /// Lists all subagent conversations originating from `root_id`, ordered by `number`.
     pub async fn subagents_of_root(
         &self,
         root_id: ConversationId,
     ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            listed_in(connection, "sc.root_conversation_id = ?1 ORDER BY sc.number", [root_id.as_str()])
+            listed_in(connection, "sc.private_root = ?1 AND NOT sc.enrolled ORDER BY sc.number", [root_id.as_str()])
         })
         .await
     }
@@ -692,7 +755,7 @@ impl ControlService {
     pub async fn root_has_subagents(&self, root_id: ConversationId) -> Result<bool, StorageError> {
         self.call(move |connection, _| {
             Ok(connection
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM subagent_conversations WHERE root_conversation_id = ?1)")?
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM members WHERE private_root = ?1 AND NOT enrolled)")?
                 .query_row([root_id.as_str()], |row| row.get(0))?)
         })
         .await
@@ -706,8 +769,8 @@ impl ControlService {
     ) -> Result<Vec<ConversationId>, StorageError> {
         self.read(move |connection, _| {
             let mut statement = connection.prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM subagent_conversations
-                 WHERE conversation_id = ?1 AND root_conversation_id = ?2)",
+                "SELECT EXISTS (SELECT 1 FROM members
+                 WHERE conversation_id = ?1 AND private_root = ?2 AND NOT enrolled)",
             )?;
             let mut subagents = Vec::new();
             for id in among {
@@ -754,7 +817,7 @@ impl ControlService {
         self.call(move |connection, _| {
             Ok(connection
                 .prepare_cached(
-                    "SELECT EXISTS (SELECT 1 FROM subagent_conversations WHERE project_id = ?1 AND workflow_id = ?2)",
+                    "SELECT EXISTS (SELECT 1 FROM members WHERE enrolled AND project_id = ?1 AND effective_workflow_id = ?2)",
                 )?
                 .query_row(params![project_id.as_str(), workflow_id], |row| row.get(0))?)
         })
@@ -783,7 +846,7 @@ impl ControlService {
             let Some(sub) = connection
                 .prepare_cached(&format!(
                     "SELECT * FROM {MEMBERS}
-                     WHERE root_conversation_id = ?1 AND number = ?2"
+                     WHERE private_root = ?1 AND NOT enrolled AND number = ?2"
                 ))?
                 .query_row(
                     params![root_id.as_str(), i64::try_from(number).unwrap_or(i64::MAX)],
@@ -809,12 +872,12 @@ impl ControlService {
         spawner_id: ConversationId,
     ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            listed_in(connection, "sc.private_parent_id = ?1 ORDER BY sc.number", [spawner_id.as_str()])
+            listed_in(connection, "sc.private_parent_id = ?1 AND NOT sc.enrolled ORDER BY sc.number", [spawner_id.as_str()])
         })
         .await
     }
 
-    /// Lists all currently running (`ended_at IS NULL`) subagents owned by `user_id`.
+    /// Lists all currently running subagents owned by `user_id`.
     pub async fn live_subagents_for_user(
         &self,
         user_id: UserId,
@@ -828,7 +891,7 @@ impl ControlService {
             let count: i64 = connection.query_row(
                 "SELECT COUNT(*) FROM subagent_conversations sc
                  JOIN conversations c ON c.id = sc.conversation_id
-                 WHERE c.user_id = ?1 AND sc.ended_at IS NULL",
+                 WHERE c.user_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL",
                 [user_id.as_str()],
                 |row| row.get(0),
             )?;
@@ -845,8 +908,8 @@ impl ControlService {
         self.call(move |connection, _| {
             let mut stmt = connection.prepare_cached(&format!(
                 "SELECT * FROM {MEMBERS}
-                 WHERE caller_id = ?1 AND source != 'unproven' AND ended_at IS NULL
-                   AND caller_round IS (SELECT round FROM subagent_conversations WHERE conversation_id = ?1 AND ended_at IS NULL)
+                 WHERE caller_id = ?1 AND source != 'unproven' AND started_at IS NOT NULL AND ended_at IS NULL
+                   AND caller_round IS (SELECT round FROM members WHERE conversation_id = ?1 AND started_at IS NOT NULL AND ended_at IS NULL)
                  ORDER BY number ASC"
             ))?;
             let mut rows = stmt.query([spawner_id.as_str()])?;
@@ -859,7 +922,7 @@ impl ControlService {
         .await
     }
 
-    /// Lists currently running subagents whose `root_conversation_id = root_id`.
+    /// Running private descendants up to, but not across, a pool enrollment.
     pub async fn live_children_of_root(
         &self,
         root_id: ConversationId,
@@ -867,7 +930,7 @@ impl ControlService {
         self.call(move |connection, _| {
             let mut stmt = connection.prepare_cached(&format!(
                 "SELECT * FROM {MEMBERS}
-                 WHERE root_conversation_id = ?1 AND ended_at IS NULL
+                 WHERE private_root = ?1 AND NOT enrolled AND started_at IS NOT NULL AND ended_at IS NULL
                  ORDER BY number ASC"
             ))?;
             let mut rows = stmt.query([root_id.as_str()])?;
@@ -891,42 +954,35 @@ impl ControlService {
         self.call(move |connection, _| {
             listed_in(
                 connection,
-                "sc.project_id = ?1 AND sc.workflow_id = ?2 ORDER BY sc.number, sc.started_at",
+                "sc.enrolled AND sc.project_id = ?1 AND sc.effective_workflow_id = ?2 ORDER BY sc.number, sc.started_at",
                 params![project_id.as_str(), workflow_id],
             )
         })
         .await
     }
 
-    /// The workers of `project_id`'s pool `workflow_id` that run, and those
-    /// numbered in `named`, by number.
+    /// A bound cell follows its worker's current number, not the one the
+    /// board saved. Include every match for each number shown so a numeric
+    /// link cannot silently pick one of two workers after a merge.
     pub async fn pool_workers_shown(
         &self,
         project_id: ProjectId,
         workflow_id: String,
-        named: BTreeSet<u64>,
+        numbers: BTreeSet<u64>,
+        bound: BTreeSet<ConversationId>,
     ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.read(move |connection, _| {
-            let mut shown = listed_in(
-                connection,
-                "sc.project_id = ?1 AND sc.workflow_id = ?2 AND sc.ended_at IS NULL",
-                params![project_id.as_str(), workflow_id],
-            )?;
-            for number in named {
-                // A number past SQLite's integers is no worker's.
-                let Ok(number) = i64::try_from(number) else { continue };
-                // The `+` keeps the workflow's index out, by which SQLite
-                // would walk every ended worker for one number.
-                shown.extend(listed_in(
-                    connection,
-                    "sc.project_id = ?1 AND sc.number = ?3 AND +sc.workflow_id = ?2 AND sc.ended_at IS NOT NULL",
-                    params![project_id.as_str(), workflow_id, number],
-                )?);
-            }
-            shown.sort_by_key(|row| (row.subagent.number, row.subagent.started_at));
-            Ok(shown)
-        })
-        .await
+            listed_in(connection,
+                "sc.enrolled AND sc.project_id = ?1 AND sc.effective_workflow_id = ?2
+                   AND (sc.ended_at IS NULL OR sc.number IN (
+                     SELECT value FROM json_each(?3)
+                     UNION ALL SELECT number FROM members WHERE enrolled AND project_id = ?1
+                       AND effective_workflow_id = ?2
+                       AND (ended_at IS NULL OR conversation_id IN (SELECT value FROM json_each(?4)))
+                   )) ORDER BY sc.number, sc.started_at",
+                params![project_id.as_str(), workflow_id, to_json(&numbers), to_json(&bound)],
+            )
+        }).await
     }
 
     /// Running subagent counts grouped by `(project_id, workflow_id)` across
@@ -938,13 +994,13 @@ impl ControlService {
         self.call(move |connection, _| {
             let mut out: HashMap<ProjectId, Vec<(Option<String>, u32)>> = HashMap::new();
             let mut stmt = connection.prepare_cached(
-                "SELECT sc.project_id, sc.workflow_id, COUNT(*)
-                 FROM subagent_conversations sc
+                "SELECT sc.project_id, sc.effective_workflow_id, COUNT(*)
+                 FROM members sc
                  JOIN projects p ON p.id = sc.project_id
                  WHERE p.user_id = ?1
                    AND p.deleted_at IS NULL
-                   AND sc.ended_at IS NULL
-                 GROUP BY sc.project_id, sc.workflow_id",
+                   AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL
+                 GROUP BY sc.project_id, sc.effective_workflow_id",
             )?;
             let mut rows = stmt.query([owner.as_str()])?;
             while let Some(row) = rows.next()? {
@@ -962,47 +1018,6 @@ impl ControlService {
         .await
     }
 
-    /// Looks up a pool worker in `(project_id, workflow_id)` by its 1-based
-    /// `number`. Prefers a running row, then most recently started, so even
-    /// after merging two projects with overlapping historical numbers lookup is
-    /// deterministic.
-    pub async fn subagent_by_project_workflow_number(
-        &self,
-        project_id: ProjectId,
-        workflow_id: String,
-        number: u64,
-    ) -> Result<Option<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
-        self.call(move |connection, _| {
-            let sub = connection
-                .prepare_cached(&format!(
-                    "SELECT * FROM {MEMBERS}
-                     WHERE project_id = ?1 AND workflow_id = ?2 AND number = ?3
-                     ORDER BY (ended_at IS NULL) DESC, started_at DESC, conversation_id ASC
-                     LIMIT 1"
-                ))?
-                .query_row(
-                    params![
-                        project_id.as_str(),
-                        workflow_id,
-                        i64::try_from(number).unwrap_or(i64::MAX),
-                    ],
-                    |row| Ok(subagent_row(row)),
-                )
-                .optional()?
-                .transpose()?;
-            let Some(sub) = sub else {
-                return Ok(None);
-            };
-            let Some(conv) =
-                super::conversation_index::conversation_by_id(connection, &sub.conversation_id)?
-            else {
-                return Ok(None);
-            };
-            Ok(Some((sub, conv)))
-        })
-        .await
-    }
-
     /// Looks up a pool worker in `(project_id, workflow_id)` by conversation id.
     pub async fn subagent_by_project_workflow_id(
         &self,
@@ -1014,7 +1029,7 @@ impl ControlService {
             let sub = connection
                 .prepare_cached(&format!(
                     "SELECT * FROM {MEMBERS}
-                     WHERE project_id = ?1 AND workflow_id = ?2 AND conversation_id = ?3"
+                     WHERE enrolled AND project_id = ?1 AND effective_workflow_id = ?2 AND conversation_id = ?3"
                 ))?
                 .query_row(
                     params![project_id.as_str(), workflow_id, conversation_id.as_str()],
@@ -1035,6 +1050,17 @@ impl ControlService {
         .await
     }
 
+    /// Sidebar candidates include members still waiting for a first assignment.
+    pub async fn unfinished_project_members(&self, project: ProjectId) -> Result<Vec<ConversationId>, StorageError> {
+        self.read(move |db, _| {
+            let mut stmt = db.prepare_cached("SELECT conversation_id FROM subagent_conversations
+                WHERE project_id = ?1 AND ended_at IS NULL")?;
+            stmt.query_map([project.as_str()], |row| row.get::<_, String>(0))?
+                .map(|id| decode(TABLE, "conversation_id", ConversationId::try_from(id?)))
+                .collect()
+        }).await
+    }
+
     /// Lists all currently running subagent conversations owned by `project_id`,
     /// ordered by `number DESC` (for orderly shutdown on pool switch/leave or
     /// project deletion).
@@ -1045,7 +1071,7 @@ impl ControlService {
         self.call(move |connection, _| {
             listed_in(
                 connection,
-                "sc.project_id = ?1 AND sc.ended_at IS NULL ORDER BY sc.number DESC, sc.started_at DESC",
+                "sc.project_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL ORDER BY sc.number DESC, sc.started_at DESC",
                 [project_id.as_str()],
             )
         })
@@ -1064,8 +1090,8 @@ impl ControlService {
             // The ended ones are counted in the index alone: a pool keeps
             // every worker it ever had.
             let mut statement = connection.prepare_cached(
-                "SELECT p.id, (SELECT count(*) FROM subagent_conversations sc
-                               WHERE sc.project_id = p.id AND sc.workflow_id = p.pool_workflow_id
+                "SELECT p.id, (SELECT count(*) FROM members sc
+                               WHERE sc.project_id = p.id AND sc.enrolled
                                  AND sc.ended_at IS NOT NULL)
                  FROM projects p
                  WHERE p.user_id = ?1 AND p.deleted_at IS NULL AND p.pool_workflow_id IS NOT NULL",
@@ -1078,8 +1104,8 @@ impl ControlService {
             let mut statement = connection.prepare_cached(
                 "SELECT sc.project_id, sc.conversation_id
                  FROM projects p
-                 JOIN subagent_conversations sc
-                   ON sc.project_id = p.id AND sc.workflow_id = p.pool_workflow_id AND sc.ended_at IS NULL
+                 JOIN members sc
+                   ON sc.project_id = p.id AND sc.enrolled AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL
                  WHERE p.user_id = ?1 AND p.deleted_at IS NULL",
             )?;
             let mut rows = statement.query([owner.as_str()])?;
@@ -1120,8 +1146,8 @@ impl ControlService {
 
 impl Assignments<'_> {
     /// Checks the observed round and the dispatch scope in the transaction
-    /// that starts the next round. Only a dispatch can replace settings:
-    /// a direct question or wake must not write back an earlier snapshot.
+    /// that starts the next round. A fresh assignment takes new settings;
+    /// replies and failure continuations use the assignment's own settings.
     pub async fn reopen_subagent_conversation(
         &self,
         observed: RoundId,
@@ -1139,26 +1165,28 @@ impl Assignments<'_> {
             if let Some(refusal) = delegation::open_in(&tx, &previous, &opening)? {
                 return Ok(refusal);
             }
-            if previous.outcome == Some(SubagentOutcome::Aborted) {
+            if previous.stopped {
                 count_from_now_in(&tx, &id, now)?;
             }
             let new_work = match opening {
-                Opening::Dispatch { .. } | Opening::Direct(_) | Opening::Wake(_) => true,
+                Opening::Dispatch { .. } | Opening::Direct { .. } | Opening::Wake { .. } => true,
                 Opening::Reply { .. } | Opening::AfterFailure { .. } => false,
             };
-            let changed = tx.execute(
-                "UPDATE subagent_conversations
-                    SET ended_at = NULL, outcome = NULL, error = NULL, round = round + 1, started_at = ?2,
-                        reply_generation = reply_generation + ?3
-                  WHERE conversation_id = ?1 AND ended_at IS NOT NULL",
-                params![id.as_str(), now.as_millisecond(), new_work],
+            tx.execute(
+                "UPDATE conversation_roles SET round = round + 1, stopped = 0,
+                        reply_generation = reply_generation + ?2 WHERE conversation_id = ?1",
+                params![id.as_str(), new_work],
             )?;
-            if changed == 0 {
-                return Ok(ReopenSubagent::NotEnded);
-            }
+            tx.execute(
+                "UPDATE subagent_conversations SET ended_at = NULL, outcome = NULL, error = NULL, started_at = ?2
+                  WHERE conversation_id = ?1",
+                params![id.as_str(), now.as_millisecond()],
+            )?;
             if new_work { super::wakes::revoke_replies(&tx, &id, "new_assignment")?; }
             delegation::release_chain(&tx, previous.id())?;
-            if let Opening::Dispatch { update, .. } = opening {
+            if let Opening::Dispatch { update, .. } | Opening::Direct { update, .. }
+                | Opening::Wake { update, .. } = opening
+            {
                 update_setup_in(&tx, &id, update, now)?;
             }
             let Some(updated) = subagent_by_id_in(&tx, &id)? else {
@@ -1185,7 +1213,7 @@ impl Assignments<'_> {
     }
 }
 
-fn update_setup_in(
+pub(crate) fn update_setup_in(
     tx: &Transaction<'_>, id: &ConversationId, update: SubagentSetupUpdate, now: Timestamp,
 ) -> Result<(), StorageError> {
     tx.execute(

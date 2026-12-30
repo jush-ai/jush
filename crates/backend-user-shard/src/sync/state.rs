@@ -211,17 +211,10 @@ impl Shard {
                 let Some(record) = record.filter(|record| record.owner == *self.user()) else {
                     return Ok(Some(SyncEvent::ConversationDeleted { id: id.clone() }));
                 };
-                // Regular subagents and finished pool workers do not appear in
-                // the sidebar's active list; emit ConversationDeleted so a pool
-                // worker that just finished or left pool mode leaves the active
-                // list cleanly while any open tab retains it via heldUnlisted.
-                let is_active_pool_worker = record.pool.is_some()
-                    && record
-                        .subagent
-                        .as_ref()
-                        .is_some_and(|sub| sub.ended_at.is_none());
-                if record.subagent.is_some() && !is_active_pool_worker {
-                    return Ok(Some(SyncEvent::ConversationDeleted { id: id.clone() }));
+                if let Some(member) = &record.subagent && (!member.enrolled || member.ended_at.is_some()) {
+                    return Ok(Some(SyncEvent::ConversationUnlisted {
+                        id: id.clone(), lifetime: record.role.lifetime, revision: record.role.revision,
+                    }));
                 }
                 SyncEvent::Conversation {
                     conversation: Box::new(self.conversation_summary(record).await?),

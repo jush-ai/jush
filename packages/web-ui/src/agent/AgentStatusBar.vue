@@ -114,11 +114,11 @@ const icons = useIconPx()
 
 // The time since the round began, following the page's clock while it runs.
 const elapsedMs = useElapsedTime(
-  () => Date.parse(props.run.startedAt),
+  () => props.run.startedAt ? Date.parse(props.run.startedAt) : NaN,
   () => props.run.phase === 'running',
   () => (props.run.endedAt ? Date.parse(props.run.endedAt) : null),
 )
-const time = computed(() => formatSpan(elapsedMs.value ?? 0))
+const time = computed(() => elapsedMs.value === null ? null : formatSpan(elapsedMs.value))
 // The dot of the agent's tab, drawn in the flow; a Stop, like a child that ran
 // nothing, has none.
 const status = computed(() => subagentStatus(props.run))
@@ -167,8 +167,10 @@ const forkedSentence = computed(() => around('subagents.forkedFrom', 'agent'))
       <StatusBarSegment>
         <StatusDot v-if="tone" :tone="tone" :breathing="status === 'active'" />
         <span>{{ agentPhaseWords(run.phase) }}</span>
-        <span class="text-fg-faint" aria-hidden="true">·</span>
-        <span class="tabular-nums">{{ time }}</span>
+        <template v-if="time !== null">
+          <span class="text-fg-faint" aria-hidden="true">·</span>
+          <span class="tabular-nums">{{ time }}</span>
+        </template>
       </StatusBarSegment>
       <!--
         The device it works on when that is not the conversation's: its name.

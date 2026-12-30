@@ -96,10 +96,9 @@ const conversation = computed(() =>
 )
 /** The conversation's work, which opens in its windows. */
 const sessionWork = useSessionWork(() => conversation.value?.id ?? null)
-// The cards of the open conversation, the composer's and its subagents' windows', keep the window of its cost they show current.
-provideCostWatch((window) => {
+provideCostWatch((window, node) => {
   const current = conversation.value
-  return current ? store.watchRecentCost(current, window) : () => {}
+  return current ? store.watchRecentCost(current, window, node) : () => {}
 })
 // The transcripts of the open conversation show a loading row at an edge only
 // while a page is being read for it.
@@ -223,11 +222,11 @@ const poolMode = computed(() =>
   conversation.value?.metadata.shown.value?.poolMode ?? Boolean(project.value?.pool),
 )
 const poolMember = computed(() =>
-  conversation.value?.pool ?? conversation.value?.metadata.shown.value?.poolMember ?? null,
+  conversation.value?.pool ?? null,
 )
 const { workers: poolAgents, find: findPoolWorker } = usePoolWorkers(
   () => project.value?.pool
-    ? { projectId: project.value.id, workflowId: project.value.pool.workflowId }
+    ? { projectId: project.value.id, workflowId: project.value.pool.workflowId, historyCount: project.value.pool.historyCount }
     : null,
   () => {
     const metadata = conversation.value?.metadata.shown.value
@@ -404,7 +403,7 @@ function subagentCatchingUp(id: string): boolean {
 }
 const listed = keptComputed(() => {
   const current = conversation.value
-  return current?.persistence === 'synced' && !current.archived && !current.subagent
+  return current?.persistence === 'synced' && store.listed.includes(current)
     ? { pinned: current.pinned }
     : undefined
 })
@@ -486,6 +485,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     :pool-mode="poolMode"
     :pool-member="poolMember"
     :pool-agents="poolAgents"
+    :linked-title="store.titleOf"
     @abort-subagents="store.abortSubagents(conversation)"
     @abort-subagent="(id, round) => conversation && store.abortSubagent(conversation, id, round)"
     @abort-pool-worker="(workerId, round) => project && void resources.stopPoolWorker(project.id, workerId, round)"

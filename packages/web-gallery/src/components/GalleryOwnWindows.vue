@@ -141,12 +141,13 @@ provideMessageBoard(() => ({
   open: props.board ? () => show('board') : undefined,
 }))
 provideMessageAgents(() => ({
-  find: (number) => findAgent(props.agents, number),
-  open: (number) => {
+  find: (number, id) => findAgent(props.agents, number, id),
+  open: (number, id) => {
     const next = agentLinkWindow(
       { open: showing('agents'), activeId: agentsWindow.activeId.value },
       props.agents,
       number,
+      id,
     )
     if (!next) {
       return

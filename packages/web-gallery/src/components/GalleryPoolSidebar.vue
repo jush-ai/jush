@@ -46,6 +46,16 @@ function initialConversations(): SidebarConversation[] {
       unread: null,
     },
     {
+      id: 'pool-w-6',
+      title: 'Check texture imports',
+      updatedAt: ago(40_000),
+      status: 'idle',
+      ...workerTarget(6),
+      pinned: false,
+      unread: null,
+      pool: { projectId: PROJECT_ID, workflowId: WORKFLOW_ID, number: 6, profile: 'tester' },
+    },
+    {
       id: 'pool-w-5',
       title: 'Refactor shader cache keys',
       updatedAt: ago(25_000),
@@ -114,7 +124,7 @@ function initialHistory(): SidebarPoolHistoryEntry[] {
 }
 
 const poolEnabled = ref(true)
-const nextWorker = ref(6)
+const nextWorker = ref(7)
 const conversations = ref<SidebarConversation[]>(initialConversations())
 const history = ref<SidebarPoolHistoryEntry[]>(initialHistory())
 const activeId = ref<string | null>('pool-top-coord')
@@ -122,7 +132,7 @@ const openedFinished = ref<SidebarConversation | null>(null)
 const leaveOpen = ref(false)
 
 const runningWorkers = computed(() =>
-  conversations.value.filter((item) => item.pool && !item.pool.endedAt),
+  conversations.value.filter((item) => item.pool?.round !== undefined && !item.pool.endedAt),
 )
 
 const projects = computed<SidebarProject[]>(() => [
@@ -214,7 +224,7 @@ function spawnWorker(): void {
 function finishWorker(id: string, outcome: 'completed' | 'aborted' = 'completed', round?: number): void {
   if (round !== undefined && conversations.value.find((row) => row.id === id)?.pool?.round !== round) return
   const target = conversations.value.find((item) => item.id === id && item.pool)
-  if (!target?.pool) return
+  if (target?.pool?.round === undefined) return
   const endedAt = new Date().toISOString()
   const finishedEntry: SidebarPoolHistoryEntry = {
     conversationId: target.id,
@@ -251,6 +261,8 @@ function stopAll(): void {
 
 function confirmLeave(): void {
   stopAll()
+  conversations.value = conversations.value.map((item) => item.pool ? { ...item, pool: undefined } : item)
+  openedFinished.value = null
   poolEnabled.value = false
   leaveOpen.value = false
   productWould('Leave Worker Pool Mode and Restore Previous Workflows')
@@ -262,7 +274,7 @@ async function loadHistory(): Promise<SidebarPoolHistoryEntry[]> {
 
 function reset(): void {
   poolEnabled.value = true
-  nextWorker.value = 6
+  nextWorker.value = 7
   conversations.value = initialConversations()
   history.value = initialHistory()
   openedFinished.value = null

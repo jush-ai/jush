@@ -1,4 +1,4 @@
-import { computed, effectScope, markRaw, reactive, type Raw, ref, toRaw, watch } from 'vue'
+import { computed, effectScope, markRaw, reactive, type Raw, ref, shallowReactive, toRaw, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { SerialQueue, deferred, delay, isAbortError, moveBefore } from '@jush-ai/utils'
 import type { HeadlineText, TitleText } from '@jush-ai/web-ui/ui/ui-text'
@@ -126,7 +126,7 @@ import { usePreferences } from '../state/preferences'
 import { useSession } from '../auth/session'
 import type { Conversation, PendingSend, ProductAttachment } from '../state/types'
 import type { PendingSubmissionState } from '@jush-ai/web-ui/agent/types'
-import { applyConversationEvent, describeAttachments, describeReplyBlocks, syncSubagents, takeAgents, updateLiveStatus } from './activity'
+import { applyConversationEvent, describeAttachments, describeReplyBlocks, privateRole, syncSubagents, takeAgents, updateLiveStatus } from './activity'
 import { createOpeningTurns } from './opening-turns'
 import { createSubagentLanes, type SubagentLanesController } from './subagent-lanes'
 import { composerWriting, createRecordSync, draftFile, editedMessage, newRecord, wholeListed, type Message, type Writing } from './record'
@@ -271,18 +271,13 @@ export const useConversations = defineStore('conversations', () => {
    * Unlisted conversations (such as subagent conversations opened directly at
    * `/chat/<id>`) held temporarily while active; released upon navigating away.
    */
-  const heldUnlisted = new Map<string, Conversation>()
+  const heldUnlisted = shallowReactive(new Map<string, Conversation>())
   /** Id of an unlisted conversation currently being fetched via `GET /conversations/:id`. */
   const loadingUnlisted = ref<string | null>(null)
   /** Unlisted conversation ids whose lookup failed (e.g. 404), preventing refetch loops. */
   const missingUnlisted = new Set<string>()
-  /** In-flight existence checks for pool workers that just left the active summary list. */
-  const verifyingPool = new Set<string>()
-  /** Last observed project pool summary by project id, for refreshing conversations with no open lane. */
-  const poolProjectState = new Map<string, { workflowId: string | null; runningCount: number }>()
-  let poolProjectsInitialized = false
-  /** Monotonic refresh sequence per conversation id for no-lane pool metadata refreshes. */
-  const refreshingPoolMeta = new Map<string, number>()
+  /** Newer reads and lane notifications invalidate earlier detail requests. */
+  const readingRole = new Map<string, { revision: number }>()
   /** Independent subagent lane controllers keyed by parent conversation id. */
   const subagentLanes = new Map<string, SubagentLanesController>()
   /**
@@ -310,7 +305,7 @@ export const useConversations = defineStore('conversations', () => {
   const listed = computed<Conversation[]>((previous) => {
     const next = items.value.filter((item) =>
       !item.archived
-      && (!item.subagent || item.pool !== undefined)
+      && (!privateRole(item) && (!heldUnlisted.has(item.id) || item.pool !== undefined))
       && (!isEmptyDraft(item) || item.id === product.activeConversationId))
     return previous?.length === next.length && previous.every((item, index) => item === next[index]) ? previous : next
   })
@@ -471,6 +466,8 @@ export const useConversations = defineStore('conversations', () => {
       | 'createdAt'
       | 'updatedAt'
       | 'pool'
+      | 'lifetime'
+      | 'roleRevision'
     >,
   ) {
     return {
@@ -486,6 +483,8 @@ export const useConversations = defineStore('conversations', () => {
         record.target.kind === 'project' ? record.target.projectId : null,
       worktree: record.worktree ?? undefined,
       pool: record.pool,
+      lifetime: record.lifetime,
+      roleRevision: record.roleRevision,
       revision: record.revision,
       readRevision: record.readRevision,
       unread: record.unread,
@@ -506,15 +505,25 @@ export const useConversations = defineStore('conversations', () => {
    */
   function followMetadata(conversation: Conversation): void {
     const shown = conversation.metadata.shown.value
-    if (!shown) {
+    if (!shown || shown.role.revision < conversation.roleRevision) {
       return
     }
     conversation.cwd = shown.cwd
     conversation.workflow = shown.workflow
     conversation.turnSpeed = shown.turnSpeed
     conversation.suggestedReplies = shown.suggestedReplies
-    conversation.subagent = shown.subagent
-    conversation.pool = shown.poolMember ?? undefined
+    const { role, assignment } = shown
+    conversation.roleRevision = role.revision
+    conversation.pool = role.kind === 'pool_worker' ? {
+      projectId: role.projectId,
+      workflowId: role.workflowId,
+      number: role.number,
+      profile: (assignment ? assignment.profile : role.defaultProfile) ?? undefined,
+      round: assignment?.round,
+      endedAt: assignment?.endedAt ?? undefined,
+      outcome: assignment?.outcome ?? undefined,
+      error: assignment?.error ?? undefined,
+    } : undefined
     if (shown.model) {
       conversation.model = { ...shown.model }
     }
@@ -524,6 +533,10 @@ export const useConversations = defineStore('conversations', () => {
 
   /** Takes `metadata` as a read of the conversation's, as its lane or a read of it brings it, in the backend's run `run`. */
   function takeMetadata(conversation: Conversation, metadata: ConversationMetadata, run = product.snapshot?.run ?? null): void {
+    if (metadata.lifetime !== conversation.lifetime || metadata.role.revision < conversation.roleRevision) {
+      return
+    }
+    readingRole.delete(conversation.id)
     conversation.metadataRun = run
     conversation.metadata.replace(metadata)
   }
@@ -654,7 +667,6 @@ export const useConversations = defineStore('conversations', () => {
       contextUsage: null,
       cost: NO_COST,
       charts: {},
-      recent: { hour: null, day: null },
     }
   }
 
@@ -705,6 +717,9 @@ export const useConversations = defineStore('conversations', () => {
   }
 
   function takeSummary(current: Conversation, record: ConversationSummary, previous?: ConversationSummary): void {
+    if ((current.lifetime && record.lifetime !== current.lifetime) || record.roleRevision < current.roleRevision) {
+      return
+    }
     const archiveChanged = current.archived !== record.archived
     // Other entries are shared with the last list. A newly synced draft may
     // still show its own title until the list speaks again.
@@ -721,6 +736,19 @@ export const useConversations = defineStore('conversations', () => {
     }
   }
 
+  // A reconnect can skip both a deletion and a creation. Only a new
+  // lifetime, never a lower role revision, replaces the whole page.
+  function releaseInstance(item: Conversation): void {
+    const { id } = item
+    readingRole.delete(id)
+    earlyReads.delete(id)
+    madeHere.delete(id)
+    cache.delete(id)
+    copies.forget(id)
+    history.release(item)
+    recordSync.forget(item)
+  }
+
   // Apply list changes in the same step so what follows a write sees them.
   watch(
     () => product.conversationSummaries,
@@ -733,16 +761,13 @@ export const useConversations = defineStore('conversations', () => {
       const listed = new Set(conversations.map((record) => record.id))
       for (const item of previous) {
         if (item.persistence === 'synced' && !listed.has(item.id)) {
-          if (heldUnlisted.has(item.id) || item.subagent || item.pool) {
-            if (item.id === product.activeConversationId || busyConversation(item)) {
-              const newlyHeld = !heldUnlisted.has(item.id)
+          // The list may arrive first. Keep a tab, its drafts and its
+          // subscriptions alive until the server actually says it was deleted.
+          if (item.id === product.activeConversationId || busyConversation(item)) {
+            if (!heldUnlisted.has(item.id)) {
               heldUnlisted.set(item.id, item)
-              if (newlyHeld && item.pool) {
-                void verifyHeldPoolWorker(item.id)
-              }
+              void readRole(item)
             }
-          } else {
-            deleted.add(item.id)
           }
         }
       }
@@ -766,6 +791,10 @@ export const useConversations = defineStore('conversations', () => {
           return newConversation(record)
         }
         if (current.persistence === 'synced') {
+          if (current.lifetime && current.lifetime !== record.lifetime) {
+            releaseInstance(current)
+            return newConversation(record)
+          }
           takeSummary(current, record, before?.[index])
         }
         return current
@@ -813,6 +842,7 @@ export const useConversations = defineStore('conversations', () => {
     const ids = new Set([...(unsaved ? [...conversation.attachmentIds, ...commentFileIds(conversation)] : []), ...sending])
     const files = filesById(conversation, [...ids])
     return {
+      lifetime: conversation.lifetime || undefined,
       messageEdit: conversation.messageEdit,
       pendingSends: conversation.pendingSends,
       local:
@@ -951,6 +981,7 @@ export const useConversations = defineStore('conversations', () => {
       const { pendingSends, files, savedWrites } = draftOf(item)
       const sending = sendingFileIds(item)
       writeLastWords(userId, item.id, {
+        lifetime: item.lifetime || undefined,
         composer: unsaved
           ? {
               over: item.persistence === 'synced' ? recordSync.over(item) : null,
@@ -1007,6 +1038,8 @@ export const useConversations = defineStore('conversations', () => {
           unreadCredentialRequests: 0,
           status: 'idle',
           revision: 0,
+          lifetime: '',
+          roleRevision: 0,
           readRevision: 0,
           unread: null,
         })
@@ -1044,135 +1077,105 @@ export const useConversations = defineStore('conversations', () => {
     })
   }
 
-  // Project pool transitions and worker completions push Part::Metadata over
-  // open conversation lanes, while synced conversations without a connected
-  // lane (no model chosen yet, archived, or cached without a session) rely on
-  // project sync to refresh workflow, poolMode, board, and poolAgents.
-  watch(
-    () => product.snapshot?.projects,
-    (projects) => {
-      if (!projects) {
-        poolProjectState.clear()
-        poolProjectsInitialized = false
-        return
-      }
-      const changedWorkflow = new Set<string>()
-      const changedRunning = new Set<string>()
-      const seen = new Set<string>()
-      for (const project of projects) {
-        seen.add(project.id)
-        const next = {
-          workflowId: project.pool?.workflowId ?? null,
-          runningCount: project.pool?.runningCount ?? 0,
-        }
-        const prev = poolProjectState.get(project.id)
-        if (poolProjectsInitialized && prev) {
-          if (prev.workflowId !== next.workflowId) {
-            changedWorkflow.add(project.id)
-          } else if (prev.runningCount !== next.runningCount) {
-            changedRunning.add(project.id)
-          }
-        }
-        poolProjectState.set(project.id, next)
-      }
-      for (const id of poolProjectState.keys()) {
-        if (!seen.has(id)) {
-          poolProjectState.delete(id)
-        }
-      }
-      poolProjectsInitialized = true
-      if (!changedWorkflow.size && !changedRunning.size) {
-        return
-      }
-      for (const item of items.value) {
-        if (item.persistence !== 'synced') {
-          continue
-        }
-        const ownerId = item.pool?.projectId ?? item.subagent?.projectId ?? item.projectId
-        if (!ownerId) {
-          continue
-        }
-        const workflowChanged = changedWorkflow.has(ownerId)
-        const runningChanged = changedRunning.has(ownerId)
-        if (!workflowChanged && !runningChanged) {
-          continue
-        }
-        const entry = cache.get(item.id)
-        if (entry?.runtime?.connected) {
-          continue
-        }
-        if (item.id === product.activeConversationId) {
-          if (item.metadata.shown.value) {
-            void refreshMetadataWithoutLane(item.id)
-          }
-        } else if (workflowChanged && entry && !entry.runtime) {
-          cache.delete(item.id)
-        }
-      }
-    },
-    { flush: 'sync' },
-  )
-
-  /**
-   * Refreshes metadata for an active synced conversation that currently has no
-   * connected conversation lane (such as one without a chosen model or an
-   * archived conversation) after its project's pool state changed.
-   */
-  async function refreshMetadataWithoutLane(id: string): Promise<void> {
-    const seq = (refreshingPoolMeta.get(id) ?? 0) + 1
-    refreshingPoolMeta.set(id, seq)
-    try {
-      const fetched = await fetchConversation(id, lifetime.signal, false)
-      if (refreshingPoolMeta.get(id) !== seq) {
-        return
-      }
-      const conversation = byId.value.get(id)
-      if (!conversation || cache.get(id)?.runtime?.connected) {
-        return
-      }
-      takeSummary(conversation, fetched.detail.conversation)
-      takeMetadata(conversation, fetched.detail.metadata)
-      metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
-    } catch {
-      // Transient failure leaves the existing metadata in place; the next
-      // navigation or sync change will read it again.
+  function forgetDeleted(id: string): void {
+    const current = byId.value.get(id)
+    if (current) {
+      releaseInstance(current)
     }
+    earlyReads.delete(id)
+    heldUnlisted.delete(id)
+    deleted.add(id)
+    items.value = items.value.filter((item) => item.id !== id)
   }
 
-  /**
-   * Verifies that an open pool worker which just dropped from the active list
-   * actually finished or left pool mode rather than being deleted in another
-   * tab, and refreshes its summary fields (`pool`, `status`).
-   */
-  async function verifyHeldPoolWorker(id: string): Promise<void> {
-    if (verifyingPool.has(id)) {
+  // A role can change while the project still has exactly as many workers.
+  // Use the ordered sync events, not counts or an ordering of opaque tags.
+  watch(() => product.listingChange, (event) => {
+    if (!event) {
       return
     }
-    verifyingPool.add(id)
+    if (event.type === 'snapshot') {
+      // A missed deletion and an unchanged private role are both absent.
+      for (const item of heldUnlisted.values()) {
+        void readRole(item)
+      }
+      return
+    }
+    const id = event.type === 'conversation' ? event.conversation.id : event.id
+    const item = byId.value.get(id)
+    if (event.type === 'conversation_deleted') {
+      if (item || heldUnlisted.has(id) || product.activeConversationId === id) {
+        forgetDeleted(id)
+      }
+      return
+    }
+    if (!item) {
+      return
+    }
+    if (event.type === 'conversation_unlisted' && item.lifetime !== event.lifetime) {
+      void readRole(item)
+      return
+    }
+    if (event.type === 'conversation_unlisted' && event.revision > item.roleRevision) {
+      item.roleRevision = event.revision
+      item.pool = undefined
+    }
+    if (item.id === product.activeConversationId && !cache.get(id)?.runtime?.connected && item.metadata.shown.value && readingRole.get(id)?.revision !== item.roleRevision) {
+      void readRole(item)
+    }
+  }, { flush: 'sync' })
+
+  watch(() => product.snapshot?.projects, (projects, previous) => {
+    if (!projects || !previous) {
+      return
+    }
+    for (const item of items.value) {
+      const entry = cache.get(item.id)
+      const owner = item.pool?.projectId ?? privateRole(item)?.projectId ?? item.projectId
+      if (item.persistence !== 'synced' || !owner || !entry || entry.runtime?.connected) {
+        continue
+      }
+      if (item.id === product.activeConversationId) {
+        if (item.metadata.shown.value) {
+          void readRole(item)
+        }
+      } else if (!entry.runtime && projects.find((p) => p.id === owner)?.pool?.workflowId !== previous.find((p) => p.id === owner)?.pool?.workflowId) {
+        cache.delete(item.id)
+      }
+    }
+  })
+
+  async function readRole(item: Conversation): Promise<void> {
+    const { id } = item
+    const read = { revision: item.roleRevision }
+    readingRole.set(id, read)
     try {
       const fetched = await fetchConversation(id, lifetime.signal, false)
-      const current = heldUnlisted.get(id)
-      if (current) {
-        takeSummary(current, fetched.detail.conversation)
-        if (!cache.get(id)?.runtime?.connected) {
-          takeMetadata(current, fetched.detail.metadata)
-          metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
-        }
-      }
-    } catch (error) {
-      if (isAbortError(error)) {
+      if (readingRole.get(id) !== read || byId.value.get(id) !== item) {
         return
       }
-      if (errorCode(error) === 'conversation_not_found') {
-        if (heldUnlisted.delete(id)) {
-          deleted.add(id)
-          items.value = items.value.filter((item) => item.id !== id)
-          cache.delete(id)
-        }
-        earlyReads.delete(id)
+      const record = fetched.detail.conversation
+      if (heldUnlisted.has(id) && item.lifetime !== record.lifetime) {
+        releaseInstance(item)
+        const next = newConversation(record)
+        items.value = items.value.map((other) => other === item ? next : other)
+        heldUnlisted.set(id, byId.value.get(id)!)
+        openListed()
+        return
+      }
+      if (!cache.get(id)?.runtime?.connected) {
+        takeSummary(item, record)
+        takeMetadata(item, fetched.detail.metadata)
+        metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
+      }
+    } catch (error) {
+      if (readingRole.get(id) === read && heldUnlisted.has(id) && errorCode(error) === 'conversation_not_found') {
+        forgetDeleted(id)
       }
     } finally {
-      verifyingPool.delete(id)
+      if (readingRole.get(id) === read) {
+        readingRole.delete(id)
+      }
     }
   }
 
@@ -1284,9 +1287,10 @@ export const useConversations = defineStore('conversations', () => {
         return
       }
       typed = typedIn(conversation)
-      if (!conversation.scroll && scroll)
+      const same = !draft?.lifetime || draft.lifetime === conversation.lifetime
+      if (same && !conversation.scroll && scroll)
         conversation.scroll = markRaw(scroll)
-      if (draft) {
+      if (same && draft) {
         // A message whose answer the page did not hear is still on its way,
         // as a message: the backend may hold it already. One refused stays not
         // delivered.
@@ -1322,7 +1326,7 @@ export const useConversations = defineStore('conversations', () => {
       // What a page of the conversation held as it closed is newer than the
       // record, whose last writes may not have made it.
       const words = takeLastWords(session.user.id, conversation.id)
-      if (words) {
+      if (words && (!words.lifetime || words.lifetime === conversation.lifetime)) {
         // The messages on their way then; a file of theirs the record lacks
         // is known by its upload, or is gone.
         sends = words.pendingSends.map((pending) => ({ ...pending, way: 'send' }))
@@ -1726,10 +1730,14 @@ export const useConversations = defineStore('conversations', () => {
           }
           return
         }
-        const created = newConversation(fetched.detail.conversation)
-        heldUnlisted.set(id, created)
-        if (!items.value.some((item) => item.id === id)) {
+        if (deleted.has(id)) {
+          return
+        }
+        // The summary lane may already have promoted this conversation.
+        if (!byId.value.has(id)) {
+          const created = newConversation(fetched.detail.conversation)
           items.value = [...items.value, created]
+          heldUnlisted.set(id, byId.value.get(id)!)
         }
         takeFetched(id, fetched)
         conversation = items.value.find((item) => item.id === id)
@@ -1815,7 +1823,8 @@ export const useConversations = defineStore('conversations', () => {
    * its agents', its metadata, its lists and its draft, which the page decodes
    * against the backend's schema.
    */
-  function clientOptions(id: string): ConversationClientOptions {
+  function clientOptions(conversation: Conversation): ConversationClientOptions {
+    const { id } = conversation
     return {
       reader: conversationReader(id),
       logged: (event, fields) => pageLog.info(event, fields, id),
@@ -1834,9 +1843,8 @@ export const useConversations = defineStore('conversations', () => {
         if (!parsed.success) {
           return null
         }
-        const conversation = byId.value.get(id)
         const data = parsed.data
-        if (!conversation) {
+        if (byId.value.get(id) !== conversation) {
           return { apply: () => {} }
         }
         switch (data.type) {
@@ -1905,6 +1913,9 @@ export const useConversations = defineStore('conversations', () => {
         const fetched = await (started ?? fetchConversation(id, signal, whole))
         signal.throwIfAborted()
         const { detail } = fetched
+        if (detail.metadata.lifetime !== byId.value.get(id)?.lifetime) {
+          throw new ConversationLaneError('The conversation was replaced')
+        }
         if (whole) {
           takeFetched(id, fetched)
           // A record that holds no model opens no session until one is
@@ -1942,7 +1953,7 @@ export const useConversations = defineStore('conversations', () => {
   /** Takes the conversation's metadata, saved messages, workflows and draft that a read brought whole. */
   function takeFetched(id: string, fetched: ConversationFetch): void {
     const conversation = items.value.find((item) => item.id === id)
-    if (conversation && fetched.whole) {
+    if (conversation?.lifetime === fetched.detail.metadata.lifetime && fetched.whole) {
       takeMetadata(conversation, fetched.detail.metadata)
       metadataTags.set(fetched.detail.metadata, fetched.detail.metadataTag)
       recordSync.receiveSaved(conversation, fetched.whole.saved)
@@ -2144,7 +2155,7 @@ export const useConversations = defineStore('conversations', () => {
     }
     const [copy, root] = await Promise.all([
       readConversationCopy(userId, conversation.id),
-      readNodeCopy(userId, conversation.id, draft.then(() => conversation.scroll?.anchor?.source)),
+      readNodeCopy(userId, conversation.id, conversation.lifetime, draft.then(() => conversation.scroll?.anchor?.source)),
       // Even without a copy, the server's first page needs the saved place.
       draft,
     ])
@@ -2152,6 +2163,9 @@ export const useConversations = defineStore('conversations', () => {
     // The opening does not wait for the copy: it shows only while the
     // backend's data has not come, and fills in only what is still empty.
     if (conversation.load !== 'reading' && conversation.load !== 'loading') {
+      return false
+    }
+    if (copy && copy.metadata.lifetime !== conversation.lifetime) {
       return false
     }
     if (copy && conversation.metadata.read.value === null) {
@@ -2210,6 +2224,9 @@ export const useConversations = defineStore('conversations', () => {
       draft,
     ])
     signal.throwIfAborted()
+    if (conversation.lifetime !== read.detail.metadata.lifetime) {
+      return
+    }
     takeFetched(conversation.id, read)
     takeAgents(conversation, read.detail.entries, read.detail.agents, Date.now(), true)
     // The disk copy can already be showing an earlier page. As in a live
@@ -2293,7 +2310,7 @@ export const useConversations = defineStore('conversations', () => {
     const shownBefore = conversation.load === 'ready'
     const runtime = new ConversationRuntime({
       state: conversation,
-      client: createConversationClient(conversation.id, clientOptions(conversation.id), () => archiving.get(conversation.id)),
+      client: createConversationClient(conversation.id, clientOptions(conversation), () => archiving.get(conversation.id)),
       holding: async (attempt) => {
         await waitForCopy(disk, attempt)
         return attempt.aborted ? undefined : takeShownCopy(conversation, signal)
@@ -2353,7 +2370,7 @@ export const useConversations = defineStore('conversations', () => {
         .filter((id) => childrenRead.has(id))
         .map((id) => {
           const agent = conversation.subagents.find((each) => each.id === id)
-          return `${id}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
+          return `${id}:${agent?.lifetime}:${agent?.phase ?? ''}:${agent?.round ?? 0}`
         })
         .join(' '),
       () => childLanes.sync(wantedSubagents(conversation).filter((id) => childrenRead.has(id))),
@@ -2416,7 +2433,6 @@ export const useConversations = defineStore('conversations', () => {
     conversation.lastError = null
     conversation.cost = NO_COST
     conversation.charts = {}
-    conversation.recent = { hour: null, day: null }
     clearSession(conversation)
   }
 
@@ -2599,7 +2615,6 @@ export const useConversations = defineStore('conversations', () => {
    * its session, which may say it runs, or with a message still on its way,
    * as its delivery needs its session.
    */
-  /** Whether a conversation currently has live work or in-flight sends. */
   function busyConversation(conversation: Conversation): boolean {
     return running(conversation)
       || catchingUp(conversation)
@@ -2728,8 +2743,8 @@ export const useConversations = defineStore('conversations', () => {
     if (!userId || !agent || agent.history.windows.length > 0) {
       return
     }
-    const copy = await readNodeCopy(userId, id)
-    if (copy && agent.history.windows.length === 0) {
+    const copy = await readNodeCopy(userId, id, agent.lifetime)
+    if (copy && conversation.subagents.includes(agent) && agent.history.windows.length === 0) {
       copies.shownFromDisk(conversation.id, id, copy.transcript)
       agent.history = copy.transcript
       agent.failures = copy.failures
@@ -2744,35 +2759,30 @@ export const useConversations = defineStore('conversations', () => {
    */
   function costShown(conversation: Conversation, node: string | null = null): CostShown | null {
     const chart = conversation.charts[node ?? conversation.id] ?? null
-    const firstCallAt = conversation.metadata.shown.value?.firstCallAt ?? null
-    const costAgents =
-      conversation.subagents.length > 0
-        ? conversation.subagents
-        : (conversation.metadata.shown.value?.subagentCosts ?? []).map((entry) => ({
-            number: entry.number,
-            profile: entry.profile ?? null,
-            cost: entry.cost,
-          }))
-    const recent = (number: number | null) => {
-      const of = (window: CostWindow) => {
-        const answer = conversation.recent[window]
-        return answer ? recentOf(answer.agents, costAgents, number) : null
-      }
-      return { hour: of('hour'), day: of('day') }
+    const of = (window: CostWindow) => {
+      const answer = recentCost(conversation, window, node)
+      return answer ? recentOf(answer.agents, node !== null) : null
     }
-    if (node === null) {
-      const other = conversation.metadata.shown.value?.otherCost ?? NO_COST
-      return { cost: conversationCost(conversation.cost, costAgents, other), node: null, chart, recent: recent(null), firstCallAt }
+    const recent = { hour: of('hour'), day: of('day') }
+    if (node !== null) {
+      const agent = conversation.subagents.find((each) => each.id === node)
+      return agent ? { cost: agentCost(agent.cost), node, chart, recent, firstCallAt: agent.firstCallAt ?? null } : null
     }
-    const agent = conversation.subagents.find((each) => each.id === node)
-    return agent ? { cost: agentCost(agent.cost), node, chart, recent: recent(agent.number), firstCallAt } : null
+    const metadata = conversation.metadata.shown.value
+    const costs = (metadata?.subagentCosts ?? []).map((entry) => ({
+      number: entry.number,
+      profile: entry.profile ?? null,
+      cost: entry.cost,
+    }))
+    const cost = conversationCost(conversation.cost, costs, metadata?.otherCost ?? NO_COST)
+    return { cost, node, chart, recent, firstCallAt: metadata?.firstCallAt ?? null }
   }
 
   /**
    * Starts keeping a window of the conversation's cost current, for a card
    * that shows it; the function it answers ends that.
    */
-  const watchRecentCost = createRecentCostWatch({
+  const { recentCost, watchRecentCost } = createRecentCostWatch({
     read: (conversationId, window, signal) => readRecentCost(conversationId, window, signal),
     failed: (error) => report('failures.readRecentCost', t('failures.readRecentCost'), error),
   })
@@ -3176,6 +3186,8 @@ export const useConversations = defineStore('conversations', () => {
         ? { kind: 'project', projectId: projectId }
         : { kind: 'cloud' },
       revision: 0,
+      lifetime: '',
+      roleRevision: 0,
       readRevision: 0,
       unread: null,
       credentialRequests: 0,
@@ -5089,10 +5101,7 @@ export const useConversations = defineStore('conversations', () => {
     deleted.clear()
     heldUnlisted.clear()
     missingUnlisted.clear()
-    verifyingPool.clear()
-    poolProjectState.clear()
-    poolProjectsInitialized = false
-    refreshingPoolMeta.clear()
+    readingRole.clear()
     loadingUnlisted.value = null
     storageReported.clear()
   }
@@ -5100,6 +5109,7 @@ export const useConversations = defineStore('conversations', () => {
   return {
     items,
     listed,
+    titleOf: (id: string) => byId.value.get(id)?.title,
     deleted,
     restoringLocalDrafts,
     loadingUnlisted,

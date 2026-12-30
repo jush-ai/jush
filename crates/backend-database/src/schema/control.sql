@@ -297,7 +297,8 @@ CREATE TABLE projects (
   next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1),
   -- Active project-wide worker pool workflow id; null while the project uses
   -- per-conversation workflows.
-  pool_workflow_id TEXT
+  pool_workflow_id TEXT,
+  pool_activation TEXT
 ) STRICT;
 CREATE INDEX projects_order ON projects (user_id, sort_order);
 CREATE UNIQUE INDEX projects_directory ON projects (workspace_id, device_id, path);
@@ -674,7 +675,10 @@ CREATE TABLE running_jobs (
   command_id TEXT,
   -- running_jobs.dispatch: job dispatch format 1
   dispatch TEXT NOT NULL DEFAULT '{"kind":"sent"}',
-  reply_generation INTEGER CHECK (reply_generation >= 1)
+  reply_generation INTEGER CHECK (reply_generation >= 1),
+  -- Only a main node's shell can issue a role change. Watches and jobs
+  -- registered before the turn was recorded cannot prove that origin.
+  shell_turn TEXT
 ) STRICT;
 CREATE INDEX running_jobs_of_device ON running_jobs (device_id);
 CREATE INDEX running_jobs_of_round ON running_jobs (conversation_id, round);
@@ -1104,15 +1108,22 @@ CREATE TABLE usage_ledger (
   -- The SHA-256 of the video a video call made, in hex; null for any other
   -- call, and for a video call written before the ledger kept it.
   media_digest          TEXT,
+  -- Attribution at the time of the call survives changes to the roster.
+  own_lifetime TEXT,
+  home_id TEXT,
+  home_lifetime TEXT,
+  home_number INTEGER CHECK (home_number >= 1),
+  member_profile TEXT,
   CHECK ((cost IS NULL) = (cost_currency IS NULL))
 ) STRICT;
 CREATE INDEX usage_ledger_user ON usage_ledger (user_id, ended_at);
+CREATE INDEX usage_ledger_home ON usage_ledger (home_lifetime, ended_at) WHERE home_lifetime IS NOT NULL;
 -- A video's call by the video it made.
 CREATE INDEX usage_ledger_media_digest ON usage_ledger (media_digest) WHERE media_digest IS NOT NULL;
 -- A conversation's rows by their end: its first call and its last hour.
-CREATE INDEX usage_ledger_conversation ON usage_ledger (conversation_id, ended_at);
+CREATE INDEX usage_ledger_conversation ON usage_ledger (conversation_id, own_lifetime, ended_at);
 -- An agent's rows, newest last: its previous call and its recent calls.
-CREATE INDEX usage_ledger_agent ON usage_ledger (conversation_id, agent);
+CREATE INDEX usage_ledger_agent ON usage_ledger (conversation_id, own_lifetime, agent);
 -- An agent's turn calls that wrote the cache, newest last by model: the
 -- latest such write a new call's cache miss is judged by.
 CREATE INDEX usage_ledger_cache_writes ON usage_ledger (conversation_id, agent, model_id)
@@ -1137,9 +1148,14 @@ CREATE TABLE usage_costs (
   price_cache_write  REAL CHECK (price_cache_write >= 0),
   price_cache_read   REAL CHECK (price_cache_read >= 0),
   price_output       REAL CHECK (price_output >= 0),
-  calls              INTEGER NOT NULL CHECK (calls >= 0)
+  calls              INTEGER NOT NULL CHECK (calls >= 0),
+  -- Null for the conversation's own totals. A member's calls also
+  -- contribute to its home, under the binding that paid for them.
+  home_lifetime      TEXT,
+  member_profile     TEXT
 ) STRICT;
-CREATE UNIQUE INDEX usage_costs_by_agent ON usage_costs (conversation_id, ifnull(agent, -1));
+CREATE UNIQUE INDEX usage_costs_by_agent ON usage_costs
+  (conversation_id, ifnull(home_lifetime, ''), ifnull(agent, -1), ifnull(member_profile, ''));
 
 -- The media jobs vendors took for the calls of `jush image`, `jush video`
 -- and `jush audio`, each followed to its end across restarts
@@ -1271,15 +1287,36 @@ CREATE TABLE project_board_rows (
 ) STRICT;
 CREATE INDEX project_board_rows_order ON project_board_rows (project_id, workflow_id, position);
 
--- Subagent metadata linking an independent agent conversation to its
--- originating top-level conversation, private parent, project, and workflow
--- (`crates/backend-database/src/subagent_conversations.rs`).
+-- A conversation can leave and rejoin a team between rounds. Neither
+-- that nor a reused conversation ID may bring an old address back to life.
+CREATE TABLE conversation_roles (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
+  lifetime TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+  revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+  round INTEGER NOT NULL DEFAULT 0 CHECK (round >= 0),
+  reply_generation INTEGER NOT NULL DEFAULT 1 CHECK (reply_generation >= 1),
+  stopped INTEGER NOT NULL DEFAULT 0 CHECK (stopped IN (0, 1)),
+  -- A failure remains visible in history after its timer loses authority.
+  retired_failure TEXT
+) STRICT;
+CREATE TRIGGER conversation_lifetime AFTER INSERT ON conversations BEGIN
+  -- Totals are a cache of the current lifetime. Never erase the ledger or
+  -- the charges attributed to another conversation.
+  DELETE FROM usage_costs WHERE conversation_id = NEW.id;
+  INSERT INTO conversation_roles (conversation_id) VALUES (NEW.id);
+END;
+
+-- A binding can have no assignment at all (started_at is null). A loan
+-- or a per-assignment profile must not overwrite the private settings.
 CREATE TABLE subagent_conversations (
   conversation_id         TEXT PRIMARY KEY COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   root_conversation_id    TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
   private_parent_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
   project_id              TEXT COLLATE NOCASE REFERENCES projects (id) ON DELETE SET NULL,
   workflow_id             TEXT,
+  home_kind               TEXT NOT NULL CHECK (home_kind IN ('native', 'adopted', 'independent', 'unproven')),
+  private_profile         TEXT,
+  own_model               TEXT,
   number                  INTEGER NOT NULL CHECK (number >= 1),
   private_origin          TEXT,
   forked_from_number      INTEGER CHECK (forked_from_number >= 1),
@@ -1288,14 +1325,11 @@ CREATE TABLE subagent_conversations (
   web_search              INTEGER NOT NULL DEFAULT 1 CHECK (web_search IN (0, 1)),
   context_limit           INTEGER CHECK (context_limit >= 1),
   instructions            TEXT,
-  round                   INTEGER NOT NULL DEFAULT 1 CHECK (round >= 1),
-  started_at              INTEGER NOT NULL,
+  started_at              INTEGER,
   ended_at                INTEGER,
   outcome                 TEXT CHECK (outcome IN ('completed', 'aborted', 'error')),
   error                   TEXT,
-  -- A stopped turn can leave its round running, and several rounds can
-  -- continue the same requests. Only the same generation may answer.
-  reply_generation INTEGER NOT NULL DEFAULT 1 CHECK (reply_generation >= 1),
+  CHECK (started_at IS NOT NULL OR ended_at IS NULL),
   CHECK ((ended_at IS NULL) = (outcome IS NULL)),
   CHECK (error IS NULL OR outcome = 'error')
 ) STRICT;
@@ -1312,13 +1346,53 @@ CREATE INDEX subagent_conversations_private_parent
   ON subagent_conversations (private_parent_id) WHERE private_parent_id IS NOT NULL;
 CREATE INDEX subagent_conversations_live
   ON subagent_conversations (ended_at)
-  WHERE ended_at IS NULL;
+  WHERE started_at IS NOT NULL AND ended_at IS NULL;
+
+-- Only actual enrollments, never a match on workflow alone. Closing
+-- the pool retires all of its enrollments before the next activation.
+CREATE TABLE pool_enrollments (
+  conversation_id TEXT PRIMARY KEY COLLATE NOCASE REFERENCES subagent_conversations (conversation_id) ON DELETE CASCADE,
+  profile TEXT
+) STRICT;
+CREATE TRIGGER conversation_authority AFTER UPDATE OF workspace_id, target_project_id,
+  workflow_kind, workflow_id, workflow_worktree ON conversations
+WHEN OLD.workspace_id IS NOT NEW.workspace_id OR (
+  NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = NEW.id)
+  AND (OLD.target_project_id IS NOT NEW.target_project_id OR OLD.workflow_kind != NEW.workflow_kind
+    OR OLD.workflow_id IS NOT NEW.workflow_id OR OLD.workflow_worktree != NEW.workflow_worktree))
+BEGIN
+  UPDATE conversation_roles SET revision = revision + 1 WHERE conversation_id = NEW.id;
+END;
+CREATE TRIGGER member_project AFTER UPDATE OF project_id ON subagent_conversations
+WHEN OLD.project_id IS NOT NEW.project_id BEGIN
+  UPDATE conversation_roles SET revision = revision + 1 WHERE conversation_id = NEW.conversation_id;
+  UPDATE running_jobs SET delegation = 'expired' WHERE conversation_id = NEW.conversation_id;
+END;
+CREATE VIEW members AS
+  WITH bindings AS (
+    SELECT sc.*, cr.lifetime, cr.revision, cr.round, cr.reply_generation, cr.stopped,
+           e.conversation_id IS NOT NULL AS enrolled,
+           (WITH RECURSIVE path(id) AS (
+              SELECT sc.conversation_id UNION
+              SELECT m.private_parent_id FROM path JOIN subagent_conversations m ON m.conversation_id = path.id
+               WHERE m.private_parent_id IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM pool_enrollments w WHERE w.conversation_id = path.id)
+            ) SELECT id FROM path WHERE NOT EXISTS (SELECT 1 FROM subagent_conversations m WHERE m.conversation_id = path.id)
+                 OR EXISTS (SELECT 1 FROM pool_enrollments w WHERE w.conversation_id = path.id)) AS private_root,
+           CASE WHEN e.conversation_id IS NULL THEN sc.private_profile ELSE e.profile END AS default_profile,
+           CASE WHEN e.conversation_id IS NULL THEN sc.workflow_id ELSE p.pool_workflow_id END AS effective_workflow_id
+      FROM subagent_conversations sc JOIN conversation_roles cr USING (conversation_id)
+      LEFT JOIN pool_enrollments e USING (conversation_id)
+      LEFT JOIN projects p ON p.id = sc.project_id
+  )
+  SELECT bindings.*, CASE WHEN started_at IS NULL THEN default_profile ELSE profile END AS effective_profile
+    FROM bindings;
 
 -- A return address outlives its caller's current assignment. The initial
 -- message stays here until the assignment ends. A direct round has no
 -- caller; an unproven legacy address is for inspection only.
 CREATE TABLE subagent_rounds (
-  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES subagent_conversations (conversation_id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL COLLATE NOCASE REFERENCES conversations (id) ON DELETE CASCADE,
   round           INTEGER NOT NULL CHECK (round >= 1),
   caller_id       TEXT COLLATE NOCASE REFERENCES conversations (id) ON DELETE SET NULL,
   caller_round    INTEGER CHECK (caller_round >= 1),
@@ -1338,8 +1412,13 @@ CREATE TABLE delegation_receipts (
   invocation_id   TEXT NOT NULL,
   -- Deleting the target must not let a retry create its replacement.
   target_id       TEXT NOT NULL COLLATE NOCASE,
-  number          INTEGER NOT NULL,
-  operation       TEXT NOT NULL CHECK (operation IN ('spawn', 'reopen', 'appending', 'append', 'abort')),
+  number          INTEGER,
+  operation       TEXT NOT NULL CHECK (operation IN ('spawn', 'reopen', 'appending', 'append', 'abort', 'move')),
   target_round    INTEGER CHECK (target_round >= 1),
+  arguments       TEXT,
+  result          TEXT,
+  CHECK ((number IS NULL) = (operation = 'move')),
+  CHECK ((arguments IS NOT NULL) = (operation = 'move')),
+  CHECK ((result IS NOT NULL) = (operation = 'move')),
   PRIMARY KEY (job_id, invocation_id)
 ) STRICT;

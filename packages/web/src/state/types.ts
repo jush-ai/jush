@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-ai/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-ai/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ConversationTarget, CostWindow, DeviceKind, ConversationWorkflowList, RecentCost, SubagentIdentity, SuggestedReplies } from '../api/generated/web-api'
+import type { AttachedDevice, ConversationMetadata, ConversationTarget, DeviceKind, ConversationWorkflowList, SuggestedReplies } from '../api/generated/web-api'
 import type { WorkflowChoice } from '@jush-ai/protocol'
 import type { HeldTranscript } from '@jush-ai/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -194,9 +194,11 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
    * Per-subagent reply-block facts keyed by subagent conversation id.
    */
   subagentReplyBlocks: Record<string, Record<string, unknown>>
-  subagents: SubagentRecord[]
-  /** Identity when this conversation is itself a subagent conversation. */
-  subagent?: SubagentIdentity
+  subagents: (SubagentRecord & { lifetime: string })[]
+  /** Empty until the local draft gets a record. Moves keep this identity. */
+  lifetime: string
+  /** Latest binding seen on either the sidebar or the detail lane. */
+  roleRevision: number
   /** The child the Agents window shows; null when it shows none. */
   shownSubagent: string | null
   /**
@@ -233,12 +235,6 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
    * node, as its subscription and its turn calls bring it.
    */
   charts: Record<string, CacheChart>
-  /**
-   * What the conversation cost in the last hour and the last day, as the
-   * backend counts each while a card shows it; null until the first read of
-   * that window answers.
-   */
-  recent: Record<CostWindow, RecentCost | null>
 }
 
 export interface Device extends DeviceReport {

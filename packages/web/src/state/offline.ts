@@ -174,6 +174,7 @@ const runSchema = z.object({ start: z.int().nonnegative(), end: z.int().nonnegat
 
 const nodeRecordSchema = z.object({
   format: z.string(),
+  lifetime: z.string(),
   userId: z.string(),
   conversation: z.string(),
   /** How many blocks its transcript held, as far as the latest run knows. */
@@ -265,6 +266,7 @@ export interface NodeCopy {
 /** What a page writes of a node: its runs as they are now, and the blocks that changed in them. */
 export interface NodeWrite {
   conversation: string
+  lifetime: string
   length: number
   version?: Version
   runs: Run[]
@@ -457,6 +459,7 @@ export async function writeConversationCopy(userId: string, id: string, copy: Co
 export async function readNodeCopy(
   userId: string,
   node: string,
+  lifetime: string,
   place?: Promise<{ block: string, index: number } | undefined>,
 ): Promise<NodeCopy | null> {
   const began = performance.now()
@@ -466,7 +469,7 @@ export async function readNodeCopy(
   try {
     const record = await viewedNode(userId, node)
     const latest = record?.runs.at(-1)
-    if (!record || !latest || latest.end < record.length) {
+    if (!record || record.lifetime !== lifetime || !latest || latest.end < record.length) {
       told(false, record?.conversation, { runs: record?.runs.length ?? null, length: record?.length ?? null })
       return null
     }
@@ -606,9 +609,10 @@ export async function writeNode(userId: string, node: string, write: NodeWrite):
           format: nodeFormat(),
           userId,
           conversation: write.conversation,
+          lifetime: write.lifetime,
           length: write.length,
           ...(write.version ? { version: write.version } : {}),
-          runs: joinedRuns(write.replaceRuns ? [] : before?.runs ?? [], write),
+          runs: joinedRuns(write.replaceRuns || before?.lifetime !== write.lifetime ? [] : before.runs, write),
           instructions: write.instructions,
           summaries: write.summaries,
           viewedAt: before?.viewedAt ?? Date.now(),

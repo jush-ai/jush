@@ -416,7 +416,6 @@ provideMessageFiles(() => conversationFiles.value)
 const mediaAddress = useMediaAddress()
 // The pictures the media viewer steps through, read only while one is open.
 const pictures = computed(() => transcriptPictures(renderBlocks.value, {
-  node: props.node ?? null,
   files: (blockId) => blockMessageFiles(conversationFiles.value, directories.value?.get(blockId) ?? props.cwd ?? null),
   address: mediaAddress,
 }))

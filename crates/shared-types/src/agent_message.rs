@@ -270,16 +270,17 @@ pub enum CompletionOutcome {
 serde_plain::derive_display_from_serialize!(CompletionOutcome);
 serde_plain::derive_fromstr_from_deserialize!(CompletionOutcome);
 
-/// The id of a child's completion receipt, `subagent:<child id>:<round>`: it
-/// names exactly one execution round of one child, so reopening the child
-/// starts a receipt of its own.
+/// A child's completion receipt names a round in a particular lifetime.
+/// Older transcripts predate lifetimes and retain their original IDs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CompletionId {
+    pub lifetime: Option<String>,
     pub child: NodeId,
     pub round: u64,
 }
 
 const COMPLETION_PREFIX: &str = "subagent:";
+const LIFETIME_PREFIX: &str = "assignment:";
 
 const DONE_PREFIX: &str = "done:";
 
@@ -300,17 +301,16 @@ impl CompletionId {
 
 impl fmt::Display for CompletionId {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{COMPLETION_PREFIX}{}:{}",
-            self.child, self.round
-        )
+        match &self.lifetime {
+            Some(lifetime) => write!(formatter, "{LIFETIME_PREFIX}{lifetime}:{}:{}", self.child, self.round),
+            None => write!(formatter, "{COMPLETION_PREFIX}{}:{}", self.child, self.round),
+        }
     }
 }
 
 /// Why a text is not a [`CompletionId`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{0:?} is not a completion id (subagent:<child id>:<round>)")]
+#[error("{0:?} is not a completion id")]
 pub struct NotCompletionId(pub String);
 
 impl FromStr for CompletionId {
@@ -318,7 +318,13 @@ impl FromStr for CompletionId {
 
     fn from_str(text: &str) -> Result<Self, NotCompletionId> {
         let refuse = || NotCompletionId(text.to_owned());
-        let rest = text.strip_prefix(COMPLETION_PREFIX).ok_or_else(refuse)?;
+        let (lifetime, rest) = if let Some(key) = text.strip_prefix(LIFETIME_PREFIX) {
+            let (nonce, rest) = key.split_once(':').ok_or_else(refuse)?;
+            if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(refuse()) }
+            (Some(nonce.to_owned()), rest)
+        } else {
+            (None, text.strip_prefix(COMPLETION_PREFIX).ok_or_else(refuse)?)
+        };
         let (child, round) = rest.rsplit_once(':').ok_or_else(refuse)?;
         if round.is_empty() || !round.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(refuse());
@@ -328,7 +334,7 @@ impl FromStr for CompletionId {
             return Err(refuse());
         }
         let child = NodeId::try_from(child).map_err(|_| refuse())?;
-        Ok(Self { child, round })
+        Ok(Self { lifetime, child, round })
     }
 }
 
@@ -383,6 +389,7 @@ fn names_completed_round<'a>(
             return Ok(());
         }
         let expected = CompletionId {
+            lifetime: id.as_str().parse::<CompletionId>().ok().and_then(|key| key.lifetime),
             child: sender.id.clone(),
             round: sender.round,
         };

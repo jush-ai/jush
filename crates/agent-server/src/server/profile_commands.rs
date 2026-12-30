@@ -42,10 +42,13 @@ const TIER: &str = "A service tier the model offers, such as fast, or default fo
 const CONTEXT: &str = "The context window the profile's children use: full, a size up to the model's window such as 350K, 1M or 272000 (`jush providers show` gives each model's window), or default for the user's context limit on the model. Needs a model of the profile's own.";
 const INSTRUCTIONS: &str = "Text added to a child's system prompt after Jush's, which it never replaces: what this kind of subagent is for and how it works.";
 
-/// The input of `jush agent profiles list`, which takes none.
+/// The input of `jush agent profiles list`.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ListArgs {}
+struct ListArgs {
+    /// Read the profiles of a prospective parent by its moveRef.
+    parent: Option<String>,
+}
 
 /// The input of `show` and `delete`.
 #[derive(Deserialize, JsonSchema)]
@@ -173,7 +176,13 @@ pub(super) fn profiles_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) ->
 }
 
 async fn list<H: DeviceResolver>(call: Invoked<H, ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
-    let listing = match call.tree.profiles().await {
+    let owner = if let Some(reference) = &call.args.parent {
+        if !call.may_move() { return fail("role_unavailable: only an independent main agent can choose a parent") }
+        let Some(coordinator) = call.server.coordinator() else { return fail("role_unavailable: no coordinator") };
+        let parent = reference.parse().map_err(|reason: &str| RpcError::Usage(reason.to_owned()))?;
+        coordinator.profile_owner(&call.caller, parent).await.map_err(RpcError::Failed)?
+    } else { call.tree.root().id().clone() };
+    let listing = match call.tree.profiles(&owner).await {
         Ok(listing) => listing,
         Err(error) => return fail(&error),
     };

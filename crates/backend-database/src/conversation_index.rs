@@ -32,9 +32,35 @@ use super::projects::ProjectRecord;
 use super::schedules::{count_from_now_in, hold_calls_in};
 use super::subagent_conversations::{SubagentConversationRecord, SubagentOutcome, subagent_by_id_in};
 
+/// A public reference guards a binding, not a revision of the transcript.
+/// The reply generation can advance on a stop with no binding change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleStamp {
+    pub lifetime: String,
+    pub revision: u64,
+    pub reply_generation: u64,
+}
+
+impl RoleStamp {
+    pub fn reference(&self, id: &ConversationId) -> String {
+        jush_shared_types::MoveRef {
+            id: id.clone(), lifetime: self.lifetime.clone(), revision: self.revision,
+        }.to_string()
+    }
+
+    pub(crate) fn read(row: &Row<'_>) -> Result<Self, StorageError> {
+        let value = |column: &'static str| {
+            decode("conversation_roles", column, u64::try_from(row.get::<_, i64>(column)?))
+        };
+        Ok(Self { lifetime: row.get("lifetime")?, revision: value("revision")?, reply_generation: value("reply_generation")? })
+    }
+}
+
 /// A conversation as the index holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationRecord {
+    pub role: RoleStamp,
+    pub stopped: bool,
     pub id: ConversationId,
     pub owner: UserId,
     /// The workspace it is in.
@@ -326,11 +352,12 @@ const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.
 macro_rules! conversation_from {
     ($source:literal) => {
         concat!($source, "
-     LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
+     JOIN conversation_roles cr ON cr.conversation_id = conversations.id
+     LEFT JOIN members sc ON sc.conversation_id = conversations.id
      LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
        AND p_pool.deleted_at IS NULL
-       AND p_pool.pool_workflow_id = sc.workflow_id
-     LEFT JOIN conversations root ON root.id = sc.root_conversation_id
+       AND sc.enrolled
+     LEFT JOIN conversations root ON root.id = sc.private_root
        AND p_pool.id IS NULL")
     };
 }
@@ -352,6 +379,7 @@ pub(crate) const ARCHIVED_AT: &str = archived_at!();
 const CONVERSATION_COLUMNS: &str = concat!(
     archived_at!(),
     " AS archived_at,
+     cr.lifetime, cr.revision, cr.reply_generation, cr.stopped,
      conversations.id, conversations.user_id, conversations.workspace_id,
      conversations.title, conversations.title_origin, conversations.pinned,
      conversations.read_revision, conversations.unread_revision, conversations.unread_failed, conversations.notified,
@@ -371,12 +399,12 @@ const CONVERSATION_COLUMNS: &str = concat!(
      (SELECT count(*) FROM credential_requests WHERE conversation_id = conversations.id AND NOT read) AS unread_credential_requests,
      EXISTS (SELECT 1 FROM schedules WHERE conversation_id = conversations.id) AS scheduled,
      p_pool.id AS active_pool_project_id,
-     sc.workflow_id AS pool_workflow_id,
+     p_pool.pool_workflow_id AS pool_workflow_id,
      sc.number AS pool_number,
-     sc.profile AS pool_profile,
-     sc.round AS pool_round,
+     sc.effective_profile AS pool_profile,
+     CASE WHEN sc.started_at IS NOT NULL THEN cr.round END AS pool_round,
      (SELECT caller_id FROM subagent_rounds
-       WHERE conversation_id = sc.conversation_id AND round = sc.round AND source != 'unproven') AS pool_spawner_conversation_id,
+       WHERE conversation_id = sc.conversation_id AND sc.started_at IS NOT NULL AND round = cr.round AND source != 'unproven') AS pool_spawner_conversation_id,
      sc.ended_at AS pool_ended_at,
      sc.outcome AS pool_outcome,
      sc.error AS pool_error"
@@ -1211,6 +1239,8 @@ pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, Stor
     let model: Option<String> = row.get("model")?;
     let model = model.map(|text| json(TABLE, "model", &text)).transpose()?;
     Ok(ConversationRecord {
+        role: RoleStamp::read(row)?,
+        stopped: row.get("stopped")?,
         id: decode(
             TABLE,
             "id",
@@ -1326,7 +1356,7 @@ fn pool_from_joined_row(row: &Row<'_>) -> Result<Option<PoolMemberSummary>, Stor
         workflow_id,
         number: decode(TABLE, "number", u64::try_from(number))?,
         profile,
-        round: decode(TABLE, "round", u64::try_from(row.get::<_, i64>("pool_round")?))?,
+        round: row.get::<_, Option<i64>>("pool_round")?.map(|n| decode(TABLE, "round", u64::try_from(n))).transpose()?,
         spawner_conversation_id: spawner_conv
             .map(|id| decode(TABLE, "spawner_conversation_id", ConversationId::try_from(id)))
             .transpose()?,

@@ -9,7 +9,11 @@
 //! insert adds to in the same transaction. A turn call is numbered among its
 //! agent's and keeps why it missed the cache, judged from the agent's previous
 //! call as it is written. So no read of a cost reads the ledger, and a page
-//! reads an agent's totals with its metadata.
+//! reads an agent's totals with its metadata. A member's calls count once in
+//! its own totals and also in the breakdown of the home it had at the time,
+//! by number and effective profile. The ledger still has just one row.
+//! A new conversation at an old address starts new totals. The ledger keeps
+//! both lifetimes for the user's usage report, not the new conversation's.
 //!
 //! # A cache chart
 //!
@@ -58,7 +62,7 @@
 
 use jush_conversation_lane_protocol::{AgentCost, CacheChart, CacheMiss, ChartPoint, CostPrice, CostTotals};
 use jush_shared_types::{Cost, Currency, ModelCost, QuotaKind, QuotaScope, QuotaWindow, Timestamp, TokenUsage};
-use jush_web_api_protocol::conversations::{CostWindow, RecentAgent};
+use jush_web_api_protocol::conversations::{CostWindow, RecentAgent, SubagentCostEntry};
 use jush_web_api_protocol::ids::{ConversationId, CredentialId, ProviderId, UserId};
 use jush_web_api_protocol::usage::UsageSplit;
 use std::collections::BTreeMap;
@@ -196,6 +200,7 @@ impl ApiPrice {
 /// whoever shows its conversation's cost.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageWritten {
+    pub home: Option<ConversationId>,
     pub user: UserId,
     pub conversation: ConversationId,
     /// The row's agent; none for a row of no agent, as a title's.
@@ -313,6 +318,7 @@ impl ControlService {
         })
         .await?;
         self.announce_usage(UsageWritten {
+            home: written.home,
             user,
             conversation,
             agent,
@@ -330,7 +336,7 @@ impl ControlService {
             let mut statement = connection.prepare_cached(
                 "SELECT agent, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
                    price_total, price_input, price_cache_write, price_cache_read, price_output, calls
-                 FROM usage_costs WHERE conversation_id = ?1 ORDER BY agent",
+                 FROM usage_costs WHERE conversation_id = ?1 AND home_lifetime IS NULL ORDER BY agent",
             )?;
             let mut rows = statement.query([conversation.as_str()])?;
             let mut costs = Vec::new();
@@ -342,117 +348,84 @@ impl ControlService {
         .await
     }
 
-    /// The root (`agent = 0`) kept cost for each conversation in `ids`.
+    /// A member card shows its own calls, even those made before adoption.
     pub async fn conversation_root_costs(
         &self,
         ids: Vec<ConversationId>,
-    ) -> Result<std::collections::HashMap<ConversationId, AgentCost>, StorageError> {
+    ) -> Result<std::collections::HashMap<ConversationId, (AgentCost, Option<Timestamp>)>, StorageError> {
         if ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
         self.read(move |connection, _| {
             let mut out = std::collections::HashMap::with_capacity(ids.len());
+            let mut first = connection.prepare_cached(&format!(
+                "SELECT MIN(ended_at) FROM usage_ledger WHERE {OWN}"))?;
             for id in ids {
-                let cost = kept_cost(connection, id.as_str(), Some(0))?;
-                out.insert(id, cost);
+                let cost = CostKey::own(id.as_str(), Some(0)).read(connection)?;
+                let at: Option<i64> = first.query_row([id.as_str()], |row| row.get(0))?;
+                out.insert(id, (cost, first_call(at)?));
             }
             Ok(out)
         })
         .await
     }
 
-    /// When the conversation's (or any of its subagents') first call ended; none before the first.
-    pub async fn conversation_first_call_with_subagents(
-        &self,
-        conversation: ConversationId,
-        subagents: Vec<ConversationId>,
-    ) -> Result<Option<Timestamp>, StorageError> {
-        self.read(move |connection, _| {
-            let mut stmt = connection.prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?;
-            let mut earliest: Option<i64> = stmt.query_row([conversation.as_str()], |row| row.get(0))?;
-            for sub in &subagents {
-                if let Some(ts) = stmt.query_row([sub.as_str()], |row| row.get::<_, Option<i64>>(0))? {
-                    earliest = Some(earliest.map_or(ts, |cur| cur.min(ts)));
+    /// The home is an address on a ledger row, not today's roster. This
+    /// includes former members, but not calls made before their adoption.
+    pub async fn home_costs(
+        &self, conversation: ConversationId,
+    ) -> Result<(Vec<SubagentCostEntry>, Option<Timestamp>), StorageError> {
+        self.read(move |db, _| {
+            let first: Option<i64> = db.query_row(&format!(
+                "SELECT MIN(at) FROM (
+                   SELECT MIN(ended_at) AS at FROM usage_ledger WHERE {OWN}
+                   UNION ALL SELECT MIN(ended_at) FROM usage_ledger WHERE {AT_HOME})"),
+                [conversation.as_str()], |row| row.get(0))?;
+            let first = first_call(first)?;
+            let mut statement = db.prepare_cached(&format!(
+                "SELECT *, member_profile AS profile FROM usage_costs WHERE conversation_id = ?1 AND {AT_HOME}
+                 ORDER BY agent, member_profile"))?;
+            let mut rows = statement.query([conversation.as_str()])?;
+            let mut entries = Vec::new();
+            while let Some(row) = rows.next()? {
+                let kept = agent_cost(row)?;
+                if let Some(number) = kept.agent {
+                    entries.push(SubagentCostEntry { number, profile: row.get("profile")?, cost: kept.cost });
                 }
             }
-            earliest
-                .map(|first| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(first)))
-                .transpose()
-        })
-        .await
+            Ok((entries, first))
+        }).await
     }
 
-    /// What `conversation` and its subagents' calls that ended in `window` cost,
-    /// mapping each subagent's root (`agent = 0`) onto its subagent `number`.
     pub async fn conversation_recent_with_subagents(
-        &self,
-        conversation: ConversationId,
-        subagents: Vec<(ConversationId, u64)>,
-        window: CostWindow,
+        &self, conversation: ConversationId, window: CostWindow,
     ) -> Result<Vec<RecentAgent>, StorageError> {
-        self.read(move |connection, now| {
+        self.read(move |db, now| {
             let since = now.as_millisecond() - window_ms(window);
-            let mut agents = recent(connection, conversation.as_str(), since)?;
-            for (sub_id, number) in subagents {
-                for mut entry in recent(connection, sub_id.as_str(), since)? {
-                    if entry.agent == Some(0) {
-                        entry.agent = Some(number);
-                        agents.push(entry);
-                    }
-                }
-            }
-            agents.sort_by_key(|entry| entry.agent);
-            Ok(agents)
-        })
-        .await
+            let mut statement = db.prepare_cached(&format!("SELECT {COST_ROW} FROM usage_ledger
+                WHERE ({OWN} OR {AT_HOME}) AND ended_at > ?2"))?;
+            recent(statement.query(params![conversation.as_str(), since])?)
+        }).await
     }
 
-    /// Every ledger row of `conversation` and its subagents (remapping each
-    /// subagent's `agent = 0` calls to its subagent `number`), ordered by `ended_at`.
     pub async fn conversation_calls_with_subagents(
-        &self,
-        conversation: ConversationId,
-        subagents: Vec<(ConversationId, u64)>,
+        &self, conversation: ConversationId,
     ) -> Result<(Vec<LedgerCall>, Timestamp), StorageError> {
-        self.read(move |connection, now| {
-            let mut stmt = connection.prepare_cached(&format!(
-                "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_conversation
-                 WHERE conversation_id = ?1 ORDER BY ended_at, rowid"
-            ))?;
+        self.read(move |db, now| {
+            let mut stmt = db.prepare_cached(&format!("SELECT {LEDGER_CALL},
+                CASE WHEN conversation_id <> ?1 THEN home_number END AS member_number
+                FROM usage_ledger WHERE {OWN} OR {AT_HOME} ORDER BY ended_at, rowid"))?;
             let mut calls = Vec::new();
-            {
-                let mut rows = stmt.query([conversation.as_str()])?;
-                while let Some(row) = rows.next()? {
-                    calls.push(ledger_call(row)?);
+            let mut rows = stmt.query([conversation.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let mut call = ledger_call(row)?;
+                if let Some(number) = row.get::<_, Option<i64>>("member_number")? {
+                    call.agent = Some(decode("usage_ledger", "home_number", u64::try_from(number))?);
                 }
+                calls.push(call);
             }
-            for (sub_id, number) in subagents {
-                let mut rows = stmt.query([sub_id.as_str()])?;
-                while let Some(row) = rows.next()? {
-                    let mut call = ledger_call(row)?;
-                    if call.agent == Some(0) {
-                        call.agent = Some(number);
-                        calls.push(call);
-                    }
-                }
-            }
-            calls.sort_by_key(|call| call.ended_at);
             Ok((calls, now))
-        })
-        .await
-    }
-
-    /// When the conversation's first call ended; none before it made one.
-    pub async fn conversation_first_call(&self, conversation: ConversationId) -> Result<Option<Timestamp>, StorageError> {
-        self.call(move |connection, _| {
-            let first: Option<i64> = connection
-                .prepare_cached("SELECT MIN(ended_at) FROM usage_ledger WHERE conversation_id = ?1")?
-                .query_row([conversation.as_str()], |row| row.get(0))?;
-            first
-                .map(|first| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(first)))
-                .transpose()
-        })
-        .await
+        }).await
     }
 
     /// The cache chart of each agent of the conversation that made a turn
@@ -463,7 +436,7 @@ impl ControlService {
             let agents = {
                 let mut statement = transaction.prepare_cached(
                     "SELECT agent, calls FROM usage_costs
-                     WHERE conversation_id = ?1 AND agent IS NOT NULL AND calls > 0 ORDER BY agent",
+                     WHERE conversation_id = ?1 AND home_lifetime IS NULL AND agent IS NOT NULL AND calls > 0 ORDER BY agent",
                 )?;
                 let mut rows = statement.query([conversation.as_str()])?;
                 let mut agents = Vec::new();
@@ -524,7 +497,7 @@ impl ControlService {
             let marks = vec!["?"; turns.len()].join(", ");
             let mut statement = connection.prepare(&format!(
                 "SELECT {LEDGER_CALL} FROM usage_ledger INDEXED BY usage_ledger_turn
-                 WHERE conversation_id = ? AND turn_id IN ({marks}) AND agent = ? ORDER BY rowid"
+                 WHERE {OWN} AND turn_id IN ({marks}) AND agent = ? ORDER BY rowid"
             ))?;
             let (conversation, agent) = (conversation.as_str(), column_count(agent));
             let mut values: Vec<&dyn rusqlite::ToSql> = vec![&conversation];
@@ -795,6 +768,7 @@ const KEPT_HOUR_MS: i64 = 60 * 60 * 1000;
 /// One row of the ledger, as a cost report reads it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LedgerCall {
+    pub profile: Option<String>,
     /// The session's agent number, 0 for the root; none outside a session.
     pub agent: Option<u64>,
     /// None outside a turn.
@@ -896,7 +870,7 @@ pub fn turn_hit_rate<'a>(calls: impl IntoIterator<Item = &'a LedgerCall>) -> Opt
 }
 
 /// The columns [`ledger_call`] reads.
-const LEDGER_CALL: &str = "agent, turn_id, purpose, provider_id, account_id, model_id,
+const LEDGER_CALL: &str = "agent, member_profile, turn_id, purpose, provider_id, account_id, model_id,
        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, outcome, started_at, ended_at,
        media_seconds, cost, cost_currency, api_price_input, api_price_cache_write, api_price_cache_read,
        api_price_output, call_number, after_compaction, miss";
@@ -914,6 +888,7 @@ fn ledger_call(row: &Row<'_>) -> Result<LedgerCall, StorageError> {
     let cost = row_cost(row)?;
     let (price, _) = row_prices(row)?;
     Ok(LedgerCall {
+        profile: row.get("member_profile")?,
         agent: count("agent")?,
         turn: row.get("turn_id")?,
         purpose: row.get("purpose")?,
@@ -999,11 +974,11 @@ fn next_call(
     let agent = column_count(agent);
     let previous = connection
         .prepare_cached(
-            "SELECT rowid, call_number, model_id, system_hash, tools_hash, ended_at,
+            &format!("SELECT rowid, call_number, model_id, system_hash, tools_hash, ended_at,
                     input_tokens, cache_read_tokens, cache_write_tokens, after_compaction, miss
              FROM usage_ledger
-             WHERE conversation_id = ?1 AND agent = ?2 AND call_number IS NOT NULL AND rowid < ?3
-             ORDER BY rowid DESC LIMIT 1",
+             WHERE {OWN} AND agent = ?2 AND call_number IS NOT NULL AND rowid < ?3
+             ORDER BY rowid DESC LIMIT 1"),
         )?
         .query_row(params![conversation, agent, facts.before], |row| {
             Ok((
@@ -1043,9 +1018,9 @@ fn next_call(
     };
     let compacted: bool = connection
         .prepare_cached(
-            "SELECT EXISTS (SELECT 1 FROM usage_ledger
-               WHERE conversation_id = ?1 AND agent = ?2 AND rowid > ?3 AND rowid < ?4
-                 AND purpose = 'compaction' AND outcome = 'answered')",
+            &format!("SELECT EXISTS (SELECT 1 FROM usage_ledger
+               WHERE {OWN} AND agent = ?2 AND rowid > ?3 AND rowid < ?4
+                 AND purpose = 'compaction' AND outcome = 'answered')"),
         )?
         .query_row(params![conversation, agent, rowid, facts.before], |row| row.get(0))?;
     let previous_number = decode("usage_ledger", "call_number", u64::try_from(previous_number))?;
@@ -1070,7 +1045,10 @@ fn next_call(
         let changed = |before: Option<&str>, after: Option<&str>| matches!((before, after), (Some(before), Some(after)) if before != after);
         // Whether the latest write of the call's model was kept for an hour.
         let hour_write: Option<i64> = connection
-            .prepare_cached(LATEST_CACHE_WRITE)?
+            .prepare_cached(&format!("SELECT cache_write_1h_tokens FROM usage_ledger
+                 WHERE {OWN} AND agent = ?2 AND call_number IS NOT NULL AND rowid < ?3
+                   AND model_id = ?4 AND cache_write_tokens > 0
+                 ORDER BY rowid DESC LIMIT 1"))?
             .query_row(params![conversation, agent, facts.before, facts.model], |row| row.get(0))
             .optional()?
             .flatten();
@@ -1147,14 +1125,6 @@ fn missed(baseline: u64, lost: u64) -> bool {
     lost >= MISS_TOKENS && lost as f64 > baseline as f64 * MISS_SHARE
 }
 
-/// The hour-long part of the latest cache write of agent `?2` of
-/// conversation `?1` by model `?4`, before rowid `?3`: found by
-/// `usage_ledger_cache_writes` directly, however many rows the agent has.
-const LATEST_CACHE_WRITE: &str = "SELECT cache_write_1h_tokens FROM usage_ledger
-     WHERE conversation_id = ?1 AND agent = ?2 AND call_number IS NOT NULL AND rowid < ?3
-       AND model_id = ?4 AND cache_write_tokens > 0
-     ORDER BY rowid DESC LIMIT 1";
-
 /// What one row adds to a cost: its counts, and its price by kind or, for a
 /// call whose tokens have no price, the vendor's own cost in dollars.
 struct RowCost {
@@ -1198,70 +1168,67 @@ fn add_row(cost: &mut AgentCost, row: &RowCost, call: bool) {
     cost.calls += u64::from(call);
 }
 
-/// Adds `row` to the kept cost of the conversation's agent `agent`, or of its
-/// rows of no agent, with one more turn call when `call`.
-fn add_cost(
-    connection: &Connection,
-    conversation: &str,
+struct CostKey<'a> {
+    conversation: &'a str,
     agent: Option<u64>,
-    row: &RowCost,
-    call: bool,
-) -> Result<(), StorageError> {
-    let mut cost = kept_cost(connection, conversation, agent)?;
-    add_row(&mut cost, row, call);
-    let totals = &cost.totals;
-    let values = params![
-        conversation,
-        agent.map(column_count),
-        column_count(totals.input_tokens),
-        column_count(totals.cache_write_tokens),
-        column_count(totals.cache_read_tokens),
-        column_count(totals.output_tokens),
-        totals.price.total,
-        totals.price.input,
-        totals.price.cache_write,
-        totals.price.cache_read,
-        totals.price.output,
-        column_count(cost.calls),
-    ];
-    let updated = connection
-        .prepare_cached(
-            "UPDATE usage_costs SET
-               input_tokens = ?3, cache_write_tokens = ?4, cache_read_tokens = ?5, output_tokens = ?6,
-               price_total = ?7, price_input = ?8, price_cache_write = ?9, price_cache_read = ?10,
-               price_output = ?11, calls = ?12
-             WHERE conversation_id = ?1 AND agent IS ?2",
-        )?
-        .execute(values)?;
-    if updated == 0 {
-        connection
-            .prepare_cached(
-                "INSERT INTO usage_costs (conversation_id, agent, input_tokens, cache_write_tokens,
-                   cache_read_tokens, output_tokens, price_total, price_input, price_cache_write,
-                   price_cache_read, price_output, calls)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            )?
-            .execute(values)?;
-    }
-    Ok(())
+    home_lifetime: Option<&'a str>,
+    profile: Option<&'a str>,
 }
 
-/// The rows of conversation `?1` that ended after `?2`, with what `row_usage`,
-/// `row_prices` and the cost's call count read of a row.
-const RECENT: &str = "SELECT agent, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-       cost, cost_currency, api_price_input, api_price_cache_write, api_price_cache_read, api_price_output,
-       call_number
-     FROM usage_ledger WHERE conversation_id = ?1 AND ended_at > ?2";
+impl<'a> CostKey<'a> {
+    fn own(conversation: &'a str, agent: Option<u64>) -> Self {
+        Self { conversation, agent, home_lifetime: None, profile: None }
+    }
+
+    fn read(&self, db: &Connection) -> Result<AgentCost, StorageError> {
+        let kept = db.prepare_cached(
+            "SELECT * FROM usage_costs WHERE conversation_id = ?1 AND ifnull(home_lifetime, '') = ifnull(?2, '')
+                AND ifnull(agent, -1) = ifnull(?3, -1) AND ifnull(member_profile, '') = ifnull(?4, '')",
+        )?.query_row(params![self.conversation, self.home_lifetime, self.agent.map(column_count), self.profile],
+            |row| Ok(agent_cost(row))).optional()?;
+        Ok(kept.transpose()?.map(|kept| kept.cost).unwrap_or_default())
+    }
+
+    fn add(&self, db: &Connection, row: &RowCost, call: bool) -> Result<AgentCost, StorageError> {
+        let mut cost = self.read(db)?;
+        add_row(&mut cost, row, call);
+        let totals = &cost.totals;
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO usage_costs (conversation_id, agent, input_tokens, cache_write_tokens,
+                cache_read_tokens, output_tokens, price_total, price_input, price_cache_write,
+                price_cache_read, price_output, calls, home_lifetime, member_profile)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        )?.execute(params![
+            self.conversation, self.agent.map(column_count), column_count(totals.input_tokens),
+            column_count(totals.cache_write_tokens), column_count(totals.cache_read_tokens),
+            column_count(totals.output_tokens), totals.price.total, totals.price.input,
+            totals.price.cache_write, totals.price.cache_read, totals.price.output,
+            column_count(cost.calls), self.home_lifetime, self.profile,
+        ])?;
+        Ok(cost)
+    }
+}
+
+fn first_call(at: Option<i64>) -> Result<Option<Timestamp>, StorageError> {
+    at.map(|ms| decode("usage_ledger", "ended_at", Timestamp::from_millisecond(ms))).transpose()
+}
+
+// Calls outside an existing conversation have no lifetime. Keep them by
+// address only until that address is assigned to a conversation.
+const OWN: &str = "conversation_id = ?1 AND own_lifetime IS (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?1)";
+const AT_HOME: &str = "home_lifetime = (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?1)";
+const COST_ROW: &str = "CASE WHEN conversation_id = ?1 THEN agent ELSE home_number END AS agent,
+       CASE WHEN conversation_id <> ?1 THEN member_profile END AS profile,
+       input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+       cost, cost_currency, api_price_input, api_price_cache_write, api_price_cache_read, api_price_output, call_number";
 
 /// What the rows that ended after `since` add up to, per agent and for the
 /// rows of no agent, the rows of no agent first: each row is added as the kept
 /// cost adds it (`add_row`), and the share of the prompts the cache served is
 /// counted over the turn calls alone.
-fn recent(connection: &Connection, conversation: &str, since: i64) -> Result<Vec<RecentAgent>, StorageError> {
+fn recent(mut rows: rusqlite::Rows<'_>) -> Result<Vec<RecentAgent>, StorageError> {
     // The cost, and the prompt tokens and the part the cache read.
-    let mut agents: BTreeMap<Option<u64>, (AgentCost, u64, u64)> = BTreeMap::new();
-    let mut statement = connection.prepare_cached(RECENT)?;
-    let mut rows = statement.query(params![conversation, since])?;
+    let mut agents: BTreeMap<(Option<u64>, Option<String>), (AgentCost, u64, u64)> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let agent = row
             .get::<_, Option<i64>>("agent")?
@@ -1270,7 +1237,7 @@ fn recent(connection: &Connection, conversation: &str, since: i64) -> Result<Vec
         let usage = row_usage(row)?;
         let (parts, usd) = row_prices(row)?;
         let call = row.get::<_, Option<i64>>("call_number")?.is_some();
-        let (cost, prompt, read) = agents.entry(agent).or_default();
+        let (cost, prompt, read) = agents.entry((agent, row.get("profile")?)).or_default();
         add_row(cost, &RowCost { usage, parts, usd }, call);
         if let (true, Some(usage)) = (call, usage) {
             *prompt += prompt_tokens(&usage);
@@ -1279,7 +1246,7 @@ fn recent(connection: &Connection, conversation: &str, since: i64) -> Result<Vec
     }
     Ok(agents
         .into_iter()
-        .map(|(agent, (cost, prompt, read))| RecentAgent { agent, cost, rate: read_share(read, prompt) })
+        .map(|((agent, profile), (cost, prompt, read))| RecentAgent { agent, profile, cost, rate: read_share(read, prompt) })
         .collect())
 }
 
@@ -1351,6 +1318,7 @@ fn row_prices(row: &Row<'_>) -> Result<(Option<ApiPrice>, Option<f64>), StorageE
 
 /// What writing a usage row changed, which its announcement says.
 pub(crate) struct UsageWrite {
+    pub(crate) home: Option<ConversationId>,
     pub(crate) cost: AgentCost,
     pub(crate) chart: Option<CacheChart>,
     pub(crate) first: bool,
@@ -1389,15 +1357,21 @@ pub(crate) fn write_usage(transaction: &rusqlite::Transaction<'_>, row: &UsageRo
         .map(column_count)
     });
     let count = |index: usize| counts.map(|counts| counts[index]);
-    transaction.execute(
+    let (home, lifetime, number, profile) = transaction.query_row(
         "INSERT INTO usage_ledger (id, user_id, conversation_id, agent, turn_id, purpose,
            provider_id, account_id, model_id, request_id, vendor_id,
            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
            cache_write_1h_tokens, outcome, quota, started_at, ended_at, media_seconds, cost, cost_currency,
            api_price_input, api_price_cache_write, api_price_cache_read, api_price_output,
-           system_hash, tools_hash, call_number, after_compaction, miss, media_digest)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-           ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+           system_hash, tools_hash, call_number, after_compaction, miss, media_digest,
+           own_lifetime, home_id, home_lifetime, home_number, member_profile)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+           ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33,
+           (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?3),
+           sc.root_conversation_id, cr.lifetime, sc.number, sc.profile
+         FROM (SELECT 1) LEFT JOIN subagent_conversations sc ON sc.conversation_id = ?3 AND ?4 = 0
+           LEFT JOIN conversation_roles cr ON cr.conversation_id = sc.root_conversation_id
+         RETURNING home_id, home_lifetime, home_number, member_profile",
         params![
             id,
             row.user.as_str(),
@@ -1432,15 +1406,17 @@ pub(crate) fn write_usage(transaction: &rusqlite::Transaction<'_>, row: &UsageRo
             call.map(|call| call.after_compaction),
             call.and_then(|call| call.miss).map(|miss| miss.to_string()),
             row.media_digest,
-        ],
+        ], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<i64>>(2)?, row.get::<_, Option<String>>(3)?)),
     )?;
+    let home = home.map(|id| decode("usage_ledger", "home_id", ConversationId::try_from(id))).transpose()?;
     // Asked after the insert: a transaction that has read cannot wait for
     // another connection's write lock, which SQLite refuses at once
     // with BUSY, and a row that is no turn call reads nothing before
     // its insert.
     let first: bool = transaction
         .prepare_cached(
-            "SELECT NOT EXISTS (SELECT 1 FROM usage_ledger WHERE conversation_id = ?1 AND id <> ?2)",
+            &format!("SELECT NOT EXISTS (SELECT 1 FROM usage_ledger WHERE {OWN} AND id <> ?2)"),
         )?
         .query_row(params![row.conversation.as_str(), id], |row| row.get(0))?;
     let added = RowCost {
@@ -1448,30 +1424,17 @@ pub(crate) fn write_usage(transaction: &rusqlite::Transaction<'_>, row: &UsageRo
         parts: row.price,
         usd: row.cost.filter(|cost| cost.currency == Currency::Usd).map(|cost| cost.amount),
     };
-    add_cost(transaction, row.conversation.as_str(), row.agent, &added, call.is_some())?;
-    let totals = kept_cost(transaction, row.conversation.as_str(), row.agent)?;
+    let totals = CostKey::own(row.conversation.as_str(), row.agent).add(transaction, &added, call.is_some())?;
+    if let (Some(id), Some(lifetime), Some(number)) = (&home, lifetime.as_deref(), number) {
+        let number = decode("usage_ledger", "home_number", u64::try_from(number))?;
+        CostKey { conversation: id.as_str(), agent: Some(number), home_lifetime: Some(lifetime), profile: profile.as_deref() }
+            .add(transaction, &added, call.is_some())?;
+    }
     let chart = match (row.agent, call) {
         (Some(agent), Some(call)) => Some(agent_chart(transaction, row.conversation.as_str(), agent, call.number)?),
         _ => None,
     };
-    Ok((id, UsageWrite { cost: totals, chart, first }))
-}
-
-/// The kept cost of the conversation's agent `agent`, or of its rows of no
-/// agent; nothing before its first row.
-fn kept_cost(connection: &Connection, conversation: &str, agent: Option<u64>) -> Result<AgentCost, StorageError> {
-    let kept = connection
-        .prepare_cached(
-            "SELECT agent, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
-               price_total, price_input, price_cache_write, price_cache_read, price_output, calls
-             FROM usage_costs WHERE conversation_id = ?1 AND agent IS ?2",
-        )?
-        .query_row(params![conversation, agent.map(column_count)], |row| Ok(agent_cost(row)))
-        .optional()?;
-    Ok(match kept {
-        Some(kept) => kept?.cost,
-        None => AgentCost::default(),
-    })
+    Ok((id, UsageWrite { home, cost: totals, chart, first }))
 }
 
 fn agent_cost(row: &Row<'_>) -> Result<KeptCost, StorageError> {
@@ -1536,12 +1499,12 @@ fn agent_chart(connection: &Connection, conversation: &str, agent: u64, last: u6
     // before it, which says what the first one lost.
     let from = first.saturating_sub(1).max(1);
     let mut statement = connection.prepare_cached(
-        "SELECT call_number, started_at, ended_at, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
+        &format!("SELECT call_number, started_at, ended_at, input_tokens, output_tokens, cache_write_tokens, cache_read_tokens,
            api_price_input, api_price_cache_write, api_price_cache_read, api_price_output,
            cost, cost_currency, after_compaction, miss
          FROM usage_ledger
-         WHERE conversation_id = ?1 AND agent = ?2 AND call_number >= ?3
-         ORDER BY rowid DESC LIMIT ?4",
+         WHERE {OWN} AND agent = ?2 AND call_number >= ?3
+         ORDER BY rowid DESC LIMIT ?4"),
     )?;
     let mut rows = statement.query(params![
         conversation,

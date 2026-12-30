@@ -222,6 +222,7 @@
     "mainAgent": "Main agent",
     "agentNumber": "agent {number}",
     "phase": {
+      "available": "Available",
       "running": "Running",
       "completed": "Finished",
       "error": "Failed",

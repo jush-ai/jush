@@ -20,7 +20,8 @@ import { describeAttachments, describeReplyBlocks, updateLiveStatus } from './ac
 
 interface ChildStream {
   mode: 'live' | 'rest'
-  round: number
+  lifetime: string
+  round: number | undefined
   controller: AbortController
   client?: ConversationClient
   caughtUp: boolean
@@ -241,7 +242,7 @@ export function createSubagentLanes(
   }
 
   /** Follows a running subagent. */
-  function startLive(childId: string, round: number): void {
+  function startLive(childId: string, lifetime: string, round: number | undefined): void {
     stopStream(childId)
     const controller = new AbortController()
     const client = createConversationClient(childId, {
@@ -274,6 +275,7 @@ export function createSubagentLanes(
     })
     const stream: ChildStream = {
       mode: 'live',
+      lifetime,
       round,
       controller,
       client,
@@ -292,11 +294,12 @@ export function createSubagentLanes(
   }
 
   /** Reads a finished subagent. */
-  function startRest(childId: string, round: number): void {
+  function startRest(childId: string, lifetime: string, round: number | undefined): void {
     stopStream(childId)
     const controller = new AbortController()
     const stream: ChildStream = {
       mode: 'rest',
+      lifetime,
       round,
       controller,
       caughtUp: false,
@@ -345,13 +348,13 @@ export function createSubagentLanes(
     }
     const existing = streams.get(childId)
     if (agent.phase === 'running') {
-      if (existing?.mode === 'live') {
+      if (existing?.mode === 'live' && existing.lifetime === agent.lifetime) {
         existing.round = agent.round
       } else {
-        startLive(childId, agent.round)
+        startLive(childId, agent.lifetime, agent.round)
       }
-    } else if (existing?.mode !== 'rest' || existing.round !== agent.round) {
-      startRest(childId, agent.round)
+    } else if (existing?.mode !== 'rest' || existing.lifetime !== agent.lifetime || existing.round !== agent.round) {
+      startRest(childId, agent.lifetime, agent.round)
     }
   }
 

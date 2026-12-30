@@ -15,6 +15,7 @@ export type MessageAgentRun = Pick<AgentRun, 'phase' | 'sessionPhase' | 'started
  * number 0, which has no round of its own here.
  */
 export interface MessageAgent {
+  conversationId?: string
   number: number
   description: string
   run: MessageAgentRun | null
@@ -31,7 +32,7 @@ export interface PoolAgentView {
   running: boolean
   working: boolean
   outcome?: PoolOutcome
-  startedAt: string
+  startedAt?: string
   endedAt?: string
 }
 
@@ -44,9 +45,9 @@ export interface MessageAgents {
    * The agent numbered `number`; null for a number the conversation does not
    * have.
    */
-  find(number: number): MessageAgent | null
+  find(number: number, conversationId?: string): MessageAgent | null
   /** A click on the link of agent `number`. */
-  open(number: number): void
+  open(number: number, conversationId?: string): void
   /** Stop the assignment the menu showed, not another one with the same number. */
   stop(id: string, round: number): void
 }
@@ -61,40 +62,38 @@ export function linkedAgent(target: string): number | null {
 }
 
 /**
- * The agents of a conversation that a message's links find: its own agent, 0,
- * and its subagents by their numbers.
+ * A new Board cell names the conversation even after a transfer. Older
+ * cells and links have only a number, which can collide after a merge.
  */
-export function findAgent(agents: readonly SubagentRecord[], number: number): MessageAgent | null {
-  if (number === 0)
-    return { number: 0, description: t('subagents.mainAgent'), run: null }
-  const agent = agents.find((candidate) => candidate.number === number)
-  return agent ? { number, description: agentName(agent.name, number), run: agent } : null
-}
-
-/** Resolves `agent:<number>` against a project's Worker Pool members. */
-export function findPoolAgent(agents: readonly PoolAgentView[], number: number): MessageAgent | null {
-  if (number === 0)
-    return { number: 0, description: t('subagents.mainAgent'), run: null }
-  const entry = agents.find((candidate) => candidate.number === number)
-  if (!entry)
-    return null
-  const phase: SubagentPhase = entry.running
-    ? 'running'
-    : entry.outcome === 'error'
-      ? 'error'
-      : entry.outcome === 'aborted'
-        ? 'aborted'
-        : 'completed'
+export function findAgent(
+  agents: readonly SubagentRecord[],
+  number: number,
+  conversationId?: string,
+  pool: readonly PoolAgentView[] = [],
+): MessageAgent | null {
+  if (!conversationId && number === 0) {
+    return { number, description: t('subagents.mainAgent'), run: null }
+  }
+  const children = agents.filter((item) => conversationId ? item.id === conversationId : item.number === number)
+  const workers = pool.filter((item) => conversationId ? item.conversationId === conversationId : item.number === number)
+  if (children.length + workers.length !== 1) {
+    return conversationId && number !== 0 ? { number, conversationId, description: agentName('', number), run: null } : null
+  }
+  const child = children[0]
+  if (child) {
+    return { number: child.number, description: agentName(child.name, child.number), run: child }
+  }
+  const entry = workers[0]!
   return {
-    number,
-    description: entry.title,
+    number: entry.number,
+    description: agentName(entry.title, entry.number),
     run: {
       id: entry.conversationId,
       round: entry.round,
-      phase,
+      phase: entry.running ? 'running' : entry.outcome ?? 'available',
       sessionPhase: entry.working ? 'running' : 'idle',
       startedAt: entry.startedAt,
-      ...(entry.endedAt ? { endedAt: entry.endedAt } : {}),
+      endedAt: entry.endedAt,
     },
   }
 }
@@ -120,13 +119,12 @@ export function agentLinkWindow(
   shown: AgentsWindow,
   agents: readonly SubagentRecord[],
   number: number,
+  conversationId?: string,
 ): AgentsWindow | null {
-  if (number === 0)
+  if (number === 0 && !conversationId)
     return { open: false, activeId: shown.activeId }
-  const agent = agents.find((candidate) => candidate.number === number)
-  if (!agent)
-    return null
-  return { open: true, activeId: agent.id }
+  const agent = findAgent(agents, number, conversationId)
+  return agent?.run ? { open: true, activeId: agent.run.id } : null
 }
 
 /** The words a link's tip names its agent's state with. */

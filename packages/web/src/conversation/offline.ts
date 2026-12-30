@@ -117,23 +117,23 @@ export function createConversationCopies(find: (id: string) => Conversation | un
       }
       const nodes = written.get(id) ?? new Map<string, Written>()
       written.set(id, nodes)
-      const write = (node: string, history: HeldTranscript, failures: Record<string, ProviderFailureFacts>, active: boolean, root: boolean) => {
+      const write = (node: string, lifetime: string, history: HeldTranscript, failures: Record<string, ProviderFailureFacts>, active: boolean, root: boolean) => {
         // A node the page did not show from the disk holds nothing the
         // backend vouched for the disk's runs by, as a stale block says of one it did.
         const before = nodes.get(node)
-        const change = nodeWrite(raw, history, failures, active, root, before, before === undefined || unvouched.has(node))
+        const change = nodeWrite(raw, lifetime, history, failures, active, root, before, before === undefined || unvouched.has(node))
         if (change) {
           nodes.set(node, change.written)
           unvouched.delete(node)
           writes.push(writeNode(user, node, change.write))
         }
       }
-      write(id, raw.history, raw.failures, raw.phase !== 'idle', true)
+      write(id, raw.lifetime, raw.history, raw.failures, raw.phase !== 'idle', true)
       for (const agent of raw.subagents) {
-        write(agent.id, agent.history, agent.failures, agent.sessionPhase !== 'idle', false)
+        write(agent.id, agent.lifetime, agent.history, agent.failures, agent.sessionPhase !== 'idle', false)
       }
       for (const side of raw.sides) {
-        write(side.id, side.history, side.failures, side.sessionPhase !== 'idle', false)
+        write(side.id, raw.lifetime, side.history, side.failures, side.sessionPhase !== 'idle', false)
       }
     }
     due.clear()
@@ -182,6 +182,10 @@ export function createConversationCopies(find: (id: string) => Conversation | un
     due.add(id)
     // Each write reports its own failure: the copy is a convenience.
     void keep()
+    forget(id)
+  }
+
+  function forget(id: string): void {
     watches.get(id)?.()
     watches.delete(id)
     for (const node of written.get(id)?.keys() ?? []) {
@@ -192,7 +196,7 @@ export function createConversationCopies(find: (id: string) => Conversation | un
     due.delete(id)
   }
 
-  return { opened, shownFromDisk, keep, clear, released }
+  return { opened, shownFromDisk, keep, clear, released, forget }
 }
 
 /**
@@ -208,6 +212,7 @@ export function createConversationCopies(find: (id: string) => Conversation | un
  */
 function nodeWrite(
   conversation: Conversation,
+  lifetime: string,
   history: HeldTranscript,
   failures: Record<string, ProviderFailureFacts>,
   active: boolean,
@@ -254,6 +259,7 @@ function nodeWrite(
   return {
     write: {
       conversation: conversation.id,
+      lifetime,
       length,
       ...(version ? { version } : {}),
       runs: runs.filter((run) => run.end > run.start),

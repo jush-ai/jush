@@ -17,7 +17,7 @@ const props = defineProps<{
 }>()
 
 const agents = useMessageAgents()
-const agent = computed(() => agents()?.find(props.number) ?? null)
+const agent = computed(() => agents()?.find(props.number, props.element.dataset.agentId) ?? null)
 const markPlace = computed(() => props.element.querySelector<HTMLElement>('[data-agent-mark]'))
 </script>
 

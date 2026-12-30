@@ -672,7 +672,7 @@ function poolFolderMenu(projectId: string): ContextMenuDeclaration {
 
 function stopPoolRow(id: string): void {
   const row = byId.value.get(id)
-  if (row?.pool) {
+  if (row?.pool?.round !== undefined && isRunning(row.status)) {
     emit('stopPoolWorker', row.pool.projectId, row.id, row.pool.round)
   }
 }

@@ -232,9 +232,18 @@ pub(super) async fn patch(
     Ok((status, Json(update)))
 }
 
-/// `DELETE /conversations/:id`: deletes the conversation, archived or not,
-/// 204. Nothing refuses it: its work stops first. A conversation the caller
-/// does not have, one whose deletion has begun included, answers 404.
+impl From<jush_backend_database::deletions::DeleteRefusal> for ApiError {
+    fn from(error: jush_backend_database::deletions::DeleteRefusal) -> Self {
+        use jush_backend_database::deletions::DeleteRefusal;
+        match error {
+            DeleteRefusal::Busy => ApiError::new(StatusCode::CONFLICT, ErrorCode::ConversationBusy, error.to_string()),
+            DeleteRefusal::Storage(error) => error.into(),
+        }
+    }
+}
+
+/// `DELETE /conversations/:id`: 204 on deletion, 404 if absent and 409
+/// before any stop if an adopted branch can't be detached.
 pub(super) async fn delete(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,

@@ -92,6 +92,7 @@ pub(super) async fn delete(
         .call(move |shard, _| async move { shard.delete_workspace(&id).await })
         .await?
         .map_err(|refusal| match refusal {
+            WorkspaceRefusal::Conversation(error) => error.into(),
             WorkspaceRefusal::NotFound => workspace_not_found(),
             WorkspaceRefusal::Last => {
                 ApiError::new(StatusCode::CONFLICT, ErrorCode::LastWorkspace, "Your last workspace stays")

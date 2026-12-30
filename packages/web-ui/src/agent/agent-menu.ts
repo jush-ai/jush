@@ -15,12 +15,12 @@ export function stopAssignment(id: string, round: number, stop: (id: string, rou
  *
  * - A link to the agent offers Open, which acts as clicking the link does, then
  *   Stop Agent, which only an agent that runs takes, and Copy Agent ID, the
- *   number the `jush agent` commands take.
+ *   conversation ID the `jush agent` commands take.
  * - Its tab in the Agents window offers the same without Open, and adds Close
  *   Tab.
  */
 export function agentMenu(
-  agent: Pick<MessageAgent, 'number' | 'run'>,
+  agent: Pick<MessageAgent, 'number' | 'run' | 'conversationId'>,
   actions: { open?: () => void; stop: (id: string, round: number) => void },
 ): ContextMenuGroup[] {
   const run = agent.run
@@ -31,7 +31,7 @@ export function agentMenu(
     ...(actions.open ? [[{ icon: SquareArrowOutUpRight, label: ui('contextMenu.open'), run: actions.open }]] : []),
     [
       { icon: CircleStop, label: t('subagents.stopAgent'), ...stop },
-      { icon: Copy, label: t('subagents.copyId'), run: () => copyId(String(agent.number)) },
+      { icon: Copy, label: t('subagents.copyId'), run: () => copyId(run?.id ?? agent.conversationId ?? String(agent.number)) },
     ],
   ]
 }

@@ -3,6 +3,10 @@
 //! block it writes; an identity is any nonempty string, compared exactly.
 //! Other crates declare their identities with [`id!`](crate::id).
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// Why a string is not an identity.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("an identity must not be empty")]
@@ -228,3 +232,37 @@ pub enum Sequence {
 
 serde_plain::derive_display_from_serialize!(Sequence);
 serde_plain::derive_fromstr_from_deserialize!(Sequence);
+
+/// What a UUID looks like where the web app checks one: RFC 9562 versions 1
+/// to 8, the nil UUID and the max UUID, in either case.
+pub const UUID_PATTERN: &str = "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$";
+
+/// Why a text is not a conversation id.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("must be a UUID")]
+pub struct NotUuid;
+
+pub fn uuid(text: &str) -> Result<(), NotUuid> {
+    static PATTERN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(UUID_PATTERN).expect("the UUID pattern compiles"));
+    if PATTERN.is_match(text) {
+        Ok(())
+    } else {
+        Err(NotUuid)
+    }
+}
+
+crate::id!(
+    /// A conversation's id, which the web app chooses: a UUID, kept in the
+    /// case it arrived in. No two conversations have ids that differ only in
+    /// case (`crates/backend-database/src/columns.rs`).
+    ConversationId,
+    check = uuid,
+    error = NotUuid,
+    schema = { "type": "string", "pattern": UUID_PATTERN }
+);
+
+crate::id!(
+    /// A project's id, which the backend assigns.
+    ProjectId
+);

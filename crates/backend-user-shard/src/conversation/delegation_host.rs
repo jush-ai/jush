@@ -13,7 +13,11 @@ use jush_backend_database::tree::{self, Delivery};
 use jush_backend_database::wakes::{Handoff, PendingReport, ReportAction, ReportInbox, ReportInput};
 use jush_backend_device_access::root_of;
 use jush_backend_device_access::job_evidence::Evidence;
-use jush_shared_gates::GateLease;
+use jush_shared_gates::{GateLease, KeyedPermit, Reservation, SerialPermit};
+use jush_backend_database::delegation::roles::{Plan, Refusal};
+use jush_backend_database::subagent_conversations::SubagentSetupUpdate;
+use jush_backend_device_access::transfer::TransfersClosed;
+use jush_backend_page_sync::Part;
 use jush_shared_types::{AgentMessage, BlockId, QueuedMessage};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
 use tokio::task::JoinHandle;
@@ -51,12 +55,16 @@ impl Host {
         self.0.hydrate_subagent_runtime().await
     }
 
+    pub(super) fn active_rounds(&self) -> Vec<(jush_backend_database::delegation::RoundId, String)> {
+        self.0.subagents().active_rounds()
+    }
+
     pub(super) fn reconciled(&self, roster: Roster) {
         self.0.subagents().replace_roster(roster);
     }
 
     pub(super) async fn evidence(&self, member: &Member) -> Result<Evidence, StorageError> {
-        self.0.device_shard().round_evidence(member.id(), member.started_at, member.first_input.clone()).await
+        self.0.device_shard().round_evidence(member.id(), member.started_at.expect("a running assignment has started"), member.first_input.clone()).await
     }
 
     pub(super) async fn origin(&self, id: &ConversationId, job: String) -> Result<BlockId, String> {
@@ -304,5 +312,105 @@ impl Pending {
             host.0.look_at_failure(&id).await;
         }
         Ok(true)
+    }
+}
+
+/// All reservations are taken synchronously. A failed check simply drops
+/// them; unlike archive it must not close streams or cancel transfers.
+pub(super) struct RoleHold {
+    _idle: Option<Reservation>,
+    _look: KeyedPermit<ConversationId>,
+    _settings: SerialPermit,
+    _transfers: TransfersClosed,
+    files: Option<Reservation>,
+}
+
+impl Host {
+    pub(super) async fn default_setup(&self, member: &Member) -> Result<SubagentSetupUpdate, String> {
+        self.0.default_setup(member).await
+    }
+
+    pub(super) async fn role_setup(&self, plan: &Plan) -> Result<Option<SubagentSetupUpdate>, String> {
+        self.0.role_setup(plan).await
+    }
+
+    pub(super) fn lifecycle(&self) -> Result<SerialPermit, Refusal> {
+        self.0.lifecycle().try_acquire().ok_or(Refusal::Busy)
+    }
+
+    pub(super) fn pool_gate(&self, project: &jush_web_api_protocol::ids::ProjectId)
+        -> Result<KeyedPermit<jush_web_api_protocol::ids::ProjectId>, Refusal>
+    {
+        self.0.subagents().pool_switches.try_acquire(project.clone()).ok_or(Refusal::Busy)
+    }
+
+    pub(super) fn invalidate_return(&self, id: &ConversationId) {
+        self.0.agent().invalidate_role(&root_of(id));
+        self.0.failure_waits().forget(id);
+        if let Some(tree) = self.0.agent().tree(&root_of(id)) {
+            tree.root().session().retain_replies(&jush_agent_store::ReplyScope::Closed);
+        }
+    }
+
+    pub(super) fn returned(&self, id: &ConversationId) {
+        self.0.subagents().forget(id);
+        self.0.schedules_changed(id);
+    }
+
+    pub(super) async fn refresh_roles(
+        &self, affected: Vec<ConversationId>, project: Option<jush_web_api_protocol::ids::ProjectId>,
+    ) {
+        let shard = &self.0;
+        shard.mark(Part::Projects);
+        shard.mark(Part::ConversationOrder);
+        for id in affected {
+            shard.mark(Part::Metadata(id.clone()));
+            shard.mark(Part::Conversation(id.clone()));
+            if let Err(error) = shard.agent().adopt_tree_commands(&root_of(&id)).await {
+                tracing::warn!(event = "role.refresh_failed", %id, %error);
+            }
+        }
+        if let Some(project) = project { shard.mark_project_pool_metadata_async(project); }
+    }
+}
+
+impl Target {
+    pub(super) fn reserve_role(&self) -> Result<RoleHold, Refusal> {
+        let shard = &self.host().0;
+        let id = self.id();
+        if self.resuming() || self.host().assigned(&id) { return Err(Refusal::Busy) }
+        let slot = shard.conversations().slot(&id);
+        let idle = shard.reserve_idle_tree(&id).map_err(|_| Refusal::Busy)?;
+        let hold = RoleHold {
+            _idle: idle,
+            _look: shard.failure_waits().looks.try_acquire(id).ok_or(Refusal::Busy)?,
+            _settings: slot.settings.try_acquire().ok_or(Refusal::Busy)?,
+            _transfers: slot.transfers.try_reserve().ok_or(Refusal::Busy)?,
+            files: Some(slot.file_gate().try_reserve().ok_or(Refusal::Busy)?),
+        };
+        Ok(hold)
+    }
+
+    pub(super) async fn settled(&self) -> Result<Option<BlockId>, Refusal> {
+        self.flush().await.map_err(|_| Refusal::Busy)?;
+        if let Some(tree) = self.tree() {
+            let status = tree.root().session().status();
+            if tree.is_running() || status.commands || status.input { return Err(Refusal::Busy) }
+        }
+        let saved = self.host().0.services().conversations.read(&self.id(), tree::summary)
+            .await.map_err(|_| Refusal::Busy)?.unwrap_or(tree::SummaryFacts::EMPTY);
+        if saved.phase != jush_shared_types::SessionPhase::Idle || saved.has_pending_work {
+            return Err(Refusal::Busy);
+        }
+        Ok(saved.last_turn.filter(|turn| turn.outcome == tree::Terminal::Error).map(|turn| turn.id))
+    }
+
+    pub(super) fn changed_role(&self, hold: &mut RoleHold) {
+        let id = self.id();
+        self.host().invalidate_return(&id);
+        // Profile reads may themselves need the device. Keep tree and
+        // assignment admission reserved while the new role is installed.
+        hold.files.take();
+        self.host().returned(&id);
     }
 }

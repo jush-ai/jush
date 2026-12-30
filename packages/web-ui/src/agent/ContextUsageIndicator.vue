@@ -216,13 +216,13 @@ const costRange = props.costRange === undefined ? useCostRange() : ref(props.cos
 const startWatch = useCostWatch()
 let stopWatch: (() => void) | null = null
 watch(
-  () => {
+  [() => {
     const range = shownRange(costRange.value, props.cost?.firstCallAt ?? null)
     return open.value && costShown.value && range !== 'all' ? range : null
-  },
-  (window) => {
+  }, () => props.cost?.node ?? null] as const,
+  ([window, node]) => {
     stopWatch?.()
-    stopWatch = window ? (startWatch?.(window) ?? null) : null
+    stopWatch = window ? (startWatch?.(window, node) ?? null) : null
   },
   { immediate: true },
 )

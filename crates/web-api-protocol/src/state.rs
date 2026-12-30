@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
 use jush_runner_protocol::release::RestartStep;
+use jush_shared_types::MAX_SAFE_INTEGER;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -190,6 +191,13 @@ pub enum SyncEvent {
     /// A conversation's summary, as the conversation lists carry it.
     Conversation {
         conversation: Box<ConversationSummary>,
+    },
+    /// Not in the sidebar at this revision. The open conversation stays.
+    ConversationUnlisted {
+        id: ConversationId,
+        lifetime: String,
+        #[schemars(range(min = 1, max = MAX_SAFE_INTEGER))]
+        revision: u64,
     },
     /// The conversation was deleted: the page drops its summary, and a page
     /// that shows it goes to a new conversation.

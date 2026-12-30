@@ -1,8 +1,8 @@
 //! Deleting a conversation (`crates/backend-database/src/deletions.rs`).
 //!
-//! Nothing refuses a deletion. Its work stops as Stop stops it, its subagents
-//! and commands included, and its streams and device operations end as an archive
-//! ends them. Then, in order:
+//! Reserve any adopted branches before stopping anything. Native subagents
+//! and commands stop with the root. An archive and a deletion end the same
+//! streams and device operations. Then, in order:
 //!
 //! 1. One transaction of the control database removes its records and records
 //!    the deletion as pending.
@@ -18,7 +18,8 @@
 
 use jush_backend_database::StorageError;
 use jush_backend_database::control::ControlService;
-use jush_backend_database::deletions::Deleted;
+use jush_backend_database::deletions::{DeleteRefusal, Deleted};
+use jush_backend_database::delegation::roles::{Refusal, home_project};
 use jush_backend_device_access::access::Leaving;
 use jush_backend_device_access::root_of;
 use jush_backend_page_sync::Part;
@@ -61,7 +62,7 @@ impl Shard {
     /// conversation, a deletion already begun included. A failure before its
     /// records go leaves the conversation as it was; one after leaves the
     /// deletion pending, and the next start finishes it.
-    pub async fn delete_conversation(&self, id: &ConversationId) -> Result<bool, StorageError> {
+    pub async fn delete_conversation(&self, id: &ConversationId) -> Result<bool, DeleteRefusal> {
         self.delete_conversation_in(id, None).await
     }
 
@@ -72,8 +73,9 @@ impl Shard {
         &self,
         id: &ConversationId,
         workspace: Option<&WorkspaceId>,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<bool, DeleteRefusal> {
         let services = self.services();
+        let lifecycle = self.lifecycle().acquire().await;
         let Some(record) = services
             .control
             .conversation(id.clone())
@@ -82,6 +84,18 @@ impl Shard {
         else {
             return Ok(false);
         };
+        let project = home_project(&record).cloned();
+        let pool = match &project {
+            Some(id) => Some(self.subagents().pool_switches.acquire(id.clone()).await),
+            None => None,
+        };
+        let plan = services.control.deletion_survivors(record.id.clone()).await?;
+        let refusal = |error| match error {
+            Refusal::Storage(error) => DeleteRefusal::Storage(error),
+            _ => DeleteRefusal::Busy,
+        };
+        let mut reserved = self.delegation().reserve_roles(plan.reserve()).map_err(refusal)?;
+        let failures = reserved.check().await.map_err(refusal)?;
         let root = root_of(&record.id);
         let slot = self.conversations().slot(&record.id);
         let access = self.device_shard();
@@ -135,14 +149,19 @@ impl Shard {
                 pool_projects_affected.insert(project_id.clone());
             }
         }
-        let lifecycle = self.lifecycle().acquire().await;
-        let Some(Deleted { id, subagents: deleted_subagents, released, wakes, jobs }) = services
+        let Some(Deleted { id, subagents: deleted_subagents, released, wakes, jobs, survivors }) = services
             .control
-            .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned())
+            .delete_conversation_with_subagents(self.user().clone(), record.id, workspace.cloned(), plan, failures)
             .await?
         else {
             return Ok(false);
         };
+        reserved.changed();
+        drop(pool);
+        if !survivors.is_empty() {
+            self.delegation().refresh_roles(survivors, project).await;
+        }
+        drop(reserved);
         for (sub_id, _) in &deleted_subagents {
             if let Some(pid) = self.subagents().pool_project_of(sub_id) {
                 pool_projects_affected.insert(pid);

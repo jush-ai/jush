@@ -124,7 +124,7 @@ pub(super) enum Input {
 
 impl Input {
     fn is_scoped_reply(&self) -> bool {
-        matches!(self, Self::Agent(input) if input.reply_to.is_some())
+        matches!(self, Self::Agent(input) if NoticeKind::decoded(&input.message) == NoticeKind::Requested)
     }
 
     /// The id it waits under; a report has none.

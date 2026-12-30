@@ -49,7 +49,7 @@ enum BoardTarget {
 
 const SUMMARY: &str = "Read and update this conversation's workflow-defined task board. Available to both the main agent and every subagent while the active workflow enables a board. Row updates are atomic per column so parallel agents do not overwrite each other. Place `<board />` on its own line in a reply to embed the live board directly in chat.";
 
-const SET_SUMMARY: &str = "Create a row or patch specific columns on an existing row; unspecified columns stay unchanged. Pass `col=value` pairs (`col=` clears a cell). `self` in `<row>` or a `subagent` column resolves to your agent number; `now` stamps UTC time for `datetime` and `elapsed`; `stop` freezes an `elapsed` timer.";
+const SET_SUMMARY: &str = "Create a row or patch specific columns on an existing row; unspecified columns stay unchanged. Pass `col=value` pairs (`col=` clears a cell). `self` names your agent; a `subagent` cell takes a conversation ID or an unambiguous number; `now` stamps UTC time for `datetime` and `elapsed`; `stop` freezes an `elapsed` timer.";
 
 const REMOVE_SUMMARY: &str = "Remove one or more rows from this conversation's task board by key (`self` names your agent number). --json takes one row.";
 
@@ -262,7 +262,7 @@ impl Shard {
             && let Some(root) = record
                 .subagent
                 .as_ref()
-                .and_then(|subagent| subagent.root_conversation_id.clone())
+                .and_then(|subagent| subagent.private_root.clone())
             && let Some(root) = self.services().control.conversation(root).await?
         {
             let effective = self.effective_workflow_of(&root).await?;
@@ -501,47 +501,32 @@ impl Shard {
         }
     }
 
-    /// Verifies that agent `number` exists in `target` (`0` is always the main
-    /// agent).
-    async fn check_agent_exists(
-        &self,
-        target: &BoardTarget,
-        number: u64,
-    ) -> Result<(), RpcError> {
-        if number == 0 {
-            return Ok(());
-        }
-        match target {
-            BoardTarget::ProjectPool {
-                project_id,
-                workflow_id,
-            } => {
-                let exists = self
-                    .services()
-                    .control
-                    .subagent_by_project_workflow_number(project_id.clone(), workflow_id.clone(), number)
-                    .await
-                    .map_err(failed)?
-                    .is_some();
-                if !exists {
-                    return Err(failed(format!("no pool worker {number} in this project")));
-                }
-                Ok(())
+    /// Bind a new value now. Never resolve a number again after a transfer.
+    async fn board_agent(
+        &self, target: &BoardTarget, raw: &str, caller: &ConversationId,
+    ) -> Result<BoardCellValue, RpcError> {
+        let control = &self.services().control;
+        let parent = control.subagent_conversation(caller.clone()).await.map_err(failed)?;
+        let main = BoardCellValue::Subagent { number: 0, conversation_id: None };
+        let member = if raw == "self" {
+            match parent {
+                Some(member) => member,
+                None if matches!(target, BoardTarget::Conversation { .. }) => return Ok(main),
+                None => return Err(refused("this board has no single main agent")),
             }
-            BoardTarget::Conversation { owner, .. } => {
-                let exists = self
-                    .services()
-                    .control
-                    .subagent_by_root_number(owner.clone(), number)
-                    .await
-                    .map_err(failed)?
-                    .is_some();
-                if !exists {
-                    return Err(failed(format!("no subagent {number} in this conversation")));
-                }
-                Ok(())
+        } else if raw == "0" {
+            return Ok(main);
+        } else {
+            if ConversationId::try_from(raw).is_err() && !raw.parse::<u64>().is_ok_and(|n| n <= MAX_SAFE_INTEGER) {
+                return Err(refused("expected a conversation ID, an agent number, or `self`"));
             }
-        }
+            let pool = match target {
+                BoardTarget::ProjectPool { project_id, workflow_id } => Some((project_id.clone(), workflow_id.clone())),
+                BoardTarget::Conversation { .. } => None,
+            };
+            self.resolve_agent_target(caller, &parent, &pool, raw).await.map_err(failed)?.0
+        };
+        Ok(BoardCellValue::Subagent { number: member.number, conversation_id: Some(member.conversation_id) })
     }
 }
 
@@ -596,7 +581,7 @@ async fn set(shard: Rc<Shard>, call: Call<SetArgs>, port: RpcPort) -> Result<u8,
             patches.push((col_id.to_owned(), BoardCellPatch::Clear));
             continue;
         }
-        let patch = parse_cell_patch(&shard, &target, &caller_conversation, &call, column, raw_value, now).await?;
+        let patch = parse_cell_patch(&shard, &target, &caller_conversation, column, raw_value, now).await?;
         patches.push((col_id.to_owned(), patch));
     }
 
@@ -877,34 +862,19 @@ async fn list(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result<u8,
     Ok(0)
 }
 
-async fn parse_cell_patch<A>(
+async fn parse_cell_patch(
     shard: &Shard,
     target: &BoardTarget,
     caller_conversation: &ConversationId,
-    call: &Call<A>,
     column: &BoardColumn,
     raw: &str,
     now: Timestamp,
 ) -> Result<BoardCellPatch, RpcError> {
     let col = &column.id;
     match column.kind {
-        BoardColumnType::Subagent => {
-            let number = if raw == "self" {
-                shard.caller_agent_number(target, caller_conversation, call).await?
-            } else {
-                let parsed: u64 = raw.parse().map_err(|_| {
-                    refused(format!(
-                        "invalid value {raw:?} for subagent column \"{col}\"; expected a non-negative agent number or `self`"
-                    ))
-                })?;
-                if parsed > MAX_SAFE_INTEGER {
-                    return Err(refused(format!("agent number {parsed} is out of range")));
-                }
-                shard.check_agent_exists(target, parsed).await?;
-                parsed
-            };
-            Ok(BoardCellPatch::Set(BoardCellValue::Subagent { number }))
-        }
+        BoardColumnType::Subagent => Ok(BoardCellPatch::Set(
+            shard.board_agent(target, raw, caller_conversation).await?,
+        )),
         BoardColumnType::String => {
             if raw.contains(['\n', '\r']) {
                 return Err(refused(format!(
@@ -1162,7 +1132,7 @@ fn format_duration_cli(ms: u64) -> String {
 
 fn format_cell_for_cli(value: &BoardCellValue, column: &BoardColumn, now: Timestamp) -> String {
     match value {
-        BoardCellValue::Subagent { number } => format!("#{number}"),
+        BoardCellValue::Subagent { number, .. } => format!("#{number}"),
         BoardCellValue::String { value } => value.clone(),
         BoardCellValue::Number { value } => match &column.unit {
             Some(unit) if unit == "%" => format!("{value}%"),

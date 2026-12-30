@@ -821,7 +821,7 @@ impl ReplyAddress {
 
 #[derive(Debug, Clone, Copy)]
 pub enum ReplyScope {
-    Conversation,
+    Conversation(u64),
     Assignment(ReplyAddress),
     Closed,
 }
@@ -829,7 +829,9 @@ pub enum ReplyScope {
 impl ReplyScope {
     pub fn accepts(&self, asked: Option<ReplyAddress>) -> bool {
         match self {
-            Self::Conversation => asked.is_none(),
+            Self::Conversation(generation) => asked.map_or(*generation == 1, |then| {
+                then.generation == *generation && then.round == 1
+            }),
             Self::Assignment(now) => asked.is_some_and(|then| then.generation == now.generation && then.round <= now.round),
             Self::Closed => false,
         }
@@ -850,8 +852,8 @@ pub struct PendingAgentInput {
     pub model: ModelSelection,
     #[garde(dive)]
     pub message: AgentMessage,
-    /// Only a member's requested reply needs this proof. Older checkpoints
-    /// have none, even for a member.
+    /// A requested reply keeps the address captured at send time. Older
+    /// independent checkpoints have none, valid only before a transfer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(dive)]
     pub reply_to: Option<ReplyAddress>,

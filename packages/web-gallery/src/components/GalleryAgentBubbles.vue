@@ -54,9 +54,9 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
   }
 })
 provideMessageAgents(() => ({
-  find: (number) => findAgent(agents, number),
-  open: (number) => {
-    const next = agentLinkWindow({ open: open.value, activeId: activeId.value }, agents, number)
+  find: (number, id) => findAgent(agents, number, id),
+  open: (number, id) => {
+    const next = agentLinkWindow({ open: open.value, activeId: activeId.value }, agents, number, id)
     if (number === 0) {
       productWould('The Main Transcript Comes into View')
     }

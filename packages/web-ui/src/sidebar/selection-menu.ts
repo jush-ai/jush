@@ -196,7 +196,7 @@ export function poolFolderEntries(
 
 /** A pool worker conversation row's context menu commands: no Pin, Archive or Move To. */
 export function poolRowEntries(
-  target: { id: string; round: number; running: boolean },
+  target: { id: string; round?: number; running: boolean },
   actions: {
     open: () => void
     stop: (id: string, round: number) => void
@@ -214,7 +214,7 @@ export function poolRowEntries(
       run: actions.open,
     })
   }
-  if (target.running) {
+  if (target.running && target.round !== undefined) {
     first.push({
       icon: Square,
       label: t('pool.stop'),

@@ -95,8 +95,8 @@ const needsClock = computed(() => {
     for (const colId of subagentCols) {
       const cell = row.cells[colId]
       if (cell?.type === 'subagent') {
-        const agent = findAgent(cell.number)
-        if (agent?.run && !agent.run.endedAt) {
+        const agent = findAgent(cell)
+        if (agent?.run?.phase === 'running') {
           return true
         }
       }
@@ -125,8 +125,9 @@ onScopeDispose(stopClock)
 
 const nowMs = computed(() => (needsClock.value ? clockNow.value : Date.now()))
 
-function findAgent(number: number): MessageAgent | null {
-  return agents()?.find(number) ?? null
+type AgentCell = Extract<BoardCellValue, { type: 'subagent' }>
+function findAgent(cell: AgentCell): MessageAgent | null {
+  return agents()?.find(cell.number, cell.conversationId) ?? null
 }
 
 const sortedRows = computed(() =>
@@ -152,8 +153,8 @@ function ariaSort(columnId: string): 'ascending' | 'descending' | 'none' {
   return sort.direction === 'asc' ? 'ascending' : 'descending'
 }
 
-function openAgent(number: number): void {
-  agents()?.open(number)
+function openAgent(cell: AgentCell): void {
+  agents()?.open(cell.number, cell.conversationId)
 }
 
 const columnSizes = computed(() =>
@@ -197,7 +198,7 @@ function agentTooltip(agent: MessageAgent): string {
     return agent.description
   }
   const end = agent.run.endedAt ? Date.parse(agent.run.endedAt) : nowMs.value
-  const span = elapsedBetween(Date.parse(agent.run.startedAt), end)
+  const span = agent.run.startedAt ? elapsedBetween(Date.parse(agent.run.startedAt), end) : null
   const parts = [agent.description, `#${agent.number}`, agentPhaseWords(agent.run.phase)]
   if (span !== null) {
     parts.push(formatSpan(span))
@@ -208,11 +209,11 @@ function agentTooltip(agent: MessageAgent): string {
 function cellMenu(row: BoardRow, column: BoardColumn, cell: BoardCellValue | undefined): () => ContextMenuGroup[] {
   return () => {
     const groups: ContextMenuGroup[] = []
-    const agent = cell?.type === 'subagent' && column.type === 'subagent' ? findAgent(cell.number) : null
-    if (agent) {
+    const agent = cell?.type === 'subagent' && column.type === 'subagent' ? findAgent(cell) : null
+    if (agent && cell?.type === 'subagent') {
       const api = agents()
       if (api) {
-        groups.push(...agentMenu(agent, { open: () => api.open(agent.number), stop: api.stop }))
+        groups.push(...agentMenu(agent, { open: () => api.open(cell.number, cell.conversationId), stop: api.stop }))
       }
     }
     const copyItems = []
@@ -325,30 +326,30 @@ function cellAlignClass(column: BoardColumn): string {
                   <TruncatedText :text="cellFallbackText(row.cells[column.id]!)" class="text-fg-subtle" />
                 </template>
                 <template v-else-if="row.cells[column.id]!.type === 'subagent'">
-                  <template v-if="findAgent((row.cells[column.id] as { type: 'subagent'; number: number }).number)">
+                  <template v-if="findAgent(row.cells[column.id] as AgentCell)">
                     <Tooltip
                       tag="span"
                       class="-mx-1.5 inline-flex max-w-[calc(100%+0.75rem)]"
-                      :content="agentTooltip(findAgent((row.cells[column.id] as { type: 'subagent'; number: number }).number)!)"
+                      :content="agentTooltip(findAgent(row.cells[column.id] as AgentCell)!)"
                     >
                       <button
                         type="button"
                         v-bind="{ [KEEPS_WINDOWS]: '' }"
                         class="inline-flex max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-left text-chrome font-normal text-fg-body transition-colors duration-100 hover:bg-active hover:text-fg"
-                        @click="openAgent((row.cells[column.id] as { type: 'subagent'; number: number }).number)"
+                        @click="openAgent(row.cells[column.id] as AgentCell)"
                       >
                         <AgentMark
-                          :run="findAgent((row.cells[column.id] as { type: 'subagent'; number: number }).number)!.run"
+                          :run="findAgent(row.cells[column.id] as AgentCell)!.run"
                           :size="ICON_PX.in28"
                         />
                         <span class="min-w-0 truncate">
-                          {{ findAgent((row.cells[column.id] as { type: 'subagent'; number: number }).number)!.description }}
+                          {{ findAgent(row.cells[column.id] as AgentCell)!.description }}
                         </span>
                         <span
-                          v-if="(row.cells[column.id] as { type: 'subagent'; number: number }).number > 0"
+                          v-if="findAgent(row.cells[column.id] as AgentCell)!.run"
                           class="shrink-0 text-caption tabular-nums text-fg-faint"
                         >
-                          #{{ (row.cells[column.id] as { type: 'subagent'; number: number }).number }}
+                          #{{ findAgent(row.cells[column.id] as AgentCell)!.number }}
                         </span>
                       </button>
                     </Tooltip>
@@ -357,10 +358,10 @@ function cellAlignClass(column: BoardColumn): string {
                     v-else
                     tag="span"
                     class="inline-flex"
-                    :content="t('unknownAgent', { number: (row.cells[column.id] as { type: 'subagent'; number: number }).number })"
+                    :content="t('unknownAgent', { number: (row.cells[column.id] as AgentCell).number })"
                   >
                     <span class="tabular-nums text-fg-subtle">
-                      #{{ (row.cells[column.id] as { type: 'subagent'; number: number }).number }}
+                      #{{ (row.cells[column.id] as AgentCell).number }}
                     </span>
                   </Tooltip>
                 </template>

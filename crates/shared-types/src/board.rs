@@ -289,6 +289,11 @@ pub enum BoardCellValue {
     Subagent {
         #[garde(range(max = MAX_SAFE_INTEGER))]
         number: u64,
+        /// Absent on older cells and on the board's main agent.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+        #[schemars(with = "crate::ConversationId")]
+        #[garde(skip)]
+        conversation_id: Option<crate::ConversationId>,
     },
     String {
         #[garde(skip)]

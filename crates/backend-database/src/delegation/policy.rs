@@ -8,8 +8,8 @@ use jush_web_api_protocol::ids::{ConversationId, ProjectId};
 
 use super::{Caller, End, Invocation, Member, RoundId, SubagentOutcome};
 
-/// The member's home is permanent. A loan changes who can direct it only
-/// as long as the pool is active.
+/// A dispatch names the assignment scope it observed. A matching workflow
+/// alone doesn't make a private member a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Membership {
     Private,
@@ -31,18 +31,18 @@ impl Membership {
         }
     }
 
-    pub(super) fn active_for(&self, member: &Member, active: Option<&str>) -> bool {
+    pub fn active_for(&self, member: &Member, active: Option<&str>) -> bool {
         match self {
-            Self::Private => active.is_none(),
-            Self::Pool(..) => !displaced(active, member.workflow_id.as_deref())
+            Self::Private => !member.enrolled && !displaced(active, member.workflow_id.as_deref()),
+            Self::Pool(..) => member.enrolled && !displaced(active, member.workflow_id.as_deref())
                 && self.includes(member.project_id.as_ref(), active),
         }
     }
 
     pub fn may_direct(&self, member: &Member, caller: &ConversationId) -> bool {
         member.conversation_id != *caller && match self {
-            Self::Private => member.private_parent_id.as_ref() == Some(caller),
-            Self::Pool(..) => self.includes(member.project_id.as_ref(), member.workflow_id.as_deref()),
+            Self::Private => !member.enrolled && member.private_parent_id.as_ref() == Some(caller),
+            Self::Pool(..) => member.enrolled && self.includes(member.project_id.as_ref(), member.workflow_id.as_deref()),
         }
     }
 
@@ -87,19 +87,20 @@ pub(super) struct Authority {
 impl Authority {
     pub fn matches(&self, scope: &Membership) -> bool {
         match scope {
-            Membership::Private => self.pool.is_none(),
+            Membership::Private => true,
             Membership::Pool(..) => scope.includes(self.project.as_ref(), self.pool.as_deref()),
         }
     }
 
     pub fn may_spawn(&self, scope: &Membership, project: Option<&ProjectId>, workflow: Option<&str>) -> bool {
-        self.matches(scope) && self.project.as_ref() == project && scope.includes(project, workflow)
+        self.matches(scope) && (self.pool.is_none() || matches!(scope, Membership::Pool(..)))
+            && self.project.as_ref() == project && scope.includes(project, workflow)
     }
 
     pub fn sees(&self, scope: &Membership, target: &Member) -> bool {
         self.matches(scope) && match scope {
-            Membership::Private => self.root.is_some() && self.root == target.root_conversation_id,
-            Membership::Pool(..) => scope.includes(target.project_id.as_ref(), target.workflow_id.as_deref()),
+            Membership::Private => !target.enrolled && self.root.is_some() && self.root == target.private_root,
+            Membership::Pool(..) => target.enrolled && scope.includes(target.project_id.as_ref(), target.workflow_id.as_deref()),
         }
     }
 

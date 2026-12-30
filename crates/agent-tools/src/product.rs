@@ -15,7 +15,7 @@ use jush_conversation_lane_protocol::JobModel;
 use jush_agent_store::Placement;
 use jush_device_interface::{CommandSet, Device, DeviceError, DeviceErrorKind};
 use jush_shared_types::{
-    BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
+    AgentMoved, AgentRoleKind, MoveRef, MoveTo, BoardSchema, CapabilityRecord, ContextChoice, InstructionEntry, ModelSelection, NodeId,
     ProviderModel, THINKING_OFF, TurnId, WorkflowChoice,
 };
 use futures_util::future::LocalBoxFuture;
@@ -446,6 +446,7 @@ pub trait SubagentSource {
 /// its queue. A normal end leaves that queue intact.
 #[derive(Debug, Clone)]
 pub enum AgentRound {
+    Available,
     Running { commands: jush_agent_store::CommandScope, first_input: Option<TurnId> },
     Ended,
     Stopped,
@@ -487,6 +488,9 @@ pub struct AgentSent {
 /// One row returned by `jush agent list`.
 #[derive(Debug, Clone)]
 pub struct AgentListRow {
+    pub kind: AgentRoleKind,
+    pub move_ref: Option<String>,
+    pub default_profile: Option<String>,
     pub number: u64,
     pub conversation_id: String,
     pub spawner_number: Option<u64>,
@@ -517,6 +521,9 @@ pub struct AgentToolSnapshot {
 /// Snapshot returned by `jush agent show`.
 #[derive(Debug, Clone)]
 pub struct AgentShown {
+    pub kind: AgentRoleKind,
+    pub move_ref: Option<String>,
+    pub default_profile: Option<String>,
     pub number: u64,
     pub conversation_id: String,
     pub parent: u64,
@@ -529,10 +536,10 @@ pub struct AgentShown {
     pub context_used: Option<u64>,
     pub status: String,
     pub is_live: bool,
-    pub round: u64,
+    pub round: Option<u64>,
     pub cwd: String,
     pub device: Option<String>,
-    pub started_at: jush_shared_types::Timestamp,
+    pub started_at: Option<jush_shared_types::Timestamp>,
     pub ended_at: Option<jush_shared_types::Timestamp>,
     pub elapsed_secs: Option<u64>,
     pub execution: Option<String>,
@@ -547,6 +554,7 @@ pub struct AgentShown {
 /// A single invocation of a delegation command, not the shell that ran it.
 #[derive(Debug, Clone)]
 pub struct AgentCall {
+    pub turn: Option<TurnId>,
     pub job: String,
     pub invocation: String,
     pub origin: Option<jush_shared_types::BlockId>,
@@ -568,6 +576,9 @@ pub trait AgentCoordinator {
         &'a self, root: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<jush_agent_store::ReplyScope, String>>;
 
+    /// Release a former member's schedule hold on new local work.
+    fn resume_local<'a>(&'a self, root: &'a NodeId) -> LocalBoxFuture<'a, Result<(), String>>;
+
     /// Return the address admitted for this turn, not a later snapshot.
     fn begin_turn<'a>(
         &'a self, root: &'a NodeId, turn: TurnId, source: jush_agent_session::TurnSource,
@@ -579,6 +590,16 @@ pub trait AgentCoordinator {
         &'a self,
         root: &'a NodeId,
     ) -> LocalBoxFuture<'a, Result<Option<AgentRootSetup>, String>>;
+
+    /// Changes the binding of an existing conversation without starting work.
+    fn move_role<'a>(
+        &'a self, caller: &'a NodeId, call: AgentCall, subject: MoveRef, destination: MoveTo,
+    ) -> LocalBoxFuture<'a, Result<AgentMoved, String>>;
+
+    /// The profile source for an eligible parent, including a cold one.
+    fn profile_owner<'a>(
+        &'a self, caller: &'a NodeId, parent: MoveRef,
+    ) -> LocalBoxFuture<'a, Result<NodeId, String>>;
 
     /// Starts a new subagent conversation (`jush agent spawn`).
     fn spawn<'a>(

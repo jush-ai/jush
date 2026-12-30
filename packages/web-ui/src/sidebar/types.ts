@@ -21,7 +21,7 @@ export interface SidebarProjectPool {
 
 /** Pool membership metadata carried on a pool worker conversation row. */
 export interface SidebarPoolMember {
-  round: number
+  round?: number
   projectId: string
   workflowId: string
   number: number

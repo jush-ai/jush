@@ -5,9 +5,9 @@
 use jush_agent_session::TurnSource;
 use jush_agent_store::ReplyAddress;
 use jush_agent_tools::AgentCall;
-use jush_backend_database::delegation::{AppendTo, Caller, Dispatch, Invocation, Membership, Opening, Operation, Receipt, RoundId, Stop};
+use jush_backend_database::delegation::{AppendTo, Caller, Dispatch, Invocation, Membership, Opening, Operation, Receipt, Recorded, RoundId, Stop};
 use jush_backend_database::subagent_conversations::{
-    NewSubagentConversation, ReopenSubagent, SubagentCreation, SubagentOutcome, SubagentSetupUpdate,
+    NewSubagentConversation, ReopenSubagent, SubagentCreation, SubagentSetupUpdate,
 };
 use jush_backend_database::tree::Delivery;
 use jush_shared_gates::KeyedPermit;
@@ -63,10 +63,9 @@ fn append_id(invocation: &Invocation) -> BlockId {
 }
 
 impl Delegation {
-    pub(in crate::conversation) async fn command(
+    pub(super) async fn command(
         &self, caller: &ConversationId, call: &AgentCall,
-    ) -> Result<Command, String> {
-        let control = self.host.control();
+    ) -> Result<KeyedPermit<Invocation>, String> {
         let permit = self.host.state().invocations.acquire(Invocation { job: call.job.clone(), id: call.invocation.clone() }).await;
         self.await_recovery(caller).await;
         if self.host.stopping() {
@@ -75,8 +74,20 @@ impl Delegation {
         if call.job.is_empty() || call.resumed && call.invocation.is_empty() {
             return Err("the original delegation command cannot be identified".to_owned());
         }
+        Ok(permit)
+    }
+
+    pub(in crate::conversation) async fn assignment_command(
+        &self, caller: &ConversationId, call: &AgentCall,
+    ) -> Result<Command, String> {
+        let permit = self.command(caller, call).await?;
         let invocation = permit.key();
-        let mut previous = control.dispatch_receipt(invocation.clone()).await.map_err(text)?;
+        let control = self.host.control();
+        let mut previous = match control.dispatch_receipt(invocation.clone()).await.map_err(text)? {
+            Some(Recorded::Dispatch(receipt)) => Some(receipt),
+            Some(Recorded::Move) => return Err("this invocation already moved a conversation".to_owned()),
+            None => None,
+        };
         if let Some(record) = &mut previous && record.operation == Operation::Appending {
             let target = self.target(&record.target).await;
             match self.host.delivery(&target.id(), append_id(invocation), None).await? {
@@ -174,7 +185,7 @@ impl Delegation {
         self.await_recovery(id).await;
         let target = self.target(id).await;
         let now = target.current().await?.ok_or_else(|| format!("subagent #{number} no longer exists"))?;
-        if now.round != observed.round || now.is_running() != observed.is_running()
+        if now.role != observed.role || now.round != observed.round || now.is_running() != observed.is_running()
             || command.previous.as_ref().is_some_and(|p| &p.target != id || p.target_round != Some(now.round) || !now.is_running())
         {
             return Err(changed(number));
@@ -244,7 +255,7 @@ impl Reopen {
         let control = self.target.host().control();
         let id = self.target.id();
         let number = self.previous.number;
-        if self.previous.outcome == Some(SubagentOutcome::Aborted) {
+        if self.previous.stopped {
             self.target.finish_stop().await?;
         }
         // An accepted direct action can be waiting at this same gate.
@@ -253,7 +264,7 @@ impl Reopen {
             return Err(changed(number));
         }
         let reopened = match control.reopen_subagent_conversation(
-            self.previous.id(), Opening::Dispatch { request, max_live, update },
+            self.previous.id(), Opening::Dispatch { request, role: self.previous.role.clone(), max_live, update },
         ).await.map_err(text)? {
             ReopenSubagent::Reopened(sub) => sub,
             ReopenSubagent::CallerUnavailable => return Err("the calling assignment ended or changed".to_owned()),
@@ -316,12 +327,19 @@ impl Target {
         if self.host().assigned(&id) {
             return Err("the assignment is stopping".to_owned());
         }
-        if member.outcome == Some(SubagentOutcome::Aborted) {
+        if member.stopped {
             self.finish_stop().await?;
         }
         let opening = match source {
-            TurnSource::User => Opening::Direct(turn),
-            TurnSource::Wake => Opening::Wake(turn),
+            TurnSource::User | TurnSource::Wake => {
+                let role = member.role.clone();
+                let update = self.host().default_setup(&member).await?;
+                if matches!(source, TurnSource::User) {
+                    Opening::Direct { input: turn, role, update }
+                } else {
+                    Opening::Wake { input: turn, role, update }
+                }
+            }
             TurnSource::Reply(asked) => Opening::Reply { input: turn, asked },
             TurnSource::AfterFailure(Some(failed)) => Opening::AfterFailure { input: turn, failed },
             TurnSource::AfterFailure(None) | TurnSource::Dispatch | TurnSource::Continuation => {

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use jush_shared_types::{AgentMessage, BlockId, NodeId};
-use jush_web_api_protocol::ids::{ConversationId, ProjectId, UserId};
+use jush_web_api_protocol::ids::{ConversationId, UserId};
 use rusqlite::params;
 
 use super::{Assignments, StorageError, TABLE, decode, integer, json, to_json};
@@ -40,7 +40,7 @@ pub struct Handoff {
     pub message: BlockId,
     pub to: ConversationId,
     pub round: Option<u64>,
-    pub pool: Option<(ProjectId, String)>,
+    pub enrolled: bool,
 }
 
 impl Handoff {
@@ -110,9 +110,9 @@ impl Assignments<'_> {
     pub async fn handoffs(&self, user: UserId) -> Result<Vec<Handoff>, StorageError> {
         self.0.call(move |db, _| {
             let mut query = db.prepare_cached(
-                "SELECT w.recipient_id, w.message_id, w.sender_id, w.sender_round, w.report, sc.project_id, sc.workflow_id
+                "SELECT w.recipient_id, w.message_id, w.sender_id, w.sender_round, w.report, sc.enrolled
                    FROM pending_wakes w JOIN conversations c ON c.id = w.sender_id
-                   JOIN subagent_conversations sc ON sc.conversation_id = w.recipient_id
+                   JOIN members sc ON sc.conversation_id = w.recipient_id
                   WHERE c.user_id = ?1 AND w.wake_kind = 'subagent' ORDER BY w.rowid")?;
             let mut rows = query.query([user.as_str()])?;
             let mut result = Vec::new();
@@ -123,13 +123,11 @@ impl Assignments<'_> {
                     tracing::warn!(event = "delegation.report_unproven", %child, %message, "the receiving round cannot be proven");
                     continue;
                 }
-                let project = row.get::<_, Option<String>>(5)?
-                    .map(|id| decode("subagent_conversations", "project_id", ProjectId::try_from(id))).transpose()?;
                 result.push(Handoff {
                     child, message,
                     to: decode(TABLE, "sender_id", ConversationId::try_from(row.get::<_, String>(2)?))?,
                     round: row.get::<_, Option<i64>>(3)?.map(|round| decode(TABLE, "sender_round", u64::try_from(round))).transpose()?,
-                    pool: project.zip(row.get(6)?),
+                    enrolled: row.get(5)?,
                 });
             }
             Ok(result)
@@ -241,7 +239,7 @@ impl Assignments<'_> {
             let waiting: bool = tx.query_row(&format!(
                 "SELECT EXISTS(SELECT 1 FROM pending_wakes w
                    JOIN conversations c ON c.id = w.sender_id
-                   LEFT JOIN subagent_conversations sc ON sc.conversation_id = w.sender_id
+                   LEFT JOIN members sc ON sc.conversation_id = w.sender_id
                   WHERE {ADDRESSED} AND c.archived_at IS NULL AND sc.round IS w.sender_round AND sc.ended_at IS NULL)"),
                 address.key(), |row| row.get(0),
             )?;

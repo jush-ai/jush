@@ -92,7 +92,7 @@ impl Assignments<'_> {
                 if unreadable.contains(&child) || proof.parents.len() > 1 { continue }
                 if let Some(parent) = proof.parents.first() {
                     parents += tx.execute(
-                        "UPDATE subagent_conversations SET private_parent_id = ?2, private_origin = ?3
+                        "UPDATE subagent_conversations SET private_parent_id = ?2, private_origin = ?3, home_kind = 'native'
                           WHERE conversation_id = ?1 AND private_origin IS NULL
                             AND (private_parent_id IS NULL OR (private_parent_id = ?2 AND ?3 IS NOT NULL))",
                         params![child.as_str(), parent.id.as_str(), parent.site.as_ref().map(BlockId::as_str)],
@@ -128,12 +128,12 @@ fn candidates(db: &Connection) -> Result<Option<HashMap<ConversationId, Vec<Chec
                 parent.conversation_id IS NULL AND old.caller_round IS NULL AND s.ended_at IS NOT NULL
                   AND (current.round = old.round OR (current.round = old.round + 1 AND current.source = 'wake'
                        AND current.caller_id IS NULL AND current.caller_round IS NULL AND current.origin IS NULL)) AS wake
-           FROM subagent_rounds old JOIN subagent_conversations s USING (conversation_id)
+           FROM subagent_rounds old JOIN members s USING (conversation_id)
            JOIN subagent_rounds current ON current.conversation_id = s.conversation_id AND current.round = s.round
            JOIN conversations child ON child.id = s.conversation_id
            JOIN conversations candidate ON candidate.id IN (s.root_conversation_id, old.caller_id)
                 AND candidate.user_id = child.user_id AND candidate.id != child.id
-           LEFT JOIN subagent_conversations parent ON parent.conversation_id = candidate.id
+           LEFT JOIN members parent ON parent.conversation_id = candidate.id
           WHERE old.source = 'unproven' AND old.round > 1 AND (home OR (wake AND site IS NOT NULL))")?;
     let mut rows = query.query([])?;
     let mut groups = HashMap::<_, Vec<_>>::new();
@@ -187,6 +187,7 @@ fn receipt(
     db: &Connection, codec: &Codec<'_>, recipient: &ConversationId, check: &Check, round: u64,
 ) -> Result<Option<Receipt>, StorageError> {
     let key = |id: &str| CompletionId {
+        lifetime: None,
         child: NodeId::try_from(id).expect("a conversation or node ID"), round,
     }.block_id();
     let assignment = key(check.child.as_str());
@@ -233,7 +234,7 @@ fn receipt(
 
 fn restore_caller(tx: &Transaction<'_>, child: &ConversationId, caller: &Caller) -> Result<usize, StorageError> {
     let Some(member) = subagent_by_id_in(tx, child)? else { return Ok(0) };
-    let Some(Address { owner, membership: Some(scope) }) = address_in(tx, child)? else { return Ok(0) };
+    let Some(Address { owner, membership: Some(scope), .. }) = address_in(tx, child)? else { return Ok(0) };
     if !authority(tx, caller, AuthorityFor::SavedCaller, Some(&owner))?
         .is_some_and(|now| now.can_direct(&scope, caller, &member))
     { return Ok(0) }

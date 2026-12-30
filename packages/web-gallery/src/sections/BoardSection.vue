@@ -21,7 +21,7 @@ import GallerySection from '../components/GallerySection.vue'
     </GallerySection>
     <GallerySection
       title="Project Worker Pool Mode"
-      note="When a project enables a pool workflow, the taskbar omits the Agents window and shares the workflow’s Task Board across every conversation in the project. Pool worker headers show their number and profile tags, and clicking any Board subagent cell or agent:N link opens that worker’s conversation directly."
+      note="Move the test path review between roles, then click its Board cell. A private member opens in Agents. A pool worker or an independent conversation opens on its own page. The same cell follows it, and moving it starts no task."
     >
       <GalleryPoolBoard />
     </GallerySection>

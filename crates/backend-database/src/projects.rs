@@ -30,7 +30,7 @@ use super::devices::device_in;
 use super::selection::{CLOUD_HOME, directory};
 
 const PROJECT_COLUMNS: &str = "id, user_id, workspace_id, device_id, path, created_at, last_model, last_workflow_kind,
-    last_workflow_id, saved_scope, deleted_at, pool_workflow_id,
+    last_workflow_id, saved_scope, deleted_at, pool_workflow_id, pool_activation,
     (SELECT platform FROM devices WHERE devices.id = projects.device_id) AS platform,
     (SELECT count(*) FROM saved_messages WHERE saved_messages.project_id = projects.id) AS saved_count";
 
@@ -67,6 +67,7 @@ pub struct ProjectRecord {
     /// Active project-wide worker pool workflow id; none while per-conversation
     /// workflows apply.
     pub pool_workflow_id: Option<String>,
+    pub pool_activation: Option<String>,
 }
 
 /// A change of a project: each field it holds replaces the stored one.
@@ -77,6 +78,10 @@ pub struct ProjectChange {
 }
 
 impl ProjectRecord {
+    pub fn pool_ref(&self) -> Option<String> {
+        Some(jush_shared_types::PoolRef { project: self.id.clone(), activation: self.pool_activation.clone()? }.to_string())
+    }
+
     /// The project as the page lists it.
     pub fn dto(self) -> ProjectDto {
         ProjectDto {
@@ -275,13 +280,13 @@ impl ControlService {
         .await
     }
 
-    /// The user's conversations in project `id` that are not archived.
+    /// Unarchived roots after closing the pool, for deletion preflight.
     pub async fn project_conversations(
         &self,
         user: UserId,
         id: ProjectId,
     ) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(move |connection, _| project_conversations(connection, &user, &id))
+        self.call(move |connection, _| project_conversations(connection, &user, &id, true))
             .await
     }
 
@@ -308,19 +313,19 @@ impl ControlService {
             if found.is_none() {
                 return Ok(ProjectDeletion::Missing);
             }
-            let mut inside = project_conversations(&transaction, &user, &id)?;
+            let mut inside = project_conversations(&transaction, &user, &id, true)?;
             let mut held = conversations;
             inside.sort();
             held.sort();
             if inside != held {
                 return Ok(ProjectDeletion::Changed);
             }
-            let change = super::delegation::change_scope(&transaction, &id, None, now)?;
+            let change = super::delegation::change_scope(&transaction, &id, None, true, now)?;
             for conversation in &held {
                 archive_in(&transaction, conversation, now)?;
             }
             transaction.execute(
-                "UPDATE projects SET deleted_at = ?2, pool_workflow_id = NULL WHERE id = ?1",
+                "UPDATE projects SET deleted_at = ?2 WHERE id = ?1",
                 params![id.as_str(), now.as_millisecond()],
             )?;
             transaction.commit()?;
@@ -354,12 +359,8 @@ impl ControlService {
             let change = if previous == workflow_id {
                 super::delegation::ScopeChange::default()
             } else {
-                super::delegation::change_scope(&transaction, &id, workflow_id.as_deref(), now)?
+                super::delegation::change_scope(&transaction, &id, workflow_id.as_deref(), false, now)?
             };
-            transaction.execute(
-                "UPDATE projects SET pool_workflow_id = ?2 WHERE id = ?1",
-                params![id.as_str(), workflow_id.as_deref()],
-            )?;
             if let Some(ref wf_id) = workflow_id {
                 super::board::carry_over_conversation_boards_in(&transaction, &id, wf_id)?;
             } else if let Some((conv_id, choice)) = initiating {
@@ -402,7 +403,7 @@ impl ControlService {
         owner: UserId,
         id: ProjectId,
     ) -> Result<Vec<ConversationId>, StorageError> {
-        self.call(move |connection, _| project_conversations(connection, &owner, &id))
+        self.call(move |connection, _| project_conversations(connection, &owner, &id, false))
             .await
     }
 }
@@ -543,7 +544,7 @@ impl ControlService {
                             // A project the user deleted comes back with the directory.
                             revive(&transaction, &other.id)?;
                             saved = super::saved::project_ends(&transaction, &id, Some(&other.id), now)?;
-                            super::subagent_conversations::merge_project_in(&transaction, &id, &other.id)?;
+                            super::subagent_conversations::merge_project_in(&transaction, &id, &other.id, now)?;
                             // Each keeps the worktree it works in.
                             transaction.execute(
                                 "UPDATE conversations SET target_project_id = ?2, target_path = ?3 WHERE target_project_id = ?1",
@@ -699,7 +700,7 @@ impl ControlService {
 /// deletes that project; answers the conversations it took and those whose
 /// list of saved messages changed, none when no project was deleted.
 fn fold_into_worktree(
-    connection: &Connection,
+    connection: &rusqlite::Transaction<'_>,
     device: &super::devices::DeviceRecord,
     into: &ProjectId,
     worktree: &super::Worktree,
@@ -733,7 +734,7 @@ fn fold_into_worktree(
         )?;
         super::conversation_index::advance_context(connection, member)?;
     }
-    super::subagent_conversations::merge_project_in(connection, &own.id, &project.id)?;
+    super::subagent_conversations::merge_project_in(connection, &own.id, &project.id, now)?;
     connection.execute("DELETE FROM projects WHERE id = ?1", [own.id.as_str()])?;
     Ok(Some((members, saved)))
 }
@@ -742,14 +743,16 @@ fn project_conversations(
     connection: &Connection,
     user: &UserId,
     id: &ProjectId,
+    closing_pool: bool,
 ) -> Result<Vec<ConversationId>, StorageError> {
     connection
         .prepare_cached(
             "SELECT id FROM conversations
              WHERE user_id = ?1 AND target_project_id = ?2 AND archived_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id)",
+               AND NOT EXISTS (SELECT 1 FROM subagent_conversations sc WHERE sc.conversation_id = conversations.id
+                   AND NOT (?3 AND sc.project_id IS ?2 AND sc.home_kind = 'independent'))",
         )?
-        .query_map(params![user.as_str(), id.as_str()], |row| row.get::<_, String>(0))?
+        .query_map(params![user.as_str(), id.as_str(), closing_pool], |row| row.get::<_, String>(0))?
         .map(|id| decode("conversations", "id", ConversationId::try_from(id?.as_str())))
         .collect()
 }
@@ -809,7 +812,7 @@ pub(crate) fn revive(connection: &Connection, id: &ProjectId) -> Result<bool, St
     )? > 0)
 }
 
-fn project_by_id(
+pub(crate) fn project_by_id(
     connection: &Connection,
     id: &ProjectId,
 ) -> Result<Option<ProjectRecord>, StorageError> {
@@ -860,6 +863,7 @@ fn project_row(row: &Row<'_>) -> Result<ProjectRecord, StorageError> {
         saved_count: decode(TABLE, "saved_count", u64::try_from(row.get::<_, i64>("saved_count")?))?,
         deleted: row.get::<_, Option<i64>>("deleted_at")?.is_some(),
         pool_workflow_id: row.get("pool_workflow_id")?,
+        pool_activation: row.get("pool_activation")?,
     })
 }
 

@@ -83,6 +83,12 @@ export function takeAgents(
   conversation.agentsHeld = version
 }
 
+/** A sidebar update can have overtaken a cached detail. */
+export function privateRole(conversation: Conversation) {
+  const role = conversation.metadata.shown.value?.role
+  return role?.kind === 'subagent' && role.revision >= conversation.roleRevision ? role : null
+}
+
 /**
  * Synchronizes `conversation.subagents` from `ConversationMetadata.subagents`,
  * preserving each existing record's transcript, live activity, and failures.
@@ -97,6 +103,7 @@ export function syncSubagents(
     const held = existing.get(summary.id)
     const fields = {
       id: summary.id,
+      lifetime: summary.lifetime,
       number: summary.number,
       parent: summary.spawnerId,
       name: summary.description,
@@ -113,9 +120,10 @@ export function syncSubagents(
       device: summary.device,
       sessionPhase: summary.sessionPhase,
       cost: summary.cost,
+      firstCallAt: summary.firstCallAt,
       workflowId: summary.workflowId ?? null,
     }
-    if (held) {
+    if (held?.lifetime === summary.lifetime) {
       Object.assign(held, fields)
       if (summary.context !== null) {
         held.contextUsage = summary.context
@@ -126,6 +134,10 @@ export function syncSubagents(
       }
       next.push(held)
     } else {
+      if (held) {
+        delete conversation.subagentReplyBlocks[held.id]
+        delete conversation.charts[held.id]
+      }
       next.push({
         ...fields,
         pendingCalls: [],

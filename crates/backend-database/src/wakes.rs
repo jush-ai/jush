@@ -58,7 +58,7 @@ impl Assignments<'_> {
     pub async fn stop_replies(&self, sender: ConversationId) -> Result<(), StorageError> {
         self.0.call(move |db, _| {
             let tx = db.transaction()?;
-            tx.execute("UPDATE subagent_conversations SET reply_generation = reply_generation + 1 WHERE conversation_id = ?1",
+            tx.execute("UPDATE conversation_roles SET reply_generation = reply_generation + 1 WHERE conversation_id = ?1",
                 [sender.as_str()])?;
             revoke_replies(&tx, &sender, "turn_stopped")?;
             tx.commit()?;

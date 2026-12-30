@@ -40,7 +40,7 @@ fn columns() -> String {
         "id, conversation_id, name, trigger, time_zone, max_runs_per_day, prompt,
          paused, since, secret IS NOT NULL AS has_secret,
          (SELECT CASE
-            WHEN sc.outcome = 'aborted' THEN 'stopped'
+            WHEN cr.stopped THEN 'stopped'
             WHEN {ARCHIVED_AT} IS NOT NULL THEN 'archived' END
           FROM {CONVERSATION_FROM} WHERE conversations.id = schedules.conversation_id) AS hold,
          watch_stdout, watch_digest, watch_exit, watch_checked_at, created_at, updated_at, agent_id, unread"

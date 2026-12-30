@@ -73,7 +73,7 @@ const BETWEEN_LOOKS: Duration = Duration::from_secs(1);
 pub(crate) struct FailureWaits {
     waits: RefCell<HashMap<ConversationId, Armed>>,
     /// One look at a conversation's failure at a time.
-    looks: KeyedSerialGate<ConversationId>,
+    pub(super) looks: KeyedSerialGate<ConversationId>,
     /// The number of the next timer, which tells a timer that fires whether
     /// it is still its conversation's.
     next: Cell<u64>,
@@ -178,6 +178,21 @@ impl Shard {
         let Some(failure) = self.failure_at_rest(conversation).await else {
             return FailureLook::Rests;
         };
+        match self.services().control.assignments().may_retry(conversation.clone(), failure.id.clone()).await {
+            Ok(true) => {}
+            Ok(false) => {
+                // A role change retires the retry, not the next message. A
+                // reopened transcript still ends in the old error.
+                if let Some(tree) = self.agent().tree(&root_of(conversation)) {
+                    tree.root().session().failure_passed(&failure.id, TakenInput::Stays);
+                }
+                return FailureLook::Rests;
+            }
+            Err(error) => {
+                tracing::warn!(event = "failed_turn_wait.read_failed", %conversation, %error);
+                return FailureLook::Rests;
+            }
+        }
         let known = self
             .failure_waits()
             .of(conversation)
@@ -632,6 +647,7 @@ async fn failure_wait_timer(
     // it before the agent shuts down, and it opens nothing once the close
     // began.
     let Some(_opening) = live.use_trees() else { return };
+    let _look = live.failure_waits().looks.acquire(conversation.clone()).await;
     live.failure_waits().release(&conversation, number);
     let turn = wait.error.clone();
     let outcome = live.end_failure_wait(&conversation, wait, stored).await;

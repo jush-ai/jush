@@ -479,6 +479,14 @@ impl TransferSet {
         *self.open.borrow() > 0
     }
 
+    /// Refuse existing activity without ending a single transfer. A role
+    /// change must be able to fail after taking this reservation.
+    pub fn try_reserve(self: &Rc<Self>) -> Option<TransfersClosed> {
+        if self.closings.get() != 0 || self.any_open() { return None }
+        self.closings.set(1);
+        Some(TransfersClosed(self.clone()))
+    }
+
     /// Registers a transfer, unless a transition is closing the
     /// conversation's transfers. The check and the registration are one
     /// step, with no await between them, so a transition that closes the

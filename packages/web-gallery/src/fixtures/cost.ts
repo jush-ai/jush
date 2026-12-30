@@ -205,7 +205,7 @@ export function costFixture(subagents: keyof typeof SUBAGENTS | 'none', shape: C
 }
 
 /** A conversation that made no call in the last hour or day, as the page shows the backend's empty answer. */
-const QUIET: RecentShown = recentOf([], [], null)
+const QUIET: RecentShown = recentOf([])
 
 /**
  * What a card specimen holds of its conversation's cost, as the product's

@@ -222,6 +222,7 @@
     "mainAgent": "主智慧體",
     "agentNumber": "智慧體 {number}",
     "phase": {
+      "available": "閒置",
       "running": "執行中",
       "completed": "已完成",
       "error": "失敗",

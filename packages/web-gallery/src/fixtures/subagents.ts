@@ -9,11 +9,11 @@ import { ago } from './time'
 import { SLOT_NODE, slotBlocks } from './request-changes'
 import { SLOT_ROOT, PROJECT_ROOT } from './project'
 
-function user(id: string, createdAt: string, text: string): Block {
+function user(id: string, createdAt: string, text: string, dispatched = true): Block {
   return {
     type: 'user',
     id,
-    turnId: `${id}-turn`,
+    turnId: dispatched ? `dispatch:${id}-turn` : `${id}-turn`,
     createdAt,
     model: demoModel,
     content: [
@@ -641,7 +641,7 @@ const COORDINATOR = {
  */
 function notesBlocks(report: boolean): Block[] {
   return [
-    user('ag-notes-user', ago(240_000), 'Tidy the release notes in `docs/RELEASE.md`: one heading per version, newest first, and fix any broken table.'),
+    user('ag-notes-user', ago(240_000), 'Tidy the release notes in `docs/RELEASE.md`: one heading per version, newest first, and fix any broken table.', false),
     ...inRun(
       shell('ag-notes-read', ago(230_000), 'Read the release notes', '# Release notes\n## 2.4.0\n…', 'completed', 'cat docs/RELEASE.md'),
       shell('ag-notes-sort', ago(220_000), 'List the version headings', '## 2.4.0\n## 2.2.0\n## 2.3.0', 'completed', "grep -n '^## ' docs/RELEASE.md"),
@@ -750,7 +750,7 @@ function loginDone(createdAt: string): Block {
  */
 export function bubblesMainBlocks(): Block[] {
   return inRequests([
-    user('bubbles-user', ago(260_000), 'Tidy the release notes and have someone review them.'),
+    user('bubbles-user', ago(260_000), 'Tidy the release notes and have someone review them.', false),
     ...inRun(
       shell('bubbles-spawn', ago(250_000), 'Start the tidy and the review', 'Spawned agents 3 and 4', 'completed', 'jush agent spawn'),
       shell('gallery-bubbles-send', ago(200_000), 'Ask Tidy the release notes to keep the old heading', 'Sent', 'completed', 'jush agent send 3'),

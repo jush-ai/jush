@@ -842,6 +842,16 @@ export function createRecordSync(options: {
     }
   }
 
+  function forget(conversation: Conversation): void {
+    clearTimer(conversation.id)
+    typing.delete(conversation.id)
+    restored.delete(conversation.id)
+    seen.delete(conversation.id)
+    for (const pending of conversation.pendingSends) {
+      sends.delete(pending.id)
+    }
+  }
+
   function stop(): void {
     lifetime.abort()
     lifetime = new AbortController()
@@ -873,6 +883,7 @@ export function createRecordSync(options: {
     sent,
     unsend,
     flush,
+    forget,
     stop,
   }
 }

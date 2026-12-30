@@ -32,7 +32,7 @@ use jush_device_interface::{
     Call, CommandSet, JUSH_ROOT, GroupBuilder, LeafBuilder, RegisterError, RpcError, RpcPort,
     TypedRpc,
 };
-use jush_shared_types::{NodeId, is_blank, trim};
+use jush_shared_types::{AgentMoved, AgentRoleKind, MoveTo, NodeId, is_blank, trim};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -54,11 +54,11 @@ const SPAWN_PROMPT: &str = "The first message the child receives; it sees nothin
 
 const SPAWN_SUMMARY: &str = "Start a child agent and return its id at once. When it ends, you receive what it wrote and how it ended.";
 
-const SEND_SUMMARY: &str = "Send a message to an agent of the tree, or to your parent; an attachment it names as <attachment id=\"a3\" /> goes along. A busy one receives it at its next step, an idle one wakes, at the latest when its provider's limit resets, and one of your children that has ended goes on with its history, its texts coming back when it ends. --profile moves an ended child to another profile. Returns once it is accepted.";
+const SEND_SUMMARY: &str = "Send to a visible agent by number or conversation ID, or to the caller of this assignment with parent. A busy agent takes the message without changing who receives its answer. An available or finished agent starts a task for you if you can direct it. Attachments go along.";
 
-const ABORT_SUMMARY: &str = "Abort your own running children, each with its whole subtree. Siblings are untouched; only the spawning session may abort a child. --json takes one id.";
+const ABORT_SUMMARY: &str = "Stop a task you can direct by number or conversation ID. Stopping a private agent also stops its private descendants. --json takes one ID.";
 
-const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the root down, each node's children after it: status, profile, the model, effort and context window its next request runs on, execution, seconds since start and since the last event, and description; --all adds the archived children (finished; their parent's send has one go on).";
+const LIST_SUMMARY: &str = "List available and running agents with their role, conversation ID and status. --all adds finished tasks and inactive private agents. Use moveRef, not a number, to change roles.";
 
 /// The `--profile` option's description, which names no profile: the help
 /// is rendered once per tree, and the profiles change with the user's
@@ -66,12 +66,27 @@ const LIST_SUMMARY: &str = "List the agents of this conversation's tree from the
 const PROFILE_OPTION: &str = "The name of a profile `jush agent profiles list` lists, with when to use each. Required while the conversation runs a project's workflow; otherwise, without it the child inherits your model, prompt, device and commands.";
 
 /// The `--profile` option's description of a send when `profiles` is enabled.
-const SEND_PROFILE_OPTION: &str = "For one of your children that has ended: the name of a profile `jush agent profiles list` lists, with when to use each, to go on with. Without it the child goes on with the profile it runs on.";
+const SEND_PROFILE_OPTION: &str = "Use a profile from jush agent profiles list for the new task only. Omit to use the binding's default.";
 
-/// The `--profile` option's description of a send when `profiles` is disabled.
-const SEND_PROFILE_OPTION_RESTRICTED: &str = "For one of your children that has ended: a profile name to go on with. Without it the child goes on with the profile it runs on.";
+const SEND_PROFILE_OPTION_RESTRICTED: &str = "Use this profile for the new task only. Omit to use the binding's default.";
 
 const SHOW_SUMMARY: &str = "Bounded snapshot of any agent in the tree (root excluded): its profile and the model, effort and context window it runs on; for a live one, context usage, execution state and recent tool titles with durations; for an archived one, how and when it closed, with the reason if it failed. Idle (s), the seconds since its last event, and Execution for (s) tell motion from stall. Omits what it said, tool outputs, file contents, and older turns: its last line is the history read that prints its latest blocks. Several ids show each in order; --json takes one.";
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MoveArgs {
+    /// Copy moveRef from conversation list or agent list --all.
+    #[serde(rename = "ref")]
+    subject: String,
+    /// Return to the sidebar as an independent conversation.
+    independent: Option<bool>,
+    /// Use self or the new parent's moveRef.
+    parent: Option<String>,
+    /// Use poolRef from conversation projects. Requires --profile.
+    pool: Option<String>,
+    /// Destination profile. Omit only for independent or inheritance.
+    profile: Option<String>,
+}
 
 /// The input of `jush agent spawn`.
 #[derive(Deserialize, JsonSchema)]
@@ -99,8 +114,7 @@ const CWD_SUMMARY: &str = "Print your working directory, where your shell calls 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SendArgs {
-    /// Target agent number from the tree, or "parent" for the session that
-    /// spawned this one
+    /// An agent number or conversation ID, or parent for the caller of this task.
     id: String,
     /// Message body.
     message: String,
@@ -111,7 +125,7 @@ struct SendArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct AbortArgs {
-    /// Agent numbers (or pool worker conversation ids in pool mode), aborted in order
+    /// Agent numbers or conversation IDs, aborted in order
     #[schemars(length(min = 1))]
     id: Vec<String>,
 }
@@ -128,7 +142,7 @@ struct ListArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShowArgs {
-    /// Agent numbers (or pool worker conversation ids in pool mode), shown in order
+    /// Agent numbers or conversation IDs, shown in order
     #[schemars(length(min = 1))]
     id: Vec<String>,
 }
@@ -137,19 +151,19 @@ struct ShowArgs {
 const SUBAGENTS_CAPABILITY_ID: &str = "subagents";
 const SUBAGENTS_CAPABILITY_LABEL: &str = "jush agent (subagents)";
 
-const AGENT_FULL_ENTRY: &str = "- jush agent: Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
+const AGENT_FULL_ENTRY: &str = "- jush agent: Subagents with a fresh context each, run in parallel: spawn, send (going on with an ended one, onto another profile too), abort, list, show; profiles; workflows.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_MANAGE_EXISTING_ENTRY: &str = "- jush agent: Spawning new subagents is disabled; manage existing subagents only: send (going on with an ended one), abort, list, show.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:4)`.";
+const AGENT_MANAGE_EXISTING_ENTRY: &str = "- jush agent: Spawning new subagents is disabled; manage existing subagents only: send (going on with an ended one), abort, list, show.\n  To wait for a subagent, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a subagent as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_TREE_ONLY_ENTRY: &str = "- jush agent: Agent tree communication (this session may not spawn subagents): send, list, show, cwd.\n  Link a subagent as `[File icons](agent:4)`.";
+const AGENT_TREE_ONLY_ENTRY: &str = "- jush agent: Agent tree communication (this session may not spawn subagents): send, list, show, cwd.\n  Link a subagent as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of existing subagents for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a subagent as `[File icons](agent:4)`.";
+const AGENT_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of existing subagents for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a subagent as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_POOL_FULL_ENTRY: &str = "- jush agent: Project-wide worker pool shared by every conversation in this project: spawn, send (message a live worker or reopen an ended one, by number or conversation id), abort, list, show; profiles; workflows.\n  To wait for a worker, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a pool worker as `[File icons](agent:4)`.";
+const AGENT_POOL_FULL_ENTRY: &str = "- jush agent: Project-wide worker pool shared by every conversation in this project: spawn, send (message a live worker or reopen an ended one, by number or conversation id), abort, list, show; profiles; workflows.\n  To wait for a worker, end your turn: its end or its message wakes you, and you continue then. Never wait with sleep or a loop. Link a pool worker as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_POOL_COMMUNICATE_ENTRY: &str = "- jush agent: Project-wide worker pool communication (this session may not spawn new workers): send, abort, list, show, cwd; profiles; workflows.\n  Link a pool worker as `[File icons](agent:4)`.";
+const AGENT_POOL_COMMUNICATE_ENTRY: &str = "- jush agent: Project-wide worker pool communication (this session may not spawn new workers): send, abort, list, show, cwd; profiles; workflows.\n  Link a pool worker as `[File icons](agent:<conversationId>)`.";
 
-const AGENT_POOL_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of the project's worker pool for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a pool worker as `[File icons](agent:4)`.";
+const AGENT_POOL_INSPECT_ONLY_ENTRY: &str = "- jush agent: Read-only inspection of the project's worker pool for this side question (cannot spawn, send, abort, or change cwd): list, show.\n  Link a pool worker as `[File icons](agent:<conversationId>)`.";
 
 /// What a node may do with the `jush agent` command group: one source of truth
 /// driving both `agent_group` and the `node_capabilities` context block.
@@ -173,10 +187,10 @@ pub(crate) enum SubagentCapability {
     TreeOnly,
     /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles,
     /// workflows.
-    Full,
+    Full { moves: bool },
     /// Full project worker pool access: spawn, cwd, send, abort, list, show,
     /// profiles, workflows.
-    PoolFull,
+    PoolFull { moves: bool },
     /// Project worker pool communication (without spawning): cwd, send, abort,
     /// list, show, profiles, workflows.
     PoolCommunicate,
@@ -203,7 +217,7 @@ impl SubagentCapability {
                 NodeRole::Side => Self::PoolInspectOnly,
                 NodeRole::Root => {
                     if spawning_allowed && node_can_spawn {
-                        Self::PoolFull
+                        Self::PoolFull { moves: !is_subagent }
                     } else {
                         Self::PoolCommunicate
                     }
@@ -213,14 +227,14 @@ impl SubagentCapability {
         match role {
             NodeRole::Root if is_subagent => {
                 if spawning_allowed && node_can_spawn {
-                    Self::Full
+                    Self::Full { moves: !is_subagent }
                 } else {
                     Self::TreeOnly
                 }
             }
             NodeRole::Root => {
                 if spawning_allowed && node_can_spawn {
-                    Self::Full
+                    Self::Full { moves: !is_subagent }
                 } else if has_subagents {
                     Self::ManageExisting
                 } else {
@@ -245,8 +259,8 @@ impl SubagentCapability {
             Self::InspectOnly
             | Self::ManageExisting
             | Self::TreeOnly
-            | Self::Full
-            | Self::PoolFull
+            | Self::Full { .. }
+            | Self::PoolFull { .. }
             | Self::PoolCommunicate
             | Self::PoolInspectOnly => None,
         }
@@ -260,15 +274,17 @@ impl SubagentCapability {
             Self::InspectOnly => AGENT_INSPECT_ONLY_ENTRY,
             Self::ManageExisting => AGENT_MANAGE_EXISTING_ENTRY,
             Self::TreeOnly => AGENT_TREE_ONLY_ENTRY,
-            Self::Full => AGENT_FULL_ENTRY,
-            Self::PoolFull => AGENT_POOL_FULL_ENTRY,
+            Self::Full { .. } => AGENT_FULL_ENTRY,
+            Self::PoolFull { .. } => AGENT_POOL_FULL_ENTRY,
             Self::PoolCommunicate => AGENT_POOL_COMMUNICATE_ENTRY,
             Self::PoolInspectOnly => AGENT_POOL_INSPECT_ONLY_ENTRY,
         };
         Some(CapabilityEntry {
             id: SUBAGENTS_CAPABILITY_ID.to_owned(),
             label: SUBAGENTS_CAPABILITY_LABEL.to_owned(),
-            text: text.to_owned(),
+            text: if matches!(self, Self::Full { moves: true } | Self::PoolFull { moves: true }) {
+                format!("{text}\n  Move an idle conversation without starting work: jush agent move <moveRef> --parent self|<parent-ref>, --pool <poolRef> --profile <name>, or --independent. Find references in conversation list, agent list --all and conversation projects.")
+            } else { text.to_owned() },
         })
     }
 }
@@ -278,6 +294,7 @@ impl SubagentCapability {
 #[serde(rename_all = "camelCase")]
 struct Started {
     subagent_id: u64,
+    conversation_id: String,
 }
 
 /// `jush agent send --json`.
@@ -420,6 +437,14 @@ pub(crate) fn with_runtime_groups<H: DeviceResolver>(
     Ok(commands)
 }
 
+fn move_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
+    LeafBuilder::rpc("move", "Change one idle conversation's role without starting work. Choose exactly one of --parent, --pool or --independent.")
+        .input::<MoveArgs>()
+        .positionals(["ref"])
+        .json_output::<AgentMoved>()
+        .bind(TypedRpc::new(verb(server, move_role)))
+}
+
 fn spawn_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
     LeafBuilder::rpc("spawn", SPAWN_SUMMARY)
         .input::<SpawnArgs>()
@@ -466,6 +491,11 @@ fn abort_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> LeafBuilder {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ListedAgent {
+    kind: AgentRoleKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_profile: Option<String>,
     id: u64,
     conversation_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,6 +522,9 @@ struct ListedAgent {
 impl From<AgentListRow> for ListedAgent {
     fn from(row: AgentListRow) -> Self {
         Self {
+            kind: row.kind,
+            move_ref: row.move_ref,
+            default_profile: row.default_profile,
             id: row.number,
             conversation_id: row.conversation_id,
             parent: row.spawner_number,
@@ -512,6 +545,11 @@ impl From<AgentListRow> for ListedAgent {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ShownAgentJson {
+    kind: AgentRoleKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_profile: Option<String>,
     id: u64,
     conversation_id: String,
     parent: u64,
@@ -528,11 +566,13 @@ struct ShownAgentJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     context_used: Option<u64>,
     status: String,
-    round: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    round: Option<u64>,
     cwd: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     device: Option<String>,
-    started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    started_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ended_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -556,6 +596,9 @@ struct ShownAgentJson {
 impl From<&AgentShown> for ShownAgentJson {
     fn from(shown: &AgentShown) -> Self {
         Self {
+            kind: shown.kind,
+            move_ref: shown.move_ref.clone(),
+            default_profile: shown.default_profile.clone(),
             id: shown.number,
             conversation_id: shown.conversation_id.clone(),
             parent: shown.parent,
@@ -608,6 +651,9 @@ fn list_text(rows: &[ListedAgent]) -> String {
         "elapsed (s)",
         "idle (s)",
         "description",
+        "kind",
+        "conversationId",
+        "moveRef",
     ]);
     for row in rows {
         let profile = profile_label(row.profile.as_deref(), row.profile_unavailable);
@@ -623,6 +669,9 @@ fn list_text(rows: &[ListedAgent]) -> String {
             row.elapsed_secs.into(),
             row.idle_secs.into(),
             row.description.as_str().into(),
+            row.kind.as_str().into(),
+            row.conversation_id.as_str().into(),
+            row.move_ref.as_deref().into(),
         ]);
     }
     table.render()
@@ -637,6 +686,10 @@ fn show_text(shown: &AgentShown) -> String {
     let mut fields = Fields::new();
     fields
         .field("ID", shown.number)
+        .field("Conversation ID", shown.conversation_id.as_str())
+        .field("Kind", shown.kind.as_str())
+        .field("moveRef", shown.move_ref.as_deref())
+        .field("Default profile", shown.default_profile.as_deref())
         .field("Parent", shown.parent)
         .field("Status", shown.status.as_str())
         .field("Profile", profile.as_deref())
@@ -671,9 +724,10 @@ fn show_text(shown: &AgentShown) -> String {
         fields
             .field("Description", shown.description.as_str())
             .field("Directory", shown.cwd.as_str())
-            .field("Device", shown.device.as_deref())
-            .field("Started", shown.started_at)
-            .field("Closed", shown.ended_at);
+            .field("Device", shown.device.as_deref());
+        if let Some(started) = shown.started_at {
+            fields.field("Started", started).field("Closed", shown.ended_at);
+        }
         if let Some(failure) = &shown.failure {
             fields.text("Failure", failure);
         }
@@ -715,10 +769,10 @@ fn agent_group<H: DeviceResolver>(
         SubagentCapability::TreeOnly => {
             "Agent tree communication: this session may not spawn subagents; send, list, show and cwd."
         }
-        SubagentCapability::Full => {
+        SubagentCapability::Full { .. } => {
             "Agent tree: spawn and manage your own children; send, list and show any live agent, and send to one of your children that has ended to have it go on."
         }
-        SubagentCapability::PoolFull => {
+        SubagentCapability::PoolFull { .. } => {
             "Project worker pool: spawn, message, reopen, abort, list and show workers shared across every conversation in this project."
         }
         SubagentCapability::PoolCommunicate => {
@@ -730,7 +784,8 @@ fn agent_group<H: DeviceResolver>(
     };
     let mut group = GroupBuilder::new("agent", summary).omitted_from_index();
     match mode {
-        SubagentCapability::Full | SubagentCapability::PoolFull => {
+        SubagentCapability::Full { moves } | SubagentCapability::PoolFull { moves } => {
+            if moves { group = group.leaf(move_leaf(server.clone())); }
             group = group
                 .leaf(spawn_leaf(server.clone()))
                 .leaf(cwd_leaf(server.clone()))
@@ -809,6 +864,12 @@ pub(super) struct Invoked<H: DeviceResolver, A> {
     pub(super) args: A,
 }
 
+impl<H: DeviceResolver, A> Invoked<H, A> {
+    pub(super) fn may_move(&self) -> bool {
+        self.caller == *self.tree.root().id() && !self.tree.is_subagent() && self.delegation.turn.is_some()
+    }
+}
+
 /// Binds `run` to the tree and node a call names. A call from a job whose
 /// tree is not live fails.
 pub(super) fn verb<H, A, F, Fut>(
@@ -838,6 +899,7 @@ where
                 .tree(&root)
                 .ok_or_else(|| RpcError::Failed(format!("the conversation {root} is not open")))?;
             let delegation = AgentCall {
+                turn: job.turn,
                 job: call.invocation.job_id.clone(),
                 invocation: call.invocation.call_id.clone(),
                 origin: tree.root().session().call_block(&job.tool_use_id),
@@ -856,6 +918,29 @@ where
             run(invoked, port).await
         })
     }
+}
+
+async fn move_role<H: DeviceResolver>(call: Invoked<H, MoveArgs>, port: RpcPort) -> Result<u8, RpcError> {
+    let may_move = call.may_move();
+    let MoveArgs { subject, independent, parent, pool, profile } = call.args;
+    let usage = |reason: &str| RpcError::Usage(reason.to_owned());
+    let subject = subject.parse().map_err(usage)?;
+    if profile.as_deref().is_some_and(is_blank) { return refuse("--profile must not be empty") }
+    let destination = match (independent, parent, pool, profile) {
+        (Some(true), None, None, None) => MoveTo::Independent,
+        (None, Some(parent), None, profile) => {
+            let parent = if parent == "self" { None } else { Some(parent.parse().map_err(usage)?) };
+            MoveTo::Parent { parent, profile }
+        }
+        (None, None, Some(pool), Some(profile)) => MoveTo::Pool { pool: pool.parse().map_err(usage)?, profile },
+        _ => return refuse("choose --parent [--profile], --pool with --profile, or --independent alone"),
+    };
+    if !may_move { return fail("role_unavailable: only an independent main agent can move a conversation") }
+    let Some(coordinator) = call.server.coordinator() else { return fail("role_unavailable: no coordinator") };
+    let result = coordinator.move_role(&call.caller, call.delegation, subject, destination).await.map_err(RpcError::Failed)?;
+    if call.json { return json(&port, &result).await }
+    out(&port, format!("{} {} moveRef: {}{}\n", result.conversation_id, result.kind.as_str(), result.move_ref,
+        if result.changed { "" } else { " (unchanged)" })).await
 }
 
 async fn spawn<H: DeviceResolver>(
@@ -880,7 +965,7 @@ async fn spawn<H: DeviceResolver>(
         )
         .await
     {
-        Ok(child) => started(&port, call.json, child.number).await,
+        Ok(child) => started(&port, call.json, child).await,
         Err(error) => fail(&error),
     }
 }
@@ -963,7 +1048,10 @@ async fn list<H: DeviceResolver>(call: Invoked<H, ListArgs>, port: RpcPort) -> R
     // Side questions belong to the conversation's root node; scope reads by root.
     let scope = call.tree.root().id();
     let rows = match coordinator.list(scope, all).await {
-        Ok(rows) => rows.into_iter().map(ListedAgent::from).collect::<Vec<_>>(),
+        Ok(rows) => rows.into_iter().map(|mut row| {
+            if !call.may_move() { row.move_ref = None; }
+            ListedAgent::from(row)
+        }).collect::<Vec<_>>(),
         Err(error) => return fail(&error),
     };
     if call.json {
@@ -981,7 +1069,8 @@ async fn show<H: DeviceResolver>(call: Invoked<H, ShowArgs>, port: RpcPort) -> R
     let mut failed = false;
     for target in &call.args.id {
         match coordinator.show(scope, target.clone()).await {
-            Ok(shown) => {
+            Ok(mut shown) => {
+                if !call.may_move() { shown.move_ref = None; }
                 if call.json {
                     return json(&port, &ShownAgentJson::from(&shown)).await;
                 }
@@ -996,11 +1085,10 @@ async fn show<H: DeviceResolver>(call: Invoked<H, ShowArgs>, port: RpcPort) -> R
     Ok(u8::from(failed))
 }
 
-async fn started(port: &RpcPort, json_output: bool, child: u64) -> Result<u8, RpcError> {
-    if json_output {
-        return json(port, &Started { subagent_id: child }).await;
-    }
-    out(port, format!("subagentId: {child}\n")).await
+async fn started(port: &RpcPort, json_output: bool, child: jush_agent_tools::AgentStarted) -> Result<u8, RpcError> {
+    let started = Started { subagent_id: child.number, conversation_id: child.conversation_id };
+    if json_output { return json(port, &started).await }
+    out(port, format!("subagentId: {}\nconversationId: {}\n", started.subagent_id, started.conversation_id)).await
 }
 
 pub(super) async fn json(port: &RpcPort, value: &impl Serialize) -> Result<u8, RpcError> {

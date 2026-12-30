@@ -81,16 +81,6 @@ pub enum SetupFor {
     Reopen,
 }
 
-impl SetupFor {
-    /// What an omitted `--profile` does, as the checks' messages offer it.
-    fn omitting(self) -> &'static str {
-        match self {
-            Self::Spawn => "inherit the parent",
-            Self::Reopen => "go on with the profile the child runs on",
-        }
-    }
-}
-
 /// What a spawn makes its child of: the profile's settings, or the
 /// parent's for the inherit profile.
 pub struct Setup {
@@ -139,7 +129,7 @@ pub(crate) async fn resolve_setup<H: DeviceResolver>(
         },
         limits,
     };
-    let omitting = purpose.omitting();
+    let omitting = (purpose == SetupFor::Spawn).then_some("inherit the parent");
     let profiles = match server.deps.subagents.conversation_profiles(root).await? {
         ConversationProfiles::Off if purpose == SetupFor::Spawn => return Err(OFF_HERE.to_owned()),
         ConversationProfiles::Off => ConversationProfiles::Settings,
@@ -155,16 +145,15 @@ pub(crate) async fn resolve_setup<H: DeviceResolver>(
                 return Err(unnamed_in(&workflow, &settings));
             };
             let Some(child) = workflow.profiles.iter().find(|child| child.name == name) else {
-                let omit = (purpose == SetupFor::Reopen).then_some(omitting);
                 let profile = workflow
                     .user_profiles
                     .then(|| settings.profiles.iter().find(|profile| profile.name == name))
                     .flatten()
-                    .ok_or_else(|| unknown_in(name, &workflow, &settings, purpose, omit))?;
+                    .ok_or_else(|| unknown_in(name, &workflow, &settings, purpose))?;
                 if !takes_users(&settings, purpose) {
                     return Err(users_off(&workflow));
                 }
-                let mut setup = user_setup(server, profile, omit, parents, limits).await?;
+                let mut setup = user_setup(server, profile, None, parents, limits).await?;
                 setup.child.instructions = workflow.child_instructions(setup.child.instructions.as_deref());
                 return Ok(setup);
             };
@@ -198,7 +187,7 @@ pub(crate) async fn resolve_setup<H: DeviceResolver>(
                 .iter()
                 .find(|profile| profile.name == name)
                 .ok_or_else(|| unknown(name, &settings, omitting))?;
-            user_setup(server, profile, Some(omitting), parents, limits).await
+            user_setup(server, profile, omitting, parents, limits).await
         }
     }
 }
@@ -320,7 +309,7 @@ impl<H: DeviceResolver> Tree<H> {
     /// - or, with Global Workflow and subagents on, each enabled profile of the
     ///   user's in name order;
     /// - an unavailable one with what is missing.
-    pub(crate) async fn profiles(&self) -> Result<ProfileListing, String> {
+    pub(crate) async fn profiles(&self, owner: &jush_shared_types::NodeId) -> Result<ProfileListing, String> {
         let server = self.server.upgrade().ok_or("the agent server is gone")?;
         let off = |choice| ProfileListing {
             enabled: false,
@@ -330,7 +319,7 @@ impl<H: DeviceResolver> Tree<H> {
             users_off: false,
             profiles: Vec::new(),
         };
-        match self.conversation_profiles(&server).await? {
+        match server.deps.subagents.conversation_profiles(owner).await? {
             ConversationProfiles::Off => Ok(off(WorkflowChoice::None)),
             ConversationProfiles::Unavailable { id, worktree, reason } => Ok(ProfileListing {
                 unavailable: Some(reason),
@@ -858,7 +847,8 @@ async fn listed<H: DeviceResolver>(server: &Rc<AgentServer<H>>, profile: &Profil
 /// Why a spawn names no profile of the user's: with the enabled profiles'
 /// names, so a model that guessed or remembered an old name learns the
 /// current ones.
-fn unknown(name: &str, settings: &SubagentSettings, omitting: &str) -> String {
+fn unknown(name: &str, settings: &SubagentSettings, omitting: Option<&str>) -> String {
+    let omit = omitting.map(|action| format!(" Omit --profile to {action}.")).unwrap_or_default();
     let names: Vec<&str> = settings
         .profiles
         .iter()
@@ -867,11 +857,11 @@ fn unknown(name: &str, settings: &SubagentSettings, omitting: &str) -> String {
         .collect();
     if names.is_empty() {
         return format!(
-            "unknown profile \"{name}\"; the user has no enabled profile. Omit --profile to {omitting}."
+            "unknown profile \"{name}\"; the user has no enabled profile.{omit}"
         );
     }
     format!(
-        "unknown profile \"{name}\"; the user's profiles are {}. Run `jush agent profiles list` for when to use each, or omit --profile to {omitting}.",
+        "unknown profile \"{name}\"; the user's profiles are {}. Run `jush agent profiles list` for when to use each.{omit}",
         names.join(", ")
     )
 }
@@ -898,18 +888,16 @@ fn unknown_in(
     workflow: &ChosenWorkflow,
     settings: &SubagentSettings,
     purpose: SetupFor,
-    omitting: Option<&str>,
 ) -> String {
     let names = offered(workflow, settings, purpose);
-    let omit = omitting.map(|omitting| format!(" Omit --profile to {omitting}.")).unwrap_or_default();
     if names.is_empty() {
         return format!(
-            "unknown profile \"{name}\"; this conversation's workflow {} offers no profiles.{omit}",
+            "unknown profile \"{name}\"; this conversation's workflow {} offers no profiles.",
             workflow.name
         );
     }
     format!(
-        "unknown profile \"{name}\"; this conversation's workflow {} takes {}. Run `jush agent profiles list` for when to use each.{omit}",
+        "unknown profile \"{name}\"; this conversation's workflow {} takes {}. Run `jush agent profiles list` for when to use each.",
         workflow.name,
         names.join(", ")
     )

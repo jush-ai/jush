@@ -502,12 +502,12 @@ async fn extract_one_parent(
                         conversation_id, root_conversation_id, private_parent_id,
                         project_id, workflow_id, number, private_origin, forked_from_number,
                         profile, can_spawn, web_search, context_limit, instructions,
-                        round, started_at, ended_at, outcome, error
+                        home_kind, private_profile, own_model, started_at, ended_at, outcome, error
                      ) VALUES (
                         ?1, ?2, ?3,
                         ?4, ?5, ?6, ?7, ?8,
                         ?9, ?10, ?11, ?12, ?13,
-                        ?14, ?15, ?16, ?17, ?18
+                        'native', ?9, (SELECT model FROM conversations WHERE id = ?1), ?14, ?15, ?16, ?17
                      )",
                     params![
                         node.child_conv_id.as_str(),
@@ -523,13 +523,19 @@ async fn extract_one_parent(
                         i64::from(node.web_search),
                         node.context_limit.and_then(|n| i64::try_from(n).ok()),
                         node.instructions.as_deref(),
-                        i64::try_from(node.round).unwrap_or(1),
                         node.started_at,
                         ended_at,
                         outcome.map(SubagentOutcome::as_str),
                         error.as_deref(),
                     ],
                 )?;
+                tx.execute("UPDATE conversation_roles SET round = ?2, stopped = ?3 WHERE conversation_id = ?1",
+                    params![node.child_conv_id.as_str(), i64::try_from(node.round).unwrap_or(1),
+                            outcome == Some(SubagentOutcome::Aborted)])?;
+                tx.execute("INSERT OR IGNORE INTO pool_enrollments (conversation_id, profile)
+                    SELECT sc.conversation_id, sc.private_profile FROM subagent_conversations sc
+                      JOIN projects p ON p.id = sc.project_id AND p.pool_workflow_id = sc.workflow_id
+                     WHERE sc.conversation_id = ?1", [node.child_conv_id.as_str()])?;
                 inherit_devices(&tx, &parent.id, &node.child_conv_id, now)?;
 
                 if preserve_running {
@@ -541,7 +547,7 @@ async fn extract_one_parent(
                         for job_id in child_jobs {
                             tx.execute(
                                 "UPDATE running_jobs SET conversation_id = ?1,
-                                    round = (SELECT round FROM subagent_conversations WHERE conversation_id = ?1)
+                                    round = (SELECT round FROM members WHERE conversation_id = ?1)
                                  WHERE job_id = ?2 AND conversation_id = ?3",
                                 params![node.child_conv_id.as_str(), job_id, parent.id.as_str()],
                             )?;
@@ -552,17 +558,23 @@ async fn extract_one_parent(
                 // Remap usage_ledger and usage_costs from (parent_id, legacy_number) -> (child_conv_id, 0).
                 let legacy_num = i64::try_from(node.number).unwrap_or(i64::MAX);
                 tx.execute(
-                    "UPDATE usage_ledger SET conversation_id = ?1, agent = 0
-                     WHERE conversation_id = ?2 AND agent = ?3",
+                    "UPDATE usage_ledger SET conversation_id = ?1, agent = 0, home_id = ?2, home_number = ?3,
+                        own_lifetime = (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?1),
+                        home_lifetime = (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?2)
+                     WHERE conversation_id = ?2 AND agent = ?3
+                       AND own_lifetime IS (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?2)",
                     params![node.child_conv_id.as_str(), parent.id.as_str(), legacy_num],
                 )?;
                 tx.execute(
-                    "UPDATE OR IGNORE usage_costs SET conversation_id = ?1, agent = 0
-                     WHERE conversation_id = ?2 AND agent = ?3",
+                    "INSERT OR IGNORE INTO usage_costs
+                       SELECT ?1, 0, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens,
+                               price_total, price_input, price_cache_write, price_cache_read, price_output, calls, NULL, NULL
+                         FROM usage_costs WHERE conversation_id = ?2 AND agent = ?3 AND home_lifetime IS NULL",
                     params![node.child_conv_id.as_str(), parent.id.as_str(), legacy_num],
                 )?;
                 tx.execute(
-                    "DELETE FROM usage_costs WHERE conversation_id = ?1 AND agent = ?2",
+                    "UPDATE usage_costs SET home_lifetime = (SELECT lifetime FROM conversation_roles WHERE conversation_id = ?1)
+                      WHERE conversation_id = ?1 AND agent = ?2 AND home_lifetime IS NULL",
                     params![parent.id.as_str(), legacy_num],
                 )?;
 
@@ -616,8 +628,8 @@ async fn extract_one_parent(
                 tx.execute(
                     "INSERT OR IGNORE INTO subagent_rounds (conversation_id, round, caller_id, caller_round, origin, source)
                      SELECT child.conversation_id, child.round, child.private_parent_id, parent.round, child.private_origin, 'dispatch'
-                       FROM subagent_conversations child
-                       LEFT JOIN subagent_conversations parent ON parent.conversation_id = child.private_parent_id
+                       FROM members child
+                       LEFT JOIN members parent ON parent.conversation_id = child.private_parent_id
                       WHERE child.conversation_id = ?1",
                     [node.child_conv_id.as_str()],
                 )?;

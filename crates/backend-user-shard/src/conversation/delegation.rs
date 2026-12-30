@@ -8,6 +8,7 @@
 
 mod admission;
 mod handoff;
+mod movement;
 mod recovery;
 
 use std::cell::{Cell, RefCell};
@@ -111,8 +112,19 @@ impl Delegation {
     }
 
     pub(super) async fn reconcile(&self) -> Result<(), StorageError> {
+        let before = self.host.active_rounds();
         let (roster, ended) = self.host.control().reconcile(self.host.user().clone()).await?;
+        let handled: HashSet<_> = roster.live.iter().map(Member::id).chain(ended.iter().map(|c| c.member.id())).collect();
         self.host.reconciled(roster);
+        // A device or project transaction may already have closed a round,
+        // even removing the membership. Never stop its successor.
+        for (round, lifetime) in before {
+            if handled.contains(&round) { continue }
+            let target = self.target(&round.conversation).await;
+            if self.host.control().still_stopped(round, lifetime).await? {
+                target.abort().await;
+            }
+        }
         self.apply_stops(ended).await;
         Ok(())
     }
@@ -126,7 +138,12 @@ impl Delegation {
                 released.insert(to);
             }
         }
+        for id in &change.returned { self.host.invalidate_return(id); }
         self.apply_stops(change.stopped).await;
+        if !change.returned.is_empty() {
+            for id in &change.returned { self.host.returned(id); }
+            self.refresh_roles(change.returned, None).await;
+        }
         released
     }
 
@@ -142,10 +159,21 @@ impl Delegation {
                 loop {
                     let target = work.target(id).await;
                     match work.host.control().member(target.id()).await {
-                        Ok(Some(now)) if now.id() == member.id() && !now.is_running() => {
+                        Ok(Some(now)) if now.id() == member.id() && now.role.lifetime == member.role.lifetime && !now.is_running() => {
                             target.abort().await;
                             work.closed_assignments(vec![closed]).await;
                             return;
+                        }
+                        Ok(None) if member.enrolled => {
+                            match work.host.control().still_stopped(member.id(), member.role.lifetime.clone()).await {
+                                Ok(true) => {
+                                    target.abort().await;
+                                    work.closed_assignments(vec![closed]).await;
+                                    return;
+                                }
+                                Ok(false) => { work.host.superseded(member); return; }
+                                Err(error) => tracing::warn!(event = "delegation.stop_check_failed", %id, %error),
+                            }
                         }
                         Ok(_) => {
                             // A successor owns the session and its services.

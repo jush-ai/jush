@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import Button from '@jush-ai/web-ui/ui/Button.vue'
+import { workSubagent } from '../fixtures/subagents'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import type { PoolAgentView } from '@jush-ai/web-ui/agent/agent-links'
 import type { BoardSort, ConversationBoard } from '@jush-ai/web-ui/board/types'
@@ -18,7 +20,18 @@ import GalleryComposer from './GalleryComposer.vue'
 
 const DEVICE: MenuDevice = { id: 'alex-mbp', name: 'alex-mbp', state: 'online', kind: 'device', mark: GALLERY_MARKS.mac }
 
-const poolAgents = ref<PoolAgentView[]>([
+const available = {
+  ...workSubagent(),
+  id: '3a82550f-a126-4b5a-8578-ee3075ef3f55',
+  parent: 'pool-worker-4',
+  phase: 'available' as const,
+  round: undefined,
+  startedAt: undefined,
+  sessionPhase: 'idle' as const,
+  contextUsage: null,
+}
+const role = ref<'private' | 'shared' | 'independent'>('private')
+const workers = ref<PoolAgentView[]>([
   {
     number: 1,
     conversationId: 'pool-worker-1',
@@ -62,12 +75,29 @@ const poolAgents = ref<PoolAgentView[]>([
   },
 ])
 
+const poolAgents = computed<PoolAgentView[]>(() => role.value === 'shared'
+  ? [...workers.value, {
+      number: available.number,
+      conversationId: available.id,
+      title: available.name,
+      profile: 'research',
+      running: false,
+      working: false,
+    }]
+  : workers.value)
 const sort = ref<BoardSort | null>(null)
 const board = computed<ConversationBoard>(() => ({
   enabled: true,
   title: 'Project Board',
   columns: GALLERY_BOARD_COLUMNS,
-  rows: galleryBoardRows(),
+  rows: [{
+    key: 'suite-paths',
+    updatedAt: ago(45_000),
+    cells: {
+      agent: { type: 'subagent', number: available.number, conversationId: available.id },
+      item: { type: 'string', value: 'Review the old test paths' },
+    },
+  }, ...galleryBoardRows()],
   sort: sort.value ?? undefined,
 }))
 
@@ -88,7 +118,7 @@ const blocks: Block[] = inRequests([
     endedAt: ago(138_000),
     model: demoModel,
     text:
-      'Spawned project pool workers [Cookie parser](agent:1) and [Logout review](agent:2). Notice there is no taskbar Agents window in pool mode—clicking any agent link or Board row opens that worker’s conversation directly:\n\n<board />',
+      `The [cookie parser](agent:1) and [logout review](agent:2) are underway. I also added the [test path review](agent:${available.id}) to the board.\n\n<board />`,
   },
 ])
 
@@ -96,10 +126,21 @@ const flow = useTurnFlow({
   id: 'pool-worker-4',
   title: 'Refresh test helper docs',
   cwd: PROJECT_ROOT,
+  subagents: [available],
   blocks,
 })
 const session = flow.state
 const messageFiles = useMessageFiles()
+
+function move(next: typeof role.value): void {
+  role.value = next
+  session.subagents = next === 'private' ? [available] : []
+}
+
+function openConversation(id: string): void {
+  const worker = poolAgents.value.find((candidate) => candidate.conversationId === id)
+  productWould(worker ? `Open Pool Worker “${worker.title}”` : `Open Conversation “${available.name}”`)
+}
 
 function stopWorker(conversationId: string, round: number): void {
   const target = poolAgents.value.find((agent) => agent.conversationId === conversationId && agent.round === round)
@@ -113,6 +154,11 @@ function stopWorker(conversationId: string, round: number): void {
 </script>
 
 <template>
+  <div class="mb-3 flex flex-wrap gap-2">
+    <Button size="sm" variant="ghost" :disabled="role === 'private'" @click="move('private')">Make Private</Button>
+    <Button size="sm" variant="ghost" :disabled="role === 'shared'" @click="move('shared')">Move to Worker Pool</Button>
+    <Button size="sm" variant="ghost" :disabled="role === 'independent'" @click="move('independent')">Make Independent</Button>
+  </div>
   <div data-region class="gallery-frame flex h-[34rem] w-full overflow-hidden bg-surface">
     <ChatSession
       :conversation="session"
@@ -121,13 +167,16 @@ function stopWorker(conversationId: string, round: number): void {
       :pool-mode="true"
       :pool-member="{ projectId: 'p-aurora', workflowId: 'build-pool', number: 4, round: 1, profile: 'implementer' }"
       :pool-agents="poolAgents"
+      :linked-title="(id) => id === available.id ? available.name : undefined"
       :listed="{ pinned: false }"
       has-provider
       @show-subagent="() => {}"
-      @open-conversation="(at) => productWould(`Open Pool Worker Conversation ${at.conversationId}`)"
+      @open-conversation="(at) => openConversation(at.conversationId)"
+      @abort-subagent="flow.abortSubagent"
+      @abort-subagents="flow.abortSubagents"
       @abort-pool-worker="stopWorker"
       @sort-board="(by) => (sort = by)"
-      @find-pool-worker="() => {}"
+      @find-pool-worker="(number) => productWould(`Look Up Worker #${number}`)"
       @rename="session.title = $event"
       @save-scroll="(_id, state) => (session.scroll = state)"
       @retry="flow.resume()"

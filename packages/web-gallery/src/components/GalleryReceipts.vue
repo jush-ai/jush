@@ -39,9 +39,9 @@ provideOriginRevealer(({ node, blockId }) => {
   }
 })
 provideMessageAgents(() => ({
-  find: (number) => findAgent(props.agents, number),
-  open: (number) => {
-    const next = agentLinkWindow({ open: open.value, activeId: activeId.value }, props.agents, number)
+  find: (number, id) => findAgent(props.agents, number, id),
+  open: (number, id) => {
+    const next = agentLinkWindow({ open: open.value, activeId: activeId.value }, props.agents, number, id)
     if (number === 0 && !open.value) {
       productWould('The Main Transcript Comes into View')
     }

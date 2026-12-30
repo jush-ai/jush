@@ -609,7 +609,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         let assignments = control.assignments();
         let start_job = async |caller: &ConversationId| {
-            control.record_running_job(caller.to_string(), "1".try_into().unwrap(), device.id.clone(), caller.clone(), jush_device_interface::JobDispatch::Sent)
+            control.record_running_job(caller.to_string(), "1".try_into().unwrap(), device.id.clone(), caller.clone(), jush_device_interface::JobDispatch::Sent, None)
                 .await.unwrap();
         };
         for caller in [&root_a, &root_b, &root_c, &root_d] { start_job(caller).await; }
@@ -794,6 +794,7 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
             .reopen_subagent_conversation(
                 ended.id(),
                 Opening::Dispatch {
+                    role: ended.role.clone(),
                     request: dispatch(root_a.clone(), None, "blk-reopen-2"),
                     max_live: None,
                     update: SubagentSetupUpdate {
@@ -863,7 +864,8 @@ fn subagent_conversations_number_hide_from_lists_reopen_reconcile_and_cascade_de
 
         // Deleting root_a atomically deletes its subagents in the same transaction.
         let deleted = control
-            .delete_conversation_with_subagents(user.id.clone(), root_a.clone(), None)
+            .delete_conversation_with_subagents(user.id.clone(), root_a.clone(), None,
+                control.deletion_survivors(root_a.clone()).await.unwrap(), Vec::new())
             .await
             .unwrap()
             .unwrap();
@@ -1280,10 +1282,7 @@ fn legacy_subagents_extract_idempotently_and_remap_usage() {
         let parent_costs = control.conversation_costs(parent_a.clone()).await.unwrap();
         assert!(parent_costs.is_empty());
         let (all_calls, _) = control
-            .conversation_calls_with_subagents(
-                parent_a.clone(),
-                vec![(child_a1_id.clone(), subs_a[0].subagent.number)],
-            )
+            .conversation_calls_with_subagents(parent_a.clone())
             .await
             .unwrap();
         assert_eq!(all_calls.len(), 1);
@@ -1534,7 +1533,7 @@ fn legacy_subagents_preserve_running_children_on_graceful_shutdown() {
             .unwrap();
         // Record a running job belonging to the parent that actually ran under the legacy child.
         control
-            .record_running_job("job-child-1".to_owned(), "7".try_into().unwrap(), device.id.clone(), parent.clone(), jush_device_interface::JobDispatch::Sent)
+            .record_running_job("job-child-1".to_owned(), "7".try_into().unwrap(), device.id.clone(), parent.clone(), jush_device_interface::JobDispatch::Sent, None)
             .await
             .unwrap();
 

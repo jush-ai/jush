@@ -83,7 +83,7 @@ export function openMessageLink(
     if (selected && !selected.isCollapsed && selected.containsNode(agent, true))
       return
     event.preventDefault()
-    agents.open(Number(agent.getAttribute('data-agent-link')))
+    agents.open(Number(agent.getAttribute('data-agent-link')), agent.getAttribute('data-agent-id') ?? undefined)
     return
   }
   const tile = target?.closest('a[data-attachment-image], a[data-attachment-video]')
@@ -195,7 +195,7 @@ export function messageLinkMenu(
   const open = () => link.click()
   if (link.matches('[data-agent-link][role="button"]') && agents) {
     const number = Number(link.getAttribute('data-agent-link'))
-    return () => agentMenu({ number, run: agents.find(number)?.run ?? null }, { open, stop: agents.stop })
+    return () => agentMenu({ number, conversationId: link.dataset.agentId, run: agents.find(number, link.dataset.agentId)?.run ?? null }, { open, stop: agents.stop })
   }
   if (link.matches('a[data-commit-link]')) {
     const target = commitTarget(link)

@@ -265,7 +265,8 @@ export function cellCopyText(
   }
   switch (cell.type) {
     case 'subagent':
-      return agent ? `${agent.description} (#${cell.number})` : `#${cell.number}`
+      if (!agent) return `#${cell.number}`
+      return agent.run ? `${agent.description} (#${agent.number})` : agent.description
     case 'string':
       return cell.value
     case 'number':
@@ -286,7 +287,7 @@ export function cellCopyText(
 /** Sort rank of a subagent phase so active agents group ahead of finished ones. */
 function agentStatusRank(agent: MessageAgent | null): number {
   if (!agent) {
-    return 6
+    return 7
   }
   if (!agent.run) {
     return 0
@@ -294,13 +295,13 @@ function agentStatusRank(agent: MessageAgent | null): number {
   if (agent.run.phase === 'running') {
     return agent.run.sessionPhase === 'running' || agent.run.sessionPhase === 'compacting' ? 1 : 2
   }
-  if (agent.run.phase === 'error') {
+  if (agent.run.phase === 'available') {
     return 3
   }
-  if (agent.run.phase === 'completed') {
+  if (agent.run.phase === 'error') {
     return 4
   }
-  return 5
+  return agent.run.phase === 'completed' ? 5 : 6
 }
 
 /**
@@ -311,7 +312,7 @@ export function sortBoardRows(
   rows: readonly BoardRow[],
   columns: readonly BoardColumn[],
   sort: BoardSort | undefined,
-  findAgent: (number: number) => MessageAgent | null,
+  findAgent: (cell: Extract<BoardCellValue, { type: 'subagent' }>) => MessageAgent | null,
   nowMs: number,
 ): BoardRow[] {
   if (!sort) {
@@ -345,7 +346,7 @@ function compareCells(
   column: BoardColumn,
   a: BoardCellValue,
   b: BoardCellValue,
-  findAgent: (number: number) => MessageAgent | null,
+  findAgent: (cell: Extract<BoardCellValue, { type: 'subagent' }>) => MessageAgent | null,
   nowMs: number,
 ): number {
   // Keep cells matching the column's current type strictly partitioned ahead
@@ -360,10 +361,12 @@ function compareCells(
   }
   switch (column.type) {
     case 'subagent': {
-      const numA = (a as { type: 'subagent'; number: number }).number
-      const numB = (b as { type: 'subagent'; number: number }).number
-      const rankDiff = agentStatusRank(findAgent(numA)) - agentStatusRank(findAgent(numB))
-      return rankDiff !== 0 ? rankDiff : numA - numB
+      const left = a as Extract<BoardCellValue, { type: 'subagent' }>
+      const right = b as typeof left
+      const first = findAgent(left)
+      const second = findAgent(right)
+      const rankDiff = agentStatusRank(first) - agentStatusRank(second)
+      return rankDiff || (first?.number ?? left.number) - (second?.number ?? right.number)
     }
     case 'string':
       return (a as { type: 'string'; value: string }).value.localeCompare(

@@ -1,9 +1,8 @@
-import type { AgentCost, ContextUsage, JobModel, JobPhase, PendingCall, ProviderFailureFacts, SessionPhase } from '@jush-ai/protocol'
+import type { AgentCost, Block, ContextUsage, JobModel, JobPhase, PendingCall, ProviderFailureFacts, SessionPhase } from '@jush-ai/protocol'
 import type { AgentActivity } from './agent-activity'
 import type { HeldTranscript } from '@jush-ai/conversation-client'
 import type { ConversationStatus } from './conversation-status'
 import { sessionWorks } from './session-status'
-import type { MessageEditContent } from './message-editing'
 import { effortWord } from './reasoning'
 import { formatSpan } from '../ui/dates'
 import { t } from './locales/text'
@@ -24,8 +23,8 @@ export interface AgentRun {
    */
   profileUnavailable?: boolean
   model: JobModel
-  /** 1 for the spawn's round, one more at each reopen. */
-  round: number
+  /** Absent until a task starts under this binding. */
+  round?: number
   /** The number of the agent it was forked from; null for one not forked. */
   forkedFrom: number | null
   phase: SubagentPhase
@@ -35,7 +34,7 @@ export interface AgentRun {
    * does not breathe.
    */
   sessionPhase: SessionPhase
-  startedAt: string
+  startedAt?: string
   endedAt?: string
   /**
    * Where its `shell` calls start now, on its own device
@@ -56,7 +55,7 @@ export interface SubagentRecord extends AgentRun {
    * `agent:<number>`.
    */
   number: number
-  /** The node that spawned it. */
+  /** Its current private parent. */
   parent: string
   name: string
   /**
@@ -64,8 +63,6 @@ export interface SubagentRecord extends AgentRun {
    * Agents window and `agent:` links show only the children that are.
    */
   onPath: boolean
-  startedAt: string
-  endedAt?: string
   /** Workflow id that spawned this subagent, when spawned under a project workflow. */
   workflowId?: string | null
   /**
@@ -96,6 +93,7 @@ export interface SubagentRecord extends AgentRun {
   contextUsage: ContextUsage | null
   /** What its own calls cost, kept by the backend as they are recorded. */
   cost: AgentCost
+  firstCallAt?: string
 }
 
 /**
@@ -150,17 +148,21 @@ export function runningSubagents(
 ): SubagentRecord[] {
   return agents
     .filter((agent) => isSubagentRunning(agent.phase))
-    .toSorted((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt))
+    .toSorted((a, b) => Date.parse(a.startedAt!) - Date.parse(b.startedAt!))
+}
+
+export function hasFinished(phase: SubagentPhase): boolean {
+  return phase !== 'running' && phase !== 'available'
 }
 
 export function finishedSubagents(
   agents: readonly SubagentRecord[],
 ): SubagentRecord[] {
   return agents
-    .filter((agent) => !isSubagentRunning(agent.phase))
+    .filter((agent) => hasFinished(agent.phase))
     .toSorted(
       (a, b) =>
-        Date.parse(b.endedAt ?? b.startedAt) - Date.parse(a.endedAt ?? a.startedAt),
+        Date.parse(b.endedAt ?? b.startedAt!) - Date.parse(a.endedAt ?? a.startedAt!),
     )
 }
 
@@ -173,6 +175,9 @@ export function firstRunningSubagentId(
 
 /** An agent's status: a model at work while its round runs and its session works, else awaiting what it left running. */
 export function subagentStatus(run: Pick<AgentRun, 'phase' | 'sessionPhase'>): ConversationStatus {
+  if (run.phase === 'available') {
+    return 'idle'
+  }
   if (run.phase === 'running') {
     return sessionWorks(run.sessionPhase) ? 'active' : 'awaiting_commands'
   }
@@ -193,24 +198,20 @@ export function formatSubagentDuration(
   agent: SubagentRecord,
   nowMs: number,
 ): string {
+  if (!agent.startedAt) {
+    return ''
+  }
   const end = agent.endedAt ? Date.parse(agent.endedAt) : nowMs
   return formatSpan(elapsedBetween(Date.parse(agent.startedAt), end) ?? 0)
 }
 
-/**
- * A child's task brief, the `user` block its spawn or reopen writes in the
- * child's transcript `node`: Markdown an agent wrote, which renders as an
- * answer does. Null for a `user` block
- * of the conversation's own transcript, which the user typed and which keeps
- * the user dialect, and for one that holds a file, which only a message the
- * user sent does.
- */
-export function childBrief(node: string | null, content: readonly MessageEditContent[]): string | null {
-  if (node === null) {
+/** Only a recorded dispatch is an agent's brief, even after a role change. */
+export function childBrief(block: Extract<Block, { type: 'user' }>): string | null {
+  if (!block.turnId.startsWith('dispatch:') || block.comments?.length) {
     return null
   }
   let brief = ''
-  for (const part of content) {
+  for (const part of block.content) {
     if (part.type !== 'text') {
       return null
     }
@@ -220,14 +221,14 @@ export function childBrief(node: string | null, content: readonly MessageEditCon
 }
 
 /**
- * The Agents window's tabs: the running children, and after them the
+ * The Agents window's tabs: running and available members, then the
  * finished one picked from Completed.
  */
 export function subagentTabs(
   agents: readonly SubagentRecord[],
   activeId: string | null,
 ): SubagentRecord[] {
-  const running = runningSubagents(agents)
+  const tabs = [...runningSubagents(agents), ...agents.filter((agent) => agent.phase === 'available')]
   const active = agents.find((agent) => agent.id === activeId)
-  return active && !isSubagentRunning(active.phase) ? [...running, active] : running
+  return active && hasFinished(active.phase) ? [...tabs, active] : tabs
 }

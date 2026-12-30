@@ -6,117 +6,55 @@ import type { PoolHistoryEntry } from '../api/generated/web-api'
 export interface PoolKey {
   projectId: string
   workflowId: string
+  historyCount: number
 }
 
 /**
- * The pool workers a conversation's messages and board find: those its
- * metadata lists, which run or are on the board, and ended ones that a message
- * links.
- *
- * A pool keeps every worker it ever had, so the metadata never lists them all:
- * a link to one it lacks reads the pool's history, once for all that are asked
- * for together. A linked worker that ends, and so leaves the metadata, stays as
- * it was last until the history says how it ended, so its link never breaks.
- *
- * `listed` is undefined until the metadata is known; nothing is read before.
+ * Only old numeric links can need a history read. The roster includes
+ * all collisions with current members. A number absent there can name
+ * several ended workers; never prefer one just because it ended later.
  */
 export function usePoolWorkers(
   pool: () => PoolKey | null,
   listed: () => readonly PoolAgentView[] | undefined,
   loadHistory: (projectId: string) => Promise<PoolHistoryEntry[]>,
 ): { workers: ComputedRef<readonly PoolAgentView[]>; find: (number: number) => void } {
-  // Shallow: every link looks through thousands of these.
   const ended = shallowRef<readonly PoolAgentView[]>([])
-  /** The workers last listed, by number; plain, since links read it as they render. */
-  let shown: ReadonlyMap<number, PoolAgentView> | undefined
-  /** The numbers links named, and those of them the history was asked for. */
-  const linked = new Set<number>()
-  const asked = new Set<number>()
-  /** The numbers the next read is for. */
-  const waiting = new Set<number>()
-  let reading = false
-
-  const byNumber = (workers: readonly PoolAgentView[] | undefined) =>
-    workers && new Map(workers.map((worker) => [worker.number, worker]))
-  const keyOf = () => {
+  const scope = () => {
     const at = pool()
-    return at && `${at.projectId}/${at.workflowId}`
+    return at && `${at.projectId}/${at.workflowId}/${at.historyCount}`
   }
-
-  watch(keyOf, () => {
-    linked.clear()
-    asked.clear()
-    waiting.clear()
-    shown = byNumber(listed())
+  let generation = 0
+  let requested = false
+  watch([scope, listed], () => {
+    generation++
+    requested = false
     ended.value = []
-  })
-  watch(listed, (workers) => {
-    const next = byNumber(workers)
-    if (!next) {
-      return
-    }
-    // One that runs again may end another way.
-    for (const number of next.keys()) {
-      asked.delete(number)
-    }
-    const left = [...shown ?? []].filter(([number]) => !next.has(number) && linked.has(number))
-    shown = next
-    if (left.length > 0) {
-      const numbers = new Set(left.map(([number]) => number))
-      ended.value = [...ended.value.filter((worker) => !numbers.has(worker.number)), ...left.map(([, worker]) => worker)]
-      numbers.forEach(ask)
-    }
-  }, { immediate: true })
+  }, { flush: 'sync' })
 
   const workers = computed(() => {
-    const now = listed() ?? []
-    const numbers = new Set(now.map((worker) => worker.number))
-    return [...now, ...ended.value.filter((worker) => !numbers.has(worker.number))]
+    const current = listed() ?? []
+    const ids = new Set(current.map((worker) => worker.conversationId))
+    return [...current, ...ended.value.filter((worker) => !ids.has(worker.conversationId))]
   })
 
-  function ask(number: number): void {
-    asked.add(number)
-    waiting.add(number)
-    if (!reading) {
-      reading = true
-      // After the render that asks, so its other links ask in the same read.
-      queueMicrotask(() => void read())
-    }
-  }
-
-  async function read(): Promise<void> {
-    while (waiting.size > 0) {
-      const numbers = [...waiting]
-      waiting.clear()
-      const at = pool()
-      const key = keyOf()
-      if (!at) {
-        break
-      }
-      try {
-        const entries = await loadHistory(at.projectId)
-        if (keyOf() === key) {
-          // One that ended since is in the next read.
-          const later = ended.value.filter((worker) => waiting.has(worker.number))
-          ended.value = [...entries.filter((entry) => !waiting.has(entry.number)).map(endedWorker), ...later]
-        }
-      }
-      catch {
-        // The next render of the links asks again.
-        if (keyOf() === key) {
-          numbers.forEach((number) => asked.delete(number))
-        }
-      }
-    }
-    reading = false
-  }
-
-  /** A link names worker `number`, as it renders. */
   function find(number: number): void {
-    linked.add(number)
-    if (shown && !shown.has(number) && !asked.has(number)) {
-      ask(number)
+    const at = pool()
+    const current = listed()
+    if (!at || !current || requested || current.some((worker) => worker.number === number)) {
+      return
     }
+    requested = true
+    const read = generation
+    void loadHistory(at.projectId).then((entries) => {
+      if (generation === read) {
+        ended.value = entries.map(endedWorker)
+      }
+    }, () => {
+      if (generation === read) {
+        requested = false
+      }
+    })
   }
 
   return { workers, find }

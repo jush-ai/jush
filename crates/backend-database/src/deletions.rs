@@ -44,6 +44,16 @@ use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId, WorkspaceId};
 use rusqlite::params;
 
 use super::StorageError;
+use super::delegation::roles::Survivors;
+use jush_shared_types::BlockId;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteRefusal {
+    #[error("A conversation that would become independent is busy. Try again when it finishes.")]
+    Busy,
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+}
 use super::columns::decode;
 use super::control::ControlService;
 use super::conversation_index::conversation_by_id;
@@ -59,6 +69,7 @@ pub struct PendingDeletion {
 
 /// Records the shard must forget or revisit after the commit.
 pub struct Deleted {
+    pub survivors: Vec<ConversationId>,
     pub id: ConversationId,
     pub subagents: Vec<(ConversationId, Vec<DeviceId>)>,
     pub released: HashSet<ConversationId>,
@@ -81,6 +92,13 @@ fn deleting_jobs(
 }
 
 impl ControlService {
+    pub async fn deletion_survivors(&self, id: ConversationId) -> Result<Survivors, DeleteRefusal> {
+        self.read(move |db, _| {
+            let plan = Survivors::load(db, &id)?;
+            Ok(plan.settled(db)?.then_some(plan))
+        }).await?.ok_or(DeleteRefusal::Busy)
+    }
+
     /// Deletes the conversation and the private tree it owns. The ledger
     /// keeps the usage. Each deleted member leaves its devices for the
     /// shard to release, along with any surviving callers to check again.
@@ -92,22 +110,23 @@ impl ControlService {
         owner: UserId,
         id: ConversationId,
         workspace: Option<WorkspaceId>,
-    ) -> Result<Option<Deleted>, StorageError> {
+        plan: Survivors,
+        failures: Vec<(ConversationId, BlockId)>,
+    ) -> Result<Option<Deleted>, DeleteRefusal> {
         self.call(move |connection, now| {
             let transaction = connection.transaction()?;
             let Some(record) = conversation_by_id(&transaction, &id)?.filter(|record| {
                 record.owner == owner && workspace.as_ref().is_none_or(|workspace| record.workspace == *workspace)
             }) else {
-                return Ok(None);
+                return Ok(Ok(None));
             };
             let root_id = record.id;
             let now_ms = now.as_millisecond();
 
-            // Read all subagent ids owned by this root BEFORE deleting the root
-            // (whose FK ON DELETE SET NULL would otherwise unlink them).
-            // Workers belonging to their project's currently active worker pool
-            // survive the deletion of an individual top-level conversation
-            // (`root_conversation_id` becomes NULL via ON DELETE SET NULL).
+            let Some(survivors) = plan.preserve(&transaction, &root_id, now, failures)? else {
+                return Ok(Err(DeleteRefusal::Busy));
+            };
+            // The remaining private links belong to the native cascade.
             let subagent_ids: Vec<ConversationId> = {
                 let mut stmt = transaction.prepare(&format!("{OWN_SUBAGENTS} ORDER BY sc.number DESC"))?;
                 let mut rows = stmt.query([root_id.as_str()])?;
@@ -186,9 +205,9 @@ impl ControlService {
             for (id, _) in &deleted_subagents {
                 released.remove(id);
             }
-            Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released, wakes, jobs }))
+            Ok(Ok(Some(Deleted { id: root_id, subagents: deleted_subagents, released, wakes, jobs, survivors })))
         })
-        .await
+        .await?
     }
 
     /// Those of `conversations` that do not exist, or no longer do.

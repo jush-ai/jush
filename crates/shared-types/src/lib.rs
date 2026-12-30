@@ -67,6 +67,7 @@
 
 mod account;
 mod agent_message;
+mod agent_role;
 pub mod audio;
 mod block;
 mod board;
@@ -103,6 +104,7 @@ pub mod whole_image;
 mod workflow;
 
 pub use account::{AgentAccount, Rotation};
+pub use agent_role::{AgentMoved, AgentRoleKind, MoveRef, MoveTo, PoolRef};
 pub use agent_message::{
     AgentMessage, AgentMessageEvent, CompletionId, CompletionOutcome, NotCompletionId,
     PermissionOutcome, Sender, SenderConversation, done_id,
@@ -148,6 +150,7 @@ pub use file_types::{
 #[doc(hidden)]
 pub use ids::__private;
 pub use ids::{
+    ConversationId, NotUuid, ProjectId, UUID_PATTERN, uuid,
     ScheduleId, ScheduleRunId, BlockId, CommandId, DeviceId, EmptyId, NodeId, OperationId, RequestId,
     Sequence, TurnId,
 };

@@ -126,7 +126,13 @@ impl SessionShared {
     async fn admit_turn(&self, turn: TurnId, source: TurnSource) -> Result<TurnAdmission, String> {
         let admission = self.runtime.begin_turn(turn, source).await?;
         match (source, admission) {
-            (TurnSource::Reply(_) | TurnSource::AfterFailure(Some(_)), TurnAdmission::Local) => {
+            (TurnSource::Reply(asked), TurnAdmission::Local) => {
+                let scope = self.runtime.reply_scope().await?;
+                if !matches!(scope, ReplyScope::Conversation(_)) || !scope.accepts(Some(asked)) {
+                    return Err("the conversation no longer accepts this reply".to_owned());
+                }
+            }
+            (TurnSource::AfterFailure(Some(_)), TurnAdmission::Local) => {
                 return Err("the turn needs assignment admission".to_owned());
             }
             (TurnSource::AfterFailure(None), TurnAdmission::Assignment(_)) => {

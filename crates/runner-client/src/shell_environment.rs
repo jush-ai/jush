@@ -40,7 +40,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use jush_command_protocol::{CommandContext, EditKind as JobEditKind};
+use jush_command_protocol::{AGENT_ENV, CommandContext, EditKind as JobEditKind};
 use jush_device_interface::{
     BinaryOutput, CommandMedium, CommandRecord, CommandSet, CommandStatus, CommandWait, DEFAULT_BINARY_LIMIT_BYTES,
     DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
@@ -151,8 +151,10 @@ pub trait CommandKeeper {
     ) -> LocalBoxFuture<'a, bool>;
 }
 
-/// Builds each job's command context (`crates/command-protocol/src/invocation.rs`).
-pub type ContextSource = Rc<dyn Fn() -> LocalBoxFuture<'static, Result<CommandContext, DeviceError>>>;
+/// Resolve the environment when starting a job, not when caching a shell.
+/// The visible agent number can change without moving the node's scratch
+/// directory, which the command context names.
+pub type ContextSource = Rc<dyn Fn() -> LocalBoxFuture<'static, Result<(CommandContext, u64), DeviceError>>>;
 
 /// What an environment runs with.
 pub struct EnvironmentOptions {
@@ -169,8 +171,6 @@ pub struct EnvironmentOptions {
     pub numbers: Rc<dyn Numbers>,
     pub access: Option<Rc<dyn DeviceAccess>>,
     pub keeper: Option<Rc<dyn CommandKeeper>>,
-    /// The variables every job starts with, above the device's own.
-    pub initial_env: BTreeMap<String, String>,
     /// The budget of one status view's new output, per stream.
     pub output_limit: usize,
     /// The most of a binary final stdout a status carries.
@@ -195,7 +195,6 @@ impl EnvironmentOptions {
             numbers,
             access: None,
             keeper: None,
-            initial_env: BTreeMap::new(),
             output_limit: DEFAULT_OUTPUT_LIMIT_BYTES,
             binary_limit: DEFAULT_BINARY_LIMIT_BYTES,
             named: None,
@@ -574,7 +573,7 @@ impl RemoteShellEnvironment {
     /// for its node; with none, its calls are refused.
     async fn context(&self) -> Option<CommandContext> {
         match (self.0.options.context)().await {
-            Ok(context) => Some(context),
+            Ok((context, _)) => Some(context),
             Err(error) => {
                 tracing::warn!(event = "command_context.missing", device_id = self.0.options.device.device_id().as_deref(), %error, "a command taken up again has no command context");
                 None
@@ -592,7 +591,7 @@ impl RemoteShellEnvironment {
         running: &Running,
         record: &Rc<RefCell<CommandRecord>>,
     ) -> Result<Option<Settlement>, String> {
-        let context = (self.0.options.context)()
+        let (context, agent) = (self.0.options.context)()
             .await
             .map_err(|error| error.message)?;
         if running.stop.is_cancelled() || running.withdrawal.reason().is_some() {
@@ -603,7 +602,7 @@ impl RemoteShellEnvironment {
         let cwd = request
             .cwd
             .unwrap_or_else(|| self.0.options.device.default_cwd().to_owned());
-        let mut env = self.0.options.initial_env.clone();
+        let mut env = BTreeMap::from([(AGENT_ENV.to_owned(), agent.to_string())]);
         env.insert("PWD".into(), cwd.clone());
         if self.0.detached.is_cancelled() {
             return Ok(None);

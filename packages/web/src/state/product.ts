@@ -1,4 +1,4 @@
-import { computed, getCurrentScope, onScopeDispose, reactive, ref, watch } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue'
 import { defineStore } from 'pinia'
 import { z } from 'zod'
 import { schemaRefusal } from '@jush-ai/protocol'
@@ -43,7 +43,7 @@ const POLICY_VIOLATION = 1008
 export type PartEvent = Untagged<Exclude<SyncEvent, { type: 'synced' | 'stale' | 'update' }>>
 
 /** A part of the product state, which a message or a write's answer replaces whole. */
-export type Part = `conversation:${string}` | `plugin:${string}` | Exclude<PartEvent['type'], 'conversation' | 'conversation_deleted' | 'plugin'>
+export type Part = `conversation:${string}` | `plugin:${string}` | Exclude<PartEvent['type'], 'conversation' | 'conversation_deleted' | 'conversation_unlisted' | 'plugin'>
 
 /**
  * What a write's answer says of a part: the part's value, or how to make it
@@ -122,6 +122,7 @@ function partOf(event: PartEvent): Part {
   switch (event.type) {
     case 'conversation':
       return `conversation:${event.conversation.id}`
+    case 'conversation_unlisted':
     case 'conversation_deleted':
       return `conversation:${event.id}`
     case 'plugin':
@@ -244,6 +245,7 @@ export function withPart(state: ProductState, event: PartEvent): ProductState {
   switch (event.type) {
     case 'conversation':
       return { ...state, conversations: withSummary(known(state.conversations, 'conversations'), event.conversation) }
+    case 'conversation_unlisted':
     case 'conversation_deleted':
       return { ...state, conversations: known(state.conversations, 'conversations').filter((conversation) => conversation.id !== event.id) }
     case 'conversation_order':
@@ -442,6 +444,9 @@ export const useProduct = defineStore('product', () => {
   const firstUser = ref<ProductState['user'] | null>(null)
   // Output updates the conversation list and the channel's resume position.
   // Neither changes the account, devices or other parts the rest of the page draws.
+  // The summary list cannot distinguish a private conversation from a
+  // deleted one. Keep the channel's ordered notification for the open tab.
+  const listingChange = shallowRef<Extract<SyncEvent, { type: 'conversation' | 'conversation_unlisted' | 'conversation_deleted' }> | { type: 'snapshot' }>()
   const conversationSummaries = computed(() => slot.shown.value?.conversations)
   const conversationsKnown = computed(() => conversationSummaries.value !== undefined)
   type Snapshot = Omit<ProductState, 'conversations' | 'version'>
@@ -816,6 +821,9 @@ export const useProduct = defineStore('product', () => {
       return
     }
     slot.receive(partOf(event), (state) => withPart(state, event))
+    if (event.type === 'conversation' || event.type === 'conversation_unlisted' || event.type === 'conversation_deleted') {
+      listingChange.value = event
+    }
   }
 
   /**
@@ -863,6 +871,9 @@ export const useProduct = defineStore('product', () => {
         logReadAnswered(response, began, { read: 'state', stale })
         failures.value = 0
         slot.replace(withHeldLists(state), { since: at })
+        if (loaded) {
+          listingChange.value = { type: 'snapshot' }
+        }
         loaded = true
         load.value = 'ready'
         servedBuild.value = state.webBuild ?? null
@@ -1330,6 +1341,7 @@ export const useProduct = defineStore('product', () => {
       delete listLoads[part]
     }
     failures.value = 0
+    listingChange.value = undefined
     servedBuild.value = null
     slot.clear()
     firstUser.value = null
@@ -1348,6 +1360,7 @@ export const useProduct = defineStore('product', () => {
   return {
     snapshot,
     conversationSummaries,
+    listingChange,
     account,
     read,
     load,

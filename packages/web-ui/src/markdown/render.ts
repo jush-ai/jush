@@ -167,15 +167,16 @@ const tightLinks = new WeakSet<Token>()
  * not one outside the window (`KEEPS_WINDOWS`), so a click when the window
  * shows its tab closes the window.
  */
-function agentLink(number: number, body: string, tight: boolean): string {
+function agentLink(number: number, body: string, tight: boolean, conversationId?: string): string {
   const agents = activeOptions?.agents
   if (!agents)
     return body
-  if (!agents.find(number))
+  if (!agents.find(number, conversationId))
     return `<span class="agent-link-missing" data-agent-link="${number}">${body}</span>`
   // A button element lays out as one block, so a long name would move whole
   // to a line of its own: the link is inline text that acts as a button.
-  return `<span role="button" tabindex="0" class="agent-link ${iconLinkClass(tight)}" data-agent-link="${number}" ${KEEPS_WINDOWS}>`
+  const id = conversationId ? ` data-agent-id="${conversationId}"` : ''
+  return `<span role="button" tabindex="0" class="agent-link ${iconLinkClass(tight)}" data-agent-link="${number}"${id} ${KEEPS_WINDOWS}>`
     + `${iconLead(`<span class="agent-link-mark" data-agent-mark="${number}"></span>`, body)}</span>`
 }
 
@@ -499,6 +500,12 @@ const messageRenderer: RendererObject = {
     // text alone.
     const conversation = linkedConversation(token.href)
     if (conversation !== null) {
+      if (/^agent:/i.test(token.href.trim())) {
+        const member = activeOptions?.agents?.find(0, conversation)
+        if (member?.run) {
+          return agentLink(member.number, body, tight, conversation)
+        }
+      }
       if (!activeOptions?.files?.openConversation)
         return body
       return link((attributes) => conversationLink(conversation, attributes), linkIcon('data-conversation-icon'))

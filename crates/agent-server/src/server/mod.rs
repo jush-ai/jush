@@ -340,6 +340,16 @@ impl<H: DeviceResolver> AgentServer<H> {
         result
     }
 
+    /// Mark the old command set and local-turn permission unusable before
+    /// releasing admission. A failed refresh retries the read, not the move.
+    pub fn invalidate_role(&self, root: &NodeId) {
+        self.bump_commands_epoch();
+        if let Some(tree) = self.tree(root) {
+            tree.invalidate_role(self.commands_epoch());
+            self.incomplete_commands.borrow_mut().insert(root.clone());
+        }
+    }
+
     /// Re-evaluates commands on `root`'s live tree after its workflow, target,
     /// or workflow files change.
     pub async fn adopt_tree_commands(self: &Rc<Self>, root: &NodeId) -> Result<(), String> {
@@ -418,7 +428,7 @@ impl<H: DeviceResolver> AgentServer<H> {
 
     /// A missing answer withholds spawning, like Off, but needs another
     /// read when settings are saved again.
-    async fn spawning_allowed(&self, root: &NodeId) -> Option<bool> {
+    pub async fn spawning_allowed(&self, root: &NodeId) -> Option<bool> {
         use jush_agent_tools::ConversationProfiles;
         let settings = self.deps.subagents.current().await.ok()?;
         match self.deps.subagents.conversation_profiles(root).await.ok()? {

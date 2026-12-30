@@ -232,26 +232,9 @@ pub(super) async fn cost(shard: Rc<Shard>, call: Call<CostArgs>, port: RpcPort) 
         _ => return Err(failed(format!("no conversation {id}"))),
     };
     let (conversation, title) = (record.id, record.title);
-    let subagent_rows = services
-        .control
-        .subagents_of_root(conversation.clone())
-        .await
-        .map_err(failed)?;
-    let subagent_pairs: Vec<(ConversationId, u64)> = subagent_rows
-        .iter()
-        .map(|row| (row.subagent.conversation_id.clone(), row.subagent.number))
-        .collect();
-    let (calls, now) = services
-        .control
-        .conversation_calls_with_subagents(conversation.clone(), subagent_pairs)
-        .await
-        .map_err(failed)?;
-    let profiles: BTreeMap<u64, Option<String>> = subagent_rows
-        .into_iter()
-        .map(|row| (row.subagent.number, row.subagent.profile))
-        .collect();
+    let (calls, now) = services.control.conversation_calls_with_subagents(conversation.clone()).await.map_err(failed)?;
     let labels = Labels::of_calls(services, shard.user(), &calls).await;
-    let report = report(conversation, title, &calls, now, &profiles, &labels);
+    let report = report(conversation, title, &calls, now, &labels);
     if call.invocation.json {
         let text = serde_json::to_string(&report).map_err(failed)?;
         port.stdout(text + "\n").await?;
@@ -271,7 +254,6 @@ fn report(
     title: Option<String>,
     calls: &[LedgerCall],
     now: Timestamp,
-    profiles: &BTreeMap<u64, Option<String>>,
     labels: &Labels,
 ) -> ConversationCost {
     let sum = sum_of(calls);
@@ -282,19 +264,19 @@ fn report(
             sum: sum_of(calls.iter().filter(|call| call.ended_at.as_millisecond() > now.as_millisecond() - window_ms(window))),
         })
         .collect();
-    let mut by_agent: BTreeMap<u64, Vec<&LedgerCall>> = BTreeMap::new();
+    let mut by_agent: BTreeMap<(u64, Option<&str>), Vec<&LedgerCall>> = BTreeMap::new();
     for call in calls {
         if let Some(agent) = call.agent {
-            by_agent.entry(agent).or_default().push(call);
+            by_agent.entry((agent, call.profile.as_deref())).or_default().push(call);
         }
     }
     let agents = by_agent
         .iter()
-        .map(|(&agent, rows)| {
+        .map(|(&(agent, profile), rows)| {
             let own = sum_of(rows.iter().copied());
             AgentRow {
                 agent,
-                profile: profiles.get(&agent).cloned().flatten(),
+                profile: profile.map(str::to_owned),
                 share: own
                     .tokens
                     .price

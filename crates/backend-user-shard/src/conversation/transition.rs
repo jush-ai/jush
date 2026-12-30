@@ -555,7 +555,6 @@ impl Shard {
         // Clear active pool tracking for this project and stop every running
         // subagent/pool worker owned by it (including any started with `--cwd`
         // elsewhere) without waking archived conversations.
-        self.subagents().set_active_pool_project(id.clone(), None);
         let worker_ids: Vec<_> = change.stopped.iter().map(|closed| closed.member.conversation_id.clone()).collect();
         self.delegation().apply_scope_change(change).await;
         for worker_id in worker_ids {
@@ -606,7 +605,7 @@ impl Shard {
     /// action runs or waits, no child is live and no command runs. A
     /// conversation without a live tree runs nothing; one whose tree works
     /// refuses the transition.
-    fn reserve_idle_tree(&self, id: &ConversationId) -> Result<Option<Reservation>, ChangeRefusal> {
+    pub(super) fn reserve_idle_tree(&self, id: &ConversationId) -> Result<Option<Reservation>, ChangeRefusal> {
         if self.subagents().has_live_children_sync(id) {
             return Err(ChangeRefusal::TurnInFlight);
         }

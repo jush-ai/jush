@@ -125,6 +125,7 @@ mod from_0_3_6564_dev_jobs;
 mod from_0_3_6564_dev_finishes;
 mod from_0_3_6564_dev_lookups;
 mod from_0_3_6626;
+mod from_0_3_6629;
 
 /// Before rounds kept their own caller, only a chain of first assignments
 /// back to a top-level conversation had an unambiguous return address. The
@@ -611,6 +612,10 @@ pub(super) const HISTORY: &[Shipped] = &[
     Shipped {
         sql: include_str!("from_0_3_6626.sql"),
         migration: from_0_3_6626::MIGRATION,
+    },
+    Shipped {
+        sql: include_str!("from_0_3_6629.sql"),
+        migration: from_0_3_6629::MIGRATION,
     },
 ];
 

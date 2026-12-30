@@ -193,7 +193,7 @@ function shownComments(comments: readonly MessageComment[] | undefined): ShownCo
       :content="block.content"
       :comments="shownComments(block.comments)"
       :origin="originOf(block.schedule)"
-      :brief="block.comments?.length ? null : childBrief(transcript?.node ?? null, block.content)"
+      :brief="childBrief(block)"
       :editable="editable"
       :versions="versions"
       @edit="emit('editUser', block.id)"

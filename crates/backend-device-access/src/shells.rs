@@ -35,7 +35,7 @@ use jush_backend_runners::command_context::command_context;
 use jush_backend_runners::files::text_of;
 use jush_backend_runners::device_key::device_of;
 use jush_backend_runners::router::CommandRegistration;
-use jush_command_protocol::{AGENT_ENV, CommandCaller, EDIT_FILE_BYTES};
+use jush_command_protocol::{CommandCaller, EDIT_FILE_BYTES};
 use jush_device_interface::{
     CommandSet, CommandWait,
     CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
@@ -308,18 +308,19 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
             let context: ContextSource = {
                 let shard = self.shard.clone();
                 let conversation = conversation.clone();
-                let caller = CommandCaller::agent(scope.agent);
+                let node_agent = scope.agent;
                 Rc::new(move || {
                     let shard = shard.clone();
                     let conversation = conversation.clone();
-                    let caller = caller.clone();
                     Box::pin(async move {
                         let shard = shard
                             .upgrade()
                             .ok_or_else(|| DeviceError::offline("the backend is shutting down"))?;
-                        command_context(shard.control(), shard.user(), &conversation, caller)
-                            .await
-                            .map_err(|error| DeviceError::failed(None, error.to_string()))
+                        let agent = agent_env_number(shard.control(), &conversation, node_agent).await
+                            .map_err(|error| DeviceError::failed(None, error.to_string()))?;
+                        let context = command_context(shard.control(), shard.user(), &conversation, CommandCaller::agent(node_agent))
+                            .await.map_err(|error| DeviceError::failed(None, error.to_string()))?;
+                        Ok((context, agent))
                     })
                 })
             };
@@ -329,12 +330,6 @@ impl ShellEnvironmentFactory<RemoteDevice> for ShardShellEnvironments {
                 scope.feed.clone(),
                 scope.numbers.clone(),
             );
-            let agent_number = agent_env_number(shard.control(), &conversation, scope.agent)
-                .await
-                .map_err(|error| DeviceError::failed(None, error.to_string()))?;
-            options
-                .initial_env
-                .insert(AGENT_ENV.to_owned(), agent_number.to_string());
             options.named = scope.named.map(Arc::from);
             options.access = Some(Rc::new(JobAccess {
                 shard: self.shard.clone(),
@@ -453,6 +448,7 @@ impl Keeper {
         let waiting = JobDispatch::Waiting { cwd: request.cwd.clone(), viewable: request.viewable.clone() };
         self.control.record_running_job(
             job.to_owned(), command.clone(), self.device.clone(), self.conversation.clone(), waiting,
+            request.caller.turn.clone().filter(|_| self.node.as_str() == self.conversation.as_str()),
         ).await?;
         let running = RunningCommand {
             command: command.clone(),

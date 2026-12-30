@@ -1,4 +1,4 @@
-import { watch } from 'vue'
+import { shallowReactive, shallowRef, watch, type ShallowRef } from 'vue'
 import { isAbortError } from '@jush-ai/utils'
 import type { CostWindow, RecentCost } from '../api/generated/web-api'
 import type { Conversation } from '../state/types'
@@ -13,36 +13,32 @@ export interface RecentCostSource {
   failed(error: unknown): void
 }
 
+interface WatchedWindow {
+  cards: number
+  end(): void
+  answer: ShallowRef<RecentCost | null>
+}
+
 /**
- * Keeps a window of a conversation's cost, the last hour or the last day,
- * current while a card shows it: the backend counts it, so the page reads it
- * when the first card starts to show it, after each change of the
- * conversation's cost, and once a minute, and drops the watch when the last
- * card stops. The cards of a conversation that show the same window, its
- * composer's and its agents' windows', share one watch.
- *
- * ```text
- *  start ──► read ──► conversation.recent[window] = answer
- *              ▲
- *   a call, or a minute
- * ```
- *
- * An answer that a read started after it has already replaced is dropped.
+ * Cards for the same conversation and window share a read until the last
+ * card closes. A member's number is local to its present home, not a key
+ * for calls it made before the move.
  */
 export function createRecentCostWatch(source: RecentCostSource) {
-  const watches = new Map<Conversation, Partial<Record<CostWindow, { cards: number, end: () => void }>>>()
+  const watches = shallowReactive(new Map<Conversation, Map<string, WatchedWindow>>())
 
-  function begin(conversation: Conversation, window: CostWindow): () => void {
+  function begin(conversation: Conversation, window: CostWindow, node: string | null): WatchedWindow {
+    const answer = shallowRef<RecentCost | null>(null)
     const controller = new AbortController()
     let started = 0
     let taken = 0
     const read = () => {
       const mine = ++started
-      source.read(conversation.id, window, controller.signal).then(
-        (answer) => {
-          if (mine > taken) {
+      source.read(node ?? conversation.id, window, controller.signal).then(
+        (result) => {
+          if (!controller.signal.aborted && mine > taken) {
             taken = mine
-            conversation.recent[window] = answer
+            answer.value = result
           }
         },
         (error: unknown) => {
@@ -53,44 +49,49 @@ export function createRecentCostWatch(source: RecentCostSource) {
     }
     read()
     const timer = setInterval(read, RECENT_COST_READ_MS)
-    // Each agent's cost changes with its calls, and the rows of no agent with
-    // the conversation's metadata. The costs are compared by value, so what
-    // else of an agent or of the metadata changes reads nothing.
     const stopFollowing = watch(
-      () => JSON.stringify([
+      () => JSON.stringify(node === null ? [
         conversation.cost,
-        conversation.subagents.map((agent) => agent.cost),
-        conversation.metadata.shown.value?.subagentCosts?.map((agent) => agent.cost) ?? [],
+        conversation.metadata.shown.value?.subagentCosts,
         conversation.metadata.shown.value?.otherCost,
-      ]),
+      ] : conversation.subagents.find((agent) => agent.id === node)?.cost),
       read,
     )
-    return () => {
-      clearInterval(timer)
-      stopFollowing()
-      controller.abort()
+    return {
+      cards: 0,
+      answer,
+      end() {
+        clearInterval(timer)
+        stopFollowing()
+        controller.abort()
+      },
     }
   }
 
-  /** Starts showing the conversation's `window`; the function it answers stops. */
-  return function watchRecentCost(conversation: Conversation, window: CostWindow): () => void {
-    const windows = watches.get(conversation) ?? {}
+  function recentCost(conversation: Conversation, window: CostWindow, node: string | null): RecentCost | null {
+    return watches.get(conversation)?.get(`${window}:${node ?? conversation.id}`)?.answer.value ?? null
+  }
+
+  function watchRecentCost(conversation: Conversation, window: CostWindow, node: string | null): () => void {
+    const windows = watches.get(conversation) ?? shallowReactive(new Map<string, WatchedWindow>())
     watches.set(conversation, windows)
-    const watching = windows[window] ?? { cards: 0, end: begin(conversation, window) }
-    windows[window] = watching
+    const key = `${window}:${node ?? conversation.id}`
+    const watching = windows.get(key) ?? begin(conversation, window, node)
+    windows.set(key, watching)
     watching.cards += 1
     let stopped = false
     return () => {
       if (stopped)
         return
       stopped = true
-      watching.cards -= 1
-      if (watching.cards === 0) {
+      if (--watching.cards === 0) {
         watching.end()
-        delete windows[window]
-        if (Object.keys(windows).length === 0)
+        windows.delete(key)
+        if (windows.size === 0)
           watches.delete(conversation)
       }
     }
   }
+
+  return { recentCost, watchRecentCost }
 }

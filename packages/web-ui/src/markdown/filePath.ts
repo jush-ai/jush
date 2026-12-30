@@ -48,12 +48,12 @@ export interface LinkedCommit {
 }
 
 /**
- * The conversation a message's link names as `conversation:<id>`, by its id
+ * The conversation named by `conversation:<id>` or `agent:<id>`, by its id
  * as written, which names it as the conversation's address does; null for any
  * other target.
  */
 export function linkedConversation(target: string): string | null {
-  return /^conversation:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(target.trim())?.[1] ?? null
+  return /^(?:conversation|agent):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(target.trim())?.[1] ?? null
 }
 
 /**

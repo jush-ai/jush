@@ -92,12 +92,14 @@ pub enum PoolOutcome {
 }
 
 /// Pool membership metadata carried on a pool worker's `ConversationSummary`
-/// and `ConversationMetadata`.
+/// in the sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolMemberSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u64")]
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub round: u64,
+    pub round: Option<u64>,
     #[garde(skip)]
     pub project_id: ProjectId,
     #[garde(skip)]
@@ -132,8 +134,10 @@ pub struct PoolMemberSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolAgentEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "u64")]
     #[garde(range(max = MAX_SAFE_INTEGER))]
-    pub round: u64,
+    pub round: Option<u64>,
     #[garde(range(max = MAX_SAFE_INTEGER))]
     pub number: u64,
     #[garde(skip)]
@@ -153,7 +157,9 @@ pub struct PoolAgentEntry {
     #[garde(skip)]
     pub outcome: Option<PoolOutcome>,
     #[garde(skip)]
-    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "Timestamp")]
+    pub started_at: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
     #[schemars(with = "Timestamp")]
     #[garde(skip)]

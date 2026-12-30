@@ -6,7 +6,7 @@ import type { OwnWindow } from '../windows/SessionWindows.vue'
 import { t as windowsText } from '../windows/locales/text'
 import AgentMark from './AgentMark.vue'
 import { agentMenu } from './agent-menu'
-import { agentName, isSubagentRunning, subagentStatus, subagentTabs, type SubagentRecord } from './subagents'
+import { agentName, hasFinished, isSubagentRunning, subagentStatus, subagentTabs, type SubagentRecord } from './subagents'
 import { t } from './locales/text'
 import type { ChatSessionState } from './types'
 
@@ -70,7 +70,7 @@ export function useAgentsWindow(
       }
       return [
         ...agentMenu({ number: agent.number, run: agent }, { stop: actions.stop }),
-        [{ icon: X, label: t('subagents.closeTab'), disabled: agent.phase === 'running', run: () => close(id) }],
+        [{ icon: X, label: t('subagents.closeTab'), disabled: !hasFinished(agent.phase), run: () => close(id) }],
       ]
     }
   }
@@ -91,7 +91,7 @@ export function useAgentsWindow(
         id: agent.id,
         title: agentName(agent.name, agent.number),
         mark: { render: () => h(AgentMark, { run: agent, size: ICON_PX.markIn28 }) },
-        closable: agent.phase !== 'running',
+        closable: hasFinished(agent.phase),
         menu: tabMenu(agent.id),
       })),
       current: activeId.value,

@@ -846,7 +846,7 @@ impl ControlService {
                     .map(|raw| decode("projects", "id", ProjectId::try_from(raw)))
                     .collect::<Result<Vec<_>, _>>()?;
                 for pid in &proj_ids {
-                    super::subagent_conversations::detach_project_in(&transaction, pid)?;
+                    super::subagent_conversations::detach_project_in(&transaction, pid, now)?;
                 }
             }
             let projects = {
@@ -1124,7 +1124,7 @@ impl ControlService {
                         )?);
                         let src_pid = decode("projects", "id", ProjectId::try_from(id.as_str()))?;
                         let dst_pid = decode("projects", "id", ProjectId::try_from(survivor.as_str()))?;
-                        super::subagent_conversations::merge_project_in(&transaction, &src_pid, &dst_pid)?;
+                        super::subagent_conversations::merge_project_in(&transaction, &src_pid, &dst_pid, now)?;
                         settled.moved.extend(project_conversations(&transaction, &id)?);
                         transaction.execute(
                             "UPDATE conversations SET target_project_id = ?2, target_path = ?3 WHERE target_project_id = ?1",
@@ -1153,7 +1153,7 @@ impl ControlService {
                         now,
                     )?);
                     let pid = decode("projects", "id", ProjectId::try_from(id.as_str()))?;
-                    super::subagent_conversations::detach_project_in(&transaction, &pid)?;
+                    super::subagent_conversations::detach_project_in(&transaction, &pid, now)?;
                     for conversation in &conversations {
                         set_selection(&transaction, conversation, &Selection::Home { device_id: device.id.clone() })?;
                     }

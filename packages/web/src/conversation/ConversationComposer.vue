@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { privateRole } from './activity'
 import { referenced } from './uploads'
 import { keptComputed } from '@jush-ai/web-ui/infra/keep-same'
 import { computed, ref, watch } from 'vue'
@@ -209,7 +210,7 @@ const workflow = keptComputed(() => {
 })
 /** Subagent and pool worker conversations inherit their workflow and do not expose the Workflow menu. */
 const workflowMenu = computed(() =>
-  props.conversation.pool || props.conversation.subagent ? undefined : workflow.value,
+  props.conversation.pool || privateRole(props.conversation) ? undefined : workflow.value,
 )
 
 // If an unsynced draft inherited a remembered workflow whose YAML later gained
@@ -284,7 +285,9 @@ function handleChangeWorkflow(choice: WorkflowChoice): void {
       currentWorkflowName: currentPool.workflowName ?? currentPool.workflowId,
       targetWorkflowId: targetPool.id,
       targetWorkflowName: targetPool.name,
-      runningPoolCount: currentPool.runningCount,
+      runningPoolCount: (project.runningSubagents ?? [])
+        .filter((entry) => entry.workflowId !== targetPool.id)
+        .reduce((sum, entry) => sum + entry.count, 0),
     })
     return
   }

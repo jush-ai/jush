@@ -244,9 +244,6 @@ struct Reader {
     /// Whether the agent is the root of its own conversation (always true for
     /// both top-level and subagent conversations; false only for side questions).
     root: bool,
-    /// Whether this conversation is a subagent conversation (whose prompts come
-    /// from `"parent"` rather than `"user"`).
-    is_subagent: bool,
     zone: TimeZone,
     /// When the read started, which a running command's time counts to.
     now: Timestamp,
@@ -270,19 +267,14 @@ impl Reader {
         let zone = TimeZone::get(&call.invocation.context.locale.time_zone).unwrap_or(TimeZone::UTC);
         let no_transcript = || failed(format!("no transcript{}", flags(&target.conversation, target.agent)));
         let control = &shard.services().control;
-        let (conversation, node, is_subagent) = match (&target.conversation, target.agent) {
+        let (conversation, node) = match (&target.conversation, target.agent) {
             (None, None) => {
                 let caller = call
                     .invocation
                     .caller
                     .as_ref()
                     .ok_or_else(|| failed("only an agent's command has a transcript to read"))?;
-                let is_sub = control
-                    .subagent_conversation(here.clone())
-                    .await
-                    .map_err(failed)?
-                    .is_some();
-                (here, caller.node.clone(), is_sub)
+                (here, caller.node.clone())
             }
             (other, agent) => {
                 let base_conversation = match other {
@@ -293,25 +285,16 @@ impl Reader {
                     },
                     None => match agent {
                         Some(_) => match control.subagent_conversation(here.clone()).await.map_err(failed)? {
-                            Some(sub) => sub.root_conversation_id.unwrap_or(here),
+                            Some(sub) => sub.private_root.unwrap_or(here),
                             None => here,
                         },
                         None => here,
                     },
                 };
                 match agent {
-                    None => {
-                        let is_sub = control
-                            .subagent_conversation(base_conversation.clone())
-                            .await
-                            .map_err(failed)?
-                            .is_some();
+                    None | Some(0) => {
                         let root = root_of(&base_conversation);
-                        (base_conversation, root, is_sub)
-                    }
-                    Some(0) => {
-                        let root = root_of(&base_conversation);
-                        (base_conversation, root, false)
+                        (base_conversation, root)
                     }
                     Some(number) => {
                         let lookup_root = match control
@@ -319,7 +302,7 @@ impl Reader {
                             .await
                             .map_err(failed)?
                         {
-                            Some(sub) => sub.root_conversation_id.unwrap_or(base_conversation),
+                            Some(sub) => sub.private_root.unwrap_or(base_conversation),
                             None => base_conversation,
                         };
                         let (sub, _) = control
@@ -328,14 +311,13 @@ impl Reader {
                             .map_err(failed)?
                             .ok_or_else(no_transcript)?;
                         let root = root_of(&sub.conversation_id);
-                        (sub.conversation_id, root, true)
+                        (sub.conversation_id, root)
                     }
                 }
             }
         };
         Ok(Self {
             root: node == root_of(&conversation),
-            is_subagent,
             node,
             conversation,
             agent: target.agent,
@@ -384,8 +366,9 @@ impl Reader {
         })
     }
 
-    fn author(&self) -> &'static str {
-        if self.root && !self.is_subagent {
+    // A transcript can contain both human requests and assignments, in any role.
+    fn author(&self, message: &jush_shared_types::UserBlock) -> &'static str {
+        if self.root && !message.turn_id.is_dispatch() {
             "user"
         } else {
             "parent"
@@ -696,7 +679,7 @@ fn agent_message_sender(message: &jush_shared_types::AgentMessageBlock) -> Strin
 fn said(reader: &Reader, block: &Block) -> Option<(String, String)> {
     let found = searchable_text(block)?;
     Some(match (found.kind, block) {
-        (SearchKind::Message, Block::User(_)) => (reader.author().to_owned(), found.text),
+        (SearchKind::Message, Block::User(user)) => (reader.author(user).to_owned(), found.text),
         (SearchKind::Message, _) => ("user".to_owned(), found.text),
         (SearchKind::AgentMessage, Block::AgentMessage(message)) => (agent_message_sender(message), found.text),
         (SearchKind::AgentMessage, _) => return None,
@@ -853,7 +836,7 @@ async fn read(shard: Rc<Shard>, call: Call<ReadArgs>, port: RpcPort) -> Result<u
     if printed.is_empty() {
         printed.push(match from_side {
             None => format!("Nothing to show in {from}..{end}: thinking and context blocks only."),
-            Some(Side::User) => format!("No message of the {} in {from}..{end}.", reader.author()),
+            Some(Side::User) => format!("No input message in {from}..{end}."),
             Some(Side::Agent) => format!("No text or command of the agent in {from}..{end}."),
         });
     }
@@ -1091,7 +1074,7 @@ impl Shown {
 fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
     let line = |text: String| Some(Shown::line(text));
     match block {
-        Block::User(user) => Some(message(reader, at, reader.author(), user.created_at, &user.content)),
+        Block::User(user) => Some(message(reader, at, reader.author(user), user.created_at, &user.content)),
         Block::Steer(steer) => Some(message(reader, at, "user", steer.created_at, &steer.content)),
         Block::Text(text) if !text.text.trim().is_empty() => Some(Shown {
             head: format!("[{at} agent · {}]", reader.when(text.created_at)),

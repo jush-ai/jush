@@ -185,6 +185,11 @@ pub struct CreatedConversation {
 #[serde(rename_all = "camelCase")]
 pub struct ConversationSummary {
     pub id: ConversationId,
+    /// Changes on deletion and recreation, never on a move.
+    pub lifetime: String,
+    /// Orders the sidebar and detail lanes independently of output acknowledgments.
+    #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+    pub role_revision: u64,
     /// The workspace it is in.
     pub workspace_id: WorkspaceId,
     /// Its title; null while it is the placeholder, which holds no words
@@ -259,6 +264,7 @@ pub struct ConversationSummary {
 #[serde(rename_all = "camelCase")]
 pub struct ConversationMetadata {
     pub id: ConversationId,
+    pub lifetime: String,
     /// The conversation's model settings, the value every page shows; null
     /// while the conversation has no model yet.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -348,23 +354,17 @@ pub struct ConversationMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(dive)]
     pub subagents: Vec<SubagentConversationSummary>,
-    /// When this conversation is itself a subagent conversation, its subagent
-    /// identity (number, profile, originating conversation, state); absent for
-    /// top-level conversations.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
-    #[schemars(with = "SubagentIdentity")]
     #[garde(dive)]
-    pub subagent: Option<SubagentIdentity>,
-    /// Whether this conversation's project currently runs in worker pool mode.
+    pub role: ConversationRole,
+    /// No assignment on an independent conversation or an available member.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "AgentAssignment")]
+    #[garde(dive)]
+    pub assignment: Option<AgentAssignment>,
+    /// The project can provide a shared pool and a private team at once.
     #[serde(default)]
     #[garde(skip)]
     pub pool_mode: bool,
-    /// Pool membership when this conversation is a member of its project's
-    /// active worker pool; absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
-    #[schemars(with = "crate::projects::PoolMemberSummary")]
-    #[garde(skip)]
-    pub pool_member: Option<crate::projects::PoolMemberSummary>,
     /// When `pool_mode` is true, the project's pool workers that run and those
     /// the board names, for the Task Board's `subagent` cells and
     /// `agent:<number>` links. An ended worker that only a message links is in
@@ -372,9 +372,7 @@ pub struct ConversationMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(skip)]
     pub pool_agents: Vec<crate::projects::PoolAgentEntry>,
-    /// Costs of subagents rooted in this conversation when `pool_mode` omits
-    /// `subagents` from the Agents window, so the context card totals and
-    /// profile breakdown match `jush conversation cost`.
+    /// Charges by number and profile at the time of the call, independent of today's roster.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[garde(skip)]
     pub subagent_costs: Vec<SubagentCostEntry>,
@@ -395,35 +393,70 @@ pub struct SubagentCostEntry {
     pub cost: AgentCost,
 }
 
-/// Identity of a conversation that is a subagent (`subagent_conversations`).
+/// The home survives a loan. A caller belongs to the assignment, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum AgentHome {
+    Independent,
+    Private {
+        #[garde(skip)]
+        parent_id: ConversationId,
+        #[garde(skip)]
+        default_profile: Option<String>,
+    },
+    Unproven,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum ConversationRole {
+    Conversation {
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        revision: u64,
+    },
+    Subagent {
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        revision: u64,
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        number: u64,
+        #[garde(skip)]
+        parent_id: Option<ConversationId>,
+        #[garde(skip)]
+        project_id: Option<ProjectId>,
+        #[garde(skip)]
+        default_profile: Option<String>,
+    },
+    PoolWorker {
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        revision: u64,
+        #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
+        number: u64,
+        #[garde(skip)]
+        project_id: ProjectId,
+        #[garde(skip)]
+        workflow_id: String,
+        #[garde(skip)]
+        default_profile: Option<String>,
+        #[garde(dive)]
+        home: AgentHome,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
-pub struct SubagentIdentity {
+pub struct AgentAssignment {
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
-    pub number: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: u64,
     #[garde(skip)]
-    pub root_conversation_id: Option<ConversationId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(skip)]
-    pub spawner_conversation_id: Option<ConversationId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(skip)]
-    pub project_id: Option<ProjectId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[garde(skip)]
-    pub workflow_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_id: Option<ConversationId>,
     #[garde(skip)]
     pub profile: Option<String>,
     #[garde(skip)]
-    pub state: jush_conversation_lane_protocol::JobPhase,
-    #[garde(skip)]
     pub started_at: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(skip)]
     pub ended_at: Option<Timestamp>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub outcome: Option<crate::projects::PoolOutcome>,
     #[garde(skip)]
     pub error: Option<String>,
 }
@@ -448,10 +481,12 @@ pub struct SubagentConversationSummary {
     /// The subagent's own conversation id.
     #[garde(skip)]
     pub id: ConversationId,
-    /// Immutable 1-based number (`agent:<number>`).
+    #[garde(skip)]
+    pub lifetime: String,
+    /// The 1-based number in this scope.
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
     pub number: u64,
-    /// The conversation that spawned this subagent (root or another subagent).
+    /// The current private parent.
     #[garde(skip)]
     pub spawner_id: ConversationId,
     /// Display title / spawn description.
@@ -468,7 +503,9 @@ pub struct SubagentConversationSummary {
     #[garde(dive)]
     pub model: jush_conversation_lane_protocol::JobModel,
     #[garde(range(min = 1, max = MAX_SAFE_INTEGER))]
-    pub round: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "u64")]
+    pub round: Option<u64>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u64>")]
     #[garde(range(max = MAX_SAFE_INTEGER))]
@@ -478,7 +515,9 @@ pub struct SubagentConversationSummary {
     #[garde(skip)]
     pub session_phase: jush_shared_types::SessionPhase,
     #[garde(skip)]
-    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "Timestamp")]
+    pub started_at: Option<Timestamp>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<Timestamp>")]
     #[garde(skip)]
@@ -494,6 +533,11 @@ pub struct SubagentConversationSummary {
     pub on_path: bool,
     #[garde(dive)]
     pub cost: AgentCost,
+    /// The start of this member's own cost history, independent of the home.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "Timestamp")]
+    #[garde(skip)]
+    pub first_call_at: Option<Timestamp>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<jush_shared_types::ContextUsage>")]
     #[garde(dive)]
@@ -614,6 +658,10 @@ pub struct RecentCost {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "serde_with::rust::unwrap_or_skip")]
+    #[schemars(with = "String")]
+    #[garde(skip)]
+    pub profile: Option<String>,
     /// The agent's number; null for the rows of no agent.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<u64>")]

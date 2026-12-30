@@ -46,7 +46,7 @@ import { provideOriginRevealer } from './agent-receipts'
 import { provideCommentRevealer, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
 import { provideConversationComments } from './comments/document-comments'
 import { highlightFound } from '../ui/found-highlight'
-import { agentLinkWindow, findAgent, findPoolAgent, provideMessageAgents, type PoolAgentView } from './agent-links'
+import { findAgent, provideMessageAgents, type PoolAgentView } from './agent-links'
 import IconButton from '@jush-ai/web-ui/ui/IconButton.vue'
 import type { ChatSessionState, PendingSubmissionState } from './types'
 import { rootActivity } from './agent-activity'
@@ -168,8 +168,7 @@ const props = withDefaults(defineProps<{
   board?: ConversationBoard | null
   /**
    * True when this conversation's project runs in project Worker Pool mode:
-   * hides the taskbar Agents window and resolves `agent:<number>` links and
-   * Board subagent cells against `poolAgents`.
+   * only a private team needs an Agents window alongside Worker Pool.
    */
   poolMode?: boolean
   /**
@@ -183,6 +182,8 @@ const props = withDefaults(defineProps<{
    * (`findPoolWorker`), so one that is not among them yet can be added.
    */
   poolAgents?: readonly PoolAgentView[]
+  /** A Board cell can name a conversation that has since left the team. */
+  linkedTitle?: (id: string) => string | null | undefined
   /**
    * The commands the conversation's calls left running that ended, as the
    * conversation lists them (`endedTerminal`), with their output once read,
@@ -928,6 +929,7 @@ function windowShown(id: string): boolean {
   const placed = stage.value.find(id)
   return placed !== undefined && placed.placement !== 'minimized'
 }
+const hasAgentsWindow = computed(() => !props.poolMode || shownAgents.value.length > 0)
 const agentsOpen = computed(() => windowShown('agents'))
 
 /** Shows the Agents window on the child `id`. */
@@ -938,7 +940,7 @@ function showAgent(id: string | null): void {
 
 const ownWindows = computed<OwnWindow[]>(() => {
   const windows: OwnWindow[] = [
-    ...(props.poolMode ? [] : [agentsWindow.window.value]),
+    ...(hasAgentsWindow.value ? [agentsWindow.window.value] : []),
     ...commandWindows.windows.value,
   ]
   const board = boardWindow.value
@@ -974,12 +976,11 @@ watch(
   },
   { immediate: true },
 )
-// Worker Pool mode replaces the per-conversation Agents window with the
-// sidebar's Worker Pool folder; remove any restored Agents window from stage.
+// A restored stage can precede the first roster.
 watch(
-  [() => props.poolMode, stage],
-  ([poolMode, current]) => {
-    if (poolMode && current.find('agents')) {
+  [hasAgentsWindow, stage, () => props.conversation.load],
+  ([available, current, load]) => {
+    if (!available && load === 'ready' && current.find('agents')) {
       current.remove('agents')
     }
   },
@@ -1005,8 +1006,8 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
   if (node === null && blockId === null) {
     return undefined
   }
-  // A pool's worker has no tab here: its own conversation opens.
-  if (props.poolMode && node !== null) {
+  // A worker or a former member has its own page, not a tab here.
+  if (node !== null && !shownAgents.value.some((agent) => agent.id === node)) {
     return () => emit('openConversation', { conversationId: node, node: null, blockId })
   }
   return () => {
@@ -1018,50 +1019,52 @@ provideOriginRevealer(({ conversationId, node, blockId }) => {
     }
   }
 })
-// A message's link to an agent opens the Agents window on its tab (or opens
-// the pool worker conversation directly in Worker Pool mode).
-provideMessageAgents(() => {
-  if (props.poolMode) {
-    return {
-      find: (number) => {
-        if (number !== 0) {
-          emit('findPoolWorker', number)
-        }
-        return findPoolAgent(props.poolAgents ?? [], number)
-      },
-      open: (number) => {
-        const entry = props.poolAgents?.find((candidate) => candidate.number === number)
-        if (entry) {
-          emit('openConversation', { conversationId: entry.conversationId, node: null, blockId: null })
-        }
-      },
-      stop: (id, round) => emit('abortPoolWorker', id, round),
+function messageAgent(number: number, conversationId?: string) {
+  const workers = props.poolMode ? props.poolAgents : undefined
+  const agent = findAgent(shownAgents.value, number, conversationId, workers)
+  if (agent?.conversationId && !agent.run) {
+    const title = props.linkedTitle?.(agent.conversationId)
+    if (title !== undefined) {
+      return { ...agent, description: conversationTitle(title) }
     }
   }
-  return {
-    find: (number) => findAgent(shownAgents.value, number),
-    open: (number) => {
-      const next = agentLinkWindow(
-        { open: agentsOpen.value, activeId: activeSubagentId.value },
-        shownAgents.value,
-        number,
-      )
-      if (!next) {
-        return
-      }
-      if (next.open) {
-        showAgent(next.activeId)
-      } else if (stage.value.find('agents')) {
+  if (props.poolMode && !conversationId && number !== 0 && !agent) {
+    emit('findPoolWorker', number)
+  }
+  return agent
+}
+
+provideMessageAgents(() => ({
+  find: messageAgent,
+  open: (number, conversationId) => {
+    if (number === 0 && !conversationId) {
+      if (stage.value.find('agents')) {
         stage.value.minimize('agents')
       }
-    },
-    stop: (id, round) => emit('abortSubagent', id, round),
-  }
-})
+      return
+    }
+    const id = conversationId ?? messageAgent(number)?.run?.id
+    if (!id) {
+      return
+    }
+    if (shownAgents.value.some((agent) => agent.id === id)) {
+      showAgent(id)
+    } else {
+      emit('openConversation', { conversationId: id, node: null, blockId: null })
+    }
+  },
+  stop: (id, round) => {
+    if (shownAgents.value.some((agent) => agent.id === id && agent.round === round)) {
+      emit('abortSubagent', id, round)
+    } else if (props.poolAgents?.some((worker) => worker.conversationId === id && worker.round === round)) {
+      emit('abortPoolWorker', id, round)
+    }
+  },
+}))
 // The page is told which child the Agents window shows, which a receipt's name
 // and a followed link open it on, and keeps that child read and followed.
 watch(
-  () => (props.poolMode ? null : agentsOpen.value ? activeSubagentId.value : null),
+  () => (hasAgentsWindow.value && agentsOpen.value ? activeSubagentId.value : null),
   (id) => emit('showSubagent', id),
   { immediate: true },
 )

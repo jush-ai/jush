@@ -23,7 +23,7 @@ use jush_backend_device_access::root_of;
 use jush_backend_device_access::shells::agent_env_number;
 use jush_backend_runners::device_key::device_of;
 use jush_runner_client::{CommandSelection, ContextSource, EnvironmentOptions, RemoteDevice, RemoteShellEnvironment};
-use jush_command_protocol::{AGENT_ENV, CommandCaller, CommandContext, Viewable};
+use jush_command_protocol::{CommandCaller, CommandContext, Viewable};
 use jush_device_interface::{
     CommandRecord, Device as _, Ending, ExecRequest, DeviceError, JobCaller, Numbers, OutputRecord, PageFeed,
     ShellEnvironment,
@@ -126,7 +126,7 @@ async fn run_command(
 ) -> Checked {
     let source: ContextSource = Rc::new(move || {
         let context = context.clone();
-        Box::pin(async move { Ok(context) })
+        Box::pin(async move { Ok((context, agent_number)) })
     });
     let mut options = EnvironmentOptions::new(
         device,
@@ -134,9 +134,6 @@ async fn run_command(
         Rc::new(NoPage(watch::Sender::new(false))),
         Rc::new(Count::default()),
     );
-    options
-        .initial_env
-        .insert(AGENT_ENV.to_owned(), agent_number.to_string());
     options.commands = Some(commands);
     let environment = RemoteShellEnvironment::new(options);
     let request = ExecRequest {

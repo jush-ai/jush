@@ -1342,7 +1342,7 @@ onBeforeUnmount(() => {
 
     <GallerySection
       title="Worker Pool"
-      note="A project running a pool-enabled workflow gains a pinned Worker Pool folder as its first child, folded by default. Its running dot and count reserve a fixed width so starting or finishing workers never shifts layout. Finished workers vanish immediately from the active list—staying visible only while open until navigating away—and move to the folder’s own searchable Pool History popover, excluded from Unread and Archived."
+      note="A project running a pool-enabled workflow gains a pinned Worker Pool folder as its first child, folded by default. Expand the folder to see two running workers and an available one. Only running workers count or offer Stop. Finished workers vanish immediately from the active list—staying visible only while open until navigating away—and move to the folder’s own searchable Pool History popover, excluded from Unread and Archived."
     >
       <GallerySpecimen wide variant="live · expand Worker Pool, hover a profile initial or device, open Pool History, right-click for pool actions">
         <GalleryPoolSidebar />

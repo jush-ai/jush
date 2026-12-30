@@ -310,7 +310,7 @@ impl ControlService {
         let Some(written) = written else {
             return Ok(false);
         };
-        self.announce_usage(UsageWritten { user, conversation, agent, cost: written.cost, chart: written.chart, first: written.first });
+        self.announce_usage(UsageWritten { home: written.home, user, conversation, agent, cost: written.cost, chart: written.chart, first: written.first });
         Ok(true)
     }
 

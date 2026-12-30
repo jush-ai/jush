@@ -16,11 +16,6 @@ import type { MessageListBlock } from './pending-steers'
 /** What a transcript's pictures are read against. */
 export interface TranscriptPicturesContext {
   /**
-   * The agent whose transcript it is: null for the conversation's own, a
-   * subagent's id otherwise.
-   */
-  node: string | null
-  /**
    * The files a block's messages name, resolved from the directory the agent
    * wrote the block in.
    */
@@ -74,7 +69,7 @@ function blockPictures(block: MessageListBlock, context: TranscriptPicturesConte
     case 'user':
     case 'steer': {
       const files = context.files(block.id)
-      const brief = childBrief(context.node, block.content)
+      const brief = block.type === 'user' ? childBrief(block) : null
       if (brief !== null)
         return namedIn(block, [brief]).flatMap((references) => referencedMedia(references, files, new Map()))
       const { markdown, capsules } = contentMessage(block.content)

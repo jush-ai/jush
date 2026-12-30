@@ -222,6 +222,7 @@
     "mainAgent": "メインエージェント",
     "agentNumber": "エージェント {number}",
     "phase": {
+      "available": "待機中",
       "running": "実行中",
       "completed": "完了",
       "error": "失敗",

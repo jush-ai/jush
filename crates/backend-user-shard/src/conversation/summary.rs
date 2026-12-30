@@ -107,6 +107,8 @@ impl Shard {
         };
         let revision = record.revision(facts.revision);
         Ok(ConversationSummary {
+            lifetime: record.role.lifetime,
+            role_revision: record.role.revision,
             unread,
             status,
             target: record.target.shown(&resolved),
@@ -176,31 +178,18 @@ impl Shard {
             .unwrap_or_default();
         let effective = self.effective_workflow_of(&record).await?;
         let pool_mode = matches!(effective, EffectiveWorkflow::ProjectPool { .. });
-        let (subagents, subagent_costs, cost_subagent_ids) = if pool_mode {
-            let (costs, ids) = self.subagent_cost_entries(&record.id).await?;
-            (Vec::new(), costs, ids)
-        } else {
-            let list = self.subagent_summaries(&record, &resolved).await?;
-            let ids = list.iter().map(|s| s.id.clone()).collect();
-            (list, Vec::new(), ids)
-        };
-        let first_call_at = if cost_subagent_ids.is_empty() {
-            services.control.conversation_first_call(record.id.clone()).await?
-        } else {
-            services
-                .control
-                .conversation_first_call_with_subagents(record.id.clone(), cost_subagent_ids)
-                .await?
-        };
-        let subagent = self.subagent_identity(&record);
+        let subagents = self.subagent_summaries(&record, &resolved, &effective).await?;
+        let (subagent_costs, first_call_at) = services.control.home_costs(record.id.clone()).await?;
+        let (role, assignment) = self.conversation_role(&record);
         let schedules = self.conversation_schedules(&record.id).await?;
         let ended_commands = self.ended_commands(&record.id).await;
         let notifications_card = services.control.notifications_card(record.id.clone()).await?;
         let pins = self.conversation_pins(&record.id).await?;
         let (board_owner, board_effective) = self.board_source(&record, &effective).await?;
         let board = self.conversation_board(&board_owner, &board_effective).await?;
-        let pool_agents = self.pool_agents(&effective, board.as_ref()).await?;
+        let pool_agents = self.pool_agents(&effective, board.as_ref(), &subagents).await?;
         Ok(ConversationMetadata {
+            lifetime: record.role.lifetime,
             model: record.model.as_ref().map(settings).transpose()?,
             workflow: effective.choice(),
             cwd: resolved.path().to_owned(),
@@ -223,9 +212,9 @@ impl Shard {
             board,
             ended_commands,
             subagents,
-            subagent,
+            role,
+            assignment,
             pool_mode,
-            pool_member: record.pool.filter(|_| pool_mode),
             pool_agents,
             subagent_costs,
             id: record.id,

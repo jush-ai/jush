@@ -118,6 +118,8 @@ pub struct Tree<H: DeviceResolver> {
     /// Whether this conversation is itself a subagent conversation (applied from
     /// `AgentCoordinator::root_setup`).
     is_subagent: Cell<bool>,
+    /// Even a failed refresh must not admit a local turn on an old role.
+    role_pending: Cell<Option<u64>>,
     /// Timestamp of the most recent session event on the root node (for `idle (s)`).
     last_event_at: Rc<Cell<Timestamp>>,
     /// Timestamp when the root node entered its current `Execution` state.
@@ -435,6 +437,18 @@ impl<H: DeviceResolver> Tree<H> {
         self.is_subagent.get()
     }
 
+    pub(super) fn invalidate_role(&self, epoch: u64) {
+        self.role_pending.set(Some(epoch));
+    }
+
+    pub(crate) async fn ensure_role(&self, server: &Rc<AgentServer<H>>) -> Result<(), String> {
+        if self.role_pending.get().is_some() { self.refresh_commands(server).await?; }
+        if self.role_pending.get().is_some() {
+            return Err("the conversation's role has not finished refreshing".into());
+        }
+        Ok(())
+    }
+
     /// Timestamp of the most recent session event observed on this tree's root.
     pub fn last_event_at(&self) -> Timestamp {
         self.last_event_at.get()
@@ -474,11 +488,13 @@ impl<H: DeviceResolver> Tree<H> {
         server: &Rc<AgentServer<H>>,
     ) -> Result<(), String> {
         let _guard = self.commands_refresh.lock().await;
+        let pending = self.role_pending.get();
         let result = self.install_commands(server).await;
         let root = self.root.id();
         if self.listed(server) {
             let mut incomplete = server.incomplete_commands.borrow_mut();
-            if matches!(result, Ok(true)) {
+            if matches!(result, Ok(true)) && self.role_pending.get() == pending {
+                self.role_pending.set(None);
                 incomplete.remove(root);
             } else {
                 incomplete.insert(root.clone());
@@ -527,6 +543,9 @@ impl<H: DeviceResolver> Tree<H> {
                 Ok(setup) => {
                     if let Some(model) = setup.as_ref().and_then(|setup| setup.model.as_ref()) {
                         complete = self.follow_model(server, model).await;
+                    } else if setup.is_none() && (self.is_subagent.get() || self.role_pending.get().is_some()) {
+                        let model = server.deps.providers.selection(self.root.id()).await.map_err(|error| error.to_string())?;
+                        complete = self.follow_model(server, &model).await;
                     }
                     self.is_subagent.set(setup.is_some());
                     self.root.apply_root_setup(setup);
@@ -694,7 +713,7 @@ impl<H: DeviceResolver> Tree<H> {
                     running.filter(|command| !commands.includes(&command.job, command.started))
                         .map(|command| command.command.clone()).chain(commands.previous().cloned()).collect()
                 }
-                AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command.clone())
+                AgentRound::Available | AgentRound::Ended | AgentRound::Stopped => running.map(|command| command.command.clone())
                     .chain(session.pending_commands()).collect(),
             });
         }
@@ -796,6 +815,7 @@ impl<H: DeviceResolver> Tree<H> {
                 server: Rc::downgrade(server),
                 root: root_node,
                 is_subagent: Cell::new(is_subagent),
+                role_pending: Cell::new(None),
                 last_event_at,
                 execution_since,
                 sides: RefCell::new(HashMap::new()),

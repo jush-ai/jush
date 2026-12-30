@@ -57,6 +57,7 @@ export type CostRange = CostWindow | 'all'
 
 /** What the backend counts of one agent's window; null for the rows of no agent. */
 export interface RecentEntry {
+  profile?: string
   agent: number | null
   cost: AgentCost
   rate: number | null
@@ -99,7 +100,7 @@ export function useCostRange(): Ref<CostRange> {
  * current while it runs, and answers the function that ends it. A card that
  * shows a window holds one for as long as it shows it.
  */
-export type CostWatch = (window: CostWindow) => () => void
+export type CostWatch = (window: CostWindow, node: string | null) => () => void
 
 const costWatchKey: InjectionKey<CostWatch> = Symbol('cost-watch')
 
@@ -178,24 +179,17 @@ export function agentCost(cost: AgentCost): ConversationCostView {
   return { totals: cost.totals, calls: cost.calls, agents: [] }
 }
 
-/**
- * What a window's `entries` come to for the conversation's card, `node`
- * null, or for the agent numbered `node`: an agent without an entry made no
- * call in the window.
- */
-export function recentOf(
-  entries: readonly RecentEntry[],
-  subagents: readonly { number: number, profile: string | null }[],
-  node: number | null,
-): RecentShown {
+/** A member's own card counts only its root calls, never its team's. */
+export function recentOf(entries: readonly RecentEntry[], ownOnly = false): RecentShown {
   const of = (agent: number | null) => entries.find((entry) => entry.agent === agent)
-  const costOf = (agent: number | null) => of(agent)?.cost ?? NO_COST
-  if (node !== null)
-    return { cost: agentCost(costOf(node)), rate: of(node)?.rate ?? null }
+  if (ownOnly) {
+    const root = of(0)
+    return { cost: agentCost(root?.cost ?? NO_COST), rate: root?.rate ?? null }
+  }
   const view = conversationCost(
-    costOf(0),
-    subagents.map((agent) => ({ number: agent.number, profile: agent.profile, cost: costOf(agent.number) })),
-    costOf(null),
+    of(0)?.cost ?? NO_COST,
+    entries.flatMap(({ agent, profile, cost }) => agent ? [{ number: agent, profile: profile ?? null, cost }] : []),
+    of(null)?.cost ?? NO_COST,
   )
   return { cost: view, rate: of(0)?.rate ?? null }
 }

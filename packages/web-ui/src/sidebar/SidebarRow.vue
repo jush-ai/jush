@@ -49,7 +49,7 @@ const emit = defineEmits<{
 const phone = usePhone()
 const shownTitle = computed(() => conversationTitle(props.conversation.title))
 const isPool = computed(() => props.conversation.pool !== undefined)
-const poolRunning = computed(() => isPool.value && isRunning(props.conversation.status))
+const poolRunning = computed(() => props.conversation.pool?.round !== undefined && isRunning(props.conversation.status))
 
 const marks = computed(() => {
   const { pool, device, pinned, scheduled, worktree } = props.conversation

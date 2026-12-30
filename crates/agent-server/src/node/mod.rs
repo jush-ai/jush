@@ -723,7 +723,15 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                 return Ok(TurnAdmission::Local);
             }
             let Some(server) = self.server.upgrade() else { return Err("the server is closing".to_owned()) };
-            if !server.tree(&self.root).is_some_and(|tree| tree.is_subagent()) {
+            let tree = server.tree(&self.root).ok_or_else(|| "the conversation closed".to_owned())?;
+            tree.ensure_role(&server).await?;
+            if !tree.is_subagent() {
+                use jush_agent_session::TurnSource;
+                if matches!(source, TurnSource::User | TurnSource::Wake)
+                    && let Some(coordinator) = server.coordinator()
+                {
+                    coordinator.resume_local(&self.root).await?;
+                }
                 return Ok(TurnAdmission::Local);
             }
             let coordinator = server.coordinator().ok_or_else(|| "the coordinator is gone".to_owned())?;

@@ -83,26 +83,30 @@ pub enum ProfileRefusal {
     Exists,
 }
 
+pub(crate) fn settings_in(connection: &Connection, user: &UserId) -> Result<SubagentSettings, StorageError> {
+    let switches = stored_switches(connection, user)?.unwrap_or_default();
+    let mut statement = connection.prepare_cached(&format!(
+        "SELECT {PROFILE_COLUMNS} FROM subagent_profiles WHERE user_id = ?1 ORDER BY name"
+    ))?;
+    let mut rows = statement.query([user.as_str()])?;
+    let mut profiles = Vec::new();
+    while let Some(row) = rows.next()? {
+        profiles.push(profile_row(row)?);
+    }
+    Ok(SubagentSettings {
+        enabled: switches.enabled,
+        max_live: switches.max_live,
+        max_depth: switches.max_depth,
+        profiles,
+    })
+}
+
 impl ControlService {
     /// `user`'s subagent settings: the switch, the limits, and the profiles
     /// in name order.
     pub async fn subagent_settings(&self, user: UserId) -> Result<SubagentSettings, StorageError> {
         self.call(move |connection, _| {
-            let switches = stored_switches(connection, &user)?.unwrap_or_default();
-            let mut statement = connection.prepare_cached(&format!(
-                "SELECT {PROFILE_COLUMNS} FROM subagent_profiles WHERE user_id = ?1 ORDER BY name"
-            ))?;
-            let mut rows = statement.query([user.as_str()])?;
-            let mut profiles = Vec::new();
-            while let Some(row) = rows.next()? {
-                profiles.push(profile_row(row)?);
-            }
-            Ok(SubagentSettings {
-                enabled: switches.enabled,
-                max_live: switches.max_live,
-                max_depth: switches.max_depth,
-                profiles,
-            })
+            settings_in(connection, &user)
         })
         .await
     }

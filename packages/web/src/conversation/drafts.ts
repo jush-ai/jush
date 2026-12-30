@@ -48,6 +48,8 @@ const remoteSchema = z.object({
 export const OVER_ANY = -1
 
 export const draftSchema = z.object({
+  /** Absent on a local draft and on versions before the server named lifetimes. */
+  lifetime: z.string().optional(),
   messageEdit: messageEditStateSchema.nullable().optional(),
   /** The messages sent and not yet confirmed, in the order they were sent. */
   pendingSends: z.array(
@@ -722,6 +724,7 @@ export async function deleteDraft(
  * the conversation takes it over the record.
  */
 const lastWordsSchema = z.object({
+  lifetime: draftSchema.shape.lifetime,
   composer: z
     .object({
       over: z.number().int().min(OVER_ANY).nullable().default(OVER_ANY),

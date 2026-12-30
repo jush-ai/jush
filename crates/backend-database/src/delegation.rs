@@ -13,6 +13,7 @@
 
 mod legacy;
 mod policy;
+pub mod roles;
 
 pub use policy::{AppendTo, Membership, Stop};
 use policy::{Authority, Conclusion, Current, Report};
@@ -30,6 +31,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use super::StorageError;
 use super::columns::{decode, integer, json, to_json};
 use super::control::ControlService;
+use super::conversation_index::RoleStamp;
 use super::wakes::Handoff;
 use super::subagent_conversations::{
     MEMBERS, ReopenSubagent, SubagentConversationRecord as Member, SubagentOutcome, SubagentSetupUpdate,
@@ -65,7 +67,7 @@ impl Caller {
 }
 
 pub(crate) fn caller(row: &Row<'_>) -> Result<Option<Caller>, StorageError> {
-    if row.get::<_, String>("source")? == "unproven" {
+    if row.get::<_, Option<String>>("source")?.as_deref() == Some("unproven") {
         return Ok(None);
     }
     let Some(id) = row.get::<_, Option<String>>("caller_id")? else {
@@ -95,13 +97,13 @@ pub struct Dispatch {
     pub prompt: QueuedMessage,
 }
 
-/// A session asks to start only after accepting the action. Unlike an
-/// explicit dispatch it does not refresh the member's profile or model.
+/// A new assignment resolves its setup against the observed role. Only
+/// continuations inherit the effective settings of the previous round.
 #[derive(Debug, Clone)]
 pub enum Opening {
-    Dispatch { request: Dispatch, max_live: Option<usize>, update: SubagentSetupUpdate },
-    Direct(TurnId),
-    Wake(TurnId),
+    Dispatch { request: Dispatch, role: RoleStamp, max_live: Option<usize>, update: SubagentSetupUpdate },
+    Direct { input: TurnId, role: RoleStamp, update: SubagentSetupUpdate },
+    Wake { input: TurnId, role: RoleStamp, update: SubagentSetupUpdate },
     Reply { input: TurnId, asked: ReplyAddress },
     AfterFailure { input: TurnId, failed: ReplyAddress },
 }
@@ -130,6 +132,11 @@ impl Operation {
             }),
         }
     }
+}
+
+pub enum Recorded {
+    Dispatch(Receipt),
+    Move,
 }
 
 /// What a repeated call must return, even after the member has moved on.
@@ -161,14 +168,15 @@ fn authority(
     };
     let row = db.query_row(
         &format!("SELECT {HOME_PROJECT},
-                CASE WHEN sc.conversation_id IS NULL THEN c.id ELSE sc.root_conversation_id END,
-                p.pool_workflow_id, sc.workflow_id, j.reply_generation
+                CASE WHEN sc.conversation_id IS NULL THEN c.id ELSE sc.private_root END,
+                p.pool_workflow_id, sc.effective_workflow_id, j.reply_generation
            FROM conversations c
            LEFT JOIN running_jobs j ON j.job_id = ?1 AND j.conversation_id = c.id
-           LEFT JOIN subagent_conversations sc ON sc.conversation_id = c.id
+           LEFT JOIN members sc ON sc.conversation_id = c.id
            LEFT JOIN projects p ON p.id = {HOME_PROJECT} AND p.deleted_at IS NULL
           WHERE c.id = ?2 AND c.archived_at IS NULL AND sc.round IS ?3
-            AND (?1 IS NULL OR (j.delegation = 'current' AND j.round IS ?3 AND sc.ended_at IS NULL))
+            AND (?1 IS NULL OR (j.delegation = 'current' AND j.round IS ?3 AND sc.ended_at IS NULL
+                 AND (sc.conversation_id IS NULL OR sc.started_at IS NOT NULL)))
             AND (?4 IS NULL OR c.user_id = ?4)"),
         params![job, caller.conversation.as_str(), caller.round.map(integer), owner.map(UserId::as_str)],
         |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?,
@@ -187,6 +195,7 @@ fn authority(
 struct Address {
     owner: UserId,
     membership: Option<Membership>,
+    generation: u64,
 }
 
 /// A requested reply can open a round only where the same member could
@@ -194,11 +203,12 @@ struct Address {
 /// owns its members even if that conversation has gone away.
 fn address_in(db: &Connection, id: &ConversationId) -> Result<Option<Address>, StorageError> {
     let mut stmt = db.prepare_cached(
-        "SELECT c.user_id, sc.conversation_id IS NOT NULL, sc.project_id, p.pool_workflow_id, sc.workflow_id
-           FROM conversations c LEFT JOIN subagent_conversations sc ON sc.conversation_id = c.id
-           LEFT JOIN projects p ON p.id = sc.project_id LEFT JOIN conversations root ON root.id = sc.root_conversation_id
+        "SELECT c.user_id, sc.conversation_id IS NOT NULL, sc.project_id, p.pool_workflow_id, sc.effective_workflow_id,
+                sc.enrolled, cr.reply_generation
+           FROM conversations c JOIN conversation_roles cr ON cr.conversation_id = c.id LEFT JOIN members sc ON sc.conversation_id = c.id
+           LEFT JOIN projects p ON p.id = sc.project_id LEFT JOIN conversations root ON root.id = sc.private_root
           WHERE c.id = ?1 AND c.archived_at IS NULL AND p.deleted_at IS NULL
-            AND (sc.conversation_id IS NULL OR p.pool_workflow_id IS NOT NULL
+            AND (sc.conversation_id IS NULL OR sc.enrolled
                  OR (root.id IS NOT NULL AND root.archived_at IS NULL))")?;
     let mut rows = stmt.query([id.as_str()])?;
     let Some(row) = rows.next()? else { return Ok(None) };
@@ -209,9 +219,10 @@ fn address_in(db: &Connection, id: &ConversationId) -> Result<Option<Address>, S
         if policy::displaced(pool.as_deref(), workflow.as_deref()) { return Ok(None) }
         let project = row.get::<_, Option<String>>(2)?
             .map(|id| decode("projects", "id", ProjectId::try_from(id))).transpose()?;
-        Some(Membership::of_pool(&project.zip(pool)))
+        Some(if row.get("enrolled")? { Membership::of_pool(&project.zip(pool)) } else { Membership::Private })
     } else { None };
-    Ok(Some(Address { owner, membership }))
+    let generation = decode("conversation_roles", "reply_generation", u64::try_from(row.get::<_, i64>(6)?))?;
+    Ok(Some(Address { owner, membership, generation }))
 }
 
 /// A queued answer can outlive the source and its request. A member that
@@ -219,7 +230,7 @@ fn address_in(db: &Connection, id: &ConversationId) -> Result<Option<Address>, S
 fn reply_scope_in(db: &Connection, sender: &ConversationId, user: Option<&UserId>) -> Result<ReplyScope, StorageError> {
     let Some(address) = address_in(db, sender)? else { return Ok(ReplyScope::Closed) };
     if user.is_some_and(|user| *user != address.owner) { return Ok(ReplyScope::Closed) }
-    if address.membership.is_none() { return Ok(ReplyScope::Conversation) }
+    if address.membership.is_none() { return Ok(ReplyScope::Conversation(address.generation)) }
     Ok(subagent_by_id_in(db, sender)?.map_or(ReplyScope::Closed, |member| member.replies()))
 }
 
@@ -232,7 +243,8 @@ impl Assignments<'_> {
 pub(crate) fn can_request_reply(
     db: &Connection, conversation: &ConversationId, asked: ReplyAddress, job: &str,
 ) -> Result<bool, StorageError> {
-    let caller = Caller { conversation: conversation.clone(), round: Some(asked.round), origin: None };
+    let Some(address) = address_in(db, conversation)? else { return Ok(false) };
+    let caller = Caller { conversation: conversation.clone(), round: address.membership.map(|_| asked.round), origin: None };
     let Some(job) = authority(db, &caller, AuthorityFor::Command(job), None)? else { return Ok(false) };
     Ok(job.reply_generation == Some(asked.generation)
         && reply_scope_in(db, conversation, None)?.accepts(Some(asked)))
@@ -287,7 +299,7 @@ impl ControlService {
         self.call(|db, _| {
             let mut query = db.prepare(
                 "SELECT DISTINCT user_id FROM conversations WHERE id IN (
-                    SELECT conversation_id FROM subagent_conversations WHERE ended_at IS NULL
+                    SELECT conversation_id FROM subagent_conversations WHERE started_at IS NOT NULL AND ended_at IS NULL
                     UNION SELECT sender_id FROM pending_wakes WHERE notice IS NOT NULL)"
             )?;
             let mut rows = query.query([])?;
@@ -312,7 +324,7 @@ impl Assignments<'_> {
     pub async fn failed_member(&self, id: ConversationId, failed: ReplyAddress) -> Result<Option<Member>, StorageError> {
         self.0.read(move |db, _| {
             let Some(member) = subagent_by_id_in(db, &id)? else { return Ok(None) };
-            let Some(Address { owner, membership: Some(scope) }) = address_in(db, &id)? else { return Ok(None) };
+            let Some(Address { owner, membership: Some(scope), .. }) = address_in(db, &id)? else { return Ok(None) };
             Ok(may_resume(db, &member, failed, &scope, &owner)?.then_some(member))
         }).await
     }
@@ -328,18 +340,21 @@ impl Assignments<'_> {
         }).await
     }
 
-    pub async fn dispatch_receipt(&self, invocation: Invocation) -> Result<Option<Receipt>, StorageError> {
+    pub async fn dispatch_receipt(&self, invocation: Invocation) -> Result<Option<Recorded>, StorageError> {
         self.0.call(move |db, _| {
             db.query_row(
                 "SELECT target_id, number, operation, target_round FROM delegation_receipts WHERE job_id = ?1 AND invocation_id = ?2",
                 params![invocation.job, invocation.id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?)),
-            ).optional()?.map(|(target, number, operation, round)| Ok(Receipt {
-                target: decode("delegation_receipts", "target_id", ConversationId::try_from(target))?,
-                number: decode("delegation_receipts", "number", u64::try_from(number))?,
-                operation: Operation::parse(&operation)?,
-                target_round: round.map(|n| decode("delegation_receipts", "target_round", u64::try_from(n))).transpose()?,
-            })).transpose()
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?)),
+            ).optional()?.map(|(target, number, operation, round)| {
+                let Some(number) = number else { return Ok(Recorded::Move) };
+                Ok(Recorded::Dispatch(Receipt {
+                    target: decode("delegation_receipts", "target_id", ConversationId::try_from(target))?,
+                    number: decode("delegation_receipts", "number", u64::try_from(number))?,
+                    operation: Operation::parse(&operation)?,
+                    target_round: round.map(|n| decode("delegation_receipts", "target_round", u64::try_from(n))).transpose()?,
+                }))
+            }).transpose()
         }).await
     }
 
@@ -415,15 +430,15 @@ pub(crate) fn at_limit(
 ) -> Result<Option<(usize, usize)>, StorageError> {
     let Some(limit) = limit else { return Ok(None) };
     let live: i64 = db.query_row(
-        "SELECT COUNT(*) FROM subagent_conversations sc JOIN conversations c ON c.id = sc.conversation_id
-         WHERE c.user_id = ?1 AND sc.ended_at IS NULL", [owner.as_str()], |row| row.get(0),
+        "SELECT COUNT(*) FROM members sc JOIN conversations c ON c.id = sc.conversation_id
+         WHERE c.user_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL", [owner.as_str()], |row| row.get(0),
     )?;
     let live = decode("subagent_conversations", "count", usize::try_from(live))?;
     Ok((live >= limit).then_some((live, limit)))
 }
 
 pub(crate) fn record_dispatch(
-    db: &Connection, id: &ConversationId, round: u64, number: u64, dispatch: &Dispatch,
+    db: &Connection, id: &ConversationId, round: u64, number: u64, dispatch: &Dispatch, operation: &str,
 ) -> Result<(), StorageError> {
     let caller = &dispatch.caller;
     db.execute(
@@ -432,7 +447,7 @@ pub(crate) fn record_dispatch(
         params![id.as_str(), integer(round), caller.conversation.as_str(), caller.round.map(integer),
                 caller.origin.as_ref().map(BlockId::as_str), dispatch.prompt.id.as_str(), to_json(&dispatch.prompt)],
     )?;
-    remember(db, &dispatch.invocation, id, number, if round == 1 { "spawn" } else { "reopen" })
+    remember(db, &dispatch.invocation, id, number, operation)
 }
 
 /// A reply can cross rounds of an assignment. A timer belongs to one
@@ -440,7 +455,7 @@ pub(crate) fn record_dispatch(
 fn may_resume(
     db: &Connection, member: &Member, failed: ReplyAddress, scope: &Membership, owner: &UserId,
 ) -> Result<bool, StorageError> {
-    if member.unproven || member.reply_address() != failed
+    if member.started_at.is_none() || member.unproven || member.reply_address() != failed
         || !matches!(member.outcome, None | Some(SubagentOutcome::Error))
     {
         return Ok(false);
@@ -463,12 +478,12 @@ pub(crate) fn open_in(
 ) -> Result<Option<ReopenSubagent>, StorageError> {
     let id = &previous.conversation_id;
     let round = previous.round + 1;
-    let Some(Address { owner, membership: Some(membership) }) = address_in(db, id)? else {
+    let Some(Address { owner, membership: Some(membership), .. }) = address_in(db, id)? else {
         return Ok(Some(ReopenSubagent::PoolChanged));
     };
     match opening {
-        Opening::Dispatch { request, max_live, .. } => {
-            if request.scope != membership { return Ok(Some(ReopenSubagent::PoolChanged)) }
+        Opening::Dispatch { request, role, max_live, .. } => {
+            if *role != previous.role || request.scope != membership { return Ok(Some(ReopenSubagent::PoolChanged)) }
             let job = authority(db, &request.caller, AuthorityFor::Command(&request.invocation.job), Some(&owner))?;
             if !job.is_some_and(|job| job.can_direct(&membership, &request.caller, previous)) {
                 return Ok(Some(ReopenSubagent::CallerUnavailable));
@@ -476,9 +491,9 @@ pub(crate) fn open_in(
             if let Some((_, limit)) = at_limit(db, &owner, *max_live)? {
                 return Ok(Some(ReopenSubagent::LimitReached { limit }));
             }
-            record_dispatch(db, id, round, previous.number, request)?;
+            record_dispatch(db, id, round, previous.number, request, "reopen")?;
         }
-        Opening::Direct(input) | Opening::Wake(input) | Opening::Reply { input, .. }
+        Opening::Direct { input, .. } | Opening::Wake { input, .. } | Opening::Reply { input, .. }
         | Opening::AfterFailure { input, .. } => {
             let (source, caller) = match opening {
                 Opening::AfterFailure { failed, .. } => {
@@ -490,7 +505,10 @@ pub(crate) fn open_in(
                 Opening::Reply { asked, .. } if !previous.replies().accepts(Some(*asked)) => {
                     return Ok(Some(ReopenSubagent::NotEnded));
                 }
-                Opening::Direct(_) => ("direct", None),
+                Opening::Direct { role, .. } | Opening::Wake { role, .. } if *role != previous.role => {
+                    return Ok(Some(ReopenSubagent::PoolChanged));
+                }
+                Opening::Direct { .. } => ("direct", None),
                 _ => ("wake", membership.wake_caller(previous)),
             };
             let caller = caller.as_ref();
@@ -512,7 +530,7 @@ pub(crate) fn release_chain(db: &Connection, previous: RoundId) -> Result<(), St
     let mut next = Some(previous);
     let mut remove = db.prepare_cached(
         "DELETE FROM subagent_rounds WHERE conversation_id = ?1 AND round = ?2 AND source != 'unproven'
-           AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = ?1 AND round = ?2)
+           AND NOT EXISTS (SELECT 1 FROM members WHERE conversation_id = ?1 AND round = ?2 AND started_at IS NOT NULL)
            AND NOT EXISTS (SELECT 1 FROM subagent_rounds WHERE caller_id = ?1 AND caller_round = ?2)
          RETURNING source, caller_id, caller_round, origin")?;
     while let Some(id) = next {
@@ -530,9 +548,9 @@ pub(crate) fn deleting(
 ) -> Result<(), StorageError> {
     let mut query = tx.prepare_cached(
         "SELECT sender_id FROM pending_wakes WHERE recipient_id = ?1 AND report IN ('prepare', 'ready')
-         UNION ALL SELECT sc.root_conversation_id FROM subagent_conversations sc
-           WHERE sc.conversation_id = ?1 AND sc.ended_at IS NULL AND sc.root_conversation_id IS NOT NULL
-         UNION ALL SELECT r.caller_id FROM subagent_rounds r JOIN subagent_conversations sc USING (conversation_id, round)
+         UNION ALL SELECT sc.root_conversation_id FROM members sc
+           WHERE sc.conversation_id = ?1 AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL AND sc.root_conversation_id IS NOT NULL
+         UNION ALL SELECT r.caller_id FROM subagent_rounds r JOIN members sc USING (conversation_id, round)
            WHERE r.conversation_id = ?1 AND r.caller_id IS NOT NULL AND r.source != 'unproven' AND sc.ended_at IS NULL")?;
     for row in query.query_map([id.as_str()], |row| row.get::<_, String>(0))? {
         released.insert(decode("conversations", "id", ConversationId::try_from(row?))?);
@@ -571,8 +589,8 @@ pub struct Closed {
 fn waiting(db: &Connection, id: &RoundId) -> Result<bool, StorageError> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM subagent_rounds r
-            JOIN subagent_conversations sc USING (conversation_id, round)
-            WHERE r.caller_id = ?1 AND r.caller_round = ?2 AND r.source != 'unproven' AND sc.ended_at IS NULL)
+            JOIN members sc USING (conversation_id, round)
+            WHERE r.caller_id = ?1 AND r.caller_round = ?2 AND r.source != 'unproven' AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL)
          OR EXISTS(SELECT 1 FROM pending_wakes WHERE sender_id = ?1 AND sender_round = ?2
                      AND report IN ('prepare', 'ready'))",
         params![id.conversation.as_str(), integer(id.round)], |row| row.get(0),
@@ -584,10 +602,9 @@ impl ControlService {
         self.call(move |db, _| {
             Ok(db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pending_wakes w
-                   JOIN subagent_conversations sc ON sc.conversation_id = w.recipient_id
-                   LEFT JOIN projects p ON p.id = sc.project_id AND p.deleted_at IS NULL
+                   JOIN members sc ON sc.conversation_id = w.recipient_id
                   WHERE w.sender_id = ?1 AND w.sender_round IS NULL AND w.report IN ('prepare', 'ready')
-                    AND (p.pool_workflow_id IS NULL OR p.pool_workflow_id IS NOT sc.workflow_id))",
+                    AND NOT sc.enrolled)",
                 [root.as_str()], |row| row.get(0),
             )?)
         }).await
@@ -705,12 +722,10 @@ fn include_descendants(tx: &Transaction<'_>, work: &mut Vec<Conclusion>) -> Resu
     let mut index = 0;
     while let Some(close) = work.get(index) {
         let mut children = tx.prepare_cached(
-            "SELECT child.conversation_id, child.round FROM subagent_conversations parent
-               JOIN subagent_conversations child ON child.private_parent_id = parent.conversation_id
+            "SELECT child.conversation_id, child.round FROM members parent
+               JOIN members child ON child.private_parent_id = parent.conversation_id
               WHERE parent.conversation_id = ?1 AND parent.round = ?2 AND parent.ended_at IS NULL
-                AND child.ended_at IS NULL AND NOT EXISTS (
-                    SELECT 1 FROM projects p WHERE p.id = child.project_id AND p.deleted_at IS NULL
-                      AND p.pool_workflow_id = child.workflow_id)")?;
+                AND child.started_at IS NOT NULL AND child.ended_at IS NULL AND NOT child.enrolled")?;
         let mut rows = children.query(params![close.id.conversation.as_str(), integer(close.id.round)])?;
         while let Some(row) = rows.next()? {
             let id = RoundId {
@@ -735,13 +750,15 @@ fn close_in(
         if check_waits && waiting(tx, &id)? { continue }
         let changed = tx.execute(
             "UPDATE subagent_conversations SET ended_at = ?3, outcome = ?4, error = ?5
-               WHERE conversation_id = ?1 AND round = ?2 AND ended_at IS NULL",
+               WHERE conversation_id = ?1 AND started_at IS NOT NULL AND ended_at IS NULL
+                 AND EXISTS (SELECT 1 FROM conversation_roles WHERE conversation_id = ?1 AND round = ?2)",
             params![id.conversation.as_str(), integer(id.round), now.as_millisecond(), outcome.as_str(), error],
         )?;
         if changed == 0 {
             continue;
         }
         if outcome == SubagentOutcome::Aborted {
+            tx.execute("UPDATE conversation_roles SET stopped = 1 WHERE conversation_id = ?1", [id.conversation.as_str()])?;
             super::wakes::revoke_replies(tx, &id.conversation, "stopped")?;
             super::schedules::hold_calls_in(tx, &id.conversation)?;
         }
@@ -773,8 +790,8 @@ fn close_in(
 
 fn current(db: &Connection, id: &ConversationId) -> Result<Option<Current>, StorageError> {
     let row: Option<(Option<i64>, bool)> = db.query_row(
-        "SELECT sc.round, sc.ended_at IS NULL FROM conversations c
-           LEFT JOIN subagent_conversations sc ON sc.conversation_id = c.id
+        "SELECT sc.round, sc.conversation_id IS NULL OR (sc.started_at IS NOT NULL AND sc.ended_at IS NULL) FROM conversations c
+           LEFT JOIN members sc ON sc.conversation_id = c.id
           WHERE c.id = ?1 AND c.archived_at IS NULL", [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     row.map(|(round, running)| Ok(Current {
@@ -806,7 +823,7 @@ pub(crate) fn report_in(
         None => return Ok(None),
     };
     let notice = AgentMessage {
-        id: CompletionId { child: child.clone(), round: ended.round }.block_id(),
+        id: CompletionId { lifetime: Some(ended.role.lifetime.clone()), child: child.clone(), round: ended.round }.block_id(),
         sender: Some(Sender {
             id: child, number: ended.number, description: title, round: ended.round, conversation: None,
         }),
@@ -825,7 +842,7 @@ pub(crate) fn report_in(
     )?;
     Ok(Some(Handoff {
         child: ended.conversation_id.clone(), message: notice.id, to: to.conversation, round: to.round,
-        pool: ended.project_id.clone().zip(ended.workflow_id.clone()),
+        enrolled: ended.enrolled,
     }))
 }
 
@@ -834,31 +851,31 @@ pub(crate) fn report_in(
 pub struct ScopeChange {
     pub stopped: Vec<Closed>,
     pub withdrawn: Vec<(ConversationId, BlockId)>,
+    pub returned: Vec<ConversationId>,
 }
 
 /// Called in the project transaction, before changing the workflow. A job
 /// of an old scope cannot delegate after a switch away and back. Work already
 /// on the destination workflow survives enabling its pool.
 pub(crate) fn change_scope(
-    tx: &Transaction<'_>, project: &ProjectId, destination: Option<&str>, now: Timestamp,
+    tx: &Transaction<'_>, project: &ProjectId, destination: Option<&str>, deleting: bool, now: Timestamp,
 ) -> Result<ScopeChange, StorageError> {
-    tx.execute(
-        &format!("UPDATE running_jobs SET delegation = 'expired' WHERE delegation = 'current' AND EXISTS (
-          SELECT 1 FROM conversations c LEFT JOIN subagent_conversations sc ON sc.conversation_id = c.id
-           WHERE c.id = running_jobs.conversation_id AND {HOME_PROJECT} = ?1
-             AND (?2 IS NULL OR CASE WHEN sc.conversation_id IS NOT NULL THEN sc.workflow_id
-                    ELSE COALESCE((SELECT pool_workflow_id FROM projects WHERE id = ?1), c.workflow_id) END IS NOT ?2))"),
-        params![project.as_str(), destination],
-    )?;
-    let mut withdrawal = tx.prepare_cached(
+    // A close affects enrolled workers only. A different workflow also
+    // displaces incompatible private work. Project deletion retires both.
+    const LEAVING: &str = "sc.project_id = ?1 AND (?3 OR CASE WHEN ?2 IS NULL THEN sc.enrolled
+        ELSE sc.effective_workflow_id IS NOT ?2 END)";
+    let args = params![project.as_str(), destination, deleting];
+    tx.execute(&format!("UPDATE running_jobs SET delegation = 'expired' WHERE delegation = 'current' AND EXISTS (
+          SELECT 1 FROM conversations c LEFT JOIN members sc ON sc.conversation_id = c.id
+           WHERE c.id = running_jobs.conversation_id AND (({LEAVING}) OR (sc.conversation_id IS NULL
+             AND c.target_project_id = ?1 AND (?3 OR ?2 IS NULL OR
+               COALESCE((SELECT pool_workflow_id FROM projects WHERE id = ?1), c.workflow_id) IS NOT ?2))))"), args)?;
+    let mut withdrawal = tx.prepare_cached(&format!(
         "DELETE FROM pending_wakes WHERE recipient_id IN (
-           SELECT conversation_id FROM subagent_conversations WHERE project_id = ?1 AND ended_at IS NULL
-             AND (?2 IS NULL OR workflow_id IS NOT ?2))
-           OR (wake_kind = 'subagent' AND recipient_id IN (
-           SELECT conversation_id FROM subagent_conversations WHERE project_id = ?1
-             AND (?2 IS NULL OR workflow_id IS NOT ?2)))
-         RETURNING sender_id, message_id, report")?;
-    let mut rows = withdrawal.query(params![project.as_str(), destination])?;
+           SELECT sc.conversation_id FROM members sc WHERE {LEAVING}
+             AND (pending_wakes.wake_kind = 'subagent' OR (sc.started_at IS NOT NULL AND sc.ended_at IS NULL)))
+         RETURNING sender_id, message_id, report"))?;
+    let mut rows = withdrawal.query(args)?;
     let mut withdrawn = Vec::new();
     while let Some(row) = rows.next()? {
         if matches!(row.get::<_, Option<String>>(2)?.as_deref(), Some("prepare" | "ready")) {
@@ -868,14 +885,14 @@ pub(crate) fn change_scope(
             ));
         }
     }
-    let mut stmt = tx.prepare_cached(&format!(
-        "SELECT * FROM {MEMBERS} WHERE project_id = ?1 AND ended_at IS NULL AND (?2 IS NULL OR workflow_id IS NOT ?2)"))?;
-    let mut rows = stmt.query(params![project.as_str(), destination])?;
-    // The workflow already selected the entire batch and withdrew its
-    // wakes. Expanding private descendants here could stop a survivor.
+    let mut stmt = tx.prepare_cached(&format!("SELECT * FROM {MEMBERS} sc WHERE {LEAVING}
+        AND sc.started_at IS NOT NULL AND sc.ended_at IS NULL"))?;
+    let mut rows = stmt.query(args)?;
     let mut ends = Vec::new();
     while let Some(row) = rows.next()? {
         ends.push(Conclusion::abort(subagent_row(row)?.id(), Report::Silent));
     }
-    Ok(ScopeChange { stopped: close_in(tx, ends, now)?, withdrawn })
+    let stopped = close_in(tx, ends, now)?;
+    let returned = roles::switch_pool(tx, project, destination, now)?;
+    Ok(ScopeChange { stopped, withdrawn, returned })
 }

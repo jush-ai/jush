@@ -306,7 +306,7 @@ async fn sender_of<A>(
     };
     Ok(Sender {
         sending: sending.id.clone(), agent, job: call.invocation.job_id.clone(),
-        reply_generation: sending.subagent.as_ref().map(|member| member.reply_generation),
+        reply_generation: sending.role.reply_generation,
         origin: tree.root().session().call_block(&caller.tool_use_id),
     })
 }
@@ -316,7 +316,7 @@ struct Sender {
     sending: ConversationId,
     agent: AgentSender,
     job: String,
-    reply_generation: Option<u64>,
+    reply_generation: u64,
     origin: Option<BlockId>,
 }
 
@@ -325,17 +325,13 @@ impl Sender {
         self.agent.conversation.as_ref().is_some_and(|conversation| conversation.wakes)
     }
 
-    fn assignment(&self) -> Option<jush_agent_store::ReplyAddress> {
-        Some(jush_agent_store::ReplyAddress { round: self.agent.round, generation: self.reply_generation? })
+    fn address(&self) -> jush_agent_store::ReplyAddress {
+        jush_agent_store::ReplyAddress { round: self.agent.round, generation: self.reply_generation }
     }
 
     fn wake_note(&self) -> &'static str {
         if !self.asks_for_reply() { return "" }
-        if self.assignment().is_some() {
-            " This agent wakes when that work ends, unless stopped or reassigned."
-        } else {
-            " This agent wakes when the work the message starts there ends."
-        }
+        " This agent wakes when that work ends, unless stopped or reassigned."
     }
 }
 
@@ -525,7 +521,7 @@ async fn deliver(shard: &Shard, sender: &Sender, to: &ConversationId, content: &
             recipient_node: (receipt.node != root_of(to)).then(|| receipt.node.clone()),
             sender: sender.sending.clone(),
             sender_node: sender.agent.id.clone(),
-            reply_to: sender.assignment(),
+            reply_to: Some(sender.address()),
             state: WakeState::Waiting,
         };
         let kept = shard.services().control.keep_wake(wake.clone(), sender.job.clone())
@@ -700,10 +696,22 @@ async fn place_of(shard: &Shard, starting: &ConversationRecord) -> Result<Conver
     })
 }
 
+async fn moving_agent<A>(shard: &Shard, call: &Call<A>) -> Result<Option<ConversationRecord>, RpcError> {
+    let Some(job) = &call.invocation.caller else { return Ok(None) };
+    let id = conversation_of(&call.invocation)?;
+    if job.turn.is_none() || job.node != root_of(&id) { return Ok(None) }
+    shard.moving_agent(&id).await.map_err(failed)
+}
+
 /// A project as `jush conversation projects` lists it.
 #[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 struct ListedProject {
     id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workflow: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pool_ref: Option<String>,
     name: String,
     /// The name of the workspace it is in.
     workspace: String,
@@ -721,9 +729,14 @@ async fn projects(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result
         .await
         .map_err(failed)?;
     let workspaces = shard.services().control.workspaces(shard.user().clone()).await.map_err(failed)?;
+    let actor = moving_agent(&shard, &call).await?;
+    let home = actor.as_ref().and_then(jush_backend_database::delegation::roles::home_project);
     let mut projects = Vec::new();
     for project in &kept {
+        let pool_ref = project.pool_ref().filter(|_| home == Some(&project.id));
         projects.push(ListedProject {
+            workflow: pool_ref.as_ref().and(project.pool_workflow_id.clone()),
+            pool_ref,
             id: project.id.to_string(),
             name: project.name.clone(),
             workspace: workspace_name(&workspaces, &project.workspace),
@@ -736,7 +749,7 @@ async fn projects(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result
         port.stdout(text + "\n").await?;
         return Ok(0);
     }
-    let mut table = Table::new(["id", "workspace", "device", "directory", "name"]);
+    let mut table = Table::new(["id", "workspace", "device", "directory", "name", "workflow", "poolRef"]);
     for project in &projects {
         table.row([
             project.id.as_str(),
@@ -744,6 +757,8 @@ async fn projects(shard: Rc<Shard>, call: Call<NoArgs>, port: RpcPort) -> Result
             project.device.as_str(),
             project.directory.as_str(),
             project.name.as_str(),
+            project.workflow.as_deref().unwrap_or_default(),
+            project.pool_ref.as_deref().unwrap_or_default(),
         ]);
     }
     port.stdout(table.render()).await?;
@@ -772,6 +787,8 @@ struct ListArgs {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct ListedConversation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_ref: Option<String>,
     id: ConversationId,
     /// Null while it has none.
     title: Option<String>,
@@ -793,6 +810,7 @@ const LISTED_PER_PAGE: usize = 20;
 async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u8, RpcError> {
     let services = shard.services();
     let only_archived = call.args.archived == Some(true);
+    let actor = moving_agent(&shard, &call).await?;
     let filter_project = if let Some(project_id) = call.args.project_id.clone() {
         Some(project_id)
     } else if call.args.project == Some(true) {
@@ -868,7 +886,11 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
             },
             _ => None,
         };
+        let move_ref = actor.as_ref().filter(|caller| caller.id != record.id
+            && jush_backend_database::delegation::roles::eligible(caller, &record))
+            .map(|_| record.role.reference(&record.id));
         listed.push(ListedConversation {
+            move_ref,
             id: record.id.clone(),
             title: record.title.clone(),
             workspace: workspace_name(&workspaces, &record.workspace),
@@ -902,7 +924,7 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
         port.stdout(text + "\n").await?;
         return Ok(0);
     }
-    let mut table = Table::new(["id", "title", "workspace", "project", "status", "archived", "changed"]);
+    let mut table = Table::new(["id", "title", "workspace", "project", "status", "archived", "changed", "moveRef"]);
     for conversation in &listed {
         table.row::<Cell>([
             conversation.id.as_str().into(),
@@ -912,6 +934,7 @@ async fn list(shard: Rc<Shard>, call: Call<ListArgs>, port: RpcPort) -> Result<u
             status_name(conversation.status).into(),
             conversation.archived_at.into(),
             conversation.changed_at.into(),
+            conversation.move_ref.as_deref().into(),
         ]);
     }
     port.stdout(table.render()).await?;

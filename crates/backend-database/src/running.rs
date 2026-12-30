@@ -399,14 +399,16 @@ impl ControlService {
     /// put a sent job back in the waiting state or change its assignment.
     pub async fn record_running_job(
         &self, job: String, command: CommandId, device: DeviceId,
-        conversation: ConversationId, dispatch: JobDispatch,
+        conversation: ConversationId, dispatch: JobDispatch, shell_turn: Option<TurnId>,
     ) -> Result<(), StorageError> {
         self.call(move |db, _| {
             db.execute(
-                "INSERT INTO running_jobs (job_id, device_id, conversation_id, dispatch, round, command_id, reply_generation)
-                 SELECT ?1, ?2, ?3, ?4, sc.round, ?5, sc.reply_generation FROM (SELECT 1)
-                   LEFT JOIN subagent_conversations sc ON sc.conversation_id = ?3 AND sc.ended_at IS NULL",
-                params![job, device.as_str(), conversation.as_str(), to_json(&dispatch), command.as_str()],
+                "INSERT INTO running_jobs (job_id, device_id, conversation_id, dispatch, round, command_id, reply_generation, shell_turn)
+                 SELECT ?1, ?2, ?3, ?4, CASE WHEN sc.started_at IS NOT NULL AND sc.ended_at IS NULL THEN cr.round END,
+                        ?5, cr.reply_generation, ?6 FROM conversation_roles cr
+                   LEFT JOIN subagent_conversations sc ON sc.conversation_id = cr.conversation_id
+                  WHERE cr.conversation_id = ?3",
+                params![job, device.as_str(), conversation.as_str(), to_json(&dispatch), command.as_str(), shell_turn.as_ref().map(TurnId::as_str)],
             )?;
             Ok(())
         }).await

@@ -12,6 +12,8 @@ use super::Shard;
 /// Why a workspace's deletion was refused.
 #[derive(Debug, thiserror::Error)]
 pub enum WorkspaceRefusal {
+    #[error(transparent)]
+    Conversation(#[from] jush_backend_database::deletions::DeleteRefusal),
     #[error("No such workspace")]
     NotFound,
     /// It is the user's last workspace, which stays.

@@ -282,10 +282,9 @@ impl Shard {
         let Ok(live) = self.services().control.live_subagents_for_user(self.user().clone()).await else {
             return;
         };
-        // A pool worker can outlive its original root. It then follows its
-        // own workflow, just as it does on a change of the workflow file.
+        // A loan follows its own workflow, not the dormant home.
         let roots: HashSet<_> = live.into_iter()
-            .map(|sub| sub.root_conversation_id.unwrap_or(sub.conversation_id))
+            .map(|sub| sub.private_root.unwrap_or(sub.conversation_id))
             .collect();
         for root in roots {
             self.request_refresh(Refresh::Family(root));
