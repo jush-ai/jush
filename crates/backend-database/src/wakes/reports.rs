@@ -239,7 +239,7 @@ impl Assignments<'_> {
             let waiting: bool = tx.query_row(&format!(
                 "SELECT EXISTS(SELECT 1 FROM pending_wakes w
                    JOIN conversations c ON c.id = w.sender_id
-                   LEFT JOIN members sc ON sc.conversation_id = w.sender_id
+                   LEFT JOIN members sc ON sc.conversation_id = ?3
                   WHERE {ADDRESSED} AND c.archived_at IS NULL AND sc.round IS w.sender_round AND sc.ended_at IS NULL)"),
                 address.key(), |row| row.get(0),
             )?;

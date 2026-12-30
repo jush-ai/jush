@@ -133,7 +133,7 @@ fn candidates(db: &Connection) -> Result<Option<HashMap<ConversationId, Vec<Chec
            JOIN conversations child ON child.id = s.conversation_id
            JOIN conversations candidate ON candidate.id IN (s.root_conversation_id, old.caller_id)
                 AND candidate.user_id = child.user_id AND candidate.id != child.id
-           LEFT JOIN members parent ON parent.conversation_id = candidate.id
+           LEFT JOIN subagent_conversations parent ON parent.conversation_id = candidate.id
           WHERE old.source = 'unproven' AND old.round > 1 AND (home OR (wake AND site IS NOT NULL))")?;
     let mut rows = query.query([])?;
     let mut groups = HashMap::<_, Vec<_>>::new();

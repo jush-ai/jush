@@ -23,13 +23,16 @@ pub(crate) const MEMBERS: &str = "(SELECT sc.*, r.caller_id, r.caller_round, r.o
     FROM members sc LEFT JOIN subagent_rounds r ON r.conversation_id = sc.conversation_id
       AND sc.started_at IS NOT NULL AND r.round = sc.round)";
 
-/// Archive and restore follow private links only, not a shared worker's
-/// dormant home or a private team behind it.
+/// An enrollment cuts off the worker and its private team. The starting
+/// point can be a middle member, so queries that require an actual root
+/// also check `private_root` on the matching rows. Both cross joins keep
+/// the branch first: a large family elsewhere can otherwise make SQLite
+/// scan all members at each step instead of using the parent index.
 pub(crate) const OWN_SUBAGENTS: &str = "WITH RECURSIVE branch(id) AS (
-    SELECT ?1 UNION SELECT m.conversation_id FROM members m JOIN branch b ON m.private_parent_id = b.id
-      WHERE NOT m.enrolled
-  ) SELECT sc.conversation_id FROM subagent_conversations sc JOIN branch b ON sc.conversation_id = b.id
-    WHERE sc.conversation_id != ?1";
+    SELECT ?1 UNION SELECT m.conversation_id FROM branch b CROSS JOIN members m
+      WHERE m.private_parent_id = b.id AND NOT m.enrolled
+  ) SELECT sc.conversation_id FROM branch b CROSS JOIN subagent_conversations sc
+    WHERE sc.conversation_id = b.id AND sc.conversation_id != ?1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeKind {
@@ -746,7 +749,9 @@ impl ControlService {
         root_id: ConversationId,
     ) -> Result<Vec<ListedSubagent>, StorageError> {
         self.call(move |connection, _| {
-            listed_in(connection, "sc.private_root = ?1 AND NOT sc.enrolled ORDER BY sc.number", [root_id.as_str()])
+            listed_in(connection, &format!(
+                "sc.conversation_id IN ({OWN_SUBAGENTS}) AND sc.private_root = ?1 ORDER BY sc.number"
+            ), [root_id.as_str()])
         })
         .await
     }
@@ -754,8 +759,10 @@ impl ControlService {
     /// Whether any subagent, running or ended, originates from `root_id`.
     pub async fn root_has_subagents(&self, root_id: ConversationId) -> Result<bool, StorageError> {
         self.call(move |connection, _| {
+            // Every nonempty private branch has a direct child.
             Ok(connection
-                .prepare_cached("SELECT EXISTS (SELECT 1 FROM members WHERE private_root = ?1 AND NOT enrolled)")?
+                .prepare_cached("SELECT EXISTS (SELECT 1 FROM members
+                    WHERE private_parent_id = ?1 AND NOT enrolled AND private_root = ?1)")?
                 .query_row([root_id.as_str()], |row| row.get(0))?)
         })
         .await
@@ -843,10 +850,13 @@ impl ControlService {
         number: u64,
     ) -> Result<Option<(SubagentConversationRecord, ConversationRecord)>, StorageError> {
         self.call(move |connection, _| {
+            // Enrollment can separate a private root from the root that
+            // assigned the number. Check the numbered candidates rather
+            // than enumerating the whole branch to look up one member.
             let Some(sub) = connection
                 .prepare_cached(&format!(
                     "SELECT * FROM {MEMBERS}
-                     WHERE private_root = ?1 AND NOT enrolled AND number = ?2"
+                     WHERE number = ?2 AND NOT enrolled AND private_root = ?1"
                 ))?
                 .query_row(
                     params![root_id.as_str(), i64::try_from(number).unwrap_or(i64::MAX)],

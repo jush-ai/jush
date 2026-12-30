@@ -627,9 +627,10 @@ async fn extract_one_parent(
             for node in &nodes {
                 tx.execute(
                     "INSERT OR IGNORE INTO subagent_rounds (conversation_id, round, caller_id, caller_round, origin, source)
-                     SELECT child.conversation_id, child.round, child.private_parent_id, parent.round, child.private_origin, 'dispatch'
+                     SELECT child.conversation_id, child.round, child.private_parent_id,
+                            (SELECT round FROM members WHERE conversation_id = child.private_parent_id),
+                            child.private_origin, 'dispatch'
                        FROM members child
-                       LEFT JOIN members parent ON parent.conversation_id = child.private_parent_id
                       WHERE child.conversation_id = ?1",
                     [node.child_conv_id.as_str()],
                 )?;

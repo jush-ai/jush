@@ -349,16 +349,22 @@ const CONVERSATION_ORDER: &str = "conversations.archived_at DESC, conversations.
 /// `root` is the conversation a subagent is archived with ([`ARCHIVED_AT`]):
 /// none for a worker of its project's active worker pool, which belongs to the
 /// project ([`OWN_SUBAGENTS`](super::subagent_conversations::OWN_SUBAGENTS)).
+///
+/// SQLite materializes the whole `members` view on the right of a left
+/// join to another table's column. Join the binding by key instead. Ask
+/// the view for derived fields only with a known member ID, so even a
+/// lookup of one conversation never builds every other member's ancestry.
 macro_rules! conversation_from {
     ($source:literal) => {
         concat!($source, "
      JOIN conversation_roles cr ON cr.conversation_id = conversations.id
-     LEFT JOIN members sc ON sc.conversation_id = conversations.id
+     LEFT JOIN subagent_conversations sc ON sc.conversation_id = conversations.id
      LEFT JOIN projects p_pool ON p_pool.id = sc.project_id
        AND p_pool.deleted_at IS NULL
-       AND sc.enrolled
-     LEFT JOIN conversations root ON root.id = sc.private_root
-       AND p_pool.id IS NULL")
+       AND EXISTS (SELECT 1 FROM pool_enrollments WHERE conversation_id = sc.conversation_id)
+     LEFT JOIN conversations root ON root.id = (
+       SELECT private_root FROM members WHERE conversation_id = sc.conversation_id
+     ) AND p_pool.id IS NULL")
     };
 }
 
@@ -401,7 +407,7 @@ const CONVERSATION_COLUMNS: &str = concat!(
      p_pool.id AS active_pool_project_id,
      p_pool.pool_workflow_id AS pool_workflow_id,
      sc.number AS pool_number,
-     sc.effective_profile AS pool_profile,
+     (SELECT effective_profile FROM members WHERE conversation_id = sc.conversation_id) AS pool_profile,
      CASE WHEN sc.started_at IS NOT NULL THEN cr.round END AS pool_round,
      (SELECT caller_id FROM subagent_rounds
        WHERE conversation_id = sc.conversation_id AND sc.started_at IS NOT NULL AND round = cr.round AND source != 'unproven') AS pool_spawner_conversation_id,

@@ -172,7 +172,7 @@ fn authority(
                 p.pool_workflow_id, sc.effective_workflow_id, j.reply_generation
            FROM conversations c
            LEFT JOIN running_jobs j ON j.job_id = ?1 AND j.conversation_id = c.id
-           LEFT JOIN members sc ON sc.conversation_id = c.id
+           LEFT JOIN members sc ON sc.conversation_id = ?2
            LEFT JOIN projects p ON p.id = {HOME_PROJECT} AND p.deleted_at IS NULL
           WHERE c.id = ?2 AND c.archived_at IS NULL AND sc.round IS ?3
             AND (?1 IS NULL OR (j.delegation = 'current' AND j.round IS ?3 AND sc.ended_at IS NULL
@@ -205,7 +205,8 @@ fn address_in(db: &Connection, id: &ConversationId) -> Result<Option<Address>, S
     let mut stmt = db.prepare_cached(
         "SELECT c.user_id, sc.conversation_id IS NOT NULL, sc.project_id, p.pool_workflow_id, sc.effective_workflow_id,
                 sc.enrolled, cr.reply_generation
-           FROM conversations c JOIN conversation_roles cr ON cr.conversation_id = c.id LEFT JOIN members sc ON sc.conversation_id = c.id
+           FROM conversations c JOIN conversation_roles cr ON cr.conversation_id = c.id
+           LEFT JOIN members sc ON sc.conversation_id = ?1
            LEFT JOIN projects p ON p.id = sc.project_id LEFT JOIN conversations root ON root.id = sc.private_root
           WHERE c.id = ?1 AND c.archived_at IS NULL AND p.deleted_at IS NULL
             AND (sc.conversation_id IS NULL OR sc.enrolled
@@ -791,7 +792,7 @@ fn close_in(
 fn current(db: &Connection, id: &ConversationId) -> Result<Option<Current>, StorageError> {
     let row: Option<(Option<i64>, bool)> = db.query_row(
         "SELECT sc.round, sc.conversation_id IS NULL OR (sc.started_at IS NOT NULL AND sc.ended_at IS NULL) FROM conversations c
-           LEFT JOIN members sc ON sc.conversation_id = c.id
+           LEFT JOIN members sc ON sc.conversation_id = ?1
           WHERE c.id = ?1 AND c.archived_at IS NULL", [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     row.map(|(round, running)| Ok(Current {
@@ -866,10 +867,12 @@ pub(crate) fn change_scope(
         ELSE sc.effective_workflow_id IS NOT ?2 END)";
     let args = params![project.as_str(), destination, deleting];
     tx.execute(&format!("UPDATE running_jobs SET delegation = 'expired' WHERE delegation = 'current' AND EXISTS (
-          SELECT 1 FROM conversations c LEFT JOIN members sc ON sc.conversation_id = c.id
-           WHERE c.id = running_jobs.conversation_id AND (({LEAVING}) OR (sc.conversation_id IS NULL
-             AND c.target_project_id = ?1 AND (?3 OR ?2 IS NULL OR
-               COALESCE((SELECT pool_workflow_id FROM projects WHERE id = ?1), c.workflow_id) IS NOT ?2))))"), args)?;
+          SELECT 1 FROM members sc WHERE sc.conversation_id = running_jobs.conversation_id AND {LEAVING}
+          UNION ALL
+          SELECT 1 FROM conversations c WHERE c.id = running_jobs.conversation_id AND c.target_project_id = ?1
+            AND NOT EXISTS (SELECT 1 FROM subagent_conversations WHERE conversation_id = c.id)
+            AND (?3 OR ?2 IS NULL OR COALESCE((SELECT pool_workflow_id FROM projects WHERE id = ?1), c.workflow_id) IS NOT ?2)
+        )"), args)?;
     let mut withdrawal = tx.prepare_cached(&format!(
         "DELETE FROM pending_wakes WHERE recipient_id IN (
            SELECT sc.conversation_id FROM members sc WHERE {LEAVING}
