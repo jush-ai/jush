@@ -1,0 +1,15 @@
+#!/bin/sh
+# libwebp treats clang-cl as MSVC, but clang-cl requires the ISA flag
+# for intrinsics. Only the files selected by libwebp's runtime CPU check
+# may use SSE4.1. A global CFLAGS change would raise the runner's baseline.
+if [ "$CARGO_PKG_NAME" = libwebp-sys2 ]; then
+  for arg do
+    case "$arg" in
+      c_src/src/dsp/*_sse41.c)
+        set -- /clang:-msse4.1 "$@"
+        break
+        ;;
+    esac
+  done
+fi
+exec clang-cl "$@"

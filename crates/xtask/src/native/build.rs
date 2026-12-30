@@ -117,7 +117,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use jush_shared_artifacts::{Mode, Permissions, Publication, publish_bytes_blocking};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 use super::{Error, Executable, apple, linux, windows};
 
@@ -236,7 +238,7 @@ pub fn run(options: Options) -> Result<(), Error> {
         for (_, cargo_target, built) in groups {
             let mut command = match &options.container {
                 Some(image) => build.in_container(image, cargo_target, &built)?,
-                None => build.here(cargo_target, &built),
+                None => build.here(cargo_target, &built)?,
             };
             let status = command.status()?;
             if !status.success() {
@@ -543,12 +545,27 @@ impl Build<'_> {
         pins
     }
 
-    /// Where cargo-xwin keeps the pinned Windows SDK and C runtime, below
-    /// `checkout`.
-    fn xwin_cache(checkout: &Path) -> PathBuf {
-        checkout.join(".cache").join(format!(
-            "native-xwin-{CARGO_XWIN_VERSION}-{WINDOWS_CRT_VERSION}-{WINDOWS_SDK_VERSION}"
-        ))
+    /// A path for a cross tool. A Windows host must still pass Linux paths
+    /// to the container, so don't join them with the host's separator.
+    fn tool_path(root: &Path, relative: &str) -> OsString {
+        let mut path = root.as_os_str().to_owned();
+        path.push("/");
+        path.push(relative);
+        path
+    }
+
+    /// Cargo tracks the value of CC, not the contents of the file it names.
+    /// A change to the script must recompile libwebp even in a warm build.
+    fn webp_compiler(&self, artifacts: &Path) -> Result<OsString, Error> {
+        let script = std::fs::read(self.repository.join("scripts/native/webp-clang-cl"))?;
+        let name = format!("webp-{:x}-clang-cl", Sha256::digest(&script));
+        let publication = Publication {
+            mode: Mode::Replace,
+            permissions: Permissions::Executable,
+            durable: false,
+        };
+        publish_bytes_blocking(&self.artifacts.join(&name), &script, publication)?;
+        Ok(Self::tool_path(artifacts, &name))
     }
 
     /// The linker flags of `target`'s build in `checkout`: Windows links its C
@@ -582,8 +599,35 @@ impl Build<'_> {
         linux.into_iter().flatten().chain(server.into_iter().flatten())
     }
 
+    fn environment(
+        &self,
+        target: &str,
+        executables: &[Executable],
+        checkout: &Path,
+        artifacts: &Path,
+    ) -> Result<Vec<(&'static str, OsString)>, Error> {
+        let mut environment: Vec<(&str, OsString)> = self
+            .pins(target, executables)
+            .into_iter()
+            .chain(Self::profile(target, executables))
+            .map(|(name, value)| (name, value.into()))
+            .collect();
+        environment.push(("CARGO_TARGET_DIR", artifacts.into()));
+        let cache = format!(".cache/native-xwin-{CARGO_XWIN_VERSION}-{WINDOWS_CRT_VERSION}-{WINDOWS_SDK_VERSION}");
+        environment.push(("XWIN_CACHE_DIR", Self::tool_path(checkout, &cache)));
+        if target == "x86_64-pc-windows-msvc"
+            && Tool::of(self.host, target) == Tool::Xwin
+            && executables.contains(&Executable::Runner)
+        {
+            // cc-rs prefers the literal triple to cargo-xwin's underscored
+            // CC variable. Keep the SDK and all other flags from cargo-xwin.
+            environment.push(("CC_x86_64-pc-windows-msvc", self.webp_compiler(artifacts)?));
+        }
+        Ok(environment)
+    }
+
     /// The build with this machine's cross tools.
-    fn here(&self, target: &str, executables: &[Executable]) -> Command {
+    fn here(&self, target: &str, executables: &[Executable]) -> Result<Command, Error> {
         // `cargo run` names the toolchain's cargo; `bun xtask` takes the one
         // on PATH.
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
@@ -591,10 +635,7 @@ impl Build<'_> {
         command
             .args(self.arguments(target, executables))
             .current_dir(self.repository)
-            .envs(self.pins(target, executables))
-            .envs(Self::profile(target, executables))
-            .env("CARGO_TARGET_DIR", self.artifacts)
-            .env("XWIN_CACHE_DIR", Self::xwin_cache(self.repository));
+            .envs(self.environment(target, executables, self.repository, self.artifacts)?);
         match self.rustflags(target, self.repository) {
             Some(flags) => command.env("RUSTFLAGS", flags),
             None => command.env_remove("RUSTFLAGS"),
@@ -603,7 +644,7 @@ impl Build<'_> {
             Some(sdk) => command.env("SDKROOT", sdk),
             None => command.env_remove("SDKROOT"),
         };
-        command
+        Ok(command)
     }
 
     /// The same build inside `image`, with the checkout, the target
@@ -620,18 +661,11 @@ impl Build<'_> {
         std::fs::create_dir_all(&registry)?;
         std::fs::create_dir_all(&git)?;
         let checkout = Path::new(CONTAINER_CHECKOUT);
-        let mut environment: Vec<(&str, OsString)> = self
-            .pins(target, executables)
-            .into_iter()
-            .chain(Self::profile(target, executables))
-            .map(|(name, value)| (name, value.into()))
-            .collect();
-        environment.push(("CARGO_TARGET_DIR", CONTAINER_ARTIFACTS.into()));
-        environment.push(("XWIN_CACHE_DIR", Self::xwin_cache(checkout).into()));
+        let mut environment = self.environment(target, executables, checkout, Path::new(CONTAINER_ARTIFACTS))?;
         environment.push(("CARGO_BUILD_JOBS", "4".into()));
         environment.push((
             "ZIG_GLOBAL_CACHE_DIR",
-            checkout.join(".cache/native-zig").into(),
+            Self::tool_path(checkout, ".cache/native-zig"),
         ));
         if let Some(flags) = self.rustflags(target, checkout) {
             environment.push(("RUSTFLAGS", flags));
