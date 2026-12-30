@@ -11,7 +11,9 @@ async function(conditions, scroll, probe, cancel, point, intercept) {
     return this[probe]?.() ?? null;
   }
   const element = this;
-  const view = element.ownerDocument.defaultView;
+  // Form controls named ownerDocument or isConnected shadow DOM properties.
+  const nodeProperty = (node, key) => Reflect.get(Node.prototype, key, node);
+  const view = nodeProperty(element, 'ownerDocument').defaultView;
   // Walk the composed ancestry, including closed and user-agent shadow roots.
   const parent = node => node.parentElement || node.getRootNode().host || null;
   const describe = node => node
@@ -140,7 +142,7 @@ async function(conditions, scroll, probe, cancel, point, intercept) {
     (input && (['text', 'email', 'number', 'password', 'search', 'tel', 'url'].includes(element.type) || nativeTypes.includes(element.type)));
   const result = {
     fillKind: !fillable ? 'none' : input && nativeTypes.includes(element.type) ? 'native' : 'text',
-    attached: element.isConnected, visible: false, enabled: false,
+    attached: nodeProperty(element, 'isConnected'), visible: false, enabled: false,
     checked: null, radio: false,
     failed: null, interceptor: null, permanent: false, x: 0, y: 0,
   };
@@ -152,7 +154,7 @@ async function(conditions, scroll, probe, cancel, point, intercept) {
       return {...result, failed: condition, permanent: true};
     }
   }
-  if (!element.isConnected) return {...result, failed: 'attached'};
+  if (!nodeProperty(element, 'isConnected')) return {...result, failed: 'attached'};
   if (scroll) {
     const reveal = node => scroll === true
       ? node.scrollIntoViewIfNeeded(true)
@@ -181,7 +183,7 @@ async function(conditions, scroll, probe, cancel, point, intercept) {
             resolve(false);
           }});
         });
-        if (!observed || !target.isConnected) break;
+        if (!observed || !nodeProperty(target, 'isConnected')) break;
         const next = target.getBoundingClientRect();
         if (previous !== null) {
           stable = ['top', 'left', 'width', 'height'].every(key => previous[key] === next[key]);
@@ -196,7 +198,7 @@ async function(conditions, scroll, probe, cancel, point, intercept) {
   }
 
   // Recompute all conditions after scrolling and the animation-frame observation.
-  result.attached = element.isConnected;
+  result.attached = nodeProperty(element, 'isConnected');
   result.checked = checkable ? (nativeCheck ? element.checked : element.getAttribute('aria-checked') === 'true') : null;
   result.radio = nativeCheck ? element.type === 'radio' : role === 'radio';
   const style = view.getComputedStyle(element);

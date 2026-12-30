@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use chromiumoxide::{
     Page,
     cdp::browser_protocol::{
-        accessibility::{AxNode, AxValue, GetFullAxTreeParams},
-        dom::{BackendNodeId, GetFrameOwnerParams, Node as DomNode},
+        accessibility::{AxNode, AxValue},
+        dom::{BackendNodeId, Node as DomNode},
         network::LoaderId,
         page::FrameId,
         target::TargetId,
@@ -15,11 +15,14 @@ use chromiumoxide::{
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::driver::operation::{BrowserError, Result};
+use crate::driver::{
+    frames,
+    operation::{BrowserError, Result},
+};
 use crate::tabs::session::{Reference, References};
 
 use crate::page::{
-    element::TargetElement,
+    element::{CheckPauses, TargetElement},
     protocol::{BrowserNode, BrowserTarget, BrowserTreeNode, NodeRef, ResolvedElement},
 };
 
@@ -32,7 +35,6 @@ struct Node {
     children: Vec<usize>,
 }
 
-#[derive(Default)]
 pub(crate) struct Observation {
     nodes: Vec<Node>,
     order: Vec<(usize, usize)>,
@@ -50,46 +52,50 @@ pub(crate) struct Observation {
 impl Observation {
     /// Join each frame's AX tree at its iframe element, preserving document identity.
     pub async fn capture(page: &Page, refs: &mut References) -> Result<Self> {
-        let snapshot = crate::driver::frames::capture(page).await?;
+        // A short-lived frame can disappear between the frame tree, DOM and
+        // accessibility reads, even taking its renderer session with it. Only
+        // resample those reads, under the command's original deadline. Never
+        // retire references based on an incomplete set of documents.
+        let mut pauses = CheckPauses::action();
+        let mut sampling = frames::Sampling::default();
+        loop {
+            match Self::sample(page, &mut sampling).await {
+                Ok(view) => {
+                    refs.retain(|r| view.loaders.get(&r.frame) == Some(&r.loader));
+                    for child in view.pages.values() {
+                        if child.target_id() != page.target_id() {
+                            refs.hold(child);
+                        }
+                    }
+                    return Ok(view);
+                }
+                Err(BrowserError::StaleReference) => pauses.wait_next().await,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn sample(page: &Page, sampling: &mut frames::Sampling) -> Result<Self> {
+        let (snapshot, mut trees) = sampling.sample(page).await?;
+        let mut inaccessible = HashMap::new();
         let main_frame = snapshot.main;
         let mut documents_by_session = snapshot.documents;
         let mut pages = HashMap::new();
-        let mut inaccessible = HashMap::new();
         let mut nodes = Vec::new();
         let mut ax_index = HashMap::new();
         let mut roots = HashMap::new();
-        let mut owners = Vec::new();
         let mut loaders = HashMap::new();
         for document in snapshot.frames {
             let frame = document.frame;
             let frame_page = document.page;
-            if let Some(parent_page) = document.parent_page {
-                let owner = parent_page
-                    .execute(GetFrameOwnerParams::new(frame.id.clone()))
-                    .await?
-                    .result
-                    .backend_node_id;
-                owners.push((frame.id.clone(), (parent_page.target_id().clone(), owner)));
-            }
-            if frame_page.target_id() != page.target_id() {
-                refs.hold(&frame_page);
-            }
             pages.insert(frame.id.clone(), frame_page.clone());
             loaders.insert(frame.id.clone(), frame.loader_id.clone());
-            let ax = match frame_page
-                .execute(
-                    GetFullAxTreeParams::builder()
-                        .frame_id(frame.id.clone())
-                        .build(),
-                )
-                .await
-            {
-                Ok(result) => result.result.nodes,
-                Err(chromiumoxide::error::CdpError::Chrome(error)) => {
-                    inaccessible.insert(frame.id.clone(), error.to_string());
+            let ax = match trees.remove(&frame.id).ok_or(BrowserError::StaleReference)? {
+                Ok(nodes) => nodes,
+                Err(reason) => {
+                    inaccessible.insert(frame.id.clone(), reason);
                     Vec::new()
                 }
-                Err(error) => return Err(error.into()),
             };
             let first = nodes.len();
             let indices: HashMap<_, _> = ax
@@ -120,31 +126,6 @@ impl Observation {
                 });
             }
         }
-        refs.retain(|reference| loaders.get(&reference.frame) == Some(&reference.loader));
-        for (frame, backend) in owners {
-            if let (Some(root), Some(owner)) = (
-                roots.get(&frame),
-                ax_index.get(&backend).map(|index| &mut nodes[*index]),
-            ) {
-                owner.children.push(*root);
-            }
-        }
-        let mut order = Vec::new();
-        let mut pending: Vec<_> = roots
-            .get(&main_frame)
-            .map(|root| (*root, 0))
-            .into_iter()
-            .collect();
-        while let Some((index, depth)) = pending.pop() {
-            let node = &nodes[index];
-            let visible = !node.ax.ignored && ax_text(&node.ax.role) != "InlineTextBox";
-            if visible {
-                order.push((index, depth));
-            }
-            for child in node.children.iter().rev() {
-                pending.push((*child, depth + usize::from(visible)));
-            }
-        }
         let (document, _) = documents_by_session
             .remove(page.target_id())
             .ok_or(BrowserError::StaleReference)?;
@@ -152,9 +133,19 @@ impl Observation {
         let mut dom_index = HashMap::new();
         let mut parents = HashMap::new();
         let mut documents = Vec::new();
-        let mut pending = vec![(document, main_frame, None)];
+        let mut pending = vec![(document, main_frame.clone(), None)];
         while let Some((mut node, frame, parent)) = pending.pop() {
-            let backend = (pages[&frame].target_id().clone(), node.backend_node_id);
+            let owner = pages.get(&frame).ok_or(BrowserError::StaleReference)?;
+            let backend = (owner.target_id().clone(), node.backend_node_id);
+            // The captured embedding element already names its child. Asking
+            // Chrome for the owner again would consult a later document.
+            if let Some(child) = &node.frame_id
+                && child != &frame
+                && let Some(root) = roots.get(child)
+                && let Some(index) = ax_index.get(&backend)
+            {
+                nodes[*index].children.push(*root);
+            }
             if let Some(parent) = parent {
                 parents.insert(backend.clone(), parent);
             }
@@ -184,6 +175,22 @@ impl Observation {
             }
             dom_index.insert(backend, dom.len());
             dom.push((node, frame));
+        }
+        let mut order = Vec::new();
+        let mut pending: Vec<_> = roots
+            .get(&main_frame)
+            .map(|root| (*root, 0))
+            .into_iter()
+            .collect();
+        while let Some((index, depth)) = pending.pop() {
+            let node = &nodes[index];
+            let visible = !node.ax.ignored && ax_text(&node.ax.role) != "InlineTextBox";
+            if visible {
+                order.push((index, depth));
+            }
+            for child in node.children.iter().rev() {
+                pending.push((*child, depth + usize::from(visible)));
+            }
         }
         Ok(Self {
             nodes,
@@ -457,8 +464,9 @@ impl Observation {
             .dom_index
             .get(identity)
             .ok_or(BrowserError::StaleReference)?;
-        let mut element =
-            TargetElement::resolve(&self.pages[&self.dom[*index].1], identity.1).await?;
+        let owner = &self.pages[&self.dom[*index].1];
+        let mut element = frames::read(self.tab()?, owner, TargetElement::resolve(owner, identity.1))
+            .await?;
         let mut parent = identity;
         while let Some(key) = self.parents.get(parent) {
             let index = self
@@ -568,6 +576,12 @@ impl Observation {
         Ok(matches)
     }
 
+    /// The DOM walk starts at the tab's document, before any of its frames.
+    fn tab(&self) -> Result<&Page> {
+        self.documents.first().and_then(|frame| self.pages.get(frame))
+            .ok_or(BrowserError::StaleReference)
+    }
+
     /// Resolve only browser nodes returned by one composed-tree evaluation per frame.
     async fn scan_frame(
         &self,
@@ -576,12 +590,15 @@ impl Observation {
         args: Vec<serde_json::Value>,
     ) -> Result<Vec<DomIdentity>> {
         let page = &self.pages[frame];
-        let context = page
-            .frame_execution_context(frame.clone())
-            .await?
-            .ok_or(BrowserError::StaleReference)?;
-        scan(page, context, script, args)
-            .await?
+        let matches = frames::read(self.tab()?, page, async {
+            let context = page
+                .frame_execution_context(frame.clone())
+                .await?
+                .ok_or(BrowserError::StaleReference)?;
+            scan(page, context, script, args).await
+        })
+        .await?;
+        matches
             .into_iter()
             .map(|backend_node_id| {
                 let key = (page.target_id().clone(), backend_node_id);

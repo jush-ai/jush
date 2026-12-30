@@ -1,4 +1,4 @@
-//! An action's target resolved in the tab's main document alone, without
+//! A target resolved in the tab's main document alone, without
 //! reading the whole page: a reference by its node, a CSS selector or another
 //! DOM locator by one scan of the document, a role by the accessibility tree's
 //! own query. Each answers the same matches as the whole-page observation
@@ -6,10 +6,9 @@
 //!
 //! The observation answers what the main document alone cannot: a target
 //! scoped by `--within` or `--frame`, a reference into a frame, a page that
-//! embeds frames, whose documents a locator also searches, a role the tree's
-//! query finds nothing for, as one written in another case than Chrome's,
-//! and a role with `--nth`, which counts in document order where the tree's
-//! query answers in tree order.
+//! embeds frames and needs all matches, a role the tree's query finds nothing
+//! for, as one written in another case than Chrome's, and a role with `--nth`,
+//! which counts in document order where the tree's query answers in tree order.
 
 use std::collections::HashMap;
 
@@ -37,8 +36,20 @@ use crate::tabs::session::{Reference, References};
 pub(crate) struct Direct {
     frame: FrameId,
     loader: LoaderId,
+    pub(crate) partial: bool,
     /// The role and name of each match, when the query read them.
     names: HashMap<BackendNodeId, (String, String)>,
+}
+
+/// An action needs the original node. A wait can observe its removal, but
+/// only in the same document.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Purpose {
+    Action,
+    Wait,
+    /// One matching element suffices. The caller must still search child
+    /// frames if no element in the main document satisfies the condition.
+    Any,
 }
 
 /// The target's matches in the main document, or none when only the
@@ -47,6 +58,7 @@ pub(crate) async fn resolve(
     page: &Page,
     target: &BrowserTarget,
     refs: &References,
+    purpose: Purpose,
 ) -> Result<Option<(Direct, Vec<TargetElement>)>> {
     if target.within.is_some() || target.frame.is_some() {
         return Ok(None);
@@ -63,6 +75,7 @@ pub(crate) async fn resolve(
     let mut direct = Direct {
         frame: main.frame.id,
         loader: main.frame.loader_id,
+        partial: false,
         names: HashMap::new(),
     };
     if let Some(id) = &target.r#ref {
@@ -73,23 +86,31 @@ pub(crate) async fn resolve(
         if reference.loader != direct.loader {
             return Err(BrowserError::StaleReference);
         }
-        let element = TargetElement::resolve(page, reference.backend)
-            .await
-            .map_err(|error| match error {
-                BrowserError::Cdp(_) => BrowserError::StaleReference,
-                error => error,
-            })?;
+        let element = match TargetElement::resolve(page, reference.backend).await {
+            Ok(element) => element,
+            // If Chrome no longer knows the node, only a document read can
+            // distinguish its removal from a navigation or a failed lookup.
+            Err(BrowserError::Cdp(_) | BrowserError::StaleReference) if purpose != Purpose::Action => {
+                return Ok(None);
+            }
+            Err(BrowserError::Cdp(_)) => return Err(BrowserError::StaleReference),
+            Err(error) => return Err(error),
+        };
         // A node removed from the document, or moved into a frame's, is no
         // longer the one the reference names.
         let present: bool = call(
             page,
             &element,
-            "function() { return this.isConnected && this.ownerDocument.defaultView === window.top; }",
+            // A form's named fields can shadow its own DOM properties.
+            "function() { return Node.prototype.getRootNode.call(this, {composed:true}) === document && window === window.top; }",
             vec![],
         )
         .await?;
         if !present {
-            return Err(BrowserError::StaleReference);
+            if purpose == Purpose::Action {
+                return Err(BrowserError::StaleReference);
+            }
+            return Ok(Some((direct, Vec::new())));
         }
         return Ok(Some((direct, nth(target, vec![element]))));
     }
@@ -110,9 +131,10 @@ pub(crate) async fn resolve(
             .target_infos
             .iter()
             .any(|info| info.parent_id.as_ref() == Some(page.target_id()));
-    if embeds {
+    if embeds && purpose != Purpose::Any {
         return Ok(None);
     }
+    direct.partial = embeds;
     let backends = if let Some((kind, expected)) = dom_locator(target) {
         check_locator(page, kind, expected).await?;
         let context = page
@@ -172,6 +194,7 @@ pub(crate) async fn resolve(
     for backend in backends {
         matches.push(TargetElement::resolve(page, backend).await?);
     }
+    direct.check(page).await?;
     Ok(Some((direct, nth(target, matches))))
 }
 
@@ -204,6 +227,16 @@ async fn query_role(page: &Page, role: &str, target: &BrowserTarget) -> Result<V
 }
 
 impl Direct {
+    /// The resolved node and the loader on a reference must name the same
+    /// document, even when a navigation finished during the query.
+    pub(crate) async fn check(&self, page: &Page) -> Result<()> {
+        let current = page.execute(GetFrameTreeParams {}).await?.result.frame_tree.frame;
+        if current.id != self.frame || current.loader_id != self.loader {
+            return Err(BrowserError::StaleReference);
+        }
+        Ok(())
+    }
+
     /// What the page tree names `element`, with the reference that names it.
     pub(crate) async fn named(
         &self,

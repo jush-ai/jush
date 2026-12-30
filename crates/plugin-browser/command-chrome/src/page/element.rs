@@ -19,12 +19,16 @@ use chromiumoxide::{
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::driver::operation::{BrowserError, CONTROL_TIMEOUT, Operation, Result};
+use crate::driver::{
+    frames,
+    operation::{BrowserError, CONTROL_TIMEOUT, Operation, Result},
+};
 use crate::tabs::{session::References, tab::BrowserTab};
 
 use crate::page::{
+    locate::{self, Purpose},
     observation::{Observation, can_resample},
-    protocol::{BrowserTarget, ResolvedElement},
+    protocol::{BrowserTarget, ElementState as Condition, ResolvedElement},
 };
 
 // Chromiumoxide's Element constructor is private and resolves an existing backend
@@ -562,7 +566,7 @@ pub(crate) async fn ready_with_failure(
         attempt += 1;
         let check = async {
             let located = match operation
-                .run(Located::resolve(tab.page(), target, references))
+                .run(Located::resolve(tab.page(), target, references, Purpose::Action))
                 .await
             {
                 Ok(located) => Some(located),
@@ -622,9 +626,72 @@ pub(crate) async fn ready_with_failure(
     }
 }
 
+/// Wait on the same matches an action sees. A reference in the main document
+/// doesn't depend on even a continuously navigating child frame.
+pub(crate) async fn wait(
+    page: &Page,
+    target: &BrowserTarget,
+    references: &mut References,
+    condition: Condition,
+) -> Result<Option<ResolvedElement>> {
+    let mut pauses = CheckPauses::wait();
+    loop {
+        let check = async {
+            let negative = matches!(condition, Condition::Hidden | Condition::Detached);
+            let purpose = if !negative && target.nth.is_none() {
+                Purpose::Any
+            } else {
+                Purpose::Wait
+            };
+            let mut sample = Located::resolve(page, target, references, purpose).await?;
+            loop {
+                let (located, elements) = &sample;
+                let mut found = None;
+                for element in elements {
+                    let current = frames::read(page, &element.page, state(page, element, &[], false))
+                        .await?;
+                    if match condition {
+                        Condition::Enabled => current.enabled,
+                        Condition::Visible | Condition::Hidden => current.visible,
+                        Condition::Attached | Condition::Detached => current.attached,
+                    } {
+                        found = Some(element);
+                        break;
+                    }
+                }
+                if found.is_none() && matches!(located, Located::Direct(direct) if direct.partial) {
+                    sample = Located::observe(page, target, references, purpose).await?;
+                    continue;
+                }
+                if found.is_some() == negative {
+                    return Ok(None);
+                }
+                if target.r#ref.is_some() && let Located::Direct(direct) = located {
+                    direct.check(page).await?;
+                }
+                let named = match found.or_else(|| elements.first()) {
+                    Some(element) => Some(located.named(page, element, references).await?),
+                    None => None,
+                };
+                return Ok(Some(named));
+            }
+        }
+        .await;
+        match check {
+            Ok(Some(result)) => return Ok(result),
+            Ok(None) => {}
+            // A frame or node may have changed between the snapshot and the
+            // check. That isn't evidence of absence. Only resample locators.
+            Err(BrowserError::StaleReference) if can_resample(target) => {}
+            Err(error) => return Err(error),
+        }
+        pauses.wait_next().await;
+    }
+}
+
 /// Where a target's matches came from, which names the one an action takes.
 enum Located {
-    Direct(crate::page::locate::Direct),
+    Direct(locate::Direct),
     Observed(Observation),
 }
 
@@ -635,14 +702,25 @@ impl Located {
         page: &Page,
         target: &BrowserTarget,
         references: &mut References,
+        purpose: Purpose,
     ) -> Result<(Self, Vec<TargetElement>)> {
-        if let Some((direct, matches)) =
-            crate::page::locate::resolve(page, target, references).await?
-        {
+        if let Some((direct, matches)) = locate::resolve(page, target, references, purpose).await? {
             return Ok((Self::Direct(direct), matches));
         }
+        Self::observe(page, target, references, purpose).await
+    }
+
+    async fn observe(
+        page: &Page,
+        target: &BrowserTarget,
+        references: &mut References,
+        purpose: Purpose,
+    ) -> Result<(Self, Vec<TargetElement>)> {
         let observation = Observation::capture(page, references).await?;
-        let matches = observation.resolve(page, target, references).await?;
+        let matches = match purpose {
+            Purpose::Action => observation.resolve(page, target, references).await?,
+            Purpose::Wait | Purpose::Any => observation.resolve_wait(page, target, references).await?,
+        };
         Ok((Self::Observed(observation), matches))
     }
 

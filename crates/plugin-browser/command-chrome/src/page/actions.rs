@@ -42,7 +42,7 @@ use crate::page::{
     protocol::{
         ActionResult, BrowserOperation, BrowserTarget, BrowserViewport, Capability,
         ContentReadResult, DEFAULT_NODES, Dialog, DialogInspectResult, DialogOutcome, DialogResult,
-        ElementState, EvalResult, FindResult, HistoryEntry, HistoryResult,
+        EvalResult, FindResult, HistoryEntry, HistoryResult,
         InfoResult, InspectResult, LogsResult, MAX_NODES, NavigationResult, ProbeResult,
         ReadProperty, ReadResult, ViewportMode, ViewportResult, WaitResult,
     },
@@ -884,50 +884,13 @@ async fn command_run(
                 } else if let Some(load) = input.load {
                     crate::tabs::navigation::wait_current_load(tab.page(), load).await?;
                 } else {
-                    let mut pauses = element::CheckPauses::wait();
-                    loop {
-                        let observation = Observation::capture(tab.page(), references).await?;
-                        let target = required_target(&target)?;
-                        let elements = match observation
-                            .resolve_wait(tab.page(), target, references)
-                            .await
-                        {
-                            Ok(elements) => elements,
-                            Err(BrowserError::StaleReference)
-                                if observation::can_resample(target) =>
-                            {
-                                // A locator can find a node inserted after the DOM snapshot.
-                                // Resample it without treating the race as disappearance.
-                                pauses.wait_next().await;
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        };
-                        let state = input.state.unwrap_or_default();
-                        let mut matched = false;
-                        for element in &elements {
-                            let conditions =
-                                element::state(tab.page(), element, &[], false).await?;
-                            matched |= match state {
-                                ElementState::Enabled => conditions.enabled,
-                                ElementState::Visible | ElementState::Hidden => conditions.visible,
-                                ElementState::Attached | ElementState::Detached => {
-                                    conditions.attached
-                                }
-                            };
-                        }
-                        if matches!(state, ElementState::Hidden | ElementState::Detached) {
-                            matched = !matched;
-                        }
-                        if matched {
-                            result.target = elements
-                                .first()
-                                .map(|element| observation.named(element, references))
-                                .transpose()?;
-                            break;
-                        }
-                        pauses.wait_next().await;
-                    }
+                    result.target = element::wait(
+                        tab.page(),
+                        required_target(&target)?,
+                        references,
+                        input.state.unwrap_or_default(),
+                    )
+                    .await?;
                 }
                 Ok(TabResult::Wait(result))
             }),
