@@ -4138,14 +4138,10 @@ impl SessionCore {
     /// replaced and published as one `replace` patch, and the rows the save
     /// wrote are current.
     pub(super) fn adopt_rewrite(&mut self, blocks: Vec<Block>, version: bool) {
-        // Only edits make versions. Other rewrites only remove blocks:
-        // unwinding to a final stop can leave the path intact before admission.
-        if (version || blocks.len() != self.transcript.blocks().len())
-            && let Activity::Running(run) = &mut self.activity
-        {
+        let batch = self.transcript.replace_all(blocks, version);
+        if let Activity::Running(run) = &mut self.activity {
             run.opened = true;
         }
-        let batch = self.transcript.replace_all(blocks, version);
         if version {
             self.audio_eviction = None;
         } else if let Some(eviction) = &mut self.audio_eviction {

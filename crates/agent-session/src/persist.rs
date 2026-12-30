@@ -207,6 +207,11 @@ pub(crate) async fn commit_rewrite_held(
     s: &SessionShared,
     blocks: Vec<Block>,
 ) -> Result<(), StoreError> {
+    // A final stop can leave nothing to unwind. Until admission there is
+    // no new turn to record as running, and no replacement to publish.
+    if s.read(|core| core.transcript.blocks() == blocks) {
+        return Ok(());
+    }
     let update = s.read(|core| core.rewrite_update(&blocks, false));
     s.store.save(update).await?;
     s.update(|core| core.adopt_rewrite(blocks, false));
