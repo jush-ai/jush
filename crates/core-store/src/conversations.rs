@@ -8,6 +8,8 @@
 //!   first. Closing one loses nothing: the next call opens it again.
 //! - A read that needs no live session takes a short-lived read-only connection
 //!   on the blocking pool instead, which takes no writer and never creates a file.
+//! - Lists share the checkpoint facts of a file until a writer changes it.
+//!   The facts outlive an idle writer, but not a deletion or a store close.
 //! - A database of an earlier release is brought to the current schema by its
 //!   migration, which the backend runs for every conversation before it
 //!   serves, and which the first open or read of one that failed tries again,
@@ -26,7 +28,9 @@ use jush_shared_gates::{KeyedPermit, KeyedSerialGate};
 use jush_web_api_protocol::ids::ConversationId;
 use hashlink::LruCache;
 use rusqlite::{Connection, OpenFlags};
+use tokio::sync::OnceCell;
 
+use super::tree::{self, ListFacts};
 use super::{StorageError, schema, sqlite};
 
 /// The most writer connections open at once that no one holds.
@@ -49,13 +53,15 @@ struct Stores {
     directory: PathBuf,
     /// Where a migration reads the blobs a conversation's values name.
     blobs: Arc<ConversationBlobs>,
-    /// A `std` mutex: the edge and the shard threads share the writers, and
-    /// each section looks up, inserts or takes writers without awaiting.
+    /// The edge, shards, and writers share this lock. No section awaits or
+    /// does I/O under it.
     writers: Mutex<Writers>,
     /// Opening a database takes its file's turn, so two first calls cannot
     /// both create it and give it its schema.
     opening: KeyedSerialGate<DatabaseFile>,
 }
+
+type ListRead = Result<Option<ListFacts>, Arc<StorageError>>;
 
 struct Writers {
     /// The held files, each with its writer once a call has opened it. A
@@ -63,6 +69,7 @@ struct Writers {
     held: HashMap<DatabaseFile, Held>,
     /// The writers of the files no one holds.
     open: LruCache<DatabaseFile, tokio_rusqlite::Connection>,
+    list: HashMap<DatabaseFile, Arc<OnceCell<ListRead>>>,
     closed: bool,
 }
 
@@ -164,6 +171,7 @@ impl ConversationStores {
             writers: Mutex::new(Writers {
                 held: HashMap::new(),
                 open: LruCache::new(max_writers.get()),
+                list: HashMap::new(),
                 closed: false,
             }),
             opening: KeyedSerialGate::new(),
@@ -192,6 +200,32 @@ impl ConversationStores {
         self.db(conversation).read(work).await
     }
 
+    /// The part of the saved summary a list shows. A write removes the
+    /// cell itself: an earlier read can finish, but cannot fill the new cell.
+    pub async fn list_facts(&self, conversation: &ConversationId) -> ListRead {
+        let file = DatabaseFile::of(conversation);
+        let cell = {
+            let mut writers = self.0.lock();
+            if writers.closed {
+                return Err(Arc::new(StorageError::Closed));
+            }
+            writers.list.entry(file).or_default().clone()
+        };
+        cell.get_or_init(|| async {
+            let facts = self.read(conversation, |connection| tree::summary(connection).map(ListFacts::from)).await;
+            // Share even a timeout with this read's waiters. A later list
+            // retries a missing or unreadable file in a fresh cell.
+            if !matches!(facts, Ok(Some(_))) {
+                let file = DatabaseFile::of(conversation);
+                let mut writers = self.0.lock();
+                if writers.list.get(&file).is_some_and(|current| Arc::ptr_eq(current, &cell)) {
+                    writers.list.remove(&file);
+                }
+            }
+            facts.map_err(Arc::new)
+        }).await.clone()
+    }
+
     /// Closes every writer and waits for each to close its database; a call
     /// or read after it fails with `Closed`. Answers each writer that did not
     /// close cleanly.
@@ -199,6 +233,7 @@ impl ConversationStores {
         let writers: Vec<tokio_rusqlite::Connection> = {
             let mut writers = self.0.lock();
             writers.closed = true;
+            writers.list.clear();
             let held: Vec<_> = writers.held.values_mut().filter_map(|held| held.writer.take()).collect();
             writers.open.drain().map(|(_, writer)| writer).chain(held).collect()
         };
@@ -225,9 +260,12 @@ impl ConversationStores {
             sqlite::close(writer).await?;
         }
         let database = file.path(&self.0.directory);
-        holding(turn, move || remove_with_logs(&database))
-        .await
-        .map(|_| ())
+        let stores = self.0.clone();
+        holding(turn, move || {
+            let result = remove_with_logs(&database);
+            stores.lock().list.remove(&file);
+            result
+        }).await.map(|_| ())
     }
 
     /// The conversations whose databases have an earlier form, with the
@@ -350,7 +388,17 @@ impl ConversationDb {
         work: impl FnOnce(&mut Connection) -> Result<T, StorageError> + Send + 'static,
     ) -> Result<T, StorageError> {
         let writer = self.writer().await?;
-        writer.call(work).await.map_err(sqlite::flatten)
+        let (stores, file) = (self.stores.clone(), self.file.clone());
+        writer.call(move |connection| {
+            let before = connection.total_changes();
+            let result = work(connection);
+            // A commit counts even if a later step failed or the caller
+            // stopped waiting for the writer's reply.
+            if connection.total_changes() != before {
+                stores.lock().list.remove(&file);
+            }
+            result
+        }).await.map_err(sqlite::flatten)
     }
 
     async fn writer(&self) -> Result<tokio_rusqlite::Connection, StorageError> {

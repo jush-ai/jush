@@ -2105,6 +2105,21 @@ impl SummaryFacts {
     };
 }
 
+/// The checkpoint facts a list needs, without retaining an answer or an
+/// error message for every conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListFacts {
+    pub phase: SessionPhase,
+    pub revision: u64,
+    pub last: Option<Terminal>,
+}
+
+impl From<SummaryFacts> for ListFacts {
+    fn from(facts: SummaryFacts) -> Self {
+        Self { phase: facts.phase, revision: facts.revision, last: facts.last }
+    }
+}
+
 /// How the root's latest finished request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Terminal {
