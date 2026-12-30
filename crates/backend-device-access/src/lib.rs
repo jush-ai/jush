@@ -89,6 +89,7 @@ pub mod lease;
 mod machine;
 pub mod plugin_files;
 pub mod remote_files;
+pub mod job_directories;
 pub mod job_evidence;
 pub mod shells;
 pub mod stream;

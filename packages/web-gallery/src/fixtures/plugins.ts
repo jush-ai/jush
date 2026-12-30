@@ -21,11 +21,19 @@ import {
 import { navigateTabSchema, openTabSchema, stopTabSchema, tabHistorySchema } from '@jush-ai/plugin-browser'
 import {
   addSourceSchema,
+  deleteSavedSchema,
+  moveSavedSchema,
+  restoreVersionSchema,
+  savedCallSchema,
+  switchSavedSchema,
+  versionFileCallSchema,
   setEnabledSchema,
   setFetcherSchema,
   setSourceEnabledSchema,
   setDeviceSkillsSchema,
   sourceCallSchema,
+  type SavedSkillState,
+  type VersionState,
   type SkillsState,
   type SourceState,
 } from '@jush-ai/plugin-skills'
@@ -222,6 +230,10 @@ export function galleryPageHost(plugins: Record<string, GalleryPlugin>, shell: G
           restricted: device.restricted ?? false,
         })),
     },
+    conversations: {
+      title: (id) => (id === 'labels' ? 'Print shelf labels' : null),
+      open: () => productWould('Open the Conversation'),
+    },
     openSettings: (section) => productWould(`Open ${section} Settings`),
     openLink: shell.openLink ?? (async (url) => {
       await url
@@ -321,14 +333,21 @@ function fetchedSkills(origin: string): Omit<SourceState['skills'][number], 'ena
 
 /** `state` as the backend's plugin sends it: each skill that is off names the source whose skill of its name is on. */
 function withTakenNames(state: SkillsState): SkillsState {
-  const on = new Map<string, SourceState>()
+  const on = new Map<string, { origin: string; workspace?: string | null }>()
   for (const source of state.sources) {
     for (const skill of source.skills.filter((candidate) => candidate.enabled)) {
       on.set(skill.name, source)
     }
   }
+  for (const skill of state.saved.filter((candidate) => candidate.enabled)) {
+    on.set(skill.name, { origin: 'jush', workspace: skill.workspace })
+  }
   return {
     ...state,
+    saved: state.saved.map((skill) => {
+      const taker = skill.enabled ? undefined : on.get(skill.name)
+      return { ...skill, takenBy: taker?.origin, takenIn: taker?.workspace ?? undefined }
+    }),
     sources: state.sources.map((source) => ({
       ...source,
       skills: source.skills.map((skill) => {
@@ -538,6 +557,69 @@ export async function openExaSignIn(url: string | Promise<string>): Promise<void
   productWould('Open Exa’s Sign-In Page in a New Tab')
 }
 
+/** A version of a saved skill, with each file's text in it. */
+type GalleryVersion = VersionState & { texts: Record<string, string> }
+
+function savedVersion(
+  number: number,
+  name: string,
+  savedAt: string,
+  by: VersionState['by'],
+  note: string,
+  before: Record<string, string>,
+  texts: Record<string, string>,
+  restores?: number,
+): GalleryVersion {
+  const paths = [...new Set([...Object.keys(before), ...Object.keys(texts)])].sort()
+  return {
+    number,
+    name,
+    savedAt,
+    by,
+    note,
+    restores,
+    texts,
+    changes: paths
+      .filter((path) => before[path] !== texts[path])
+      .map((path) => ({
+        path,
+        kind: before[path] === undefined ? ('added' as const) : texts[path] === undefined ? ('removed' as const) : ('modified' as const),
+      })),
+  }
+}
+
+/** The history the gallery gives a saved skill: as many versions as it has, by an agent and by the user, the newest first. */
+function savedVersions(skill: SavedSkillState): GalleryVersion[] {
+  const text = (steps: readonly string[]) =>
+    `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\n${steps.map((step, index) => `${index + 1}. ${step}`).join('\n')}\n`
+  const steps = ['Read the CSV file.', 'Print the first page.', 'Print the next page.', 'Tell the user how many pages were printed.']
+  const script = '#!/bin/sh\nlp -d "$PRINTER" "$1"\n'
+  const waits = `${script}until lpstat -p "$PRINTER" | grep -q idle; do sleep 1; done\n`
+  const slow = [steps[0]!, steps[1]!, 'Wait until the printer reports idle.', ...steps.slice(2)]
+  const kept: { note: string; by: VersionState['by']; texts: Record<string, string>; restores?: number }[] = [
+    { note: 'Print shelf labels from a CSV file', by: { kind: 'agent', conversation: 'labels' }, texts: { 'SKILL.md': text(steps.slice(0, 2)), 'scripts/print.sh': script } },
+    { note: 'Print every page, and say how many', by: { kind: 'agent', conversation: 'labels' }, texts: { 'SKILL.md': text(steps), 'scripts/print.sh': script, 'assets/sample.png': 'sample' } },
+    { note: 'Print without waiting', by: { kind: 'agent', conversation: 'deleted' }, texts: { 'SKILL.md': text(steps.slice(0, 3)), 'scripts/print.sh': script } },
+    { note: '', by: { kind: 'user' }, texts: { 'SKILL.md': text(steps), 'scripts/print.sh': script, 'assets/sample.png': 'sample' }, restores: 2 },
+    { note: 'Wait for the printer between pages', by: { kind: 'agent', conversation: 'labels' }, texts: { 'SKILL.md': text(slow), 'scripts/print.sh': waits, 'assets/sample.png': 'sample' } },
+  ]
+  const shown = kept.slice(-skill.version)
+  return shown
+    .map((version, index) =>
+      savedVersion(
+        index + 1,
+        skill.name,
+        new Date(Date.parse(skill.savedAt) - (shown.length - 1 - index) * 26 * 3_600_000).toISOString(),
+        version.by,
+        version.note,
+        shown[index - 1]?.texts ?? {},
+        version.texts,
+        version.restores,
+      ),
+    )
+    .reverse()
+}
+
 /**
  * The skills plugin over `state`:
  *
@@ -549,8 +631,17 @@ export async function openExaSignIn(url: string | Promise<string>): Promise<void
  * - A switch is answered after a beat, as the backend writes the change first.
  * - Checking for updates finds none: the fixture's repositories never move.
  * - Device skills turn on or off after a beat; no device is searched.
+ * - A saved skill's history is `savedVersions`; a version brought back joins it as the newest.
  */
 export function skillsPlugin(state: SkillsState): GalleryPlugin {
+  const histories = new Map(state.saved.map((skill) => [skill.id, savedVersions(skill)]))
+  const saved = (id: string): SavedSkillState => {
+    const found = state.saved.find((candidate) => candidate.id === id)
+    if (!found) {
+      throw new PluginCallError('skill_not_found', `Jush keeps no skill named "${id}"`)
+    }
+    return found
+  }
   /** Refuses `fetcher` for `origin` as the backend's plugin does. */
   const checkFetcher = (origin: string, fetcher: string | null | undefined): void => {
     if (!fetcher) {
@@ -603,6 +694,11 @@ export function skillsPlugin(state: SkillsState): GalleryPlugin {
     fetched.fetching = false
   }
   function taken(id: string, names: readonly string[]): void {
+    for (const skill of state.saved) {
+      if (skill.enabled && names.includes(skill.name) && skill.id !== id) {
+        throw new PluginCallError('skill_name_taken', `A skill named “${skill.name}” from jush, in ${galleryPlace(skill.workspace)}, is on. Turn it off first.`)
+      }
+    }
     for (const other of state.sources) {
       for (const skill of other.skills) {
         if (skill.enabled && names.includes(skill.name) && other.id !== id) {
@@ -680,6 +776,70 @@ export function skillsPlugin(state: SkillsState): GalleryPlugin {
           const { enabled } = setDeviceSkillsSchema.parse(params)
           await beat(400)
           state.deviceSkills = enabled
+          return null
+        }
+        case 'saved_history': {
+          const { skill } = savedCallSchema.parse(params)
+          saved(skill)
+          await beat(200)
+          return { versions: (histories.get(skill) ?? []).map(({ texts: _texts, ...version }) => version) }
+        }
+        case 'version_file': {
+          const { skill, number, path } = versionFileCallSchema.parse(params)
+          saved(skill)
+          await beat(200)
+          const versions = histories.get(skill) ?? []
+          if (path.endsWith('.png')) {
+            return { kind: 'binary' }
+          }
+          const text = (at: number) => versions.find((version) => version.number === at)?.texts[path] ?? ''
+          return { kind: 'text', before: text(number - 1), after: text(number) }
+        }
+        case 'restore_version': {
+          const { skill: id, number } = restoreVersionSchema.parse(params)
+          const skill = saved(id)
+          await beat(400)
+          const versions = histories.get(id) ?? []
+          const old = versions.find((version) => version.number === number)
+          if (!old || number === skill.version) {
+            return null
+          }
+          const before = versions[0]?.texts ?? {}
+          skill.version += 1
+          skill.savedAt = new Date().toISOString()
+          histories.set(id, [
+            savedVersion(skill.version, skill.name, skill.savedAt, { kind: 'user' }, '', before, old.texts, number),
+            ...versions,
+          ])
+          return null
+        }
+        case 'switch_saved': {
+          const { skills, enabled } = switchSavedSchema.parse(params)
+          await beat(400)
+          const found = skills.map(saved)
+          if (enabled) {
+            for (const skill of found) {
+              taken(skill.id, [skill.name])
+            }
+          }
+          for (const skill of found) {
+            skill.enabled = enabled
+          }
+          return null
+        }
+        case 'move_saved': {
+          const { skill, workspace } = moveSavedSchema.parse(params)
+          await beat(400)
+          saved(skill).workspace = workspace ?? undefined
+          return null
+        }
+        case 'delete_saved': {
+          const { skill, versions } = deleteSavedSchema.parse(params)
+          if (saved(skill).version !== versions) {
+            throw new PluginCallError('version_outdated', `${saved(skill).name}@${saved(skill).version} was saved meanwhile`)
+          }
+          await beat(400)
+          state.saved = state.saved.filter((candidate) => candidate.id !== skill)
           return null
         }
       }

@@ -17,7 +17,7 @@
   "delete": "删除工作空间…",
   "lastStays": "最后一个工作空间不能删除。",
   "deleteTitle": "删除“{name}”？",
-  "deleteMessage": "其中的会话和项目会一起删除，且无法撤销。",
+  "deleteMessage": "其中的会话、项目和技能会一起删除，且无法撤销。",
   "deleteConfirm": "删除",
   "iconLabel": "图标和颜色",
   "nameRequired": "请输入名称。",

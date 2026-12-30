@@ -1,6 +1,7 @@
-//! User skills: one value per source, keyed by its id, whose files are
-//! blobs the value names; the device directories of the skills that are on;
-//! and what the page reads of them.
+//! User skills: one value per source, `sources/<id>`, whose files are blobs
+//! the value names; the [`Library`] of them and the skills Jush keeps
+//! (`saved.rs`), whose names no two that are on share; the device directories
+//! of the skills that are on; and what the page reads of them.
 //!
 //! A source is in one place: Global, whose skills every conversation is
 //! offered, or a workspace, whose skills its conversations are. A source of
@@ -18,8 +19,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::fetch::{FetchProblem, Fetched, Skipped};
-use crate::device_skills;
 use crate::heads::Head;
+use crate::saved::{self, SavedSkills};
 use crate::skill;
 
 /// A source as its value keeps it.
@@ -90,6 +91,79 @@ impl Source {
 /// The user's sources, by id, each with the revision its write names.
 pub(crate) type Sources = BTreeMap<String, (Source, u64)>;
 
+/// What the key of a source's value starts with, before its id.
+const SOURCES: &str = "sources/";
+
+fn key(id: &str) -> String {
+    format!("{SOURCES}{id}")
+}
+
+/// The user's skills: those of the sources and those Jush keeps.
+pub(crate) struct Library {
+    pub(crate) sources: Sources,
+    pub(crate) saved: SavedSkills,
+}
+
+/// Which skill of a library one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Which<'a> {
+    /// The skill `name` of source `id`.
+    Source { id: &'a str, name: &'a str },
+    /// The saved skill `id`.
+    Saved { id: &'a str },
+}
+
+/// A skill that is on, whose name no other can be on under.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct On<'a> {
+    pub(crate) which: Which<'a>,
+    /// Its name.
+    pub(crate) name: &'a str,
+    /// Its source as the commands name it.
+    pub(crate) origin: &'a str,
+    pub(crate) workspace: Option<&'a WorkspaceId>,
+}
+
+impl Library {
+    /// Every skill that is on.
+    fn on(&self) -> impl Iterator<Item = On<'_>> {
+        let sources = self.sources.iter().flat_map(|(id, (source, _))| {
+            source.skills.iter().filter(|skill| skill.enabled).map(move |skill| On {
+                which: Which::Source { id, name: &skill.name },
+                name: &skill.name,
+                origin: &source.origin,
+                workspace: source.workspace.as_ref(),
+            })
+        });
+        let saved = self.saved.iter().filter(|(_, (skill, _))| skill.enabled).map(|(id, (skill, _))| On {
+            which: Which::Saved { id },
+            name: &skill.current.name,
+            origin: saved::SOURCE,
+            workspace: skill.workspace.as_ref(),
+        });
+        sources.chain(saved)
+    }
+
+    /// The skill that is on under `name`, or under another name that gives the
+    /// same directory, leaving out those `but` picks.
+    pub(crate) fn holder(&self, name: &str, but: impl Fn(Which<'_>) -> bool) -> Option<On<'_>> {
+        let directory = directory_name(name);
+        self.on().find(|on| !but(on.which) && directory_name(on.name) == directory)
+    }
+}
+
+/// The refusal to turn on the skill `name` while `holder` is on.
+pub(crate) fn name_taken(name: &str, holder: On<'_>, places: &Places) -> PluginError {
+    PluginError::refused(
+        "skill_name_taken",
+        format!(
+            "A skill named \"{name}\" from {}, in {}, is on; turn it off first",
+            holder.origin,
+            places.name(holder.workspace)
+        ),
+    )
+}
+
 /// The places a source may be in, as the user's workspaces are now, and the
 /// workspace of the request's conversation.
 pub(crate) struct Places(Workspaces);
@@ -127,32 +201,41 @@ impl Places {
     }
 }
 
-/// `sources` without those of a workspace that no longer exists, which
-/// answer apart, each with its revision, for their values to be removed.
-pub(crate) fn live(sources: Sources, places: &Places) -> (Sources, Vec<(String, u64)>) {
-    let mut gone = Vec::new();
-    let live = sources
-        .into_iter()
-        .filter_map(|(id, (source, revision))| {
-            if places.exists(source.workspace.as_ref()) {
-                Some((id, (source, revision)))
-            } else {
-                gone.push((id, revision));
-                None
-            }
-        })
-        .collect();
-    (live, gone)
+/// What a library held of a workspace that no longer exists, each by its id
+/// with the revision its removal names.
+#[derive(Debug, Default)]
+pub(crate) struct Gone {
+    pub(crate) sources: Vec<(String, u64)>,
+    pub(crate) saved: Vec<(String, u64)>,
 }
 
-/// Every source of the user's: every value of the plugin's but the device
-/// skills switch.
+/// `library` without what is of a workspace that no longer exists, which
+/// answers apart, for its values to be removed.
+pub(crate) fn live(mut library: Library, places: &Places) -> (Library, Gone) {
+    let mut gone = Gone::default();
+    library.sources.retain(|id, (source, revision)| {
+        let stays = places.exists(source.workspace.as_ref());
+        if !stays {
+            gone.sources.push((id.clone(), *revision));
+        }
+        stays
+    });
+    library.saved.retain(|id, (skill, revision)| {
+        let stays = places.exists(skill.workspace.as_ref());
+        if !stays {
+            gone.saved.push((id.clone(), *revision));
+        }
+        stays
+    });
+    (library, gone)
+}
+
+/// Every source of the user's.
 pub(crate) async fn read(port: &PluginPort) -> Result<Sources, PluginError> {
-    port.values()
+    port.values(SOURCES)
         .await?
         .into_iter()
-        .filter(|(id, _)| id != device_skills::KEY)
-        .map(|(id, stored)| Ok((id, decode(stored)?)))
+        .map(|(key, stored)| Ok((key[SOURCES.len()..].to_owned(), decode(stored)?)))
         .collect()
 }
 
@@ -161,7 +244,7 @@ pub(crate) async fn find(
     port: &PluginPort,
     id: &str,
 ) -> Result<Option<(Source, u64)>, PluginError> {
-    port.value(id).await?.map(decode).transpose()
+    port.value(key(id)).await?.map(decode).transpose()
 }
 
 /// The source `id`; refused when the user has none of that id.
@@ -182,10 +265,15 @@ pub(crate) async fn write(
     id: &str,
     source: &Source,
     revision: Option<u64>,
-) -> Result<u64, PortFailure> {
+) -> Result<(), PortFailure> {
     let value = serde_json::to_value(source).expect("a source encodes as JSON");
-    port.write_value_naming(id, value, revision, source.blobs())
+    port.write_value_naming(key(id), value, revision, source.blobs())
         .await
+}
+
+/// Removes source `id` if it is still at `revision`.
+pub(crate) async fn remove(port: &PluginPort, id: &str, revision: u64) -> Result<(), PortFailure> {
+    port.remove_value(key(id), revision).await
 }
 
 pub(crate) fn not_found(id: &str) -> PluginError {
@@ -203,13 +291,13 @@ pub(crate) fn conflict(failure: &PortFailure) -> bool {
 /// run conversations of several workspaces. The refusal names the other's
 /// source and its place.
 pub(crate) fn switch(
-    sources: &Sources,
+    library: &Library,
     places: &Places,
     id: &str,
     skills: &BTreeSet<String>,
     enabled: bool,
 ) -> Result<Source, PluginError> {
-    let (source, _) = sources.get(id).ok_or_else(|| not_found(id))?;
+    let (source, _) = library.sources.get(id).ok_or_else(|| not_found(id))?;
     let mut changed = source.clone();
     for name in skills {
         if !changed.skills.iter().any(|skill| skill.name == *name) {
@@ -220,33 +308,17 @@ pub(crate) fn switch(
         }
     }
     if enabled {
-        let mut taken: BTreeMap<String, &Source> = BTreeMap::new();
-        for (other, (source, _)) in sources {
-            for skill in source.skills.iter().filter(|skill| skill.enabled) {
-                if other != id || !skills.contains(&skill.name) {
-                    taken.insert(directory_name(&skill.name), source);
-                }
-            }
-        }
+        let turned = |which: Which<'_>| matches!(which, Which::Source { id: of, name } if of == id && skills.contains(name));
         let mut turning: BTreeSet<String> = BTreeSet::new();
         for skill in changed
             .skills
             .iter()
             .filter(|skill| skills.contains(&skill.name))
         {
-            let directory = directory_name(&skill.name);
-            if let Some(other) = taken.get(&directory) {
-                return Err(PluginError::refused(
-                    "skill_name_taken",
-                    format!(
-                        "A skill named \"{}\" from {}, in {}, is on; turn it off first",
-                        skill.name,
-                        other.origin,
-                        places.name(other.workspace.as_ref())
-                    ),
-                ));
+            if let Some(holder) = library.holder(&skill.name, turned) {
+                return Err(name_taken(&skill.name, holder, places));
             }
-            if !turning.insert(directory) {
+            if !turning.insert(directory_name(&skill.name)) {
                 return Err(PluginError::refused(
                     "skill_name_taken",
                     format!(
@@ -265,27 +337,22 @@ pub(crate) fn switch(
     Ok(changed)
 }
 
-/// Source `id` of `sources` after a fetch: the new commit's skills and no
+/// Source `id` of `library` after a fetch: the new commit's skills and no
 /// failure. `blobs` names each file's bytes, which the fetch put.
 ///
 /// - A skill whose name the source had stays on or off as it was.
 /// - A new skill starts on unless it sets `disable-model-invocation`.
-/// - Either is on only while no other skill that is on, in another source or
-///   earlier in the commit, has its name.
+/// - Either is on only while no other skill that is on, of another source, one
+///   Jush keeps or earlier in the commit, has its name.
 pub(crate) fn fetched(
-    sources: &Sources,
+    library: &Library,
     id: &str,
     fetched: &Fetched,
     at: Timestamp,
 ) -> Source {
-    let (source, _) = &sources[id];
-    let mut taken: BTreeSet<String> = sources
-        .iter()
-        .filter(|(other, _)| *other != id)
-        .flat_map(|(_, (other, _))| other.skills.iter())
-        .filter(|skill| skill.enabled)
-        .map(|skill| directory_name(&skill.name))
-        .collect();
+    let (source, _) = &library.sources[id];
+    let of_this = |which: Which<'_>| matches!(which, Which::Source { id: of, .. } if of == id);
+    let mut taken: BTreeSet<String> = BTreeSet::new();
     let mut skills = Vec::with_capacity(fetched.skills.len());
     for skill in &fetched.skills {
         let name = &skill.parsed.name;
@@ -293,7 +360,7 @@ pub(crate) fn fetched(
             Some(old) => old.enabled,
             None => !skill.parsed.disable_model_invocation,
         };
-        let enabled = wanted && taken.insert(directory_name(name));
+        let enabled = wanted && library.holder(name, of_this).is_none() && taken.insert(directory_name(name));
         let files = skill
             .files
             .iter()
@@ -326,20 +393,29 @@ pub(crate) fn fetched(
     }
 }
 
-/// The device directories of the user skills that are on: one per skill,
-/// named after it.
-pub(crate) fn directories(sources: &Sources) -> Vec<DeviceDirectory> {
-    let mut directories: Vec<DeviceDirectory> = Vec::new();
-    for (source, _) in sources.values() {
-        for skill in source.skills.iter().filter(|skill| skill.enabled) {
-            directories.push(DeviceDirectory {
-                name: directory_name(&skill.name),
-                files: skill.files.clone(),
-                workspace: source.workspace.clone(),
-            });
+impl UserSkill {
+    /// The directory a device holds it in, named after it.
+    pub(crate) fn directory(&self, workspace: Option<&WorkspaceId>) -> DeviceDirectory {
+        DeviceDirectory {
+            name: directory_name(&self.name),
+            files: self.files.clone(),
+            workspace: workspace.cloned(),
         }
     }
-    directories
+}
+
+/// The device directories of the skills that are on, one per skill.
+pub(crate) fn directories(library: &Library) -> Vec<DeviceDirectory> {
+    let sources = library.sources.values().flat_map(|(source, _)| {
+        let on = source.skills.iter().filter(|skill| skill.enabled);
+        on.map(|skill| skill.directory(source.workspace.as_ref()))
+    });
+    let saved = library
+        .saved
+        .values()
+        .filter(|(skill, _)| skill.enabled)
+        .map(|(skill, _)| skill.current.directory(skill.workspace.as_ref()));
+    sources.chain(saved).collect()
 }
 
 /// The directory a skill of `name` is installed in: its name, or for a name
@@ -366,13 +442,8 @@ pub(crate) fn directory_name(name: &str) -> String {
     }
 }
 
-/// Where the `SKILL.md` of a user skill that is on is on every device.
-pub(crate) fn location(plugin: &PluginId, skill: &UserSkill) -> String {
-    let directory = DeviceDirectory {
-        name: directory_name(&skill.name),
-        files: skill.files.clone(),
-        workspace: None,
-    };
+/// Where the `SKILL.md` of a skill in `directory` is on every device.
+pub(crate) fn location(plugin: &PluginId, directory: &DeviceDirectory) -> String {
     format!("{}/SKILL.md", directory.path(plugin))
 }
 
@@ -382,6 +453,8 @@ pub(crate) fn location(plugin: &PluginId, skill: &UserSkill) -> String {
 pub struct SkillsState {
     /// Every source, in the order the user added them.
     pub sources: Vec<SourceState>,
+    /// Every skill Jush keeps, in the order the user's were first saved.
+    pub saved: Vec<SavedSkillState>,
     /// Whether each conversation is also offered the skills of its primary
     /// device.
     pub device_skills: bool,
@@ -414,6 +487,22 @@ pub struct SourceState {
     pub skipped: Vec<Skipped>,
 }
 
+/// A skill Jush keeps, as the page shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedSkillState {
+    pub id: String,
+    /// The workspace whose conversations are offered it; none for Global,
+    /// every conversation's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
+    /// The version in use, which is also how many there are.
+    pub version: u32,
+    pub saved_at: Timestamp,
+    #[serde(flatten)]
+    pub skill: SkillState,
+}
+
 /// A user skill as the page shows it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -425,7 +514,8 @@ pub struct SkillState {
     /// The skill is never offered to the agent.
     pub disable_model_invocation: bool,
     /// While it is off, the origin of the source whose skill that is on
-    /// has its name: turning it on would be refused.
+    /// has its name, `jush` for one Jush keeps: turning it on would be
+    /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken_by: Option<String>,
     /// The workspace of that source; none while it is Global's or none
@@ -434,25 +524,23 @@ pub struct SkillState {
     pub taken_in: Option<WorkspaceId>,
 }
 
-/// The page state of `sources`, `fetching` telling those being fetched and
-/// `heads` what is known of each one's default branch.
+/// The page state of `library`, `fetching` telling the sources being fetched
+/// and `heads` what is known of each one's default branch.
 pub(crate) fn state(
-    sources: &Sources,
+    library: &Library,
     fetching: impl Fn(&str) -> bool,
     heads: &BTreeMap<String, Head>,
     device_skills: bool,
 ) -> SkillsState {
-    let mut ordered: Vec<(&String, &Source)> = sources
-        .iter()
-        .map(|(id, (source, _))| (id, source))
-        .collect();
-    ordered.sort_by_key(|(_, source)| source.added);
-    let mut on: BTreeMap<String, &Source> = BTreeMap::new();
-    for (_, source) in &ordered {
-        for skill in source.skills.iter().filter(|skill| skill.enabled) {
-            on.insert(directory_name(&skill.name), source);
-        }
+    let mut on: BTreeMap<String, On<'_>> = BTreeMap::new();
+    for skill in library.on() {
+        on.insert(directory_name(skill.name), skill);
     }
+    let taker = |name: &str, enabled: bool| (!enabled).then(|| on.get(&directory_name(name))).flatten();
+    let mut ordered: Vec<(&String, &Source)> = library.sources.iter().map(|(id, (source, _))| (id, source)).collect();
+    ordered.sort_by_key(|(_, source)| source.added);
+    let mut saved: Vec<(&String, &saved::SavedSkill)> = library.saved.iter().map(|(id, (skill, _))| (id, skill)).collect();
+    saved.sort_by_key(|(_, skill)| skill.added);
     SkillsState {
         sources: ordered
             .into_iter()
@@ -474,21 +562,41 @@ pub(crate) fn state(
                     .skills
                     .iter()
                     .map(|skill| {
-                        let taker = (!skill.enabled)
-                            .then(|| on.get(&directory_name(&skill.name)))
-                            .flatten();
+                        let taker = taker(&skill.name, skill.enabled);
                         SkillState {
                             name: skill.name.clone(),
                             description: skill.description.clone(),
                             warnings: skill.warnings.clone(),
                             enabled: skill.enabled,
                             disable_model_invocation: skill.disable_model_invocation,
-                            taken_by: taker.map(|taker| taker.origin.clone()),
-                            taken_in: taker.and_then(|taker| taker.workspace.clone()),
+                            taken_by: taker.map(|taker| taker.origin.to_owned()),
+                            taken_in: taker.and_then(|taker| taker.workspace.cloned()),
                         }
                     })
                     .collect(),
                 skipped: source.skipped.clone(),
+            })
+            .collect(),
+        saved: saved
+            .into_iter()
+            .map(|(id, skill)| {
+                let version = &skill.current;
+                let taker = taker(&version.name, skill.enabled);
+                SavedSkillState {
+                    id: id.clone(),
+                    workspace: skill.workspace.clone(),
+                    version: version.number,
+                    saved_at: version.saved_at,
+                    skill: SkillState {
+                        name: version.name.clone(),
+                        description: version.description.clone(),
+                        warnings: version.warnings.clone(),
+                        enabled: skill.enabled,
+                        disable_model_invocation: version.disable_model_invocation,
+                        taken_by: taker.map(|taker| taker.origin.to_owned()),
+                        taken_in: taker.and_then(|taker| taker.workspace.cloned()),
+                    },
+                }
             })
             .collect(),
         device_skills,

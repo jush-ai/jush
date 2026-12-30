@@ -16,6 +16,33 @@ export interface SettingsSkill {
   takenIn?: string
 }
 
+/** A skill Jush keeps. */
+export interface SettingsSavedSkill extends SettingsSkill {
+  id: string
+  /** The version in use, which is also how many there are. */
+  version: number
+  savedAt: string
+}
+
+/** A version of a saved skill, as its history shows it. */
+export interface SkillVersion {
+  number: number
+  savedAt: string
+  /** Who saved it: the user, or an agent. */
+  by: 'user' | 'agent'
+  /** The conversation the agent saved it in. */
+  conversation?: string
+  /** What it changed, in its author's words, or what it brought back. */
+  note: string
+  files: { path: string; kind: 'added' | 'modified' | 'deleted' }[]
+}
+
+/** The two sides of a file a version changed, or why they are not shown. */
+export type SkillVersionFile =
+  | { kind: 'text'; before: string; after: string }
+  | { kind: 'binary' }
+  | { kind: 'too_large' }
+
 /** A SKILL.md of a source that is not a skill, and why. */
 export interface SettingsSkippedSkill {
   path: string

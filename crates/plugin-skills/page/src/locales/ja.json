@@ -22,6 +22,35 @@
     "update": "更新",
     "remove": "削除"
   },
+  "saved": {
+    "title": "Jushに保存",
+    "description": "エージェントが保存したスキル。すべてのバージョンが残ります。",
+    "history": "履歴",
+    "more": "その他",
+    "moreFor": "「{name}」のその他の操作",
+    "moveTo": "移動先",
+    "delete": "削除…"
+  },
+  "history": {
+    "title": "「{name}」の履歴",
+    "versions": "バージョン",
+    "version": "バージョン{number}",
+    "by": {
+      "user": "自分が保存",
+      "agent": "エージェントが保存"
+    },
+    "restored": "バージョン{number}を復元",
+    "openConversation": "会話を開く",
+    "restore": "このバージョンを復元",
+    "inUse": "このバージョンを使用中です。",
+    "noFiles": "このバージョンで変更されたファイルはありません。",
+    "binary": "テキストファイルではありません。",
+    "too_large": "大きすぎるため表示できません。",
+    "onlyMode": "実行権限だけが変更されました。",
+    "loading": "読み込み中",
+    "failed": "履歴を読み込めませんでした。",
+    "fileFailed": "ファイルを読み込めませんでした。"
+  },
   "fetcher": {
     "label": "フェッチ方法",
     "hint": "デバイスは自分の Git、鍵、ネットワークでフェッチします。SSH アドレスにはこれが必要です。",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "{origin}（{place}）のスキル「{name}」がオンになっています。このスキルを使うには、そちらをオフにしてください。",
     "neverOffered": "提供されません",
     "neverOfferedDetail": "disable-model-invocation が設定されています。",
-    "notASkill": "スキルではありません: {reason}"
+    "notASkill": "スキルではありません: {reason}",
+    "nameTakenBySaved": "Jushに保存したスキル「{name}」（{place}）がオンになっています。このスキルを使うには、そちらをオフにしてください。"
   },
   "removeSource": {
     "title": "「{name}」を削除しますか？",
@@ -64,7 +94,10 @@
     "switchSkill": "スキルを切り替えられませんでした",
     "switchSkills": "スキルを切り替えられませんでした",
     "setFetcher": "フェッチ方法を変更できませんでした",
-    "setDeviceSkills": "デバイスのスキルを変更できませんでした"
+    "setDeviceSkills": "デバイスのスキルを変更できませんでした",
+    "restoreVersion": "バージョンを復元できませんでした",
+    "moveSaved": "スキルを移動できませんでした",
+    "deleteSaved": "スキルを削除できませんでした"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} はオフラインです。",
     "fetcher_not_found": "このデバイスはペアリングされていません。",
     "restricted_device": "{name} は制限モードのためスキルを取得できません。"
+  },
+  "deleteSaved": {
+    "title": "「{name}」を削除しますか？",
+    "body": "すべてのデバイスから削除されます。この操作は取り消せません。 | {count}個のバージョンがすべて削除され、スキルはすべてのデバイスからなくなります。この操作は取り消せません。",
+    "action": "削除"
   }
 }

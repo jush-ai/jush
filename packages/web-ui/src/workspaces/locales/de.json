@@ -17,7 +17,7 @@
   "delete": "Arbeitsbereich löschen …",
   "lastStays": "Der letzte Arbeitsbereich bleibt erhalten.",
   "deleteTitle": "„{name}“ löschen?",
-  "deleteMessage": "Seine Chats und Projekte werden mit ihm gelöscht. Dies kann nicht widerrufen werden.",
+  "deleteMessage": "Seine Chats, Projekte und Skills werden mit ihm gelöscht. Dies kann nicht widerrufen werden.",
   "deleteConfirm": "Löschen",
   "iconLabel": "Symbol und Farbe",
   "nameRequired": "Gib einen Namen ein.",

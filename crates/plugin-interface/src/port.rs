@@ -46,23 +46,15 @@ pub enum PortMessage {
     ReadValue {
         key: String,
     },
-    /// Every value of the plugin's for the user.
-    ListValues,
-    /// Writes `key` if its revision is still `revision`; none for a value
-    /// that does not exist yet. `blobs` are the blobs the value names, which
-    /// stay while it names them.
-    WriteValue {
-        key: String,
-        value: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        revision: Option<u64>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        blobs: Vec<BlobRef>,
+    /// Every value of the plugin's for the user whose key starts with
+    /// `prefix`.
+    ListValues {
+        prefix: String,
     },
-    /// Removes `key` if its revision is still `revision`.
-    RemoveValue {
-        key: String,
-        revision: u64,
+    /// Makes every change of the plugin's values, or none of them when one
+    /// is no longer at the revision its change names.
+    ChangeValues {
+        changes: Vec<ValueChange>,
     },
     /// Stores `bytes` in the user's blob namespace.
     PutBlob {
@@ -83,6 +75,21 @@ pub enum PortMessage {
     /// running, without waking it.
     ReadDeviceFiles {
         reads: Vec<DeviceRead>,
+    },
+    /// Reads the directory `path` on the device of a command request's job,
+    /// against the job's directory: every file below it as one of the user's
+    /// blobs. A file or a directory whose name is in `except`, in any case, is
+    /// left out.
+    ReadJobDirectory {
+        path: String,
+        except: Vec<String>,
+    },
+    /// Writes `files` as the new directory `name` in the directory of a command
+    /// request's job, on the job's device. What is there already stays, and
+    /// the operation is refused.
+    WriteJobDirectory {
+        name: String,
+        files: Vec<DirectoryFile>,
     },
     /// The plugin's page state of `scope` changed: the user's, or the
     /// request's conversation's.
@@ -284,7 +291,7 @@ pub enum PortAnswer {
     Values {
         values: BTreeMap<String, StoredValue>,
     },
-    /// The value's new revision.
+    /// The secret's new revision.
     Written {
         revision: u64,
     },
@@ -304,6 +311,14 @@ pub enum PortAnswer {
     /// What each read found, in the order of the reads.
     DeviceFiles {
         files: Vec<DeviceFile>,
+    },
+    /// What the directory a command named holds.
+    JobDirectory {
+        directory: JobDirectory,
+    },
+    /// The full path of the directory written, as its device writes it.
+    JobDirectoryWritten {
+        path: String,
     },
     /// The operation is done and answers nothing.
     Done,
@@ -402,6 +417,8 @@ impl PortAnswer {
             Self::Bytes { .. } => "bytes",
             Self::Directories { .. } => "directories",
             Self::DeviceFiles { .. } => "device_files",
+            Self::JobDirectory { .. } => "job_directory",
+            Self::JobDirectoryWritten { .. } => "job_directory_written",
             Self::Done => "done",
             Self::Called { .. } => "called",
             Self::Reports { .. } => "reports",
@@ -447,6 +464,45 @@ pub struct DeviceReport {
     pub report: StoredReport,
 }
 
+/// One change of a plugin's value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ValueChange {
+    /// Writes `key` if its revision is still `revision`; none for a value
+    /// that does not exist yet. `blobs` are the blobs the value names, which
+    /// stay while it names them.
+    Write {
+        key: String,
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blobs: Vec<BlobRef>,
+    },
+    /// Removes `key` if its revision is still `revision`.
+    Remove { key: String, revision: u64 },
+}
+
+/// A directory of a device as a command read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobDirectory {
+    /// In the order of their paths.
+    pub files: Vec<DirectoryFile>,
+    /// The bytes of the files together.
+    pub size: u64,
+    /// The paths in it that were left out.
+    pub left_out: Vec<String>,
+    /// Whether the device keeps which files are executable; where it does
+    /// not, as on Windows, none of `files` is.
+    pub keeps_executable: bool,
+}
+
 /// A stored value and the revision a write of it names.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -461,7 +517,7 @@ pub struct StoredValue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceDirectory {
-    /// 1 to 64 lowercase letters, digits and hyphens, unique in the set.
+    /// 1 to 64 lowercase letters, digits and hyphens.
     pub name: String,
     pub files: Vec<DirectoryFile>,
     /// The workspace whose conversations' devices receive it; none for every
@@ -576,8 +632,10 @@ impl DeviceDirectory {
         format!("~/.jush/plugins/{plugin}/{}", self.device_name())
     }
 
-    /// Refuses a set that names a directory twice, or a name or a file path
-    /// that breaks its rule.
+    /// Refuses a set that holds a directory twice, or a name or a file path
+    /// that breaks its rule. Two directories of one name and different files
+    /// are two directories, such as a skill's version in use and the one it
+    /// replaced.
     pub fn check_set(directories: &[DeviceDirectory]) -> Result<(), String> {
         let mut names = BTreeSet::new();
         for directory in directories {
@@ -591,7 +649,7 @@ impl DeviceDirectory {
                     "\"{name}\" is not a directory name: 1 to 64 lowercase letters, digits and hyphens"
                 ));
             }
-            if !names.insert(name) {
+            if !names.insert(directory.device_name()) {
                 return Err(format!("the directory \"{name}\" is named twice"));
             }
             let mut paths = BTreeSet::new();
@@ -686,6 +744,9 @@ pub enum PortRefusal {
     /// device whose runner is not connected. A read never wakes it.
     #[error("the conversation's device is not running")]
     NotRunning,
+    /// A directory a command named cannot be read or written, and why.
+    #[error("{message}")]
+    Directory { message: String },
     /// A change of the work was refused, as its routes would refuse
     /// it, such as `work_full`.
     #[error("{message}")]
@@ -781,22 +842,30 @@ impl PluginPort {
         }
     }
 
-    pub async fn values(&self) -> Result<BTreeMap<String, StoredValue>, PortFailure> {
-        match self.ask(PortMessage::ListValues).await? {
+    /// The plugin's values whose keys start with `prefix`, by their whole
+    /// keys.
+    pub async fn values(&self, prefix: &str) -> Result<BTreeMap<String, StoredValue>, PortFailure> {
+        match self.ask(PortMessage::ListValues { prefix: prefix.to_owned() }).await? {
             PortAnswer::Values { values } => Ok(values),
             answer => Err(unexpected("list_values", &answer)),
         }
     }
 
-    /// Writes `key` if it is still at `revision`, none for a new value, and
-    /// answers its new revision; [`PortRefusal::Conflict`] when another
-    /// write came first.
+    /// Makes every one of `changes`, or none of them:
+    /// [`PortRefusal::Conflict`] when another write of one of the values came
+    /// first.
+    pub async fn change_values(&self, changes: Vec<ValueChange>) -> Result<(), PortFailure> {
+        self.done("change_values", PortMessage::ChangeValues { changes }).await
+    }
+
+    /// Writes `key` if it is still at `revision`, none for a new value;
+    /// [`PortRefusal::Conflict`] when another write came first.
     pub async fn write_value(
         &self,
         key: impl Into<String>,
         value: Value,
         revision: Option<u64>,
-    ) -> Result<u64, PortFailure> {
+    ) -> Result<(), PortFailure> {
         self.write_value_naming(key, value, revision, Vec::new())
             .await
     }
@@ -809,17 +878,9 @@ impl PluginPort {
         value: Value,
         revision: Option<u64>,
         blobs: Vec<BlobRef>,
-    ) -> Result<u64, PortFailure> {
-        let message = PortMessage::WriteValue {
-            key: key.into(),
-            value,
-            revision,
-            blobs,
-        };
-        match self.ask(message).await? {
-            PortAnswer::Written { revision } => Ok(revision),
-            answer => Err(unexpected("write_value", &answer)),
-        }
+    ) -> Result<(), PortFailure> {
+        let key = key.into();
+        self.change_values(vec![ValueChange::Write { key, value, revision, blobs }]).await
     }
 
     pub async fn put_blob(&self, bytes: B64Bytes) -> Result<BlobRef, PortFailure> {
@@ -869,6 +930,24 @@ impl PluginPort {
         }
     }
 
+    /// Reads the directory `path` of a command's job, without the files and
+    /// directories named in `except`.
+    pub async fn read_job_directory(&self, path: String, except: Vec<String>) -> Result<JobDirectory, PortFailure> {
+        match self.ask(PortMessage::ReadJobDirectory { path, except }).await? {
+            PortAnswer::JobDirectory { directory } => Ok(directory),
+            answer => Err(unexpected("read_job_directory", &answer)),
+        }
+    }
+
+    /// Writes `files` as the new directory `name` in the directory of a
+    /// command's job, and answers its full path.
+    pub async fn write_job_directory(&self, name: String, files: Vec<DirectoryFile>) -> Result<String, PortFailure> {
+        match self.ask(PortMessage::WriteJobDirectory { name, files }).await? {
+            PortAnswer::JobDirectoryWritten { path } => Ok(path),
+            answer => Err(unexpected("write_job_directory", &answer)),
+        }
+    }
+
     /// Removes `key` if it is still at `revision`;
     /// [`PortRefusal::Conflict`] when another write came first.
     pub async fn remove_value(
@@ -876,11 +955,8 @@ impl PluginPort {
         key: impl Into<String>,
         revision: u64,
     ) -> Result<(), PortFailure> {
-        let message = PortMessage::RemoveValue {
-            key: key.into(),
-            revision,
-        };
-        self.done("remove_value", message).await
+        let key = key.into();
+        self.change_values(vec![ValueChange::Remove { key, revision }]).await
     }
 
     /// Marks the plugin's page state of `scope` as changed, so the pages

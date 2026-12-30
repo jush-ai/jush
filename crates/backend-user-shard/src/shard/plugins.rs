@@ -18,6 +18,7 @@ use jush_backend_device_access::device_git::DeviceGitError;
 use jush_plugin_interface::{DeviceName, GitEntry, GitFile, GitRefusal, GitTree};
 use jush_web_api_protocol::devices::DeviceKind;
 use jush_backend_device_access::access::DeviceAccessError;
+use jush_backend_device_access::job_directories::JobDirectoryError;
 use jush_backend_device_access::plugin_files::ReadFilesError;
 use jush_backend_device_access::stream::{ResidentBinding, ResidentCall, UserCallError, UserCallKind};
 use jush_backend_device_access::device_commands::reachable;
@@ -27,7 +28,7 @@ use jush_runner_client::ResidentCallError;
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{DeviceErrorKind, JobCaller, PortError};
 use jush_plugin_interface::{
-    AskedVideo, AudioAsk, AudioVoices, CallKind, ImageAsk, MadeAudio, MediaListing, MadeImage, PluginId,
+    AskedVideo, AudioAsk, AudioVoices, CallKind, DirectoryFile, ImageAsk, JobDirectory, MadeAudio, MediaListing, MadeImage, PluginId,
     PortFailure, PortRefusal, RealtimeAsk, RealtimeSession, VideoAsk,
 };
 use jush_device_interface::{DeviceFile, DeviceRead};
@@ -131,6 +132,44 @@ impl ProductPort for ShardPort {
                 ReadFilesError::NotRunning | ReadFilesError::Moved => PortFailure::Refused(PortRefusal::NotRunning),
                 ReadFilesError::Access(error) => access_refusal(error),
             })
+        })
+    }
+
+    fn read_job_directory<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        device: &'a DeviceId,
+        directory: &'a str,
+        path: String,
+        except: Vec<String>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<JobDirectory, PortFailure>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard
+                .device_shard()
+                .read_job_directory(conversation, device, directory, &path, &except, cancel)
+                .await
+                .map_err(directory_refusal)
+        })
+    }
+
+    fn write_job_directory<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        device: &'a DeviceId,
+        directory: &'a str,
+        name: String,
+        files: Vec<DirectoryFile>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>> {
+        Box::pin(async move {
+            let shard = self.shard()?;
+            shard
+                .device_shard()
+                .write_job_directory(conversation, device, directory, &name, &files, cancel)
+                .await
+                .map_err(directory_refusal)
         })
     }
 
@@ -418,6 +457,14 @@ pub(crate) fn web_client(services: &Services) -> reqwest::Client {
 
 fn failed(error: impl ToString) -> PortFailure {
     PortFailure::Port(PortError::Failed(error.to_string()))
+}
+
+/// A command's directory that was not read or written.
+fn directory_refusal(error: JobDirectoryError) -> PortFailure {
+    match error {
+        JobDirectoryError::Access(error) => access_refusal(error),
+        JobDirectoryError::Directory(message) => PortFailure::Refused(PortRefusal::Directory { message }),
+    }
 }
 
 /// The conversation's device access refused, as its routes would answer.

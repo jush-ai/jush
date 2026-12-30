@@ -22,6 +22,35 @@
     "update": "Actualizar",
     "remove": "Eliminar"
   },
+  "saved": {
+    "title": "Guardadas en Jush",
+    "description": "Habilidades que un agente guardó para ti, con cada versión.",
+    "history": "Historial",
+    "more": "Más",
+    "moreFor": "Más opciones de {name}",
+    "moveTo": "Mover a",
+    "delete": "Eliminar…"
+  },
+  "history": {
+    "title": "Historial de “{name}”",
+    "versions": "Versiones",
+    "version": "Versión {number}",
+    "by": {
+      "user": "Guardada por ti",
+      "agent": "Guardada por un agente"
+    },
+    "restored": "Se restauró la versión {number}",
+    "openConversation": "Abrir conversación",
+    "restore": "Restaurar esta versión",
+    "inUse": "Esta versión está en uso.",
+    "noFiles": "Esta versión no cambia ningún archivo.",
+    "binary": "No es un archivo de texto.",
+    "too_large": "Demasiado grande para mostrarse.",
+    "onlyMode": "Solo cambió el permiso para ejecutarlo.",
+    "loading": "Leyendo",
+    "failed": "No se pudo leer el historial.",
+    "fileFailed": "No se pudo leer el archivo."
+  },
   "fetcher": {
     "label": "Obtener con",
     "hint": "Un dispositivo obtiene con su propio Git, sus claves y su red, que es lo que necesita una dirección SSH.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "Una habilidad llamada “{name}” de {origin} ({place}) está activada. Desactívala para usar esta.",
     "neverOffered": "Nunca se ofrece",
     "neverOfferedDetail": "Define disable-model-invocation.",
-    "notASkill": "No es una habilidad: {reason}"
+    "notASkill": "No es una habilidad: {reason}",
+    "nameTakenBySaved": "Una habilidad llamada “{name}” guardada en Jush ({place}) está activada. Desactívala para usar esta."
   },
   "removeSource": {
     "title": "¿Eliminar “{name}”?",
@@ -64,7 +94,10 @@
     "switchSkill": "No se pudo cambiar la habilidad",
     "switchSkills": "No se pudieron cambiar las habilidades",
     "setFetcher": "No se pudo cambiar qué obtiene la fuente",
-    "setDeviceSkills": "No se pudieron cambiar las habilidades de los dispositivos"
+    "setDeviceSkills": "No se pudieron cambiar las habilidades de los dispositivos",
+    "restoreVersion": "No se pudo restaurar la versión",
+    "moveSaved": "No se pudo mover la habilidad",
+    "deleteSaved": "No se pudo eliminar la habilidad"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} está sin conexión.",
     "fetcher_not_found": "Ese dispositivo ya no está vinculado.",
     "restricted_device": "{name} está restringido y no puede obtener skills."
+  },
+  "deleteSaved": {
+    "title": "¿Eliminar “{name}”?",
+    "body": "Se elimina de todos los dispositivos. Esta acción no se puede deshacer. | Se eliminan las {count} versiones y la habilidad se quita de todos los dispositivos. Esta acción no se puede deshacer.",
+    "action": "Eliminar"
   }
 }

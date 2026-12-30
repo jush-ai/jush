@@ -159,7 +159,7 @@ enum Change {
 
 /// The keys of the user's widgets.
 async fn keys(port: &PluginPort) -> Result<Vec<String>, PluginError> {
-    Ok(port.values().await?.into_keys().filter(|key| key != COUNT).collect())
+    Ok(port.values("").await?.into_keys().filter(|key| key != COUNT).collect())
 }
 
 /// Applies `change` to widget `key` as it is now; a write that loses to
@@ -182,7 +182,6 @@ async fn update(port: &PluginPort, key: &str, change: impl Fn(&mut Widget) -> Ch
                 let blob = widget.page.clone();
                 port.write_value_naming(key, to_value(&widget)?, Some(stored.revision), vec![blob])
                     .await
-                    .map(drop)
             }
         };
         match written {

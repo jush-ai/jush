@@ -102,6 +102,7 @@ export { useCopy } from '@jush-ai/web-ui/composables/useCopy'
 // How long something has run, on the page's one clock, and as a player shows it.
 export { useElapsedTime } from '@jush-ai/web-ui/composables/useElapsedTime'
 export { clock } from '@jush-ai/web-ui/files/clock'
+export { formatAge, formatMoment } from '@jush-ai/web-ui/ui/dates'
 export type { SettingsRowStatus } from '@jush-ai/web-ui/settings/types'
 // The style a plugin's own prop of UI text declares (the gallery's Writing page).
 export type { HeadlineText, PlaceholderText, SentenceText, TitleText } from '@jush-ai/web-ui/ui/ui-text'
@@ -216,6 +217,7 @@ export {
   type ChangeMode,
   type ChangeSetSource,
   type ChangeSources,
+  type ChangeTreeFile,
   type ReadCallChange,
 } from '@jush-ai/web-ui/files/changes'
 // A request's changes: what the `edit` intent names, and the files the Change view lists.
@@ -249,7 +251,9 @@ export { default as PaneReading } from '@jush-ai/web-ui/ui/PaneReading.vue'
 export { default as AddressBar } from '@jush-ai/web-ui/agent/AddressBar.vue'
 export { default as Button } from '@jush-ai/web-ui/ui/Button.vue'
 export type { Action, Operation } from '@jush-ai/web-ui/ui/operations'
+export { default as ChangeTree } from '@jush-ai/web-ui/files/ChangeTree.vue'
 export { default as ChangeView } from '@jush-ai/web-ui/files/ChangeView.vue'
+export { DiffEditor, useEditor } from '@jush-ai/web-ui/editor/load'
 export { HTML_SANDBOX } from '@jush-ai/web-ui/files/preview'
 export { default as ConfirmDialog } from '@jush-ai/web-ui/ui/ConfirmDialog.vue'
 export { default as Dialog } from '@jush-ai/web-ui/ui/Dialog.vue'
@@ -284,6 +288,8 @@ export { default as Switch } from '@jush-ai/web-ui/ui/Switch.vue'
 export { default as Segmented } from '@jush-ai/web-ui/ui/Segmented.vue'
 export { default as QrCode } from '@jush-ai/web-ui/ui/QrCode.vue'
 export { default as TextInput } from '@jush-ai/web-ui/ui/TextInput.vue'
+export { default as TreeFrame } from '@jush-ai/web-ui/files/TreeFrame.vue'
+export { default as TruncatedText } from '@jush-ai/web-ui/ui/TruncatedText.vue'
 export { default as Toolbar } from '@jush-ai/web-ui/ui/Toolbar.vue'
 export type { ToolbarAction } from '@jush-ai/web-ui/ui/Toolbar.vue'
 export { default as Tooltip } from '@jush-ai/web-ui/ui/Tooltip.vue'

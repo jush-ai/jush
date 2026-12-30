@@ -45,8 +45,7 @@ pub(crate) async fn set_unchecked(
     let written = match (reason, stored) {
         (Some(reason), stored) => port
             .write_value(UNCHECKED, json!(reason), stored.map(|stored| stored.revision))
-            .await
-            .map(drop),
+            .await,
         (None, Some(stored)) => port.remove_value(UNCHECKED, stored.revision).await,
         (None, None) => Ok(()),
     };

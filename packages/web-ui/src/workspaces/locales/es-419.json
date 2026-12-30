@@ -17,7 +17,7 @@
   "delete": "Eliminar espacio de trabajo…",
   "lastStays": "Tu último espacio de trabajo se conserva.",
   "deleteTitle": "¿Eliminar “{name}”?",
-  "deleteMessage": "Sus chats y proyectos se eliminan con él. Esta acción no se puede deshacer.",
+  "deleteMessage": "Sus chats, proyectos y habilidades se eliminan con él. Esta acción no se puede deshacer.",
   "deleteConfirm": "Eliminar",
   "iconLabel": "Ícono y color",
   "nameRequired": "Escribe un nombre.",

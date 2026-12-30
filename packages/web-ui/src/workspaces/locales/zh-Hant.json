@@ -17,7 +17,7 @@
   "delete": "刪除工作空間…",
   "lastStays": "最後一個工作空間無法刪除。",
   "deleteTitle": "刪除「{name}」？",
-  "deleteMessage": "其中的對話和專案會一併刪除，且無法還原。",
+  "deleteMessage": "其中的對話、專案和技能會一併刪除，且無法還原。",
   "deleteConfirm": "刪除",
   "iconLabel": "圖像和顏色",
   "nameRequired": "請輸入名稱。",

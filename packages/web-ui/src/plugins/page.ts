@@ -326,6 +326,13 @@ export interface PageHost {
     /** Every paired device, in the user's order. */
     list(): readonly PageDevice[]
   }
+  /** The user's conversations, read reactively. */
+  conversations: {
+    /** The conversation's title; null for one the sidebar does not list, such as a deleted one. */
+    title(id: string): string | null
+    /** Shows the conversation in place of the one shown, and closes the settings. */
+    open(id: string): void
+  }
   /** Opens a section of the settings dialog, such as `devices`. */
   openSettings(section: string): void
   /** The shell's Pinia, which holds the plugins' stores. */
@@ -433,6 +440,8 @@ export interface PageContext {
   readonly workspaces: PageHost['workspaces']
   /** The user's paired devices, read reactively. */
   readonly devices: PageHost['devices']
+  /** The user's conversations: their titles, and opening one. */
+  readonly conversations: PageHost['conversations']
   /** Opens a web page in a new tab, or a link to an app here, as {@link PageHost} does. */
   readonly links: { open(url: string | Promise<string>): Promise<void>; openApp(url: string): void }
   readonly errors: {
@@ -1037,6 +1046,7 @@ export function pageContext(host: PageHost, page: AnyPluginPage, fromSources = f
     settings: { open: (section) => host.openSettings(section) },
     workspaces: host.workspaces,
     devices: host.devices,
+    conversations: host.conversations,
     links: { open: (url) => host.openLink(url), openApp: (url) => host.openApp(url) },
     errors,
     overlays: host.overlays,

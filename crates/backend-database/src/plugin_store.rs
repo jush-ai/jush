@@ -5,10 +5,10 @@
 use std::collections::BTreeMap;
 
 use jush_plugin_host::store::{
-    MirrorOutcome, OAuthClient, WorkOutcome, PluginReport, PluginStore, PluginValue, SealedSecret, SecretRow, StoreError, Stored,
-    ValueWrite, Written,
+    Changed, MirrorOutcome, OAuthClient, WorkOutcome, PluginReport, PluginStore, PluginValue, SealedSecret, SecretRow, StoreError, Stored,
+    Written,
 };
-use jush_plugin_interface::{DeviceDirectory, WorkspaceName};
+use jush_plugin_interface::{DeviceDirectory, ValueChange, WorkspaceName};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId, WorkspaceId};
 use jush_web_api_protocol::work::{CreateWorkTab, WorkChange, Work};
 use futures_util::FutureExt;
@@ -55,17 +55,13 @@ impl PluginStore for ControlService {
         async move { self.plugin_value(user, plugin, key).await.map_err(StoreError::new) }.boxed_local()
     }
 
-    fn values(&self, user: UserId, plugin: String) -> Stored<'_, BTreeMap<String, PluginValue>> {
-        async move { self.plugin_values(user, plugin).await.map_err(StoreError::new) }.boxed_local()
+    fn values(&self, user: UserId, plugin: String, prefix: String) -> Stored<'_, BTreeMap<String, PluginValue>> {
+        async move { self.plugin_values(user, plugin, prefix).await.map_err(StoreError::new) }.boxed_local()
     }
 
-    fn write_value(&self, write: ValueWrite) -> Stored<'_, Written> {
-        async move { self.write_plugin_value(write).await.map_err(StoreError::new) }.boxed_local()
-    }
-
-    fn remove_value(&self, user: UserId, plugin: String, key: String, revision: u64) -> Stored<'_, Written> {
+    fn change_values(&self, user: UserId, plugin: String, changes: Vec<ValueChange>) -> Stored<'_, Changed> {
         async move {
-            self.remove_plugin_value(user, plugin, key, revision)
+            self.change_plugin_values(user, plugin, changes)
                 .await
                 .map_err(StoreError::new)
         }

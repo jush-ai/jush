@@ -23,6 +23,7 @@ import AddModelDialog from '@jush-ai/web-ui/settings/AddModelDialog.vue'
 import AddProviderDialog from '@jush-ai/web-ui/settings/AddProviderDialog.vue'
 import ModelDialog from '@jush-ai/web-ui/settings/ModelDialog.vue'
 import AddSkillSourceDialog from '@jush-ai/plugin-skills/AddSkillSourceDialog.vue'
+import GallerySkillHistory from '../components/GallerySkillHistory.vue'
 import { galleryDevices } from '../fixtures/devices'
 import type { AddSourceAnswer, SettingsSkillDevice } from '@jush-ai/plugin-skills/types'
 import type { SettingsModelDraft, SettingsVendor } from '@jush-ai/web-ui/settings/types'
@@ -1122,6 +1123,25 @@ const resetPhases: {
             :add-source="addSkillSource"
             @close="close"
           />
+        </GalleryDialogFrame>
+      </GallerySection>
+      <GallerySection title="Skill History" note="The versions of a skill Jush keeps, laid out as the Changes window lays out commits. Version 5 is in use, so Restore This Version is off until another is chosen; restoring one adds a version with its files. Version 3’s conversation is deleted, so it has no Open Conversation. Version 2 adds a picture, which has no diff.">
+        <GalleryDialogFrame v-slot="{ open, close }">
+          <GallerySkillHistory :is-open="open" @close="close" />
+        </GalleryDialogFrame>
+      </GallerySection>
+      <GallerySection title="Delete a Saved Skill" note="Nothing brings a saved skill back, so the question says how many versions go.">
+        <GalleryDialogFrame v-slot="{ open, close }" class="max-w-md">
+          <ConfirmDialog
+            :is-open="open"
+            :overlay-store="appOverlayStore"
+            title="Delete “label-printer”?"
+            action="Delete"
+            @close="close"
+            @confirm="finishSlowly(close, 'Delete the Skill')"
+          >
+            <p>All 5 versions are deleted, and the skill leaves every device. This can’t be undone.</p>
+          </ConfirmDialog>
         </GalleryDialogFrame>
       </GallerySection>
     </template>

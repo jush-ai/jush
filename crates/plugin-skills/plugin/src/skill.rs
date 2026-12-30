@@ -74,6 +74,44 @@ impl NotASkill {
 /// The skill `text` describes, in the directory named `directory`; why it
 /// is not a skill otherwise.
 pub(crate) fn parse(directory: &str, text: &[u8]) -> Result<Parsed, NotASkill> {
+    let (name, mut parsed) = read(text)?;
+    parsed.name = match name {
+        Some(name) => {
+            if !valid_name(&name) {
+                parsed.warnings.push(format!(
+                    "The name \"{name}\" is not 1 to 64 lowercase letters, digits and single hyphens"
+                ));
+            }
+            if name != directory {
+                parsed.warnings.push(format!(
+                    "The name \"{name}\" differs from its directory \"{directory}\""
+                ));
+            }
+            name
+        }
+        None => directory.to_owned(),
+    };
+    Ok(parsed)
+}
+
+/// The skill `text` describes, for Jush to keep under the name it gives: the
+/// commands name a saved skill by it, so it must keep the format's rule.
+pub(crate) fn parse_to_save(text: &[u8]) -> Result<Parsed, String> {
+    let (name, mut parsed) = read(text).map_err(|refused| refused.reason)?;
+    match name {
+        Some(name) if valid_name(&name) => {
+            parsed.name = name;
+            Ok(parsed)
+        }
+        Some(name) => Err(format!(
+            "the name \"{name}\" is not 1 to 64 lowercase letters, digits and single hyphens"
+        )),
+        None => Err("the front matter has no name".to_owned()),
+    }
+}
+
+/// The name `text` gives, if it does, and the rest of the skill it describes.
+fn read(text: &[u8]) -> Result<(Option<String>, Parsed), NotASkill> {
     if text.len() > SKILL_MD_MAX_BYTES {
         return Err(NotASkill::too_large());
     }
@@ -94,31 +132,16 @@ pub(crate) fn parse(directory: &str, text: &[u8]) -> Result<Parsed, NotASkill> {
             NotASkill::new(SkipProblem::NoDescription, "the front matter has no description")
         })?;
     let mut warnings = Vec::new();
-    let name = match fields.name {
-        Some(name) => {
-            if !valid_name(&name) {
-                warnings.push(format!(
-                    "The name \"{name}\" is not 1 to 64 lowercase letters, digits and single hyphens"
-                ));
-            }
-            if name != directory {
-                warnings.push(format!(
-                    "The name \"{name}\" differs from its directory \"{directory}\""
-                ));
-            }
-            name
-        }
-        None => directory.to_owned(),
-    };
     if description.chars().count() > DESCRIPTION_MAX_CHARS {
         warnings.push("The description is longer than 1,024 characters".into());
     }
-    Ok(Parsed {
-        name,
+    let parsed = Parsed {
+        name: String::new(),
         description,
         disable_model_invocation: fields.disable_model_invocation.unwrap_or(false),
         warnings,
-    })
+    };
+    Ok((fields.name, parsed))
 }
 
 /// The YAML between a first line `---` and the next line `---`.

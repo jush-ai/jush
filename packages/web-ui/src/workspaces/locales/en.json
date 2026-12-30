@@ -17,7 +17,7 @@
   "delete": "Delete Workspace…",
   "lastStays": "Your last workspace stays.",
   "deleteTitle": "Delete “{name}”?",
-  "deleteMessage": "Its conversations and projects are deleted with it. This cannot be undone.",
+  "deleteMessage": "Its conversations, projects and skills are deleted with it. This cannot be undone.",
   "deleteConfirm": "Delete",
   "iconLabel": "Icon and color",
   "nameRequired": "Enter a name.",

@@ -1,8 +1,10 @@
 import { getActivePinia } from 'pinia'
 import { computed, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { z } from 'zod'
 import type { DeviceScope, PageHost } from '@jush-ai/web-ui/plugins/page'
 import { disposePluginStores } from '@jush-ai/web-ui/plugins/stores'
+import { conversationTitle } from '@jush-ai/web-ui/agent/conversation-title'
 import { keptComputed } from '@jush-ai/web-ui/infra/keep-same'
 import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import { workspaceName } from '@jush-ai/web-ui/workspaces/workspaces'
@@ -96,6 +98,7 @@ export function productPageHost(): PageHost {
   const work = useWork()
   const resources = useResources()
   const settings = useSettingsAddress()
+  const router = useRouter()
   const workspaces = useWorkspaces()
   const conversations = useConversations()
   const states = usePluginStates()
@@ -221,6 +224,13 @@ export function productPageHost(): PageHost {
             downloadPercent: device.downloadPercent,
             restricted: device.restricted ?? false,
           })),
+    },
+    conversations: {
+      title: (id) => {
+        const listed = conversations.items.find((entry) => entry.id === id)
+        return listed ? conversationTitle(listed.title) : null
+      },
+      open: (id) => void router.push(`/chat/${id}`),
     },
     openSettings: (section) => void settings.open(section),
     openLink,

@@ -38,6 +38,7 @@ export function sharePageHost(token: string): PageHost {
     work: { tabs: () => [], select: () => none('work'), canGo: () => false, go: () => {} },
     workspaces: { list: () => [], current: () => null },
     devices: { list: () => [] },
+    conversations: { title: () => null, open: () => none('conversations') },
     openSettings: () => none('settings'),
     openLink: async (url) => {
       window.open(await url, '_blank', 'noopener,noreferrer')

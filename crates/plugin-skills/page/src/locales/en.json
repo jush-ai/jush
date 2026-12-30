@@ -22,6 +22,35 @@
     "update": "Update",
     "remove": "Remove"
   },
+  "saved": {
+    "title": "Saved in Jush",
+    "description": "Skills an agent saved for you, with every version.",
+    "history": "History",
+    "more": "More",
+    "moreFor": "More for {name}",
+    "moveTo": "Move To",
+    "delete": "Delete…"
+  },
+  "history": {
+    "title": "History of “{name}”",
+    "versions": "Versions",
+    "version": "Version {number}",
+    "by": {
+      "user": "Saved by you",
+      "agent": "Saved by an agent"
+    },
+    "restored": "Restored version {number}",
+    "openConversation": "Open Conversation",
+    "restore": "Restore This Version",
+    "inUse": "This version is in use.",
+    "noFiles": "This version changes no files.",
+    "binary": "Not a text file.",
+    "too_large": "Too large to show.",
+    "onlyMode": "Only the permission to run it changed.",
+    "loading": "Reading",
+    "failed": "Couldn’t read the history.",
+    "fileFailed": "Couldn’t read the file."
+  },
   "fetcher": {
     "label": "Fetch With",
     "hint": "A device fetches with its own Git, keys and network, which an SSH address needs.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "A skill named “{name}” from {origin} ({place}) is on. Turn it off to use this one.",
     "neverOffered": "Never offered",
     "neverOfferedDetail": "It sets disable-model-invocation.",
-    "notASkill": "Not a skill: {reason}"
+    "notASkill": "Not a skill: {reason}",
+    "nameTakenBySaved": "A skill named “{name}” saved in Jush ({place}) is on. Turn it off to use this one."
   },
   "removeSource": {
     "title": "Remove “{name}”?",
@@ -64,7 +94,10 @@
     "switchSkill": "Could Not Switch the Skill",
     "switchSkills": "Could Not Switch the Skills",
     "setFetcher": "Could Not Change What Fetches the Source",
-    "setDeviceSkills": "Could Not Change Device Skills"
+    "setDeviceSkills": "Could Not Change Device Skills",
+    "restoreVersion": "Could Not Restore the Version",
+    "moveSaved": "Could Not Move the Skill",
+    "deleteSaved": "Could Not Delete the Skill"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} is offline.",
     "fetcher_not_found": "That device is no longer paired.",
     "restricted_device": "{name} is restricted and can’t fetch skills."
+  },
+  "deleteSaved": {
+    "title": "Delete “{name}”?",
+    "body": "It is deleted from every device. This can’t be undone. | All {count} versions are deleted, and the skill leaves every device. This can’t be undone.",
+    "action": "Delete"
   }
 }

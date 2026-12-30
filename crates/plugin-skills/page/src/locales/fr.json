@@ -22,6 +22,35 @@
     "update": "Mettre à jour",
     "remove": "Supprimer"
   },
+  "saved": {
+    "title": "Enregistrées dans Jush",
+    "description": "Compétences qu’un agent a enregistrées pour vous, avec chaque version.",
+    "history": "Historique",
+    "more": "Plus",
+    "moreFor": "Plus d’actions pour {name}",
+    "moveTo": "Déplacer vers",
+    "delete": "Supprimer…"
+  },
+  "history": {
+    "title": "Historique de « {name} »",
+    "versions": "Versions",
+    "version": "Version {number}",
+    "by": {
+      "user": "Enregistrée par vous",
+      "agent": "Enregistrée par un agent"
+    },
+    "restored": "Version {number} restaurée",
+    "openConversation": "Ouvrir la conversation",
+    "restore": "Restaurer cette version",
+    "inUse": "Cette version est utilisée.",
+    "noFiles": "Cette version ne modifie aucun fichier.",
+    "binary": "Ce n’est pas un fichier texte.",
+    "too_large": "Fichier trop volumineux pour être affiché.",
+    "onlyMode": "Seule l’autorisation d’exécution a changé.",
+    "loading": "Lecture",
+    "failed": "Impossible de lire l’historique.",
+    "fileFailed": "Impossible de lire le fichier."
+  },
   "fetcher": {
     "label": "Récupérer avec",
     "hint": "Un appareil récupère avec son propre Git, ses clés et son réseau, ce dont une adresse SSH a besoin.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "Une compétence nommée « {name} » de {origin} ({place}) est activée. Désactivez-la pour utiliser celle-ci.",
     "neverOffered": "Jamais proposée",
     "neverOfferedDetail": "Elle définit disable-model-invocation.",
-    "notASkill": "Pas une compétence : {reason}"
+    "notASkill": "Pas une compétence : {reason}",
+    "nameTakenBySaved": "Une compétence nommée « {name} » enregistrée dans Jush ({place}) est activée. Désactivez-la pour utiliser celle-ci."
   },
   "removeSource": {
     "title": "Supprimer « {name} » ?",
@@ -64,7 +94,10 @@
     "switchSkill": "Impossible de basculer la compétence",
     "switchSkills": "Impossible de basculer les compétences",
     "setFetcher": "Impossible de modifier ce qui récupère la source",
-    "setDeviceSkills": "Impossible de modifier les compétences des appareils"
+    "setDeviceSkills": "Impossible de modifier les compétences des appareils",
+    "restoreVersion": "Impossible de restaurer la version",
+    "moveSaved": "Impossible de déplacer la compétence",
+    "deleteSaved": "Impossible de supprimer la compétence"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} est hors ligne.",
     "fetcher_not_found": "Cet appareil n’est plus jumelé.",
     "restricted_device": "{name} est restreint et ne peut pas récupérer de compétences."
+  },
+  "deleteSaved": {
+    "title": "Supprimer « {name} » ?",
+    "body": "Elle est supprimée de tous les appareils. Cette action est irréversible. | Les {count} versions sont supprimées et la compétence est retirée de tous les appareils. Cette action est irréversible.",
+    "action": "Supprimer"
   }
 }

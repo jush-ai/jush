@@ -26,8 +26,9 @@
 //!   embedding the Rust runtime (no such SDK is built);
 //! - why a plugin's values change by versioned compare-and-set rather than by a
 //!   callback inside a transaction;
-//! - why a plugin names the directories a device must hold instead of writing to
-//!   a device.
+//! - why a plugin names the directories a device must hold instead of writing
+//!   them. It writes only the new directory a user or an agent asks its command
+//!   for.
 //!
 //! # Rules
 //!
@@ -65,9 +66,9 @@ pub use web::{
 };
 pub use plugin::{CommandPlugin, NoRequests, Plugin, PluginFactory, PluginFile, PortHandled};
 pub use port::{
-    COMMAND_SETTINGS, CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
+    COMMAND_SETTINGS, CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, JobDirectory, PluginPort, PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal,
     WorkspaceName, Workspaces, DeviceName, GitEntry, GitFile, GitRefusal, GitTree,
-    DeviceReport, StoredReport, StoredValue,
+    DeviceReport, StoredReport, StoredValue, ValueChange,
 };
 pub use providers::{
     AskedVideo, AudioAsk, AudioFacts, AudioFileFormat, AudioOption, AudioVoices, MadeAudio, PcmShape, VoiceInfo,

@@ -3,11 +3,21 @@ import { t } from './locales/text'
 import { computed, ref } from 'vue'
 import { z } from 'zod'
 import SettingsSkills from './SettingsSkills.vue'
-import type { AddSourceAnswer, SettingsSkillDevice, SettingsSkillDraft, SettingsSkillFetcher, SettingsSkillSource } from './types'
+import type { AddSourceAnswer, SettingsSavedSkill, SettingsSkill, SettingsSkillDevice, SettingsSkillDraft, SettingsSkillFetcher, SettingsSkillSource, SkillVersion, SkillVersionFile } from './types'
 import { formatBytes, PluginCallError, usePage, type HeadlineText } from '@jush-ai/plugin-sdk'
 import {
   addedSourceSchema,
+  savedHistorySchema,
   skillsStateSchema,
+  versionFileSchema,
+  type DeleteSaved,
+  type MoveSaved,
+  type RestoreVersion,
+  type SavedCall,
+  type SavedSkillState,
+  type SkillState,
+  type SwitchSaved,
+  type VersionState,
   type AddSource,
   type SourceState,
   type SetEnabled,
@@ -21,8 +31,8 @@ import {
 
 /**
  * The skills plugin's settings section: its Skills page over the plugin's
- * state and methods, showing Global's sources and those of the tab's
- * workspace; another workspace's stay out of sight. Every change comes back
+ * state and methods, showing Global's sources and saved skills and those of the
+ * tab's workspace; another workspace's stay out of sight. Every change comes back
  * with the state the plugin sends to each of the user's pages, an update the
  * backend found included (`crates/plugin-skills/plugin/src/heads.rs`):
  * opening it checks nothing.
@@ -84,6 +94,46 @@ function fetcherOf(source: SourceState): SettingsSkillFetcher {
     : { kind: 'removed', id: source.fetcher }
 }
 
+/** `skill` with the place of the skill that holds its name in the page's words. */
+function shownSkill<Skill extends SkillState>(skill: Skill): Skill & SettingsSkill {
+  return {
+    ...skill,
+    takenBy: skill.takenBy ?? undefined,
+    takenIn: skill.takenBy ? placeName(skill.takenIn) : undefined,
+  }
+}
+
+/** The saved skills of `workspace`, or Global's for null. */
+function savedIn(workspace: string | null): SettingsSavedSkill[] {
+  return (state.value?.saved ?? [])
+    .filter((skill: SavedSkillState) => (skill.workspace ?? null) === workspace)
+    .map(shownSkill)
+}
+
+/** A version of a saved skill as the page shows it: who saved it, and what it changed or brought back. */
+function shownVersion(version: VersionState): SkillVersion {
+  return {
+    number: version.number,
+    savedAt: version.savedAt,
+    by: version.by.kind,
+    ...(version.by.kind === 'agent' ? { conversation: version.by.conversation } : {}),
+    note: version.restores == null ? version.note : t('history.restored', { number: version.restores }),
+    files: version.changes.map((change) => ({
+      path: change.path,
+      kind: change.kind === 'removed' ? ('deleted' as const) : change.kind,
+    })),
+  }
+}
+
+async function readHistory(skill: string): Promise<SkillVersion[]> {
+  const params: SavedCall = { skill }
+  return (await plugin.call('saved_history', params, savedHistorySchema)).versions.map(shownVersion)
+}
+
+function readVersionFile(skill: string, number: number, path: string): Promise<SkillVersionFile> {
+  return plugin.call('version_file', { skill, number, path }, versionFileSchema)
+}
+
 function shown(source: SourceState): SettingsSkillSource {
   return {
     id: source.id,
@@ -93,21 +143,20 @@ function shown(source: SourceState): SettingsSkillSource {
     fetching: source.fetching,
     failure: source.failure ? { at: source.failure.at, message: fetchFailure(source.failure) } : undefined,
     updateAvailable: source.updateAvailable,
-    skills: source.skills.map((skill) => ({
-      ...skill,
-      takenBy: skill.takenBy ?? undefined,
-      takenIn: skill.takenBy ? placeName(skill.takenIn) : undefined,
-    })),
+    skills: source.skills.map(shownSkill),
     skipped: source.skipped.map((skipped) => ({ path: skipped.path, reason: skipReason(skipped) })),
   }
 }
 
 const all = computed(() => state.value?.sources ?? [])
-const global = computed(() => all.value.filter((source) => !source.workspace).map(shown))
+const global = computed(() => ({
+  sources: all.value.filter((source) => !source.workspace).map(shown),
+  saved: savedIn(null),
+}))
 const workspace = computed(() => {
   const current = page.workspaces.current()
   return current
-    ? { id: current, name: placeName(current), sources: all.value.filter((source) => source.workspace === current).map(shown) }
+    ? { id: current, name: placeName(current), sources: all.value.filter((source) => source.workspace === current).map(shown), saved: savedIn(current) }
     : undefined
 })
 
@@ -119,7 +168,7 @@ const openIds = ref<string[]>([...(props.open ?? [])])
  */
 function change(
   method: string,
-  params: SourceCall | SetEnabled | SetSourceEnabled | SetFetcher | SetDeviceSkills,
+  params: SourceCall | SetEnabled | SetSourceEnabled | SetFetcher | SetDeviceSkills | DeleteSaved | RestoreVersion | SwitchSaved | MoveSaved,
   couldNot: HeadlineText,
 ): Promise<void> {
   return plugin.call(method, params, z.null()).then(
@@ -199,10 +248,19 @@ async function add(draft: SettingsSkillDraft, workspace: string | null): Promise
     :device-skills="state?.deviceSkills ?? false"
     :global="global"
     :workspace="workspace"
+    :workspaces="page.workspaces.list()"
     :devices="devices"
     :operation="page.operation"
     :overlay-store="page.overlays"
     :add-source="add"
+    :read-history="readHistory"
+    :read-version-file="readVersionFile"
+    :conversation-title="page.conversations.title"
+    @open-conversation="(id) => page.conversations.open(id)"
+    @restore-version="(skill, number) => change('restore_version', { skill, number }, t('failures.restoreVersion'))"
+    @switch-saved="(skills, enabled) => change('switch_saved', { skills, enabled }, skills.length === 1 ? t('failures.switchSkill') : t('failures.switchSkills'))"
+    @move-saved="(skill, workspace) => change('move_saved', workspace ? { skill, workspace } : { skill }, t('failures.moveSaved'))"
+    @delete-saved="(skill, versions) => change('delete_saved', { skill, versions }, t('failures.deleteSaved'))"
     @update="(source) => change('update_source', { source }, t('failures.update'))"
     @remove="(source) => change('remove_source', { source }, t('failures.remove'))"
     @switch="(source, skill, enabled) => change('set_enabled', { source, skill, enabled }, t('failures.switchSkill'))"

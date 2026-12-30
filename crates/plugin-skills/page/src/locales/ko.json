@@ -22,6 +22,35 @@
     "update": "업데이트",
     "remove": "제거"
   },
+  "saved": {
+    "title": "Jush에 저장됨",
+    "description": "에이전트가 저장한 스킬이며 모든 버전이 보관됩니다.",
+    "history": "기록",
+    "more": "더 보기",
+    "moreFor": "“{name}” 추가 작업",
+    "moveTo": "다음으로 이동",
+    "delete": "삭제…"
+  },
+  "history": {
+    "title": "“{name}” 기록",
+    "versions": "버전",
+    "version": "버전 {number}",
+    "by": {
+      "user": "내가 저장함",
+      "agent": "에이전트가 저장함"
+    },
+    "restored": "버전 {number} 복원됨",
+    "openConversation": "대화 열기",
+    "restore": "이 버전 복원",
+    "inUse": "사용 중인 버전입니다.",
+    "noFiles": "이 버전에서 변경된 파일이 없습니다.",
+    "binary": "텍스트 파일이 아닙니다.",
+    "too_large": "너무 커서 표시할 수 없습니다.",
+    "onlyMode": "실행 권한만 변경되었습니다.",
+    "loading": "읽는 중",
+    "failed": "기록을 읽을 수 없습니다.",
+    "fileFailed": "파일을 읽을 수 없습니다."
+  },
   "fetcher": {
     "label": "가져오기 방법",
     "hint": "기기는 자체 Git, 키, 네트워크로 가져옵니다. SSH 주소에는 이 방법이 필요합니다.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "{origin}({place})의 “{name}” 스킬이 켜져 있습니다. 이 스킬을 사용하려면 먼저 해당 스킬을 끄십시오.",
     "neverOffered": "제공되지 않음",
     "neverOfferedDetail": "disable-model-invocation이 설정되어 있습니다.",
-    "notASkill": "스킬이 아님: {reason}"
+    "notASkill": "스킬이 아님: {reason}",
+    "nameTakenBySaved": "Jush에 저장된 “{name}” 스킬({place})이 켜져 있습니다. 이 스킬을 사용하려면 먼저 해당 스킬을 끄십시오."
   },
   "removeSource": {
     "title": "“{name}” 소스를 제거하시겠습니까?",
@@ -64,7 +94,10 @@
     "switchSkill": "스킬을 켜거나 끌 수 없습니다",
     "switchSkills": "스킬을 켜거나 끌 수 없습니다",
     "setFetcher": "가져오기 방법을 변경할 수 없음",
-    "setDeviceSkills": "기기 스킬을 변경할 수 없음"
+    "setDeviceSkills": "기기 스킬을 변경할 수 없음",
+    "restoreVersion": "버전을 복원할 수 없습니다",
+    "moveSaved": "스킬을 이동할 수 없습니다",
+    "deleteSaved": "스킬을 삭제할 수 없습니다"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name}이(가) 오프라인입니다.",
     "fetcher_not_found": "이 기기는 더 이상 페어링되어 있지 않습니다.",
     "restricted_device": "{name}은(는) 제한 모드여서 스킬을 가져올 수 없습니다."
+  },
+  "deleteSaved": {
+    "title": "“{name}” 스킬을 삭제하시겠습니까?",
+    "body": "모든 기기에서 삭제됩니다. 이 동작은 취소할 수 없습니다. | 버전 {count}개가 모두 삭제되고 스킬이 모든 기기에서 제거됩니다. 이 동작은 취소할 수 없습니다.",
+    "action": "삭제"
   }
 }

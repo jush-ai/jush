@@ -137,7 +137,7 @@ const anatomy: [string, string][] = [
   ],
   [
     'Skills',
-    'A plugin’s section: the rail lists it under Agent, and the sidebar has an entry that opens it, both only while the Skills plugin is on. Git sources are packs of SKILL.md files; a source’s state is one status label after its name, and a skill’s labels say why it is off or never offered. The showcase below pins every state at once.'
+    'A plugin’s section: the rail lists it under Agent, and the sidebar has an entry that opens it, both only while the Skills plugin is on. The skills Jush keeps are the first pack of their place, each with its history. Git sources are packs of SKILL.md files; a source’s state is one status label after its name, and a skill’s labels say why it is off or never offered. The showcase below pins every state at once.'
   ],
   [
     'Search',
@@ -711,7 +711,7 @@ const noCredentials = createCredentialState([])
 
       <GallerySection
         title="Skills · Every State"
-        note="Every source state and every skill state, pinned, in a tab of the Work workspace, under Use skills on devices, on: Global’s sources, then Work’s; Personal’s writing-kit stays out of sight, yet its outline keeps Work’s drafts › outline off, a taken name in another place. Add Source… of each group adds to that place, and adding a repository another place has says which. Fetchers: the Server; alex-mbp, by an SSH address only a device’s keys open; build-01, offline, so archive waits for it and its Update is off; and a device no longer paired, which missing asks to replace. Each pack’s first row chooses its fetcher. Sources: all on, some on, all off, updating, update available, failed after a good fetch (keeps its skills), first fetch failed (no commit, no skills), skipped files. Skills, in web-kit: on, off, a warning, a taken name, never offered to the agent. Every control acts on the showcase’s own state."
+        note="Every source state and every skill state, pinned, in a tab of the Work workspace, under Use skills on devices, on: Global’s sources, then Work’s; Personal’s writing-kit stays out of sight, yet its outline keeps Work’s drafts › outline off, a taken name in another place. Add Source… of each group adds to that place, and adding a repository another place has says which. Fetchers: the Server; alex-mbp, by an SSH address only a device’s keys open; build-01, offline, so archive waits for it and its Update is off; and a device no longer paired, which missing asks to replace. Each pack’s first row chooses its fetcher. Sources: all on, some on, all off, updating, update available, failed after a good fetch (keeps its skills), first fetch failed (no commit, no skills), skipped files. Skills, in web-kit: on, off, a warning, a taken name, never offered to the agent. Saved in Jush: label-printer has five versions, whose history its row opens; invoice-check is off; review is off since review-kit’s has its name; Work’s standup is in its own group. Every control acts on the showcase’s own state."
       >
         <GallerySpecimen variant="Wide" wide>
           <div class="w-full rounded-xl border border-line bg-surface-dialog p-6">

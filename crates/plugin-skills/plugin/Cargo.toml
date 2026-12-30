@@ -20,12 +20,15 @@ jush-web-api-protocol = { path = "../../web-api-protocol" }
 futures-util.workspace = true
 # The sources' shallow fetch over HTTPS, through the workspace's reqwest.
 gix = { version = "0.87", default-features = false, features = ["blocking-http-transport-reqwest-rust-tls", "sha1"] }
+rand = "0.9"
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # A SKILL.md's front matter.
 serde-saphyr = { version = "1", default-features = false, features = ["deserialize"] }
 sha2 = "0.10"
+# What a version of a saved skill changed.
+similar = "2"
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true

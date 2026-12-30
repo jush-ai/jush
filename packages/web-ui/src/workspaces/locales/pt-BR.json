@@ -17,7 +17,7 @@
   "delete": "Excluir espaço de trabalho…",
   "lastStays": "Seu último espaço de trabalho permanece.",
   "deleteTitle": "Excluir “{name}”?",
-  "deleteMessage": "As conversas e os projetos dele são excluídos junto. Não é possível desfazer.",
+  "deleteMessage": "As conversas, os projetos e as habilidades dele são excluídos junto. Não é possível desfazer.",
   "deleteConfirm": "Excluir",
   "iconLabel": "Ícone e cor",
   "nameRequired": "Digite um nome.",

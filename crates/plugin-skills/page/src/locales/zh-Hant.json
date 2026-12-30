@@ -22,6 +22,35 @@
     "update": "更新",
     "remove": "移除"
   },
+  "saved": {
+    "title": "儲存在 Jush 中",
+    "description": "智慧體為你儲存的技能，保留每個版本。",
+    "history": "歷史記錄",
+    "more": "更多",
+    "moreFor": "「{name}」的更多操作",
+    "moveTo": "移至",
+    "delete": "刪除…"
+  },
+  "history": {
+    "title": "「{name}」的歷史記錄",
+    "versions": "版本",
+    "version": "版本 {number}",
+    "by": {
+      "user": "由你儲存",
+      "agent": "由智慧體儲存"
+    },
+    "restored": "還原了版本 {number}",
+    "openConversation": "打開對話",
+    "restore": "還原此版本",
+    "inUse": "正在使用此版本。",
+    "noFiles": "此版本沒有更改檔案。",
+    "binary": "不是文字檔。",
+    "too_large": "檔案太大，無法顯示。",
+    "onlyMode": "只更改了它的可執行權限。",
+    "loading": "正在讀取",
+    "failed": "無法讀取歷史記錄。",
+    "fileFailed": "無法讀取檔案。"
+  },
   "fetcher": {
     "label": "擷取方式",
     "hint": "裝置會用自己的 Git、金鑰和網路擷取，SSH 位址需要這樣擷取。",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "來自 {origin}（{place}）的技能「{name}」已開啟。關閉它才能使用此技能。",
     "neverOffered": "從不提供",
     "neverOfferedDetail": "它設定了 disable-model-invocation。",
-    "notASkill": "不是技能：{reason}"
+    "notASkill": "不是技能：{reason}",
+    "nameTakenBySaved": "Jush 中儲存的技能「{name}」（{place}）已開啟。將其關閉後才能使用此技能。"
   },
   "removeSource": {
     "title": "移除「{name}」？",
@@ -64,7 +94,10 @@
     "switchSkill": "無法切換技能",
     "switchSkills": "無法切換技能",
     "setFetcher": "無法變更擷取方式",
-    "setDeviceSkills": "無法變更裝置技能"
+    "setDeviceSkills": "無法變更裝置技能",
+    "restoreVersion": "無法還原此版本",
+    "moveSaved": "無法移動技能",
+    "deleteSaved": "無法刪除技能"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} 已離線。",
     "fetcher_not_found": "這台裝置已不再配對。",
     "restricted_device": "{name} 處於受限模式，無法擷取技能。"
+  },
+  "deleteSaved": {
+    "title": "刪除「{name}」？",
+    "body": "它會從所有裝置中刪除。此操作無法還原。 | 全部 {count} 個版本都會刪除，技能也會從所有裝置中移除。此操作無法還原。",
+    "action": "刪除"
   }
 }

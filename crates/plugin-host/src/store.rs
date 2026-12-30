@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use jush_plugin_interface::{DeviceDirectory, WorkspaceName};
-use jush_shared_types::{BlobRef, Timestamp};
+use jush_plugin_interface::{DeviceDirectory, ValueChange, WorkspaceName};
+use jush_shared_types::Timestamp;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId, WorkspaceId};
 use jush_web_api_protocol::work::{CreateWorkTab, WorkChange, WorkEffect, Work};
 use futures_util::future::LocalBoxFuture;
@@ -46,23 +46,19 @@ pub struct PluginValue {
     pub revision: u64,
 }
 
-/// A write of a plugin value.
-pub struct ValueWrite {
-    pub user: UserId,
-    pub plugin: String,
-    pub key: String,
-    pub document: Value,
-    /// The revision the write read; none for a value that does not exist
-    /// yet.
-    pub revision: Option<u64>,
-    /// The blobs the value names.
-    pub blobs: Vec<BlobRef>,
+/// What changes of a plugin's values did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Changed {
+    /// Every change is made.
+    All,
+    /// Another write of one of the values came first, and none is made.
+    Conflict,
 }
 
-/// What a conditional write of a plugin value or secret did.
+/// What a conditional write of a secret did.
 #[derive(Debug)]
 pub enum Written {
-    /// The value's new revision.
+    /// The secret's new revision.
     Revision(u64),
     /// Another write came first.
     Conflict,
@@ -149,13 +145,12 @@ pub trait PluginStore {
 
     fn value(&self, user: UserId, plugin: String, key: String) -> Stored<'_, Option<PluginValue>>;
 
-    fn values(&self, user: UserId, plugin: String) -> Stored<'_, BTreeMap<String, PluginValue>>;
+    /// The values whose keys start with `prefix`, by their whole keys.
+    fn values(&self, user: UserId, plugin: String, prefix: String) -> Stored<'_, BTreeMap<String, PluginValue>>;
 
-    /// Writes the value if it is still at the revision the write read.
-    fn write_value(&self, write: ValueWrite) -> Stored<'_, Written>;
-
-    /// Removes the value if it is still at `revision`.
-    fn remove_value(&self, user: UserId, plugin: String, key: String, revision: u64) -> Stored<'_, Written>;
+    /// Makes every change, or none of them when one of the values is no
+    /// longer at the revision its change names.
+    fn change_values(&self, user: UserId, plugin: String, changes: Vec<ValueChange>) -> Stored<'_, Changed>;
 
     /// Each plugin's device directories for the user, by the plugin's id.
     fn directories(&self, user: UserId) -> Stored<'_, BTreeMap<String, Vec<DeviceDirectory>>>;

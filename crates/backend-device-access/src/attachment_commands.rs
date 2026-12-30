@@ -358,7 +358,7 @@ enum Purpose {
 /// are the upload command's; a picture of a reply keeps the cause alone
 /// ([`CopyError::failure`]).
 #[derive(Debug, thiserror::Error)]
-enum CopyError {
+pub(crate) enum CopyError {
     /// The device has no such file.
     #[error("{0}")]
     Missing(String),
@@ -738,7 +738,7 @@ pub(crate) fn commit(
 
 /// Streams `path` beside `cwd` from `device`'s pipe directly into `upload`
 /// without buffering the file in memory.
-async fn stream_pipe_into(
+pub(crate) async fn stream_pipe_into(
     device: &jush_runner_client::RemoteDevice,
     cwd: &str,
     path: &str,

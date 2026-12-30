@@ -15,7 +15,7 @@ import type {
   SettingsProxyChoice,
   SettingsVendor
 } from '@jush-ai/web-ui/settings/types'
-import type { SkillsState, SourceState } from '@jush-ai/plugin-skills'
+import type { SavedSkillState, SkillsState, SourceState } from '@jush-ai/plugin-skills'
 import type { WebState } from '@jush-ai/plugin-web'
 import type { MobileSettings } from '@jush-ai/plugin-mobile'
 import { commitOf } from './plugins'
@@ -61,6 +61,11 @@ function showcaseSkill(name: string, description: string, change: Partial<Source
   return { name, description, warnings: [], enabled: true, disableModelInvocation: false, ...change }
 }
 
+/** A skill Jush keeps, saved two hours ago unless `change` says otherwise. */
+function savedSkill(name: string, description: string, change: Partial<SavedSkillState> = {}): SavedSkillState {
+  return { ...showcaseSkill(name, description), id: `saved-${name}`, version: 1, savedAt: ahead(-2 * 60 * 60_000), ...change }
+}
+
 /** A source of the Skills showcase, idle at a fetched commit unless `change` says otherwise. */
 function showcaseSource(id: string, change: Partial<SourceState> & Pick<SourceState, 'skills'>): SourceState {
   return {
@@ -95,6 +100,7 @@ export function skillsCalls(): SkillsState {
         ],
       }),
     ],
+    saved: [],
     deviceSkills: false,
   }
 }
@@ -114,6 +120,8 @@ export const SKILLS_CALLS_OPEN = ['web-kit'] as const
  *   offline, so the source waits for it; and a device no longer paired.
  * - Skills: on, off, with a warning, of a taken name, and never offered to the
  *   agent.
+ * - Saved skills: on with a history, off, and off since a source's skill has
+ *   its name, in Global; one in Work.
  * - Device skills: on.
  */
 export function skillsShowcase(): SkillsState {
@@ -181,12 +189,18 @@ export function skillsShowcase(): SkillsState {
         ],
       }),
     ],
+    saved: [
+      savedSkill('label-printer', 'Prints shelf labels from a CSV file.', { version: 5 }),
+      savedSkill('invoice-check', 'Compares an invoice with its order.', { version: 2, enabled: false, savedAt: ahead(-30 * 60 * 60_000) }),
+      savedSkill('review', 'Review a change the way Alex does.', { enabled: false, savedAt: ahead(-9 * 24 * 60 * 60_000) }),
+      savedSkill('standup', 'Collects what each project did since yesterday.', { workspace: 'work', version: 3 }),
+    ],
     deviceSkills: true,
   }
 }
 
-/** The showcase's sources shown open: the one with every skill state, and the one with skipped files. */
-export const SKILLS_SHOWCASE_OPEN = ['web-kit', 'drafts'] as const
+/** The showcase's packs shown open: Global's saved skills, the source with every skill state, and the one with skipped files. */
+export const SKILLS_SHOWCASE_OPEN = ['jush/global', 'web-kit', 'drafts'] as const
 
 /** The shared model plus what the mock knows but the page does not show. */
 export interface MockModel extends SettingsProviderModel {
@@ -1452,8 +1466,9 @@ export function createSettingsState() {
           skipped: [],
         },
       ],
+      saved: [savedSkill('label-printer', 'Prints shelf labels from a CSV file.', { version: 5 })],
       deviceSkills: false,
-    } as SkillsState,
+    } satisfies SkillsState as SkillsState,
     web: { account: null, key: null, inUse: 'anonymous' } as WebState,
     simulators: { humanInput: false } as MobileSettings,
     archived: [

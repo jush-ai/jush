@@ -22,6 +22,35 @@
     "update": "Atualizar",
     "remove": "Remover"
   },
+  "saved": {
+    "title": "Salvas no Jush",
+    "description": "Habilidades que um agente salvou para você, com todas as versões.",
+    "history": "Histórico",
+    "more": "Mais",
+    "moreFor": "Mais opções de {name}",
+    "moveTo": "Mover para",
+    "delete": "Excluir…"
+  },
+  "history": {
+    "title": "Histórico de “{name}”",
+    "versions": "Versões",
+    "version": "Versão {number}",
+    "by": {
+      "user": "Salva por você",
+      "agent": "Salva por um agente"
+    },
+    "restored": "Versão {number} restaurada",
+    "openConversation": "Abrir conversa",
+    "restore": "Restaurar esta versão",
+    "inUse": "Esta versão está em uso.",
+    "noFiles": "Esta versão não altera arquivos.",
+    "binary": "Não é um arquivo de texto.",
+    "too_large": "Grande demais para mostrar.",
+    "onlyMode": "Só a permissão para executá-lo mudou.",
+    "loading": "Lendo",
+    "failed": "Não foi possível ler o histórico.",
+    "fileFailed": "Não foi possível ler o arquivo."
+  },
   "fetcher": {
     "label": "Obter com",
     "hint": "Um dispositivo obtém com o próprio Git, as próprias chaves e a própria rede, que é o que um endereço SSH precisa.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "Uma habilidade chamada “{name}” de {origin} ({place}) está ativada. Desative-a para usar esta.",
     "neverOffered": "Nunca oferecida",
     "neverOfferedDetail": "Ela define disable-model-invocation.",
-    "notASkill": "Não é uma habilidade: {reason}"
+    "notASkill": "Não é uma habilidade: {reason}",
+    "nameTakenBySaved": "Uma habilidade chamada “{name}” salva no Jush ({place}) está ativada. Desative-a para usar esta."
   },
   "removeSource": {
     "title": "Remover “{name}”?",
@@ -64,7 +94,10 @@
     "switchSkill": "Não foi possível alternar a habilidade",
     "switchSkills": "Não foi possível alternar as habilidades",
     "setFetcher": "Não foi possível alterar o que obtém a fonte",
-    "setDeviceSkills": "Não foi possível alterar as habilidades dos dispositivos"
+    "setDeviceSkills": "Não foi possível alterar as habilidades dos dispositivos",
+    "restoreVersion": "Não foi possível restaurar a versão",
+    "moveSaved": "Não foi possível mover a habilidade",
+    "deleteSaved": "Não foi possível excluir a habilidade"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} está offline.",
     "fetcher_not_found": "Esse dispositivo não está mais pareado.",
     "restricted_device": "{name} é restrito e não pode buscar skills."
+  },
+  "deleteSaved": {
+    "title": "Excluir “{name}”?",
+    "body": "Ela é excluída de todos os dispositivos. Não é possível desfazer esta ação. | Todas as {count} versões são excluídas e a habilidade sai de todos os dispositivos. Não é possível desfazer esta ação.",
+    "action": "Excluir"
   }
 }

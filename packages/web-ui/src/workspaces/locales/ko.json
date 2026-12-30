@@ -17,7 +17,7 @@
   "delete": "워크스페이스 삭제…",
   "lastStays": "마지막 워크스페이스는 삭제할 수 없습니다.",
   "deleteTitle": "“{name}”을(를) 삭제하시겠습니까?",
-  "deleteMessage": "대화와 프로젝트도 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
+  "deleteMessage": "대화, 프로젝트, 스킬도 함께 삭제됩니다. 이 작업은 되돌릴 수 없습니다.",
   "deleteConfirm": "삭제",
   "iconLabel": "아이콘 및 색상",
   "nameRequired": "이름을 입력하세요.",

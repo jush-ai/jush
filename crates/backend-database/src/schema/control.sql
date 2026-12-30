@@ -372,8 +372,10 @@ CREATE TABLE user_plugin_features (
 -- document its plugin decodes, the revision a conditional write names, and
 -- the blobs the value names, a JSON array of their SHA-256s. A step that
 -- changes the shape of a plugin's value rewrites its documents here. The
--- skills plugin's are its sources, each under its id, and its device skills
--- switch, a JSON boolean under `device_skills`.
+-- skills plugin's are its sources, each under `sources/<id>`; the skills Jush
+-- keeps, each under `saved/<id>` with its version in use, and every earlier
+-- version under `versions/<id>/<number>`; and its device skills switch, a
+-- JSON boolean under `device_skills`.
 CREATE TABLE plugin_values (
   user_id  TEXT NOT NULL REFERENCES users (id),
   plugin   TEXT NOT NULL,
@@ -388,6 +390,8 @@ CREATE TABLE plugin_values (
 -- directories): the directory's name, its digest and its files, a JSON
 -- array of each file's path, whether it is executable and its SHA-256; and
 -- the workspace whose conversations' jobs install it, null for every job's.
+-- Two of one name differ in their files, as a skill's version in use and the
+-- one it replaced do.
 CREATE TABLE plugin_directories (
   user_id      TEXT NOT NULL REFERENCES users (id),
   plugin       TEXT NOT NULL,
@@ -395,7 +399,7 @@ CREATE TABLE plugin_directories (
   digest       TEXT NOT NULL,
   files        TEXT NOT NULL,
   workspace_id TEXT REFERENCES workspaces (id),
-  PRIMARY KEY (user_id, plugin, name)
+  PRIMARY KEY (user_id, plugin, name, digest)
 ) STRICT, WITHOUT ROWID;
 
 -- Each plugin's secrets for a user (`plugins.md` § Secrets): sealed, with

@@ -470,7 +470,7 @@ async fn sync_directories(
     }
     let mut writes = futures_util::stream::iter(missing)
         .map(|(path, directory)| async move {
-            let written = install(device, blobs, &path, directory).await;
+            let written = write_directory(device, blobs, &path, &directory.files, Written::Installed).await;
             (path, written)
         })
         .buffer_unordered(WRITES_AT_ONCE);
@@ -494,17 +494,31 @@ async fn sync_directories(
     Ok(written)
 }
 
-/// Writes `directory` at `path` with one request: its files read-only,
-/// each keeping its executable bit, and every directory in it read-only
-/// too, so a directory that exists is complete.
-async fn install(
+/// Whom a directory is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// A plugin: its files and directories are read-only, so a directory that
+    /// exists is complete and stays what its name says it holds.
+    Installed,
+    /// The agent, as a copy to change.
+    Copy,
+}
+
+/// Writes `named` as the directory `path` with one request, each file keeping
+/// its executable bit.
+pub(crate) async fn write_directory(
     device: &RemoteDevice,
     blobs: &UserBlobs,
     path: &str,
-    directory: &DeviceDirectory,
+    named: &[jush_plugin_interface::DirectoryFile],
+    written: Written,
 ) -> Result<(), DeviceError> {
-    let mut files = Vec::with_capacity(directory.files.len());
-    for file in &directory.files {
+    let owner_writes = match written {
+        Written::Installed => 0,
+        Written::Copy => 0o200,
+    };
+    let mut files = Vec::with_capacity(named.len());
+    for file in named {
         let bytes = blobs
             .get(&file.blob)
             .await
@@ -517,11 +531,11 @@ async fn install(
             })?;
         files.push(DirectoryFile {
             path: file.path.clone(),
-            mode: if file.executable { 0o555 } else { 0o444 },
+            mode: owner_writes | if file.executable { 0o555 } else { 0o444 },
             bytes,
         });
     }
-    device.write_directory(path, files, 0o555).await
+    device.write_directory(path, files, owner_writes | 0o555).await
 }
 
 /// What each of `reads` finds on `device`, a read by content's file

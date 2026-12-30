@@ -22,6 +22,35 @@
     "update": "更新",
     "remove": "移除"
   },
+  "saved": {
+    "title": "保存在 Jush 中",
+    "description": "智能体为你保存的技能，保留每个版本。",
+    "history": "历史记录",
+    "more": "更多",
+    "moreFor": "“{name}”的更多操作",
+    "moveTo": "移到",
+    "delete": "删除…"
+  },
+  "history": {
+    "title": "“{name}”的历史记录",
+    "versions": "版本",
+    "version": "版本 {number}",
+    "by": {
+      "user": "由你保存",
+      "agent": "由智能体保存"
+    },
+    "restored": "恢复了版本 {number}",
+    "openConversation": "打开对话",
+    "restore": "恢复此版本",
+    "inUse": "正在使用此版本。",
+    "noFiles": "此版本没有更改文件。",
+    "binary": "不是文本文件。",
+    "too_large": "文件太大，无法显示。",
+    "onlyMode": "只更改了它的可执行权限。",
+    "loading": "正在读取",
+    "failed": "无法读取历史记录。",
+    "fileFailed": "无法读取文件。"
+  },
   "fetcher": {
     "label": "拉取方式",
     "hint": "设备会用自己的 Git、密钥和网络拉取，SSH 地址需要这样拉取。",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "来自 {origin}（{place}）的技能“{name}”已开启。关闭它才能使用此技能。",
     "neverOffered": "从不提供",
     "neverOfferedDetail": "它设置了 disable-model-invocation。",
-    "notASkill": "不是技能：{reason}"
+    "notASkill": "不是技能：{reason}",
+    "nameTakenBySaved": "Jush 中保存的技能“{name}”（{place}）已打开。将其关闭后才能使用此技能。"
   },
   "removeSource": {
     "title": "移除“{name}”？",
@@ -64,7 +94,10 @@
     "switchSkill": "无法切换技能",
     "switchSkills": "无法切换技能",
     "setFetcher": "无法更改拉取方式",
-    "setDeviceSkills": "无法更改设备技能"
+    "setDeviceSkills": "无法更改设备技能",
+    "restoreVersion": "无法恢复此版本",
+    "moveSaved": "无法移动技能",
+    "deleteSaved": "无法删除技能"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} 已离线。",
     "fetcher_not_found": "这台设备已不再配对。",
     "restricted_device": "{name} 处于受限模式，无法拉取技能。"
+  },
+  "deleteSaved": {
+    "title": "删除“{name}”？",
+    "body": "它会从所有设备中删除。此操作无法撤销。 | 全部 {count} 个版本都会删除，技能也会从所有设备中移除。此操作无法撤销。",
+    "action": "删除"
   }
 }

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from './locales/text'
 import { computed, ref } from 'vue'
-import { GitBranch, RefreshCw, Trash2 } from '@lucide/vue'
+import { Ellipsis, GitBranch, History, Library, RefreshCw, Trash2 } from '@lucide/vue'
 import type { Action, OverlayStore, PageContext, SettingsRowStatus, TitleText } from '@jush-ai/plugin-sdk'
 import { Fold } from '@jush-ai/plugin-sdk'
 import { FoldChevron } from '@jush-ai/plugin-sdk'
@@ -10,14 +10,16 @@ import { Switch } from '@jush-ai/plugin-sdk'
 import { Tooltip } from '@jush-ai/plugin-sdk'
 import { Button } from '@jush-ai/plugin-sdk'
 import { ConfirmDialog } from '@jush-ai/plugin-sdk'
+import { Dropdown, Menu, MenuDivider, MenuGroup, MenuItem } from '@jush-ai/plugin-sdk'
 import { ScrollArea } from '@jush-ai/plugin-sdk'
 import { ICON_PX } from '@jush-ai/plugin-sdk'
 import AddSkillSourceDialog from './AddSkillSourceDialog.vue'
 import FetcherMenu from './FetcherMenu.vue'
+import SkillHistoryDialog from './SkillHistoryDialog.vue'
 import { SettingsGroup } from '@jush-ai/plugin-sdk'
 import { SettingsPage } from '@jush-ai/plugin-sdk'
 import { SettingsRow } from '@jush-ai/plugin-sdk'
-import type { AddSourceAnswer, SettingsSkill, SettingsSkillDevice, SettingsSkillDraft, SettingsSkillSource } from './types'
+import type { AddSourceAnswer, SettingsSavedSkill, SettingsSkill, SettingsSkillDevice, SettingsSkillDraft, SettingsSkillSource, SkillVersion, SkillVersionFile } from './types'
 
 /**
  * Skill sources: one git repository is a pack, pinned to a commit, whose state is a status
@@ -30,6 +32,9 @@ import type { AddSourceAnswer, SettingsSkill, SettingsSkillDevice, SettingsSkill
  *   packs of the tab's workspace, which only its conversations are. Each group adds a pack
  *   to itself.
  *
+ * - The skills Jush keeps in a place are its first pack, there while it holds one: an agent
+ *   saves them, so nothing here adds one. A skill's row opens its history, and its menu moves
+ *   it to another place or deletes it, which asks first, since no version is left after.
  * - Packs start folded unless `open` names them. Opening a pack of more than six skills
  *   scrolls inside the pack.
  * - Each skill is a row you can turn on, with its own status labels. The SKILL.md files that
@@ -43,14 +48,18 @@ import type { AddSourceAnswer, SettingsSkill, SettingsSkillDevice, SettingsSkill
  *   acts on. The control shows it working whenever it is drawn and takes no input meanwhile.
  */
 const SKILL_LIST_CAP = 6
+/** What the plugin calls the source of the skills Jush keeps (`crates/plugin-skills/plugin/src/saved.rs`). */
+const SAVED = 'jush'
 
 const props = defineProps<{
   /** Whether conversations also use the skills of the device they run on. */
   deviceSkills: boolean
-  /** Global's sources, which every workspace's conversations are offered. */
-  global: SettingsSkillSource[]
-  /** The tab's workspace, with its sources; none while the tab has no workspace. */
-  workspace?: { id: string; name: string; sources: SettingsSkillSource[] }
+  /** Global's sources and saved skills, which every workspace's conversations are offered. */
+  global: { sources: SettingsSkillSource[]; saved: SettingsSavedSkill[] }
+  /** The tab's workspace, with its sources and saved skills; none while the tab has no workspace. */
+  workspace?: { id: string; name: string; sources: SettingsSkillSource[]; saved: SettingsSavedSkill[] }
+  /** The places a saved skill can move to: every workspace, besides Global. */
+  workspaces: readonly { id: string; name: string }[]
   overlayStore: OverlayStore
   /** The user's paired devices, which can fetch a pack. */
   devices: readonly SettingsSkillDevice[]
@@ -61,6 +70,21 @@ const props = defineProps<{
    * Global without one; the dialog stays open until it is added.
    */
   addSource: (draft: SettingsSkillDraft, workspace: string | null) => Promise<AddSourceAnswer>
+  /** Every version of a saved skill, newest first. */
+  readHistory: (skill: string) => Promise<SkillVersion[]>
+  /** A file a version of a saved skill changed. */
+  readVersionFile: (skill: string, version: number, path: string) => Promise<SkillVersionFile>
+  /** The title of a conversation; null once it is gone. */
+  conversationTitle: (id: string) => string | null
+  onOpenConversation?: (id: string) => void
+  /** Brings a version of a saved skill back as its newest. */
+  onRestoreVersion?: Action<[skill: string, version: number]>
+  /** Turns saved skills on or off; their switch works until it settles. */
+  onSwitchSaved?: Action<[skills: string[], enabled: boolean]>
+  /** Moves a saved skill to a workspace, or to Global for null. */
+  onMoveSaved?: Action<[skill: string, workspace: string | null]>
+  /** Deletes a saved skill with the versions the question counted; Delete in it works until it settles. */
+  onDeleteSaved?: Action<[skill: string, versions: number]>
   /** Removes a source; Remove in the question works until it settles. */
   onRemove?: Action<[source: string]>
   /** Fetches a source again; its button works until it settles. */
@@ -90,7 +114,8 @@ const groups = computed(() => [
     key: 'global',
     title: t('places.global'),
     description: t('places.globalDescription'),
-    sources: props.global,
+    sources: props.global.sources,
+    saved: props.global.saved,
     workspace: null,
   },
   ...(props.workspace
@@ -99,6 +124,7 @@ const groups = computed(() => [
         title: props.workspace.name as TitleText,
         description: t('places.workspaceDescription'),
         sources: props.workspace.sources,
+        saved: props.workspace.saved,
         workspace: props.workspace.id,
       }]
     : []),
@@ -156,7 +182,9 @@ function skillStatuses(skill: SettingsSkill): SettingsRowStatus[] {
   if (skill.takenBy) {
     statuses.push({
       label: t('skill.nameTaken'),
-      detail: t('skill.nameTakenDetail', { name: skill.name, origin: skill.takenBy, place: skill.takenIn ?? '' }),
+      detail: skill.takenBy === SAVED
+        ? t('skill.nameTakenBySaved', { name: skill.name, place: skill.takenIn ?? '' })
+        : t('skill.nameTakenDetail', { name: skill.name, origin: skill.takenBy, place: skill.takenIn ?? '' }),
     })
   }
   if (skill.disableModelInvocation) {
@@ -168,7 +196,7 @@ function skillStatuses(skill: SettingsSkill): SettingsRowStatus[] {
   return statuses
 }
 
-function pack(source: SettingsSkillSource) {
+function pack(source: { skills: readonly SettingsSkill[] }) {
   const total = source.skills.length
   const on = source.skills.filter((skill) => skill.enabled).length
   return {
@@ -198,6 +226,47 @@ function toggle(id: string) {
 /** Every pack folds open: its first row chooses what fetches it. */
 function foldable(_source: SettingsSkillSource): boolean {
   return true
+}
+
+/** The id of a place's pack of saved skills among the packs shown open. */
+function savedPack(group: { key: string }): string {
+  return `${SAVED}/${group.key}`
+}
+
+/** The saved skill whose history is shown; it stays shown while the dialog closes. */
+const historyOf = ref<string | null>(null)
+const historyOpen = ref(false)
+const everySaved = computed(() => [...props.global.saved, ...(props.workspace?.saved ?? [])])
+const history = computed(() => everySaved.value.find((skill) => skill.id === historyOf.value))
+
+function showHistory(skill: SettingsSavedSkill): void {
+  historyOf.value = skill.id
+  historyOpen.value = true
+}
+
+/** The saved skill whose deletion is being asked about, as it is now: a version saved meanwhile is counted. */
+const deletingId = ref<string | null>(null)
+const deleting = computed(() => everySaved.value.find((skill) => skill.id === deletingId.value))
+const deleteOpen = ref(false)
+
+function askDelete(skill: SettingsSavedSkill): void {
+  deletingId.value = skill.id
+  deleteOpen.value = true
+}
+
+/** Delete confirmed: once it is done, the question closes, if it still asks about this skill. */
+async function confirmDelete(): Promise<void> {
+  const skill = deleting.value
+  if (!skill) {
+    return
+  }
+  try {
+    await props.onDeleteSaved?.(skill.id, skill.version)
+  } finally {
+    if (deletingId.value === skill.id) {
+      deleteOpen.value = false
+    }
+  }
 }
 
 /** The source whose removal is being asked about; it stays shown while the dialog closes. */
@@ -261,6 +330,97 @@ async function confirmRemove(): Promise<void> {
       <template #actions>
         <Button size="sm" @click="askAdd(group.workspace)">{{ t('sources.add') }}</Button>
       </template>
+      <div v-if="group.saved.length">
+        <SettingsRow
+          :label="t('saved.title')"
+          :description="t('saved.description')"
+          interactive
+          :aria-expanded="isOpen(savedPack(group))"
+          @click="toggle(savedPack(group))"
+        >
+          <template #leading>
+            <Library :size="ICON_PX.in28" />
+          </template>
+          <div class="flex items-center gap-2" @click.stop>
+            <span class="tabular-nums text-[12px] leading-4 text-fg-subtle" :class="pack({ skills: group.saved }).label ? '' : 'invisible'">{{ pack({ skills: group.saved }).label || '0/0' }}</span>
+            <Switch
+              :model-value="pack({ skills: group.saved }).checked"
+              size="sm"
+              :operation="operation('switch_saved', savedPack(group))"
+              :aria-label="t('sources.enableAll', { name: t('saved.title') })"
+              @update:model-value="(on) => onSwitchSaved?.(group.saved.map((skill) => skill.id), on)"
+            />
+          </div>
+          <FoldChevron :open="isOpen(savedPack(group))" visible class="text-fg-subtle" />
+        </SettingsRow>
+        <Fold :open="isOpen(savedPack(group))">
+          <ScrollArea
+            class="skill-list"
+            :class="group.saved.length > SKILL_LIST_CAP ? 'skill-list-scroll' : ''"
+            viewport-class="skill-list-rows"
+          >
+            <SettingsRow
+              v-for="skill in group.saved"
+              :key="skill.id"
+              inset
+              interactive
+              :label="skill.name"
+              :muted="!skill.enabled"
+              :statuses="skillStatuses(skill)"
+              @click="showHistory(skill)"
+            >
+              <template #description>
+                <span class="block truncate">{{ t('history.version', { number: skill.version }) }} · {{ skill.description }}</span>
+              </template>
+              <div class="flex items-center gap-2" @click.stop>
+                <Dropdown :overlay-store="overlayStore">
+                  <template #trigger="{ isOpen: shown }">
+                    <Tooltip :content="t('saved.more')">
+                      <IconButton
+                        size="sm"
+                        :icon="Ellipsis"
+                        variant="ghost"
+                        :pressed="shown"
+                        :aria-label="t('saved.moreFor', { name: skill.name })"
+                      />
+                    </Tooltip>
+                  </template>
+                  <template #content="{ close }">
+                    <Menu>
+                      <MenuItem :icon="History" :label="t('saved.history')" @select="showHistory(skill); close()" />
+                      <MenuGroup :label="t('saved.moveTo')">
+                        <MenuItem
+                          :label="t('places.global')"
+                          choice
+                          :is-selected="group.workspace === null"
+                          @select="group.workspace !== null && onMoveSaved?.(skill.id, null); close()"
+                        />
+                        <MenuItem
+                          v-for="place in workspaces"
+                          :key="place.id"
+                          :label="place.name"
+                          choice
+                          :is-selected="group.workspace === place.id"
+                          @select="group.workspace !== place.id && onMoveSaved?.(skill.id, place.id); close()"
+                        />
+                      </MenuGroup>
+                      <MenuDivider />
+                      <MenuItem :icon="Trash2" is-danger :label="t('saved.delete')" @select="askDelete(skill); close()" />
+                    </Menu>
+                  </template>
+                </Dropdown>
+                <Switch
+                  :model-value="skill.enabled"
+                  size="sm"
+                  :operation="operation('switch_saved', skill.id)"
+                  :aria-label="skill.name"
+                  @update:model-value="(on) => onSwitchSaved?.([skill.id], on)"
+                />
+              </div>
+            </SettingsRow>
+          </ScrollArea>
+        </Fold>
+      </div>
       <div v-for="source in group.sources" :key="source.id">
         <SettingsRow
           :label="name(source)"
@@ -376,12 +536,39 @@ async function confirmRemove(): Promise<void> {
         </Fold>
       </div>
       <div
-        v-if="group.sources.length === 0"
+        v-if="group.sources.length === 0 && group.saved.length === 0"
         class="select-none px-4 py-6 text-center text-[13px] text-fg-subtle"
       >
         {{ t('sources.none') }}
       </div>
     </SettingsGroup>
+    <SkillHistoryDialog
+      v-if="history"
+      :key="history.id"
+      :is-open="historyOpen"
+      :overlay-store="overlayStore"
+      :name="history.name"
+      :version="history.version"
+      :read-history="() => readHistory(history!.id)"
+      :read-file="(version, path) => readVersionFile(history!.id, version, path)"
+      :conversation-title="conversationTitle"
+      :restoring="operation('restore_version', history.id)"
+      @open-conversation="(id) => onOpenConversation?.(id)"
+      @restore="(version) => onRestoreVersion?.(history!.id, version)"
+      @close="historyOpen = false"
+    />
+    <ConfirmDialog
+      v-if="deleting"
+      :is-open="deleteOpen"
+      :overlay-store="overlayStore"
+      :title="t('deleteSaved.title', { name: deleting.name })"
+      :action="t('deleteSaved.action')"
+      :operation="operation('delete_saved', deleting.id)"
+      @confirm="confirmDelete"
+      @close="deleteOpen = false"
+    >
+      <p>{{ t('deleteSaved.body', { count: deleting.version }, deleting.version) }}</p>
+    </ConfirmDialog>
     <AddSkillSourceDialog
       :is-open="addOpen"
       :overlay-store="overlayStore"

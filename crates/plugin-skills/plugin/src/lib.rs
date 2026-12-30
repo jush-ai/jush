@@ -5,6 +5,8 @@
 //! - the user's skill sources, fetched from git and pinned to a commit, whose
 //!   skills the user turns on one by one and which the devices that run the
 //!   conversations offered them receive as directories;
+//! - the skills Jush keeps for the user, which an agent saves, with every
+//!   version (`saved.rs`, `saving.rs`);
 //! - the skills a repository carries, and, while the user turns device skills
 //!   on, those in `~/.agents/skills` of a conversation's primary device, both
 //!   read where they are (`local.rs`);
@@ -23,7 +25,9 @@
 //!
 //! A repository is a source in one place, since a source's id is its
 //! repository's. A workspace's deletion takes its sources with it: the next
-//! read of the sources removes those of a workspace that no longer exists.
+//! read of the sources removes those of a workspace that no longer exists. A
+//! skill Jush keeps is in one place too, and goes with its workspace, versions
+//! included; unlike a source, it can move to another.
 //!
 //! # Which skill a name offers
 //!
@@ -34,7 +38,8 @@
 //! ```text
 //!   project  .agents/skills, .claude/skills ──┐
 //!   device   ~/.agents/skills (switch on) ────┼──► catalog, one per name
-//!   sources  Global, the workspace's ─────────┘
+//!   sources  Global, the workspace's ─────────┤
+//!   saved    Global, the workspace's ─────────┘
 //! ```
 //!
 //! # Which skills are on
@@ -64,9 +69,13 @@
 //!
 //! A skill's path in the catalog is its directory on a device, the same on every
 //! device, so a target switch changes no path: the new device receives the
-//! directory once the conversation runs there.
+//! directory once the conversation runs there. Another content has another
+//! path, which each conversation is told before its next request to a model. A
+//! version of a saved skill stays on the devices for a day after another
+//! replaced it, for what still runs from it.
 //!
-//! The plugin writes to no device and never blocks the shard thread.
+//! The plugin writes to a device only the copy of a skill a command asks for,
+//! and never blocks the shard thread.
 //!
 //! # Fetchers
 //!
@@ -97,6 +106,8 @@ mod fetch;
 mod heads;
 mod local;
 mod origin;
+mod saved;
+mod saving;
 mod skill;
 mod sources;
 use std::cell::RefCell;
@@ -107,7 +118,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use jush_plugin_interface::{
-    CommandPlugin, Manifest, Method, Page, Plugin, PluginError, PluginId, PluginPort, Reply,
+    CommandPlugin, DeviceDirectory, Manifest, Method, Page, Plugin, PluginError, PluginId, PluginPort, Reply,
     Request, Scope,
 };
 use jush_shared_types::{Clock, SKILLS_SOURCE, SystemClock};
@@ -123,13 +134,15 @@ use crate::catalog::{Entry, NONE_AVAILABLE};
 use crate::fetch::FetchError;
 use crate::heads::{CHECK_INTERVAL, Heads};
 use crate::origin::Origin;
+use crate::saving::Outcome;
 use crate::local::LocalSkill;
-use crate::sources::{Places, Source, Sources};
+use crate::sources::{Library, Places, Source, Sources};
 use jush_web_api_protocol::ids::{DeviceId, WorkspaceId};
 use jush_plugin_interface::{GitRefusal, PortFailure, PortRefusal};
 
 pub use crate::fetch::Skipped;
-pub use crate::sources::{Failure, SkillState, SkillsState, SourceState};
+pub use crate::saved::{Author, FileChange, FileChangeKind, VersionFile, VersionState};
+pub use crate::sources::{Failure, SavedSkillState, SkillState, SkillsState, SourceState};
 
 /// Maps a source's URL to the URL its fetch reads: the URL itself, or in a
 /// test, a repository the test made.
@@ -167,7 +180,7 @@ impl Skills {
         let mut manifest = Manifest::new(
             PluginId::try_from(SKILLS_SOURCE).expect("a valid plugin id"),
             "Skills",
-            "Teaches the agent workflows with skills from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.",
+            "Teaches the agent workflows with skills Jush keeps for you, from Git repositories you add with jush skills, from your repository, and, if you turn it on, from the device a conversation runs on.",
         );
         manifest.context = true;
         manifest.project_search = true;
@@ -201,6 +214,9 @@ impl jush_plugin_interface::PluginFactory for Skills {
             heads: self.heads.clone(),
             device_heads: Heads::default(),
             follow: RefCell::default(),
+            changing: tokio::sync::Mutex::default(),
+            directories_set: std::cell::Cell::new(false),
+            setting_directories: tokio::sync::Mutex::default(),
         })))
     }
 }
@@ -266,6 +282,63 @@ pub struct SetSourceEnabled {
     pub enabled: bool,
 }
 
+/// `saved_history { skill }`, by the id of a skill Jush keeps.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SavedCall {
+    pub skill: String,
+}
+
+/// What `saved_history` answers: every version, newest first.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SavedHistory {
+    pub versions: Vec<VersionState>,
+}
+
+/// `version_file { skill, number, path }`: a file version `number` changed.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct VersionFileCall {
+    pub skill: String,
+    pub number: u32,
+    pub path: String,
+}
+
+/// `restore_version { skill, number }`.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreVersion {
+    pub skill: String,
+    pub number: u32,
+}
+
+/// `delete_saved { skill, versions }`: `versions` is how many the user was told
+/// go with it.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteSaved {
+    pub skill: String,
+    pub versions: u32,
+}
+
+/// `switch_saved { skills, enabled }`: all of them or, on a refusal, none.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchSaved {
+    pub skills: Vec<String>,
+    pub enabled: bool,
+}
+
+/// `move_saved { skill, workspace }`: to the workspace named, or to Global
+/// without one.
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveSaved {
+    pub skill: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceId>,
+}
+
 fn page() -> Page {
     Page::new("@jush-ai/plugin-skills")
         .user_state(jush_plugin_interface::State::new::<SkillsState>())
@@ -285,6 +358,12 @@ fn page() -> Page {
             "set_device_skills",
             Scope::User,
         ))
+        .method(Method::new::<SavedCall, SavedHistory>("saved_history", Scope::User))
+        .method(Method::new::<VersionFileCall, VersionFile>("version_file", Scope::User))
+        .method(Method::new::<RestoreVersion, ()>("restore_version", Scope::User))
+        .method(Method::new::<SwitchSaved, ()>("switch_saved", Scope::User))
+        .method(Method::new::<MoveSaved, ()>("move_saved", Scope::User))
+        .method(Method::new::<DeleteSaved, ()>("delete_saved", Scope::User))
 }
 
 /// One user's skills plugin.
@@ -313,6 +392,15 @@ struct State {
     /// The task that checks the user's sources on the backend's schedule
     /// and tells the pages of a move, from the first page state read on.
     follow: RefCell<Option<AbortHandle>>,
+    /// Held by the one change of which skills there are or are on that runs:
+    /// it reads the names that are on, then writes.
+    changing: tokio::sync::Mutex<()>,
+    /// Whether this instance brought the device directories to the stored
+    /// skills: a backend that ended between the two writes of a change left
+    /// them behind.
+    directories_set: std::cell::Cell<bool>,
+    /// Held while the set of device directories is read and written.
+    setting_directories: tokio::sync::Mutex<()>,
 }
 
 /// How a fetch of a source ended.
@@ -492,45 +580,111 @@ impl State {
                 port.changed(Scope::User).await?;
                 Ok(Value::Null)
             }
+            "saved_history" => {
+                let SavedCall { skill } = decode(params)?;
+                let (library, _) = self.library(&port).await?;
+                let (kept, _) = library.saved_skill(&skill)?;
+                let versions = saved::history(&port, &skill, kept).await?;
+                Ok(serde_json::to_value(SavedHistory { versions }).expect("a result encodes"))
+            }
+            "version_file" => {
+                let VersionFileCall { skill, number, path } = decode(params)?;
+                let (library, _) = self.library(&port).await?;
+                let (kept, _) = library.saved_skill(&skill)?;
+                let file = saved::version_file(&port, &skill, kept, number, &path).await?;
+                Ok(serde_json::to_value(file).expect("a result encodes"))
+            }
+            "restore_version" => {
+                let RestoreVersion { skill, number } = decode(params)?;
+                match self.restore(&port, &skill, number, Author::User).await? {
+                    Outcome::Saved { .. } | Outcome::Unchanged { .. } => Ok(Value::Null),
+                    Outcome::Outdated { current } => Err(PluginError::refused(
+                        "version_outdated",
+                        format!("{} was saved meanwhile", current.label()),
+                    )),
+                }
+            }
+            "switch_saved" => {
+                let SwitchSaved { skills, enabled } = decode(params)?;
+                self.switch_saved(&port, &skills.into_iter().collect(), enabled).await?;
+                Ok(Value::Null)
+            }
+            "move_saved" => {
+                let MoveSaved { skill, workspace } = decode(params)?;
+                self.move_saved(&port, &skill, workspace).await?;
+                Ok(Value::Null)
+            }
+            "delete_saved" => {
+                let DeleteSaved { skill, versions } = decode(params)?;
+                self.delete_saved(&port, &skill, versions).await?;
+                Ok(Value::Null)
+            }
             method => Err(PluginError::failed(format!("no method \"{method}\""))),
         }
     }
 
-    /// The user's sources that are in a place, and the places. A source of a
+    /// The user's skills that are in a place, and the places. What is of a
     /// workspace that no longer exists is removed on the way, with its device
     /// directories, and the pages hear of it.
     ///
-    /// The sources are read before the workspaces: a source is added only to
-    /// a workspace that exists, so a workspace made meanwhile never makes its
+    /// The skills are read before the workspaces: one is added only to a
+    /// workspace that exists, so a workspace made meanwhile never makes its
     /// new source look orphaned.
-    async fn sources(&self, port: &PluginPort) -> Result<(Sources, Places), PluginError> {
-        let read = sources::read(port).await?;
+    async fn library(&self, port: &PluginPort) -> Result<(Library, Places), PluginError> {
+        let read = read_library(port).await?;
         let places = Places::new(port.workspaces().await?);
         let (live, gone) = sources::live(read, &places);
-        if gone.is_empty() {
+        if gone.sources.is_empty() && gone.saved.is_empty() {
+            if !self.directories_set.replace(true) {
+                self.set_directories(port).await?;
+            }
             return Ok((live, places));
         }
-        for (id, revision) in gone {
-            match port.remove_value(&id, revision).await {
-                Ok(()) => {}
-                // Another write came first; the next read removes it.
-                Err(failure) if sources::conflict(&failure) => {}
-                Err(failure) => return Err(failure.into()),
-            }
+        for (id, revision) in gone.sources {
+            removed(sources::remove(port, &id, revision).await)?;
         }
-        // Read again: a write that came during the removals is in the set.
-        let (live, _) = sources::live(sources::read(port).await?, &places);
-        port.set_directories(sources::directories(&live)).await?;
+        for (id, revision) in gone.saved {
+            removed(saved::remove(port, &id, revision).await)?;
+        }
+        self.set_directories(port).await?;
         port.changed(Scope::User).await?;
+        // Read again: a write may have come during the removals.
+        let (live, _) = sources::live(read_library(port).await?, &places);
         Ok((live, places))
     }
 
-    /// The page's state of the user's sources.
+    /// Brings the plugin's set of device directories to the stored skills. One
+    /// at a time, and each reads the skills itself: every change writes before
+    /// it asks for this, so the last one has read them all.
+    async fn set_directories(&self, port: &PluginPort) -> Result<(), PluginError> {
+        let _one = self.setting_directories.lock().await;
+        let library = read_library(port).await?;
+        let (live, _) = sources::live(library, &Places::new(port.workspaces().await?));
+        port.set_directories(self.directories(port, &live).await?).await?;
+        Ok(())
+    }
+
+    /// The device directories of `library`: those of the skills that are on,
+    /// and of the versions of saved ones replaced a short time ago.
+    async fn directories(&self, port: &PluginPort, library: &Library) -> Result<Vec<DeviceDirectory>, PluginError> {
+        let mut directories = sources::directories(library);
+        let now = self.clock.now();
+        for (id, (skill, _)) in library.saved.iter().filter(|(_, (skill, _))| skill.enabled) {
+            directories.extend(saved::replaced(port, id, skill, now).await?);
+        }
+        // A version brought back has the files, and so the directory, of an
+        // earlier one.
+        let mut held = BTreeSet::new();
+        directories.retain(|directory| held.insert(directory.device_name()));
+        Ok(directories)
+    }
+
+    /// The page's state of the user's skills.
     async fn state(&self, port: &PluginPort) -> Result<SkillsState, PluginError> {
-        let (sources, _) = self.sources(port).await?;
+        let (library, _) = self.library(port).await?;
         let device_skills = device_skills::read(port).await?;
         let fetching = self.fetching.borrow();
-        Ok(sources::state(&sources, |id| fetching.contains_key(id), &self.heads_of(&sources), device_skills))
+        Ok(sources::state(&library, |id| fetching.contains_key(id), &self.heads_of(&library.sources), device_skills))
     }
 
     /// The heads of `sources`: the server's from the heads every instance
@@ -628,7 +782,8 @@ impl State {
             .map_err(|message| PluginError::refused("invalid_origin", message))?;
         self.check_fetcher(port, &parsed, fetcher.as_ref()).await?;
         let id = parsed.id();
-        let (existing, places) = self.sources(port).await?;
+        let (library, places) = self.library(port).await?;
+        let existing = library.sources;
         if !places.exists(workspace.as_ref()) {
             return Err(PluginError::refused("workspace_not_found", "The workspace no longer exists"));
         }
@@ -673,7 +828,7 @@ impl State {
     async fn remove_source(&self, port: &PluginPort, id: &str) -> Result<(), PluginError> {
         loop {
             let (_, revision) = sources::read_one(port, id).await?;
-            match port.remove_value(id, revision).await {
+            match sources::remove(port, id, revision).await {
                 Ok(()) => break,
                 Err(failure) if sources::conflict(&failure) => continue,
                 Err(failure) => return Err(failure.into()),
@@ -695,10 +850,11 @@ impl State {
         chosen: impl Fn(&Source) -> BTreeSet<String>,
         enabled: bool,
     ) -> Result<(), PluginError> {
+        let _one = self.changing.lock().await;
         loop {
-            let (all, places) = self.sources(port).await?;
-            let (source, revision) = all.get(id).ok_or_else(|| sources::not_found(id))?;
-            let changed = sources::switch(&all, &places, id, &chosen(source), enabled)?;
+            let (library, places) = self.library(port).await?;
+            let (source, revision) = library.sources.get(id).ok_or_else(|| sources::not_found(id))?;
+            let changed = sources::switch(&library, &places, id, &chosen(source), enabled)?;
             match sources::write(port, id, &changed, Some(*revision)).await {
                 Ok(_) => break,
                 Err(failure) if sources::conflict(&failure) => continue,
@@ -711,8 +867,7 @@ impl State {
     /// The skills that are on changed: the device directories follow, and
     /// every page receives the new state.
     async fn directories_changed(&self, port: &PluginPort) -> Result<(), PluginError> {
-        let (all, _) = self.sources(port).await?;
-        port.set_directories(sources::directories(&all)).await?;
+        self.set_directories(port).await?;
         port.changed(Scope::User).await?;
         Ok(())
     }
@@ -797,9 +952,10 @@ impl State {
             Err(FetchError::Stopped) => return Ok(Fetched::Stopped),
             Err(FetchError::Failed { message, problem }) => Err((message, problem)),
         };
+        let _one = self.changing.lock().await;
         loop {
-            let (all, _) = self.sources(port).await?;
-            let Some((source, revision)) = all.get(id) else {
+            let (library, _) = self.library(port).await?;
+            let Some((source, revision)) = library.sources.get(id) else {
                 return Ok(Fetched::Removed);
             };
             if source.fetcher != fetcher {
@@ -816,7 +972,7 @@ impl State {
             }
             let now = self.clock.now();
             let recorded = match &outcome {
-                Ok(fetched) => sources::fetched(&all, id, fetched, now),
+                Ok(fetched) => sources::fetched(&library, id, fetched, now),
                 Err((message, problem)) => Source {
                     failure: Some(Failure {
                         at: now,
@@ -840,8 +996,7 @@ impl State {
         }
         match outcome {
             Ok(_) => {
-                let (all, _) = self.sources(port).await?;
-                port.set_directories(sources::directories(&all)).await?;
+                self.set_directories(port).await?;
                 Ok(Fetched::Pinned)
             }
             Err((message, _)) => Ok(Fetched::Failed(message)),
@@ -912,7 +1067,7 @@ impl State {
             .filter(|device| device.online && !device.restricted)
             .map(|device| device.id)
             .collect();
-        let (all, _) = self.sources(port).await?;
+        let (Library { sources: all, .. }, _) = self.library(port).await?;
         let now = self.clock.now();
         let mut due: Vec<(String, String)> = Vec::new();
         let mut on_devices: Vec<(String, DeviceId, String)> = Vec::new();
@@ -1020,24 +1175,33 @@ impl State {
                 }
             }
         }
-        let (all, places) = self.sources(port).await?;
-        for (source, _) in all.into_values() {
-            if !places.offered(source.workspace.as_ref()) {
+        let (library, places) = self.library(port).await?;
+        let from_sources = library.sources.values().flat_map(|(source, _)| {
+            let workspace = source.workspace.as_ref();
+            source.skills.iter().filter(|skill| skill.enabled).map(move |skill| {
+                let listed = (!skill.disable_model_invocation).then_some(&skill.description);
+                (workspace, source.origin.as_str(), &skill.name, listed, skill.directory(None))
+            })
+        });
+        let from_saved = library.saved.values().filter(|(skill, _)| skill.enabled).map(|(skill, _)| {
+            let version = &skill.current;
+            let listed = (!version.disable_model_invocation).then_some(&version.description);
+            (skill.workspace.as_ref(), saved::SOURCE, &version.name, listed, version.directory(None))
+        });
+        for (workspace, origin, name, listed, directory) in from_sources.chain(from_saved) {
+            if !places.offered(workspace) {
                 continue;
             }
-            for skill in source.skills.iter().filter(|skill| skill.enabled) {
-                let shadowed = entries.iter().any(|entry| entry.name == skill.name);
-                if shadowed {
-                    tracing::info!(event = "skill.shadowed", skill = %skill.name, origin = %source.origin, by = "local", "a user skill is shadowed by a local skill");
-                    continue;
-                }
-                if !skill.disable_model_invocation {
-                    entries.push(Entry {
-                        name: skill.name.clone(),
-                        description: skill.description.clone(),
-                        location: sources::location(&self.plugin, skill),
-                    });
-                }
+            if entries.iter().any(|entry| entry.name == *name) {
+                tracing::info!(event = "skill.shadowed", skill = %name, %origin, by = "local", "a user skill is shadowed by a local skill");
+                continue;
+            }
+            if let Some(description) = listed {
+                entries.push(Entry {
+                    name: name.clone(),
+                    description: description.clone(),
+                    location: sources::location(&self.plugin, &directory),
+                });
             }
         }
         let text = if entries.is_empty() {
@@ -1046,6 +1210,21 @@ impl State {
             Some(catalog::render(&entries))
         };
         Ok(text.filter(|text| seen.last() != Some(text)))
+    }
+}
+
+async fn read_library(port: &PluginPort) -> Result<Library, PluginError> {
+    Ok(Library {
+        sources: sources::read(port).await?,
+        saved: saved::read(port).await?,
+    })
+}
+
+/// A removal another write came before is left to the next read.
+fn removed(outcome: Result<(), PortFailure>) -> Result<(), PluginError> {
+    match outcome {
+        Err(failure) if !sources::conflict(&failure) => Err(failure.into()),
+        _ => Ok(()),
     }
 }
 

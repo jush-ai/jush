@@ -17,7 +17,7 @@
   "delete": "ワークスペースを削除…",
   "lastStays": "最後のワークスペースは削除できません。",
   "deleteTitle": "“{name}”を削除しますか？",
-  "deleteMessage": "会話とプロジェクトも削除されます。この操作は取り消せません。",
+  "deleteMessage": "会話、プロジェクト、スキルも削除されます。この操作は取り消せません。",
   "deleteConfirm": "削除",
   "iconLabel": "アイコンと色",
   "nameRequired": "名前を入力してください。",

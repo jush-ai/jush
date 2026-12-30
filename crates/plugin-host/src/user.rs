@@ -29,12 +29,12 @@ use std::sync::Arc;
 
 use crate::store::StoreError;
 use crate::store::{MirrorOutcome, WorkOutcome};
-use crate::store::{PluginChanges, PluginStore, ValueWrite, Written};
+use crate::store::{Changed, PluginChanges, PluginStore};
 use jush_command_declarations::NativeOperation;
 use jush_device_interface::{CommandSet, GroupBuilder, JobCaller, PortError, RpcPort};
 use jush_plugin_interface::{
     AskedVideo, AudioAsk, AudioVoices, Feature, ImageAsk, MadeAudio, MadeImage, MediaListing, MediaRefusal, VideoAsk,
-    VideoStep, CallKind, DirectoryPath, DeviceDirectory, Plugin, PluginError, PluginId, PluginPort,
+    VideoStep, CallKind, DirectoryFile, DirectoryPath, DeviceDirectory, JobDirectory, Plugin, PluginError, PluginId, PluginPort,
     PluginTransport, PortAnswer, PortFailure, PortMessage, PortRefusal, RealtimeAsk, RealtimeSession, Reply, ReplyBlock, Request, Scope, DeviceReport,
     StoredReport, StoredValue, Workspaces, DeviceName, GitTree, SourceBlock,
 };
@@ -146,6 +146,31 @@ pub trait ProductPort {
         reads: Vec<DeviceRead>,
         cancel: &'a CancellationToken,
     ) -> LocalBoxFuture<'a, Result<Vec<DeviceFile>, PortFailure>>;
+
+    /// Reads the directory `path` on `device`, where a command's job runs in
+    /// `directory`: every file below it as one of the user's blobs, without
+    /// the files and directories whose names are in `except`.
+    fn read_job_directory<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        device: &'a DeviceId,
+        directory: &'a str,
+        path: String,
+        except: Vec<String>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<JobDirectory, PortFailure>>;
+
+    /// Writes `files` as the new directory `name` in `directory`, where a
+    /// command's job runs on `device`, and answers its full path.
+    fn write_job_directory<'a>(
+        &'a self,
+        conversation: &'a ConversationId,
+        device: &'a DeviceId,
+        directory: &'a str,
+        name: String,
+        files: Vec<DirectoryFile>,
+        cancel: &'a CancellationToken,
+    ) -> LocalBoxFuture<'a, Result<String, PortFailure>>;
 
     /// The models of `kind` of the user's provider entries, each with the
     /// entries that offer it.
@@ -1897,6 +1922,14 @@ impl RequestPort {
         MediaCall { id: self.call.0.clone(), ordinal, resumed: self.call.1, rpc: self.rpc.clone() }
     }
 
+    /// The device a command request's job runs on, and the job's directory.
+    fn job(&self) -> Result<(&DeviceId, &str), PortFailure> {
+        match &self.read_on {
+            ReadOn::Job { device, directory } => Ok((device, directory)),
+            ReadOn::Primary | ReadOn::PrimaryOf(_) => Err(PortFailure::Refused(PortRefusal::NotRunning)),
+        }
+    }
+
     async fn answer(&self, message: PortMessage) -> Result<PortAnswer, PortFailure> {
         let shared = &self.shared;
         let product = &*shared.product;
@@ -1923,10 +1956,10 @@ impl RequestPort {
                     value: value.map(stored),
                 }
             }
-            PortMessage::ListValues => {
+            PortMessage::ListValues { prefix } => {
                 let values = shared
                     .store
-                    .values(shared.user.clone(), shared.plugin_id(self.plugin))
+                    .values(shared.user.clone(), shared.plugin_id(self.plugin), prefix)
                     .await
                     .map_err(storage)?;
                 PortAnswer::Values {
@@ -1936,44 +1969,15 @@ impl RequestPort {
                         .collect(),
                 }
             }
-            PortMessage::WriteValue {
-                key,
-                value,
-                revision,
-                blobs,
-            } => {
-                let write = ValueWrite {
-                    user: shared.user.clone(),
-                    plugin: shared.plugin_id(self.plugin),
-                    key,
-                    document: value,
-                    revision,
-                    blobs,
-                };
-                let written = shared
+            PortMessage::ChangeValues { changes } => {
+                let changed = shared
                     .store
-                    .write_value(write)
+                    .change_values(shared.user.clone(), shared.plugin_id(self.plugin), changes)
                     .await
                     .map_err(storage)?;
-                match written {
-                    Written::Revision(revision) => PortAnswer::Written { revision },
-                    Written::Conflict => return Err(PortFailure::Refused(PortRefusal::Conflict)),
-                }
-            }
-            PortMessage::RemoveValue { key, revision } => {
-                let removed = shared
-                    .store
-                    .remove_value(
-                        shared.user.clone(),
-                        shared.plugin_id(self.plugin),
-                        key,
-                        revision,
-                    )
-                    .await
-                    .map_err(storage)?;
-                match removed {
-                    Written::Revision(_) => PortAnswer::Done,
-                    Written::Conflict => return Err(PortFailure::Refused(PortRefusal::Conflict)),
+                match changed {
+                    Changed::All => PortAnswer::Done,
+                    Changed::Conflict => return Err(PortFailure::Refused(PortRefusal::Conflict)),
                 }
             }
             PortMessage::PutBlob { bytes } => PortAnswer::Blob {
@@ -1994,6 +1998,22 @@ impl RequestPort {
                     .read_device_files(self.conversation()?, &self.read_on, reads, &self.cancel)
                     .await?,
             },
+            PortMessage::ReadJobDirectory { path, except } => {
+                let (device, directory) = self.job()?;
+                PortAnswer::JobDirectory {
+                    directory: product
+                        .read_job_directory(self.conversation()?, device, directory, path, except, &self.cancel)
+                        .await?,
+                }
+            }
+            PortMessage::WriteJobDirectory { name, files } => {
+                let (device, directory) = self.job()?;
+                PortAnswer::JobDirectoryWritten {
+                    path: product
+                        .write_job_directory(self.conversation()?, device, directory, name, files, &self.cancel)
+                        .await?,
+                }
+            }
             PortMessage::Changed { scope } => {
                 let conversation = match scope {
                     Scope::User => None,

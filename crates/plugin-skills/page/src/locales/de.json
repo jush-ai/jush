@@ -22,6 +22,35 @@
     "update": "Aktualisieren",
     "remove": "Entfernen"
   },
+  "saved": {
+    "title": "In Jush gesichert",
+    "description": "Skills, die ein Agent für dich gesichert hat, mit jeder Version.",
+    "history": "Verlauf",
+    "more": "Mehr",
+    "moreFor": "Mehr zu {name}",
+    "moveTo": "Bewegen nach",
+    "delete": "Löschen …"
+  },
+  "history": {
+    "title": "Verlauf von „{name}“",
+    "versions": "Versionen",
+    "version": "Version {number}",
+    "by": {
+      "user": "Von dir gesichert",
+      "agent": "Von einem Agenten gesichert"
+    },
+    "restored": "Version {number} wiederhergestellt",
+    "openConversation": "Unterhaltung öffnen",
+    "restore": "Diese Version wiederherstellen",
+    "inUse": "Diese Version wird verwendet.",
+    "noFiles": "Diese Version ändert keine Dateien.",
+    "binary": "Keine Textdatei.",
+    "too_large": "Zu groß zum Anzeigen.",
+    "onlyMode": "Nur die Berechtigung zum Ausführen wurde geändert.",
+    "loading": "Lesen",
+    "failed": "Der Verlauf konnte nicht gelesen werden.",
+    "fileFailed": "Die Datei konnte nicht gelesen werden."
+  },
   "fetcher": {
     "label": "Abrufen mit",
     "hint": "Ein Gerät ruft mit seinem eigenen Git, seinen Schlüsseln und seinem Netzwerk ab, was eine SSH-Adresse braucht.",
@@ -41,7 +70,8 @@
     "nameTakenDetail": "Ein Skill namens „{name}“ aus {origin} ({place}) ist aktiviert. Deaktiviere ihn, um diesen zu verwenden.",
     "neverOffered": "Nie angeboten",
     "neverOfferedDetail": "Er setzt disable-model-invocation.",
-    "notASkill": "Kein Skill: {reason}"
+    "notASkill": "Kein Skill: {reason}",
+    "nameTakenBySaved": "Ein in Jush gesicherter Skill namens „{name}“ ({place}) ist aktiviert. Deaktiviere ihn, um diesen zu verwenden."
   },
   "removeSource": {
     "title": "„{name}“ entfernen?",
@@ -64,7 +94,10 @@
     "switchSkill": "Skill konnte nicht umgeschaltet werden",
     "switchSkills": "Skills konnten nicht umgeschaltet werden",
     "setFetcher": "Abrufendes Gerät konnte nicht geändert werden",
-    "setDeviceSkills": "Geräte-Skills konnten nicht geändert werden"
+    "setDeviceSkills": "Geräte-Skills konnten nicht geändert werden",
+    "restoreVersion": "Version konnte nicht wiederhergestellt werden",
+    "moveSaved": "Skill konnte nicht bewegt werden",
+    "deleteSaved": "Skill konnte nicht gelöscht werden"
   },
   "problems": {
     "fetch": {
@@ -88,5 +121,10 @@
     "fetcher_offline": "{name} ist offline.",
     "fetcher_not_found": "Dieses Gerät ist nicht mehr gekoppelt.",
     "restricted_device": "{name} ist eingeschränkt und kann keine Skills abrufen."
+  },
+  "deleteSaved": {
+    "title": "„{name}“ löschen?",
+    "body": "Der Skill wird von jedem Gerät gelöscht. Dies kann nicht widerrufen werden. | Alle {count} Versionen werden gelöscht und der Skill wird von jedem Gerät entfernt. Dies kann nicht widerrufen werden.",
+    "action": "Löschen"
   }
 }
