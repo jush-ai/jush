@@ -1787,10 +1787,10 @@ impl SessionCore {
         self.release_media();
     }
 
-    /// The input is already in the history, so no append marks this opening.
-    /// A stop or shutdown before admission must leave the original error alone.
-    pub(super) fn continue_taken(&mut self) {
-        if let Activity::Running(run) = &mut self.activity {
+    /// Admission lets the action continue input already on the path, even
+    /// when there was nothing to unwind before the first request.
+    pub(super) fn continue_turn(&mut self) {
+        if let Activity::Running(run) = &mut self.activity && !run.opened {
             run.opened = true;
             self.mark_state_changed();
         }
