@@ -196,6 +196,22 @@ export default defineConfig({
       '/api': {
         target: process.env.JUSH_BACKEND_URL ?? 'http://127.0.0.1:3271',
         ws: true,
+        configure(proxy) {
+          // pipe() forwards an end, not an interrupted body. Propagate a
+          // cut to the reader as a cut, never as a successful short file.
+          proxy.on('proxyRes', (upstream, _request, response) => {
+            upstream.once?.('close', () => {
+              if (!upstream.complete)
+                response.destroy()
+            })
+          })
+          // The fetch proxy emits headers alone, then reports a failed
+          // body here. Vite handles errors before the headers and upgrades.
+          proxy.on('error', (_error, _request, response) => {
+            if ('headersSent' in response && response.headersSent && !response.writableEnded)
+              response.destroy()
+          })
+        },
       },
       // A schedule's URL, which other systems call.
       '/hooks': {
