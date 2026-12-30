@@ -293,6 +293,7 @@
     "save_failed": "The conversation couldn’t be saved.",
     "subagent_failed": "A subagent couldn’t be started or stopped.",
     "shell_stop_failed": "The command couldn’t be stopped.",
+    "shell_service_failed": "The command couldn’t be converted.",
     "nothing_to_retry": "There’s nothing to retry.",
     "nothing_to_clear": "There’s nothing to clear.",
     "summary_missing": "The model didn’t write a summary.",

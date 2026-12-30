@@ -82,8 +82,7 @@ pub struct Look {
     pub unreachable: Option<Unreachable>,
 }
 
-/// Why a `shell` call returned while its command runs: its command moved to
-/// the background, and its result says why.
+/// Why a `shell` call returned while its command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Moved {
     /// The user's send now ended the window.
@@ -97,6 +96,8 @@ pub enum Moved {
     TimePassed,
     /// The call asked for the background.
     Asked,
+    /// A change of kind released the call, without ending the command.
+    Handoff,
 }
 
 /// The `shell` call's outcome for `status`: its text, the media it attaches and
@@ -247,7 +248,10 @@ fn result_text(status: &CommandStatus, text: &OutputText, look: Look, budget: Te
         before.push(format!("exitCode: {exit_code}"));
     }
     before.push(format!("commandId: {command}"));
-    if running {
+    if let CommandState::Running { service, .. } = status.state {
+        if service {
+            before.push("service: true".to_owned());
+        }
         before.push(format!("runningMs: {}", status.running_ms));
         // While its device is unreachable, the silence is not the command's.
         if unreachable.is_none() {
@@ -258,7 +262,7 @@ fn result_text(status: &CommandStatus, text: &OutputText, look: Look, budget: Te
     let mut after = Vec::new();
     after.extend(unreceived_line(status, &newest));
     match &status.state {
-        CommandState::Running { hint, outliving } => {
+        CommandState::Running { service, hint, outliving } => {
             match look.moved {
                 Some(Moved::SentNow | Moved::Input) => after.push(format!(
                     "[A message arrived, so command {command} moved to the background. It keeps running and its end wakes you. Do not wait for it: do other work meanwhile, or tell the user what is running and end your turn.]"
@@ -266,6 +270,12 @@ fn result_text(status: &CommandStatus, text: &OutputText, look: Look, budget: Te
                 Some(Moved::Call) => after.push(format!(
                     "[Another call returned, so command {command} moved to the background. It keeps running and its end wakes you. Do not wait for it: do other work meanwhile, or tell the user what is running and end your turn.]"
                 )),
+                Some(Moved::Handoff) if *service => {
+                    after.push(format!("[Command {command} is now a service. Only its exit wakes you.]"));
+                }
+                Some(Moved::Handoff) => {
+                    after.push(format!("[Command {command} now runs in the background. Its end wakes you.]"));
+                }
                 Some(Moved::Asked) => {
                     after.push(format!("[Command {command} runs in the background, as asked. Its end wakes you.]"));
                 }

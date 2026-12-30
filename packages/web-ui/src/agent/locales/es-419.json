@@ -247,6 +247,8 @@
   "terminals": {
     "none": "No hay nada en ejecución",
     "endCommand": "Finalizar comando",
+    "toService": "Convertir en servicio",
+    "toBackground": "Convertir en comando en segundo plano",
     "closeTab": "Cerrar pestaña",
     "loading": "Cargando terminal…",
     "unavailable": "No se pudo cargar la terminal.",

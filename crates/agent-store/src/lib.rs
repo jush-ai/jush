@@ -380,9 +380,8 @@ pub struct RunningCommand {
     /// Its call's script, which the pages' view of it carries with its
     /// title.
     pub script: String,
-    /// Whether its call started it as a service, so that it wakes its node
-    /// only when it ends (`crates/agent-session/src/reports.rs`): an
-    /// interrupted call's command keeps it.
+    /// Whether it is a service now, even if the original call asked for
+    /// something else (`crates/agent-session/src/reports.rs`).
     pub service: bool,
     pub started: Timestamp,
     pub place: Seen,
@@ -1087,6 +1086,9 @@ pub struct CheckpointUpdate {
     /// A waiting schedule message can disappear without leaving a block.
     /// Keep its receipt with the removal, outside the session's live state.
     pub withdrawn_schedules: Vec<TurnId>,
+    /// Commands handed off since the last save, in order, and whether they
+    /// became services. A command may have ended and lost its watch already.
+    pub command_kinds: Vec<(CommandId, bool)>,
     /// The changed blocks by position, ascending.
     pub changed_blocks: Vec<(usize, Block)>,
     /// How many blocks the path has.

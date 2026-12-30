@@ -86,7 +86,7 @@ pub(super) async fn cancel_input(
     state.agent_inputs.clear();
     state.next_turn_reports.append(&mut state.reports);
     session.save(jush_agent_store::CheckpointUpdate {
-        state: state.clone(), block_count: checkpoint.block_count(), withdrawn_schedules,
+        state: state.clone(), block_count: checkpoint.block_count(), withdrawn_schedules, command_kinds: Vec::new(),
         changed_blocks: Vec::new(), moved_from: None, version: false,
     }).await
 }
@@ -1132,6 +1132,23 @@ impl<H: DeviceResolver> Tree<H> {
         }
     }
 
+    /// Only the independent root can change its own command's lifetime.
+    /// Finishing a delegated round stops all its services, including the
+    /// command that kept the round from finishing until this request.
+    pub(crate) async fn shell_service(&self, command: &CommandId, service: bool) -> Result<(), String> {
+        if self.is_subagent() || self.role_pending.get().is_some() || self.disposing.get() {
+            return Err("only an independent conversation can change a command's kind".to_owned());
+        }
+        // Never queue a command's own RPC behind a reservation that may
+        // itself be waiting for the command's turn to finish.
+        let _lease = self.admission.try_enter(jush_shared_gates::Purpose::Demand)
+            .ok_or_else(|| "the conversation is busy".to_owned())?;
+        let Some(environment) = self.root.environment_of(command) else {
+            return Err("no such running command of this conversation's main agent".to_owned());
+        };
+        self.root.session().set_service(environment.as_ref(), command, service).await
+    }
+
     /// The node whose shells hold `command`, the root, a live child or a
     /// live side question.
     pub(crate) fn holder(&self, command: &CommandId) -> Option<Rc<Node<H>>> {
@@ -1237,7 +1254,7 @@ impl<H: DeviceResolver> Tree<H> {
         });
         // A frame the fresh outbox refuses belongs to a socket that is gone;
         // the next emit detaches the connection.
-        outbox.push(ServerFrame::Opened { confirms_stops: true });
+        outbox.push(ServerFrame::Opened { confirms_stops: true, supports_shell_service: true });
     }
 
     /// The agents' version now.

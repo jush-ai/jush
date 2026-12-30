@@ -193,6 +193,7 @@ function detach(id: string): void {
         @retry="flow.resume()"
         @abort-subagents="flow.abortSubagents"
         @abort-subagent="flow.abortSubagent"
+        :set-terminal-service="flow.setTerminalService"
         @abort-terminal="flow.abortTerminal"
         @recall-queued="flow.recallQueued"
         @send-queued="flow.sendQueued"

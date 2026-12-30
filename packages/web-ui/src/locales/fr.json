@@ -293,6 +293,7 @@
     "save_failed": "La conversation n’a pas pu être enregistrée.",
     "subagent_failed": "Un sous-agent n’a pas pu être démarré ou arrêté.",
     "shell_stop_failed": "La commande n’a pas pu être arrêtée.",
+    "shell_service_failed": "Impossible de convertir la commande.",
     "nothing_to_retry": "Il n’y a rien à réessayer.",
     "nothing_to_clear": "Il n’y a rien à effacer.",
     "summary_missing": "Le modèle n’a pas rédigé de résumé.",

@@ -2169,17 +2169,22 @@ impl SessionCore {
         let calls = self.transcript.pending_tool_calls();
         let aborted = calls.len();
         for call in calls {
-            let started = self
-                .calls
-                .remove(&call.tool_use_id)
-                .and_then(|handle| handle.command());
+            let handle = self.calls.remove(&call.tool_use_id);
+            let handed_off = handle.as_ref().is_some_and(CallCommand::handed_off);
+            let started = handle.as_ref().and_then(CallCommand::command);
             self.log_call_interrupted(&call, end, started.as_ref().map(|started| &started.command));
-            let mut text = interrupted_text(end, started.as_ref().map(|started| &started.command));
+            let mut text = if let Some(started) = started.as_ref().filter(|_| handed_off) {
+                let kind = if started.service { "as a service" } else { "in the background" };
+                format!("{} Command {} was left running {kind}.", interrupted_text(end, None), started.command)
+            } else {
+                interrupted_text(end, started.as_ref().map(|started| &started.command))
+            };
             let view = started.as_ref().map(|started| {
                 // The call shows how far its command got, as a result does.
                 let budget = TextBudget::of(&self.request_limits());
                 let others = budget.measure(&text) + "\noutput:\n".len();
-                let look = self.runtime.look(&started.command, budget.less(others));
+                let snapshot = handle.as_ref().and_then(CallCommand::take_handoff);
+                let look = self.runtime.look(&started.command, snapshot, budget.less(others));
                 // The call ended, not necessarily its command. A device can
                 // still report that the command exited before the stop.
                 ToolView::Shell(match look {
@@ -2191,7 +2196,7 @@ impl SessionCore {
                     None => ShellToolView::named(started.command.clone(), ShellViewStatus::Running),
                 })
             });
-            if let (CallEnd::Shutdown, Some(started)) = (end, started) {
+            if !handed_off && let (CallEnd::Shutdown, Some(started)) = (end, started) {
                 self.watched.add(started.command, Watch::started(started.service));
             }
             self.transcript.complete_tool_call(
@@ -2685,6 +2690,16 @@ impl SessionCore {
     }
 
     // Command reports.
+
+    /// A silence already in the transcript is history. One still queued
+    /// must not wake the agent after the command becomes a service.
+    pub(super) fn withdraw_silence(&mut self, command: &CommandId) {
+        for report in self.inputs.retain_reports(|report| {
+            &report.command_id != command || !matches!(report.event, ReportEvent::Running { .. })
+        }) {
+            self.log_report_dropped(&report, "became_service");
+        }
+    }
 
     /// Admits a command's report for the next boundary.
     ///
@@ -4016,6 +4031,7 @@ impl SessionCore {
         CheckpointUpdate {
             state: self.checkpoint_state(),
             withdrawn_schedules: self.persist.withdrawn_schedules.clone(),
+            command_kinds: self.persist.command_kinds.clone(),
             changed_blocks,
             block_count: length,
             moved_from: Some(from),
@@ -4092,6 +4108,7 @@ impl SessionCore {
         let update = CheckpointUpdate {
             state,
             withdrawn_schedules: self.persist.withdrawn_schedules.clone(),
+            command_kinds: self.persist.command_kinds.clone(),
             changed_blocks,
             block_count: transcript.len(),
             moved_from: rows.floor(),

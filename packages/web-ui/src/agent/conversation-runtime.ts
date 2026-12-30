@@ -569,6 +569,17 @@ export class ConversationRuntime {
     client.abortSubagent(id, round)
   }
 
+  get supportsShellService(): boolean {
+    return this.client.value?.supportsShellService === true
+  }
+
+  async setTerminalService(commandId: string, service: boolean): Promise<void> {
+    const client = await this.ensureOpen()
+    if (!client.shellService(commandId, service)) {
+      throw new ConversationLaneError('The conversation could not change the command’s kind')
+    }
+  }
+
   async abortTerminal(commandId: string): Promise<void> {
     const client = await this.ensureOpen()
     client.shellAbort(commandId)

@@ -124,9 +124,7 @@ impl Columns {
     }
 }
 
-/// The kind of the command `block` left running: a completed shell call
-/// whose view says its command still ran as it returned, `service` when its
-/// input started it as one.
+/// A call's initial kind, before any handoff.
 fn left_running(block: &Value) -> Option<&'static str> {
     let view = &block["view"];
     if block["type"] != "tool_call" || block["status"] == "executing" || view["kind"] != "shell" || view["status"] != "running" {
@@ -655,6 +653,18 @@ pub(crate) fn insert(
     insert_split(transaction, codec, node, idx, follows, replaces, &split)
 }
 
+/// A handoff changes the command, not the original tool input. Keep the
+/// current kind when the result arrives, its file list changes, or a
+/// history rewrite carries the call to a new row.
+fn current_kind(db: &Transaction<'_>, node: &str, columns: &Columns) -> Result<Option<&'static str>, StorageError> {
+    let Some(command) = &columns.command else { return Ok(None) };
+    let service = db.prepare_cached(
+        "SELECT left_running = 'service' FROM blocks INDEXED BY blocks_by_command
+         WHERE command = ?1 AND node_id = ?2 AND left_running IS NOT NULL LIMIT 1",
+    )?.query_row(params![command, node], |row| row.get::<_, bool>(0)).optional()?;
+    Ok(service.map(|yes| if yes { "service" } else { "command" }).or(columns.left_running))
+}
+
 /// [`insert`] of a block already split.
 pub(crate) fn insert_split(
     transaction: &Transaction<'_>,
@@ -697,7 +707,7 @@ pub(crate) fn insert_split(
                 c.summary_tokens,
                 dictionary,
                 body,
-                c.left_running
+                current_kind(transaction, node, c)?
             ],
             |row| row.get(0),
         )?;
@@ -739,7 +749,7 @@ pub(crate) fn update(transaction: &Transaction<'_>, codec: &Codec<'_>, node: &st
             c.summary_tokens,
             dictionary,
             body,
-            c.left_running
+            current_kind(transaction, node, c)?
         ])?;
     let mut remove = transaction.prepare_cached("DELETE FROM block_contents WHERE record = ?1 AND content = ?2")?;
     for content in before.difference(&named) {

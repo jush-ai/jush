@@ -176,6 +176,13 @@ pub enum ClientFrame {
         #[garde(skip)]
         command_id: CommandId,
     },
+    /// Choose the kind of a running command without restarting it.
+    ShellService {
+        #[garde(skip)]
+        command_id: CommandId,
+        #[garde(skip)]
+        service: bool,
+    },
     /// Dispose the tree.
     Close {},
 }
@@ -206,6 +213,7 @@ pub enum ClientFrameKind {
     Compact,
     Clear,
     ShellAbort,
+    ShellService,
     Close,
 }
 
@@ -237,6 +245,7 @@ impl ClientFrame {
             Self::Compact { .. } => ClientFrameKind::Compact,
             Self::Clear {} => ClientFrameKind::Clear,
             Self::ShellAbort { .. } => ClientFrameKind::ShellAbort,
+            Self::ShellService { .. } => ClientFrameKind::ShellService,
             Self::Close {} => ClientFrameKind::Close,
         }
     }

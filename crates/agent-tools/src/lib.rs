@@ -505,7 +505,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             Hold::Background => (environment.status(&command)?, None),
             Hold::UntilEnd | Hold::Service => {
                 let window_ms = (!service).then_some(self.call_window_ms);
-                watch(environment.as_ref(), &command, window_ms, &call.arrival).await?
+                watch(environment.as_ref(), &command, window_ms, &call.arrival, &call.command).await?
             }
         };
         let running = matches!(status.state, CommandState::Running { .. });
@@ -516,7 +516,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             _ => None,
         };
         let (outcome_name, exit) = match &status.state {
-            CommandState::Running { .. } if service => ("service_running", None),
+            CommandState::Running { service: true, .. } => ("service_running", None),
             CommandState::Running { .. } => ("moved_to_background", None),
             CommandState::Exited { exit_code, .. } => ("exited", Some(*exit_code)),
             CommandState::Aborted => ("stopped", None),
@@ -531,6 +531,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
                 Moved::Call => "call",
                 Moved::TimePassed => "time",
                 Moved::Asked => "asked",
+                Moved::Handoff => "handoff",
             }),
             exit,
         );
@@ -546,7 +547,7 @@ impl<'a, H: DeviceResolver> ShellAccess<'a, H> {
             has_file_view,
         )
         .await;
-        if running {
+        if let CommandState::Running { service, .. } = status.state {
             outcome.effect = Some(ToolEffect::Running { command, service });
         } else {
             self.release(environment.as_ref(), &command).await;
@@ -654,7 +655,7 @@ impl Drop for CallStop {
 
 /// Watches `command` until the first of these happens:
 ///
-/// - it ends;
+/// - it ends or the session hands it off;
 /// - `window_ms` passes, or for a service, its output has been quiet
 ///   for 2 seconds or 30 seconds have passed;
 /// - the user sent a message now;
@@ -668,6 +669,7 @@ async fn watch(
     command: &CommandId,
     window_ms: Option<u32>,
     arrival: &Arrival,
+    call: &CallCommand,
 ) -> Result<(CommandStatus, Option<Moved>), ShellError> {
     // What waits once the command has run its while, looked at then, so a
     // steer the user took back meanwhile counts for nothing.
@@ -680,6 +682,13 @@ async fn watch(
     };
     let mut moved = None;
     tokio::select! {
+        // A handoff already took the call's snapshot. Its new watch
+        // owns an exit that followed, even if both are ready now.
+        biased;
+        Ok(()) = call.handoff() => {
+            let status = call.take_handoff().expect("the call was released with its result");
+            return Ok((status, Some(Moved::Handoff)));
+        }
         ended = environment.ended(command) => {
             ended?;
         }

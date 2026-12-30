@@ -247,6 +247,8 @@
   "terminals": {
     "none": "沒有正在執行的命令",
     "endCommand": "結束指令",
+    "toService": "轉為服務",
+    "toBackground": "轉為背景指令",
     "closeTab": "關閉分頁",
     "loading": "正在載入終端機…",
     "unavailable": "無法載入終端機。",

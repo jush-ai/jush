@@ -13,6 +13,7 @@ pub(super) struct CommandTails {
 
 struct Tail {
     call: String,
+    service: bool,
     chars: u64,
     text: String,
 }
@@ -45,11 +46,13 @@ impl CommandTails {
         if matches!(status, ShellStatus::Running { .. }) {
             self.live.insert(key, Tail {
                 call: view.tool_use_id.clone(),
+                service: view.service,
                 chars: view.chars,
                 text: view.tail.clone(),
             });
         }
-        let Some(previous) = previous.filter(|tail| tail.call == view.tool_use_id) else {
+        // A delta inherits the kind from its base, including on exit.
+        let Some(previous) = previous.filter(|tail| tail.call == view.tool_use_id && tail.service == view.service) else {
             return;
         };
         let command = previous.progress(view);

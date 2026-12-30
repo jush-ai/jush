@@ -394,6 +394,7 @@ const share = computed(() => shareTarget.value ? conversationShareService(shareT
 // What the session view shows of the conversation and its runtime, each a
 // value of its own: the runtime tells of every event of the session, and a
 // value read in the template would draw the page again for each.
+const setTerminalService = computed(() => conversation.value ? store.terminalService(conversation.value) : undefined)
 const catchingUp = computed(() => conversation.value ? store.catchingUp(conversation.value) : false)
 const pendingSubmissions = keptComputed(() => conversation.value ? store.submissions(conversation.value) : [])
 const editVersion = keptComputed(() => conversation.value ? store.editVersion(conversation.value) : null)
@@ -491,6 +492,7 @@ async function fork(request: MessageForkRequest): Promise<void> {
     @abort-subagent="(id, round) => conversation && store.abortSubagent(conversation, id, round)"
     @abort-pool-worker="(workerId, round) => project && void resources.stopPoolWorker(project.id, workerId, round)"
     @find-pool-worker="findPoolWorker"
+    :set-terminal-service="setTerminalService"
     @abort-terminal="store.abortTerminal(conversation, $event)"
     @read-output="store.history.readEndedOutput(conversation, $event)"
     @recall-queued="store.recall(conversation, $event)"

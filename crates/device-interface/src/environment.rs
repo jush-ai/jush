@@ -59,6 +59,10 @@ pub trait ShellEnvironment {
     /// that has ended already.
     fn ended<'a>(&'a self, command: &'a CommandId) -> LocalBoxFuture<'a, Result<Ending, ShellError>>;
 
+    /// Changes whether a live command is a service without touching its job or
+    /// reading output. Returns false if it already had the requested kind.
+    fn set_service(&self, command: &CommandId, service: bool) -> Result<bool, ShellError>;
+
     /// The command's status, with its output since the model last looked.
     fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError>;
 
@@ -294,6 +298,7 @@ pub enum CommandState {
     /// background tasks that keep it running once its script has ended,
     /// empty while the script runs.
     Running {
+        service: bool,
         hint: Option<String>,
         outliving: Vec<String>,
     },

@@ -14,7 +14,11 @@ import { useElapsedTime } from '../composables/useElapsedTime'
 export function useShellRow(block: () => ToolCallBlock) {
   const liveCalls = useLiveCalls()
   /** The command the call started, as its live frames show it. */
-  const started = computed(() => liveCalls(block().toolUseId))
+  const started = computed(() => {
+    const call = block()
+    const command = liveCalls(call.toolUseId)
+    return command?.blockId && command.blockId !== call.id ? undefined : command
+  })
   // How the command ended, also when it ran on after the call returned; none
   // while it runs.
   const end = computed(() => shellRowEnd(block(), started.value))

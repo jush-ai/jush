@@ -187,13 +187,13 @@ pub(crate) enum SubagentCapability {
     TreeOnly,
     /// Full agent tree access: spawn, cwd, send, abort, list, show, profiles,
     /// workflows.
-    Full { moves: bool },
+    Full { independent: bool },
     /// Full project worker pool access: spawn, cwd, send, abort, list, show,
     /// profiles, workflows.
-    PoolFull { moves: bool },
+    PoolFull { independent: bool },
     /// Project worker pool communication (without spawning): cwd, send, abort,
     /// list, show, profiles, workflows.
-    PoolCommunicate,
+    PoolCommunicate { independent: bool },
     /// Read-only inspection of the project worker pool for a side question:
     /// list, show.
     PoolInspectOnly,
@@ -217,9 +217,9 @@ impl SubagentCapability {
                 NodeRole::Side => Self::PoolInspectOnly,
                 NodeRole::Root => {
                     if spawning_allowed && node_can_spawn {
-                        Self::PoolFull { moves: !is_subagent }
+                        Self::PoolFull { independent: !is_subagent }
                     } else {
-                        Self::PoolCommunicate
+                        Self::PoolCommunicate { independent: !is_subagent }
                     }
                 }
             };
@@ -227,14 +227,14 @@ impl SubagentCapability {
         match role {
             NodeRole::Root if is_subagent => {
                 if spawning_allowed && node_can_spawn {
-                    Self::Full { moves: !is_subagent }
+                    Self::Full { independent: !is_subagent }
                 } else {
                     Self::TreeOnly
                 }
             }
             NodeRole::Root => {
                 if spawning_allowed && node_can_spawn {
-                    Self::Full { moves: !is_subagent }
+                    Self::Full { independent: !is_subagent }
                 } else if has_subagents {
                     Self::ManageExisting
                 } else {
@@ -251,6 +251,15 @@ impl SubagentCapability {
         }
     }
 
+    /// An independent main agent can hand off commands even with spawning off.
+    fn independent(self) -> bool {
+        match self {
+            Self::Off | Self::ManageExisting => true,
+            Self::Full { independent } | Self::PoolFull { independent } | Self::PoolCommunicate { independent } => independent,
+            Self::SideOff | Self::InspectOnly | Self::TreeOnly | Self::PoolInspectOnly => false,
+        }
+    }
+
     /// Why `jush agent` as a whole is disabled on `jush`, when it is omitted.
     pub(crate) fn disabled_reason(self) -> Option<&'static str> {
         match self {
@@ -261,7 +270,7 @@ impl SubagentCapability {
             | Self::TreeOnly
             | Self::Full { .. }
             | Self::PoolFull { .. }
-            | Self::PoolCommunicate
+            | Self::PoolCommunicate { .. }
             | Self::PoolInspectOnly => None,
         }
     }
@@ -276,13 +285,13 @@ impl SubagentCapability {
             Self::TreeOnly => AGENT_TREE_ONLY_ENTRY,
             Self::Full { .. } => AGENT_FULL_ENTRY,
             Self::PoolFull { .. } => AGENT_POOL_FULL_ENTRY,
-            Self::PoolCommunicate => AGENT_POOL_COMMUNICATE_ENTRY,
+            Self::PoolCommunicate { .. } => AGENT_POOL_COMMUNICATE_ENTRY,
             Self::PoolInspectOnly => AGENT_POOL_INSPECT_ONLY_ENTRY,
         };
         Some(CapabilityEntry {
             id: SUBAGENTS_CAPABILITY_ID.to_owned(),
             label: SUBAGENTS_CAPABILITY_LABEL.to_owned(),
-            text: if matches!(self, Self::Full { moves: true } | Self::PoolFull { moves: true }) {
+            text: if matches!(self, Self::Full { independent: true } | Self::PoolFull { independent: true }) {
                 format!("{text}\n  Move an idle conversation without starting work: jush agent move <moveRef> --parent self|<parent-ref>, --pool <poolRef> --profile <name>, or --independent. Find references in conversation list, agent list --all and conversation projects.")
             } else { text.to_owned() },
         })
@@ -408,7 +417,7 @@ pub(crate) fn with_runtime_groups<H: DeviceResolver>(
     subagents: SubagentCapability,
 ) -> Result<CommandSet, RegisterError> {
     let mut commands = product_commands.clone();
-    let shell = shell_group(Rc::downgrade(server));
+    let shell = shell_group(Rc::downgrade(server), subagents.independent());
     let agent = agent_group(Rc::downgrade(server), subagents);
     let has_jush = commands.declarations().any(|root| root.name() == JUSH_ROOT);
     if has_jush {
@@ -775,7 +784,7 @@ fn agent_group<H: DeviceResolver>(
         SubagentCapability::PoolFull { .. } => {
             "Project worker pool: spawn, message, reopen, abort, list and show workers shared across every conversation in this project."
         }
-        SubagentCapability::PoolCommunicate => {
+        SubagentCapability::PoolCommunicate { .. } => {
             "Project worker pool communication: message, reopen, abort, list and show workers shared across this project."
         }
         SubagentCapability::PoolInspectOnly => {
@@ -784,8 +793,8 @@ fn agent_group<H: DeviceResolver>(
     };
     let mut group = GroupBuilder::new("agent", summary).omitted_from_index();
     match mode {
-        SubagentCapability::Full { moves } | SubagentCapability::PoolFull { moves } => {
-            if moves { group = group.leaf(move_leaf(server.clone())); }
+        SubagentCapability::Full { independent } | SubagentCapability::PoolFull { independent } => {
+            if independent { group = group.leaf(move_leaf(server.clone())); }
             group = group
                 .leaf(spawn_leaf(server.clone()))
                 .leaf(cwd_leaf(server.clone()))
@@ -796,7 +805,7 @@ fn agent_group<H: DeviceResolver>(
                 .group(profiles_group(server.clone()))
                 .group(workflows_group(server));
         }
-        SubagentCapability::PoolCommunicate => {
+        SubagentCapability::PoolCommunicate { .. } => {
             group = group
                 .disabled("spawn", "this session may not spawn new pool workers")
                 .leaf(cwd_leaf(server.clone()))

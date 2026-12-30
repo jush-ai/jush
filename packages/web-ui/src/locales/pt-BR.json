@@ -293,6 +293,7 @@
     "save_failed": "Não foi possível salvar a conversa.",
     "subagent_failed": "Não foi possível iniciar ou parar um subagente.",
     "shell_stop_failed": "Não foi possível parar o comando.",
+    "shell_service_failed": "Não foi possível converter o comando.",
     "nothing_to_retry": "Não há nada para tentar novamente.",
     "nothing_to_clear": "Não há nada para limpar.",
     "summary_missing": "O modelo não escreveu um resumo.",

@@ -993,6 +993,7 @@ impl AgentSession {
         self.shared.read(|core| CheckpointUpdate {
             state: core.checkpoint_state(),
             withdrawn_schedules: Vec::new(),
+            command_kinds: Vec::new(),
             changed_blocks: Vec::new(),
             block_count: 0,
             moved_from: None,
@@ -1714,6 +1715,17 @@ impl AgentSession {
             }
             returned.await;
         }
+    }
+
+    /// Hands a live command to its new watch and confirms the change in
+    /// checkpoint order, including when another request already made it.
+    pub async fn set_service(
+        &self, environment: &dyn jush_device_interface::ShellEnvironment,
+        command: &jush_shared_types::CommandId, service: bool,
+    ) -> Result<(), String> {
+        self.shared.update(|core| reports::set_service(&self.shared, core, environment, command, service))
+            .map_err(|error| error.to_string())?;
+        self.flush().await.map_err(|error| format!("could not save the command's new kind: {error}"))
     }
 
     /// Saves now, after the saves ahead in the session's order. A caller

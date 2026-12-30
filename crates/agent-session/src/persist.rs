@@ -43,7 +43,7 @@ use std::{
 
 use jush_agent_store::{CheckpointUpdate, StoreError};
 use jush_agent_transcript::DirtyRows;
-use jush_shared_types::{Block, SessionPhase, TurnId};
+use jush_shared_types::{Block, CommandId, SessionPhase, TurnId};
 use tokio::sync::Notify;
 
 use super::{SessionEvent, SessionShared, TurnError, cancel::TurnCancel};
@@ -71,6 +71,7 @@ pub(crate) struct PersistMarks {
     pub(crate) dirty: bool,
     pub(crate) rows: DirtyRows,
     pub(crate) withdrawn_schedules: Vec<TurnId>,
+    pub(crate) command_kinds: Vec<(CommandId, bool)>,
     /// The phase the last save the session prepared records.
     pub(crate) recorded: SessionPhase,
     /// Stops recorded here and in the last successful checkpoint. Neither
@@ -85,6 +86,7 @@ impl Default for PersistMarks {
             dirty: false,
             rows: DirtyRows::default(),
             withdrawn_schedules: Vec::new(),
+            command_kinds: Vec::new(),
             recorded: SessionPhase::Idle,
             stops: 0,
             saved_stops: 0,
@@ -121,11 +123,13 @@ fn prepare(s: &SessionShared) -> Option<Save> {
 
 async fn write(s: &SessionShared, Save { update, rows, stops }: Save) -> Result<(), StoreError> {
     let sent = update.withdrawn_schedules.len();
+    let kinds = update.command_kinds.len();
     let saved = s.store.save(update).await;
     match &saved {
         Ok(()) => s.update(|core| {
             core.persist.saved_stops = stops;
             core.persist.withdrawn_schedules.drain(..sent);
+            core.persist.command_kinds.drain(..kinds);
             core.release_settled();
         }),
         Err(_) => {

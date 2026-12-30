@@ -9,7 +9,7 @@ import { requestPairsBlocks, shortTranscriptBlocks } from '../fixtures/blocks'
 import { gallerySubagents } from '../fixtures/subagents'
 import { runningRunCommand } from '../fixtures/terminals'
 import { PROJECT_ROOT } from '../fixtures/project'
-import { productWould } from '../product-would'
+import { changeCommandKind, productWould } from '../product-would'
 import GalleryComposer from './GalleryComposer.vue'
 
 /**
@@ -142,6 +142,7 @@ const step = computed(() => {
         @save-scroll="(_id, value) => (session.scroll = value)"
         @abort-subagents="productWould('Stop the Agents')"
         @abort-subagent="productWould('Stop the Agent')"
+        :set-terminal-service="changeCommandKind"
         @abort-terminal="productWould('Stop the Command')"
         @pin="productWould('Pin the Conversation')"
         @archive="productWould('Archive the Conversation')"

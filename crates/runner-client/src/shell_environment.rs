@@ -376,7 +376,7 @@ impl RemoteShellEnvironment {
                 return;
             }
             let record = CommandRecord::new(
-                command.clone(), request.caller.tool_use_id.clone(), request.title.clone(),
+                command.clone(), request.block.clone(), request.caller.tool_use_id.clone(), request.title.clone(),
                 &request.script, request.service,
             ).on_device(environment.0.options.named.clone());
             let record = environment.show(record);
@@ -1142,6 +1142,25 @@ impl ShellEnvironment for RemoteShellEnvironment {
                 let _ = changes.changed().await;
             }
         })
+    }
+
+    fn set_service(&self, command: &CommandId, service: bool) -> Result<bool, ShellError> {
+        let record = self.record(command)?;
+        // A stop may precede its page update. A job may already have ended
+        // while the command still shows as running until its output is saved.
+        let live = self.0.state.borrow().running.get(command).is_some_and(|running| {
+            !running.stop.is_cancelled() && matches!(
+                &*running.progress.borrow(), Progress::Following(job) if !job.is_ended()
+            )
+        });
+        if !live {
+            return Err(ShellError::NotRunning(command.clone()));
+        }
+        let changed = record.borrow_mut().set_service(service)?;
+        if changed {
+            self.report(&record);
+        }
+        Ok(changed)
     }
 
     fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {

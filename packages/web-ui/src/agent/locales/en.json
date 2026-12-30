@@ -247,6 +247,8 @@
   "terminals": {
     "none": "Nothing is running",
     "endCommand": "End Command",
+    "toService": "Convert to Service",
+    "toBackground": "Convert to Background Command",
     "closeTab": "Close Tab",
     "loading": "Loading terminal…",
     "unavailable": "Couldn’t load the terminal.",

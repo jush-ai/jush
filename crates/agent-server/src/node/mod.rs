@@ -1190,8 +1190,8 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
 
     /// Looks at a command an environment holds as a result shows it,
     /// which moves the node's place in its output.
-    fn look(&self, command: &CommandId, budget: TextBudget) -> Option<CommandLook> {
-        let status = self.environments.owning(command)?.status(command).ok()?;
+    fn look(&self, command: &CommandId, snapshot: Option<CommandStatus>, budget: TextBudget) -> Option<CommandLook> {
+        let status = snapshot.or_else(|| self.environments.owning(command)?.status(command).ok())?;
         let (output, view) = interrupted_look(&status, budget);
         Some(CommandLook { output, view })
     }

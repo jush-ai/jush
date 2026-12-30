@@ -46,7 +46,7 @@ pub struct RunningCommand {
     /// That call's script, which the pages' view of the command
     /// carries.
     pub script: String,
-    /// Whether its call started it as a service
+    /// Whether the command is currently a service
     /// (`crates/agent-session/src/reports.rs`).
     pub service: bool,
     pub started: Timestamp,

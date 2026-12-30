@@ -39,7 +39,7 @@ import { useSessionStage, type SessionWork } from '../windows/session-work'
 import { useAgentsWindow } from './agents-window'
 import { useCommandWindows } from './command-windows'
 import { questionText } from './comments/asks'
-import { provideLiveCalls } from './live-calls'
+import { provideLiveCalls, type SetTerminalService } from './live-calls'
 import { useCallTerminals, useDockTerminals, type TerminalRecord } from './terminals'
 import { provideCommandRevealer } from './command-reports'
 import { provideOriginRevealer } from './agent-receipts'
@@ -232,6 +232,8 @@ const props = withDefaults(defineProps<{
    * Absent, such a title is no link.
    */
   revealCommand?: (commandId: string) => void
+  /** Absent when this conversation cannot change a running command's kind. */
+  setTerminalService?: SetTerminalService
   /**
    * Reads a block whole for a row the page holds light; absent, no row is
    * light.
@@ -476,7 +478,7 @@ provideCredentialKinds(() => props.credentialKinds)
 // A running call shows its command's output under it. Once the call returned, a
 // command that still runs is the dock's.
 const commandOf = useCallTerminals(() => props.conversation.terminals)
-provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
+provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId), () => props.setTerminalService)
 // A report's title whose call the window shown does not hold asks the host
 // where it lies.
 provideCommandRevealer((commandId) => {
@@ -911,7 +913,12 @@ const agentsWindow = useAgentsWindow(() => shownAgents.value, {
 }, () => props.conversation, () => props.conversation.load === 'ready' && !props.catchingUp)
 /** The child the Agents window shows; none shows it empty. */
 const activeSubagentId = agentsWindow.activeId
-const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('abortTerminal', id), () => props.work?.devices ?? [])
+const commandWindows = useCommandWindows(() => terminals.value, (id) => emit('abortTerminal', id), () => props.work?.devices ?? [], {
+  setService: () => props.setTerminalService,
+  focused: (id) => stage.value.state.focused === id && windowShown(id),
+  show: (id) => windowsArea.value?.show(id),
+  remove: (id) => stage.value.remove(id),
+})
 const boardWindow = useBoardWindow(() => props.board)
 provideMessageBoard(() => ({
   board: props.board ?? null,
@@ -1269,6 +1276,7 @@ watch(
         :own="ownWindows"
         :bottom="surface?.dockFootprint ?? 0"
       >
+        <TerminalPanel :key="conversation.id" :screens="commandWindows.screens.value" @read="(command) => emit('readOutput', command)" />
         <SessionSurface ref="surface">
           <div class="flex h-full min-h-0 flex-col">
             <SessionStatus v-if="openingPage" kind="loading" />
@@ -1420,11 +1428,10 @@ watch(
             :question="fullQuestion"
             @read="(question, at) => asking?.read(question, at)"
           />
-          <TerminalPanel
+          <div
             v-else-if="id === 'running' || id === 'services'"
-            :terminals="commandWindows.tabs(id === 'running' ? 'command' : 'service')"
-            :active-id="commandWindows.shown(id === 'running' ? 'command' : 'service')"
-            @read="(command) => emit('readOutput', command)"
+            :ref="commandWindows.targets[id === 'running' ? 'command' : 'service']"
+            class="h-full min-h-0"
           />
           <BoardPanel
             v-else-if="id === 'board' && board"

@@ -509,6 +509,7 @@ impl Conversation {
         let initial = CheckpointUpdate {
             state: idle_state(model),
             withdrawn_schedules: Vec::new(),
+            command_kinds: Vec::new(),
             changed_blocks: fixture.blocks.into_iter().enumerate().collect(),
             block_count,
             moved_from: None,

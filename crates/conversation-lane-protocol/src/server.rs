@@ -117,6 +117,10 @@ pub enum ServerFrame {
         #[serde(default)]
         #[garde(skip)]
         confirms_stops: bool,
+        /// This lane accepts `shell_service`.
+        #[serde(default)]
+        #[garde(skip)]
+        supports_shell_service: bool,
     },
     /// What the page holds of `value` cannot be brought current by what the
     /// server keeps: the value's version is of another epoch, or past the
@@ -501,6 +505,8 @@ pub enum AgentCode {
     SubagentFailed,
     /// A page's stop did not reach its command.
     ShellStopFailed,
+    /// A running command could not change kind.
+    ShellServiceFailed,
     /// A Retry with no turn to run again.
     NothingToRetry,
     /// A Clear with nothing written since the last one.
@@ -719,6 +725,11 @@ pub struct CommandProgress {
 pub struct CommandView {
     #[garde(skip)]
     pub command_id: CommandId,
+    /// The executing block on a fresh dispatch. A provider may reuse
+    /// `toolUseId`. A restored call already names its command in its view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[garde(skip)]
+    pub block_id: Option<BlockId>,
     /// The `shell` call that started it, in the subagent's transcript
     /// when the frame names one.
     #[garde(skip)]
@@ -732,7 +743,7 @@ pub struct CommandView {
     /// terminal opens with.
     #[garde(skip)]
     pub script: String,
-    /// Whether its call started it as a service, a command that runs until
+    /// Whether it is a service, a command that runs until
     /// stopped: its end wakes its agent, but its conversation does not wait
     /// for it.
     #[garde(skip)]

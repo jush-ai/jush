@@ -247,6 +247,8 @@
   "terminals": {
     "none": "Es läuft nichts",
     "endCommand": "Befehl beenden",
+    "toService": "In Dienst umwandeln",
+    "toBackground": "In Hintergrundbefehl umwandeln",
     "closeTab": "Tab schließen",
     "loading": "Terminal wird geladen …",
     "unavailable": "Das Terminal konnte nicht geladen werden.",

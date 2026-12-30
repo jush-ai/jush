@@ -120,7 +120,7 @@ impl LiveOutput {
         self.ended.borrow().contains(command)
     }
 
-    /// Changes whenever a command of the tree starts or ends.
+    /// Changes whenever a command of the tree starts, changes kind or ends.
     pub(crate) fn watch_running(&self) -> watch::Receiver<BTreeMap<CommandId, bool>> {
         self.running.subscribe()
     }

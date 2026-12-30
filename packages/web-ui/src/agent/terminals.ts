@@ -63,6 +63,8 @@ export interface TerminalRecord {
   waitingFor?: string
   /** The `shell` call that started it, known from its live frames. */
   toolUseId?: string
+  /** The executing call, unique even if a provider reused a tool-use ID. */
+  blockId?: string
   /**
    * The name of the device its call named, which its prompt names, as its
    * live frames say; absent for one on its agent's own device, and for one
@@ -72,7 +74,7 @@ export interface TerminalRecord {
   /** The subagent that runs it; absent for the root's commands. */
   subagentId?: string
   /**
-   * Whether its call started it as a service, a command that runs until
+   * Whether it is a service, a command that runs until
    * stopped: its end wakes its agent, but its conversation does not wait for
    * it.
    */
@@ -359,9 +361,12 @@ export function followFrame(
     stopping: status.status === 'running' && status.stopping ? true : undefined,
     waitingFor: status.status === 'running' ? status.waitingFor ?? undefined : undefined,
     toolUseId: status.toolUseId,
+    blockId: status.blockId ?? undefined,
     ...(status.device ? { device: status.device } : {}),
     ...(subagentId === undefined ? {} : { subagentId }),
-    ...(status.service ? { service: true } : {}),
+    // Live updates patch the same record, so a return to Running must
+    // overwrite an earlier true rather than leave it there.
+    service: status.service,
   }
 }
 
@@ -411,7 +416,7 @@ export interface DockSource {
  * view says so.
  */
 interface CallStates {
-  executing: ReadonlySet<string>
+  executing: ReadonlyMap<string, string>
   leftRunning: ReadonlySet<string>
 }
 
@@ -420,7 +425,7 @@ interface CallStates {
  * call's id, and the latest call of an id says what it is.
  */
 function callStates(blocks: readonly Block[]): CallStates {
-  const executing = new Set<string>()
+  const executing = new Map<string, string>()
   const leftRunning = new Set<string>()
   for (const block of blocks) {
     if (block.type !== 'tool_call') {
@@ -429,7 +434,7 @@ function callStates(blocks: readonly Block[]): CallStates {
     executing.delete(block.toolUseId)
     leftRunning.delete(block.toolUseId)
     if (block.status === 'executing') {
-      executing.add(block.toolUseId)
+      executing.set(block.toolUseId, block.id)
     } else if (storedShellView(block)?.status === 'running') {
       leftRunning.add(block.toolUseId)
     }
@@ -437,7 +442,7 @@ function callStates(blocks: readonly Block[]): CallStates {
   return { executing, leftRunning }
 }
 
-const NO_CALLS: CallStates = { executing: new Set(), leftRunning: new Set() }
+const NO_CALLS: CallStates = { executing: new Map(), leftRunning: new Set() }
 
 /**
  * The commands the dock holds, each once: those a `shell` call left
@@ -493,7 +498,8 @@ export function useDockTerminals(
       const calls = terminal.subagentId === undefined
         ? rootCalls.value
         : agent === undefined ? NO_CALLS : callsOf(agent)
-      if (calls.executing.has(terminal.toolUseId)) {
+      const executing = calls.executing.get(terminal.toolUseId)
+      if (executing !== undefined && (!terminal.blockId || terminal.blockId === executing)) {
         return []
       }
       return isTerminalRunning(terminal.phase) || calls.leftRunning.has(terminal.toolUseId) ? [terminal] : []

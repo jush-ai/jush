@@ -16,6 +16,8 @@ import type { TranscriptReveal } from '@jush-ai/web-ui/agent/history'
 import type { RequestOutputReading } from '@jush-ai/conversation-client'
 import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import type { TerminalRecord } from '@jush-ai/web-ui/agent/terminals'
+import type { SetTerminalService } from '@jush-ai/web-ui/agent/live-calls'
+import { changeCommandKind } from '../product-would'
 import type { SessionDevice } from '@jush-ai/web-ui/windows/device-tags'
 import type { CostShown } from '@jush-ai/web-ui/agent/context-cost'
 import SessionWindows from '@jush-ai/web-ui/windows/SessionWindows.vue'
@@ -43,6 +45,7 @@ const DEVICES: readonly SessionDevice[] = [{ id: GALLERY_DEVICE, name: 'alex-mbp
 const props = withDefaults(defineProps<{
   agents?: readonly SubagentRecord[]
   terminals?: readonly TerminalRecord[]
+  setTerminalService?: SetTerminalService
   board?: ConversationBoard | null
   reveal?: TranscriptReveal | null
   streamed?: boolean
@@ -75,7 +78,12 @@ const agentsWindow = useAgentsWindow(() => props.agents, {
   stop: (id) => emit('abortAgent', id),
   stopAll: () => emit('abort'),
 })
-const commandWindows = useCommandWindows(() => props.terminals, (id) => emit('abortTerminal', id), () => DEVICES)
+const commandWindows = useCommandWindows(() => props.terminals, (id) => emit('abortTerminal', id), () => DEVICES, {
+  setService: () => props.setTerminalService ?? changeCommandKind,
+  focused: (id) => stage.state.focused === id && showing(id),
+  show,
+  remove: (id) => stage.remove(id),
+})
 const boardWindow = useBoardWindow(() => props.board)
 const ownWindows = computed(() => [
   agentsWindow.window.value,
@@ -172,6 +180,7 @@ provideMessageAgents(() => ({
     v-bind="{ [WINDOW_SCOPE]: '' }"
   >
     <slot />
+    <TerminalPanel :screens="commandWindows.screens.value" @read="(command) => emit('readOutput', command)" />
     <template #own="{ id }">
       <SubagentPanel
         v-if="id === 'agents'"
@@ -193,11 +202,10 @@ provideMessageAgents(() => ({
         :board="board"
         @sort="(sort) => emit('sortBoard', sort)"
       />
-      <TerminalPanel
+      <div
         v-else
-        :terminals="commandWindows.tabs(id === 'running' ? 'command' : 'service')"
-        :active-id="commandWindows.shown(id === 'running' ? 'command' : 'service')"
-        @read="(command) => emit('readOutput', command)"
+        :ref="commandWindows.targets[id === 'running' ? 'command' : 'service']"
+        class="h-full min-h-0"
       />
     </template>
     <template #trailing="{ id }">

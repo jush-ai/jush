@@ -1204,7 +1204,11 @@ async fn record_result(
     // A checkpoint must see either the executing call or its watch.
     s.update(|core| {
         core.media.absorb(held);
-        if let Some(ToolEffect::Running { command, service }) = outcome.effect {
+        // A handoff installed its own watch. It may even have delivered
+        // the end while this result's files were being listed.
+        if let Some(ToolEffect::Running { command, service }) = outcome.effect
+            && !core.calls.get(&call.tool_use_id).is_some_and(CallCommand::handed_off)
+        {
             reports::watch_running(s, core, command, service);
         }
         core.complete_tool_call(&call.tool_use_id, output, outcome.is_error, view);

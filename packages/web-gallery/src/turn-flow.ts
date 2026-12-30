@@ -561,6 +561,7 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
         output: '',
         chars: 0,
         toolUseId: `${toolId}-use`,
+        blockId: toolId,
       })
     })
     TOOL_LINES.forEach((line, index) => {
@@ -575,7 +576,8 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
     at(run, toolDone, () => {
       endTerminal(command(toolId), 'exited')
       runningTool = null
-      replace(toolId, tool(toolId, toolStartedAt, 'completed'))
+      if (state.blocks.some((block) => block.id === toolId && block.type === 'tool_call' && block.status === 'executing'))
+        replace(toolId, tool(toolId, toolStartedAt, 'completed'))
       writeSteers()
       waitForModel()
     })
@@ -697,6 +699,7 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
           output: '',
           chars: 0,
           toolUseId: `${id}-use`,
+          blockId: id,
         })
       })
       step.lines.forEach((line, index) => {
@@ -716,7 +719,8 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
           endTerminal(terminal, 'exited')
         const done = workCall(id, startedAt, step, 'completed')
         listed = [...listed, ...listedFiles(done)]
-        replace(id, withLists(done, listed))
+        if (state.blocks.some((block) => block.id === id && block.type === 'tool_call' && block.status === 'executing'))
+          replace(id, withLists(done, listed))
         writeSteers()
         waitForModel()
       })
@@ -1475,6 +1479,29 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
     }
   }
 
+  function setTerminalService(id: string, service: boolean): void {
+    const terminal = state.terminals.find((entry) => entry.id === id)
+    if (terminal?.phase !== 'running' || terminal.stopping)
+      return
+    terminal.service = service
+    const call = state.blocks.find((block) => block.type === 'tool_call' && block.toolUseId === terminal.toolUseId)
+    if (call?.type !== 'tool_call' || call.status !== 'executing')
+      return
+    if (runningTool === call.id)
+      runningTool = null
+    replace(call.id, {
+      ...call,
+      status: 'completed',
+      endedAt: now(),
+      view: shellView({
+        commandId: id,
+        status: 'running',
+        runningMs: Date.now() - Date.parse(terminal.startedAt),
+        chunks: [{ stream: 'stdout', text: terminal.output }],
+      }),
+    })
+  }
+
   /**
    * End Command: the command shows Stopping… until its runner, simulated
    * here, says that it ended (`crates/runner-shell/src/job.rs`).
@@ -1668,5 +1695,6 @@ export function useTurnFlow(options: TurnFlowOptions = {}) {
     abortSubagent,
     abortSubagents,
     abortTerminal,
+    setTerminalService,
   }
 }

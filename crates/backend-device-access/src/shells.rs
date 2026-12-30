@@ -800,6 +800,10 @@ impl ShellEnvironment for Registered {
         self.environment.ended(command)
     }
 
+    fn set_service(&self, command: &CommandId, service: bool) -> Result<bool, ShellError> {
+        self.environment.set_service(command, service)
+    }
+
     fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {
         self.environment.status(command)
     }

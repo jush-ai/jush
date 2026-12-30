@@ -23,7 +23,7 @@ import { frameMediaMarkdown } from '../fixtures/attachments'
 import { projectWorkflows } from '../fixtures/workflows'
 import { galleryFiles, useGalleryWork } from '../fixtures/work'
 import { PLUGIN_PAGES } from '../generated/pages'
-import { productWould } from '../product-would'
+import { changeCommandKind, productWould } from '../product-would'
 import { demoAccount, demoConversations, demoProjects, savedScopeSwitched } from '../sidebar/sidebar-data'
 import { useTurnFlow } from '../turn-flow'
 import { useAgentContext } from '../agent-context'
@@ -58,7 +58,7 @@ const flow = useTurnFlow({
 const session = flow.state
 const sessionWork = gallerySessionWork(work, { keep: 'workspace' })
 const commandOf = useCallTerminals(() => session.terminals)
-provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
+provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId), () => changeCommandKind)
 
 const schedules = ref(gallerySchedules())
 const board = ref(galleryBoard())
@@ -130,6 +130,7 @@ const activeConversation = ref<string | null>('c-login')
         @interrupt-pending-steer="flow.interruptPendingSteer"
         @abort-subagents="flow.abortSubagents"
         @abort-subagent="flow.abortSubagent"
+        :set-terminal-service="changeCommandKind"
         @abort-terminal="productWould('End the Command')"
         @pause-schedule="(id, paused) => (schedules = schedules.map((schedule) => schedule.id === id ? switched(schedule, paused) : schedule))"
         @delete-schedule="(id) => (schedules = schedules.filter((schedule) => schedule.id !== id))"

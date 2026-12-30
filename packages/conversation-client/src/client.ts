@@ -301,6 +301,7 @@ export class ConversationClient {
   /** Stop replies come in order. Their save checks can finish in either order. */
   private readonly abortSaves = new Map<string, (confirmed: boolean) => void>()
   private confirmsStops = false
+  private shellServiceSupported = false
   /** Whether the client was disposed: it opens no more. */
   private disposed = false
   /** The nodes the page follows, the root's included. */
@@ -874,6 +875,15 @@ export class ConversationClient {
     return this.sendFrame({ type: 'shell_abort', commandId })
   }
 
+  get supportsShellService(): boolean {
+    return this.shellServiceSupported
+  }
+
+  /** Send the desired kind, not a toggle: two pages can request the same change. */
+  shellService(commandId: string, service: boolean): boolean {
+    return this.shellServiceSupported && this.sendFrame({ type: 'shell_service', commandId, service })
+  }
+
   /** Disposes the conversation's tree, then detaches. */
   async close(): Promise<void> {
     try {
@@ -1111,6 +1121,7 @@ export class ConversationClient {
 
   private rejectAborts(error: Error): void {
     this.confirmsStops = false
+    this.shellServiceSupported = false
     for (const waiter of this.abortWaiters.splice(0)) {
       waiter.reject(error)
     }
@@ -1157,6 +1168,7 @@ export class ConversationClient {
     switch (frame.type) {
       case 'opened':
         this.confirmsStops = frame.confirmsStops === true
+        this.shellServiceSupported = frame.supportsShellService === true
         this.emit(frame)
         return
       case 'transcript_patch':

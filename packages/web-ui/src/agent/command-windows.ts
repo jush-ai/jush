@@ -1,4 +1,4 @@
-import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import { computed, ref, shallowRef, watch, watchPostEffect, type ComputedRef, type Ref } from 'vue'
 import { Activity, CircleStop, SquareTerminal, X } from '@lucide/vue'
 import type { ContextMenuGroup } from '../ui/context-menu'
 import type { OwnWindow } from '../windows/SessionWindows.vue'
@@ -6,6 +6,13 @@ import { t as windowsText } from '../windows/locales/text'
 import { deviceTags, type SessionDevice } from '../windows/device-tags'
 import { commandKindOf, isTerminalRunning, runningTerminals, terminalStatus, type CommandKind, type TerminalRecord } from './terminals'
 import { t } from './locales/text'
+import { commandKindAction, type SetTerminalService } from './live-calls'
+
+export interface CommandScreen {
+  kind: CommandKind
+  target: HTMLElement
+  active: TerminalRecord | null
+}
 
 /**
  * A conversation's Running and Services windows: each a tab for every running
@@ -27,10 +34,17 @@ export function useCommandWindows(
   terminals: () => readonly TerminalRecord[],
   end: (id: string) => void,
   devices: () => readonly SessionDevice[],
+  host: {
+    setService: () => SetTerminalService | undefined
+    focused: (id: string) => boolean
+    show: (id: string) => void
+    remove: (id: string) => void
+  },
 ): {
   active: Ref<Record<CommandKind, string | null>>
-  /** The tabs of the window of `kind`. */
-  tabs: (kind: CommandKind) => TerminalRecord[]
+  /** Each window lends its body to the screen of its selected command. */
+  targets: Record<CommandKind, Ref<HTMLElement | null>>
+  screens: Ref<CommandScreen[]>
   /** The tab the window of `kind` shows. */
   shown: (kind: CommandKind) => string | null
   /** The ended commands of `kind`, newest first, which its Completed list shows. */
@@ -119,11 +133,48 @@ export function useCommandWindows(
     active.value = { ...active.value, [kind]: tabs(kind).filter((tab) => tab.id !== id).at(-1)?.id ?? null }
   }
 
+  // Follow a command only when the reader is watching that tab. A change
+  // from another page must not raise a minimized or unrelated window.
+  for (const kind of ['command', 'service'] as const) {
+    const source = kind === 'command' ? 'running' : 'services'
+    watch(() => tabs(kind).find((tab) => tab.id === shown(kind)), (_, before) => {
+      if (!before || commandKindOf(before) === kind || partitioned.value.byId.get(before.id) !== before)
+        return
+      const destination = commandKindOf(before)
+      if (host.focused(source)) {
+        pick(destination, before.id)
+        host.show(destination === 'command' ? 'running' : 'services')
+      }
+      if (!tabs(kind).length && !partitioned.value.ended[kind].length)
+        host.remove(source)
+    })
+  }
+
+  // Place both screens together, after the destination window mounts.
+  // Otherwise removing the last tab destroys its xterm before it can move.
+  const targets = { command: shallowRef<HTMLElement | null>(null), service: shallowRef<HTMLElement | null>(null) }
+  const screens = shallowRef<CommandScreen[]>([])
+  watchPostEffect(() => {
+    const next: CommandScreen[] = []
+    for (const kind of ['command', 'service'] as const) {
+      const target = targets[kind].value
+      if (target)
+        next.push({ kind, target, active: tabs(kind).find((tab) => tab.id === shown(kind)) ?? null })
+    }
+    screens.value = next
+  })
+
   function menu(kind: CommandKind, terminal: TerminalRecord): () => ContextMenuGroup[] {
-    return () => [
-      [{ icon: CircleStop, label: t('terminals.endCommand'), disabled: terminal.phase !== 'running' || terminal.stopping === true, run: () => end(terminal.id) }],
-      [{ icon: X, label: t('terminals.closeTab'), disabled: terminal.phase === 'running', run: () => close(kind, terminal.id) }],
-    ]
+    return () => {
+      const change = commandKindAction(terminal, host.setService())
+      return [
+        [
+          ...(change ? [change] : []),
+          { icon: CircleStop, label: t('terminals.endCommand'), disabled: terminal.phase !== 'running' || terminal.stopping === true, run: () => end(terminal.id) },
+        ],
+        [{ icon: X, label: t('terminals.closeTab'), disabled: terminal.phase === 'running', run: () => close(kind, terminal.id) }],
+      ]
+    }
   }
 
   /** The device of `terminal` by its id, a device the conversation does not list by the name its call gave; null when not known. */
@@ -169,5 +220,5 @@ export function useCommandWindows(
     window('command', 'running', SquareTerminal, windowsText('names.running')),
     window('service', 'services', Activity, windowsText('names.services')),
   ])
-  return { active, tabs, shown, ended, pick, windows }
+  return { active, targets, screens, shown, ended, pick, windows }
 }

@@ -740,7 +740,7 @@ impl Shard {
         let replies = match self.handle_frame(conversation, connection, frame).await {
             Handled::Replies(replies) | Handled::Opened { replies } => replies,
             Handled::OpenRefused { mut replies } => {
-                replies.push(ServerFrame::Opened { confirms_stops: false });
+                replies.push(ServerFrame::Opened { confirms_stops: false, supports_shell_service: false });
                 replies
             }
         };

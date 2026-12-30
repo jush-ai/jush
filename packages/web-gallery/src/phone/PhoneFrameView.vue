@@ -104,7 +104,7 @@ const session = flow.state
  */
 const longModel = scene === 'long-model'
 const commandOf = useCallTerminals(() => session.terminals)
-provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
+provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId), () => flow.setTerminalService)
 
 const { files, uploads } = provideFrameFiles(project.source, work.openIn)
 
@@ -324,6 +324,7 @@ onMounted(async () => {
         @delete-unsent="flow.deleteUnsent"
         @abort-subagents="flow.abortSubagents"
         @abort-subagent="flow.abortSubagent"
+        :set-terminal-service="flow.setTerminalService"
         @abort-terminal="flow.abortTerminal"
         @recall-queued="flow.recallQueued"
         @send-queued="flow.sendQueued"

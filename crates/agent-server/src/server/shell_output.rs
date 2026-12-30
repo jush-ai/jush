@@ -4,13 +4,15 @@
 //!   at once, and changes how often they report. It never waits for an end:
 //!   a command reports its end itself (`crates/agent-session/src/reports.rs`).
 //! - `output` prints a command's whole output.
+//! - `service` and `background` change how the independent main agent waits
+//!   for its running command, as the page does.
 //! - `stop` stops a running command through the shell environment that runs it,
 //!   as a page's stop does.
 //!
 //! Looking, reading and stopping are things a shell does, so they are
 //! commands and not tools. Each is an `rpc` command handled in the backend from
 //! any of the conversation's shells, so one script combines them with anything
-//! else. They work on any command of the conversation, whichever agent ran it;
+//! else. A look, a read or a stop works on any command of the conversation;
 //! only the place a look moves is the calling node's own. `stop` succeeds on a
 //! command that had already ended, so stopping is safe to repeat.
 //!
@@ -63,10 +65,10 @@ const LINE_CHARS: usize = 2_000;
 /// message's size is limited.
 const RAW_CHUNK_BYTES: usize = 1024 * 1024;
 
-const GROUP_SUMMARY: &str = "Shell commands: look at a command, read its whole output, or stop it.";
+const GROUP_SUMMARY: &str = "Inspect a command, read its output, switch between background work and a service, or stop it.";
 
 /// The group's entry in the model's capability index.
-const GROUP_ENTRY: &str = "status, output and stop of commands by commandId.";
+const GROUP_ENTRY: &str = "status, output, service, background and stop by commandId. service and background change a running command in place.";
 
 const STATUS_SUMMARY: &str = "Show commands of this conversation by their commandIds, in order: each one's status, its exit code once it has ended, how long it has run and printed nothing, and the output you have not seen yet, as a shell result shows them, at once.";
 
@@ -94,30 +96,26 @@ struct OutputArgs {
     raw: Option<bool>,
 }
 
-/// The input of `jush shell status`.
+/// A list of command numbers, processed in the order given.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct StatusArgs {
+struct CommandIds {
     /// The commands' commandIds, as their results name them
     #[schemars(length(min = 1))]
     id: Vec<String>,
 }
 
-/// The input of `jush shell stop`.
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct StopArgs {
-    /// The commands' commandIds, as their results name them
-    #[schemars(length(min = 1))]
-    id: Vec<String>,
-}
-
-pub(super) fn shell_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> GroupBuilder {
-    GroupBuilder::new("shell", GROUP_SUMMARY)
-        .index_entry(GROUP_ENTRY)
+pub(super) fn shell_group<H: DeviceResolver>(server: Weak<AgentServer<H>>, independent: bool) -> GroupBuilder {
+    let (summary, entry) = if independent {
+        (GROUP_SUMMARY, GROUP_ENTRY)
+    } else {
+        ("Look at a command, read its whole output, or stop it.", "status, output and stop of commands by commandId.")
+    };
+    let mut group = GroupBuilder::new("shell", summary)
+        .index_entry(entry)
         .leaf(
             LeafBuilder::rpc("status", STATUS_SUMMARY)
-                .input::<StatusArgs>()
+                .input::<CommandIds>()
                 .positionals(["id"])
                 .success_output("each command's status as a shell result shows it, a blank line between two")
                 .failure_output("a line per command that cannot be looked at, \"jush shell status: <id>: <reason>\", on stderr; the others are still shown, and the command exits 1")
@@ -130,15 +128,54 @@ pub(super) fn shell_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> Gr
                 .positionals(["id"])
                 .success_output("the page, the lines, or with --raw the bytes on stdout; with --raw, a line on stderr where bytes were left out")
                 .bind(TypedRpc::new(verb(server.clone(), output))),
-        )
-        .leaf(
-            LeafBuilder::rpc("stop", STOP_SUMMARY)
-                .input::<StopArgs>()
-                .positionals(["id"])
-                .success_output("\"[command <id> stopped]\", or \"[command <id> had already ended]\" for a command that had ended")
-                .failure_output("a line per command that cannot be stopped, \"jush shell stop: <id>: <reason>\", on stderr; the others are still stopped, and the command exits 1")
-                .bind(TypedRpc::new(verb(server, stop))),
-        )
+        );
+    if independent {
+        group = group.leaf(kind_leaf(server.clone(), true)).leaf(kind_leaf(server.clone(), false));
+    }
+    group.leaf(
+        LeafBuilder::rpc("stop", STOP_SUMMARY)
+            .input::<CommandIds>()
+            .positionals(["id"])
+            .success_output("\"[command <id> stopped]\", or \"[command <id> had already ended]\" for a command that had ended")
+            .failure_output("a line per command that cannot be stopped, \"jush shell stop: <id>: <reason>\", on stderr; the others are still stopped, and the command exits 1")
+            .bind(TypedRpc::new(verb(server, stop))),
+    )
+}
+
+fn kind_leaf<H: DeviceResolver>(server: Weak<AgentServer<H>>, service: bool) -> LeafBuilder {
+    let (name, summary) = if service {
+        ("service", "Make running commands services without restarting them. The conversation no longer waits for them. Only their exit wakes you.")
+    } else {
+        ("background", "Make running services background commands without restarting them. The conversation waits for them again. Their end or a long silence wakes you.")
+    };
+    LeafBuilder::rpc(name, format!("{summary} Only for the main agent's own commands in an independent conversation."))
+        .input::<CommandIds>()
+        .positionals(["id"])
+        .success_output("one line per command with its commandId and resulting kind")
+        .failure_output("a line per failed command on stderr; the others are still processed, and the command exits 1")
+        .bind(TypedRpc::new(verb(server, move |call, port| set_service(call, port, service))))
+}
+
+async fn set_service<H: DeviceResolver>(call: Invoked<H, CommandIds>, port: RpcPort, service: bool) -> Result<u8, RpcError> {
+    if call.caller != *call.tree.root().id() {
+        return fail("only the main agent can change a command's kind");
+    }
+    let kind = if service { "is a service" } else { "runs in the background" };
+    let mut failed = false;
+    for id in &call.args.id {
+        let result = match CommandId::try_from(id.as_str()) {
+            Ok(command) => call.tree.shell_service(&command, service).await,
+            Err(_) => Err("invalid commandId".to_owned()),
+        };
+        match result {
+            Ok(()) => port.stdout(format!("[command {id} {kind}]\n").into_bytes()).await?,
+            Err(reason) => {
+                failed = true;
+                fail_one(&port, &call.command, id, &reason).await?;
+            }
+        }
+    }
+    Ok(u8::from(failed))
 }
 
 /// Looks at each of the conversation's commands the call names, in order.
@@ -146,7 +183,7 @@ pub(super) fn shell_group<H: DeviceResolver>(server: Weak<AgentServer<H>>) -> Gr
 /// A command that cannot be looked at is told on stderr, and the next is looked
 /// at all the same.
 async fn status<H: DeviceResolver>(
-    call: Invoked<H, StatusArgs>,
+    call: Invoked<H, CommandIds>,
     port: RpcPort,
 ) -> Result<u8, RpcError> {
     let args = &call.args;
@@ -161,6 +198,7 @@ async fn status<H: DeviceResolver>(
                 json = Some(StatusJson {
                     command_id: id.clone(),
                     status: facts.status,
+                    service: facts.service,
                     exit_code: facts.exit_code,
                     reason: facts.reason,
                     running_ms: facts.running_ms,
@@ -212,6 +250,7 @@ struct Shown {
 #[derive(Default)]
 struct Facts {
     status: &'static str,
+    service: Option<bool>,
     exit_code: Option<i32>,
     reason: Option<String>,
     running_ms: Option<u64>,
@@ -230,6 +269,10 @@ impl Facts {
             status,
             exit_code,
             reason,
+            service: match state {
+                CommandState::Running { service, .. } => Some(*service),
+                _ => None,
+            },
             running_ms: Some(running_ms),
             idle_ms: Some(idle_ms),
         }
@@ -260,6 +303,9 @@ struct StatusJson {
     /// `running`, `exited`, `stopped`, `lost`, or `ended` for an end that
     /// keeps no status.
     status: &'static str,
+    /// The current kind while the command runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<bool>,
     /// Null until it exited.
     exit_code: Option<i32>,
     /// Why its device lost it; null otherwise.
@@ -335,15 +381,16 @@ async fn status_one<H: DeviceResolver>(
                 .read_output(&command)
                 .await
                 .map_err(|error| format!("the output of {id} could not be read: {error}"))?;
-            let running_ms = environment
+            let (running_ms, service) = environment
                 .page_views()
                 .into_iter()
                 .find(|view| view.command_id == command)
-                .map_or(0, |view| view.running_ms);
+                .map_or((0, false), |view| (view.running_ms, view.service));
             let idle_ms = environment
                 .quiet(&command)
                 .map_or(0, |quiet| u64::try_from(quiet.as_millis()).unwrap_or(u64::MAX));
             let state = CommandState::Running {
+                service,
                 hint: None,
                 outliving: environment.outliving(&command),
             };
@@ -429,7 +476,7 @@ fn ended_lines(id: &str, end: CommandEnd) -> Vec<String> {
 /// Stops each of the conversation's commands the call names, in order. A
 /// command that cannot be stopped is told on stderr, and the next is
 /// stopped all the same.
-async fn stop<H: DeviceResolver>(call: Invoked<H, StopArgs>, port: RpcPort) -> Result<u8, RpcError> {
+async fn stop<H: DeviceResolver>(call: Invoked<H, CommandIds>, port: RpcPort) -> Result<u8, RpcError> {
     let mut failed = false;
     for id in &call.args.id {
         match stop_one(&call.tree, &call.caller, id).await {

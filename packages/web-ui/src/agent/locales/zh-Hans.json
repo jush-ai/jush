@@ -247,6 +247,8 @@
   "terminals": {
     "none": "没有正在运行的命令",
     "endCommand": "停止命令",
+    "toService": "转为服务",
+    "toBackground": "转为后台命令",
     "closeTab": "关闭标签页",
     "loading": "正在加载终端…",
     "unavailable": "无法加载终端。",

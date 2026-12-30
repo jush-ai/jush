@@ -6,7 +6,7 @@
 import type { ShellStatus } from '@jush-ai/protocol'
 import type { ServerFrameOf } from './events'
 
-type Base = Pick<ShellStatus, 'toolUseId' | 'title' | 'script' | 'service' | 'device' | 'tail'>
+type Base = Pick<ShellStatus, 'blockId' | 'toolUseId' | 'title' | 'script' | 'service' | 'device' | 'tail'>
 type Output = ServerFrameOf<'shell_output'>
 
 export class CommandTails {
@@ -42,8 +42,8 @@ export class CommandTails {
         this.nodes.set(node, commands)
       }
       // Never carry waitingFor or stopping over from a previous state.
-      const { toolUseId, title, script, service, device, tail } = status
-      commands.set(commandId, { toolUseId, title, script, service, device, tail })
+      const { blockId, toolUseId, title, script, service, device, tail } = status
+      commands.set(commandId, { blockId, toolUseId, title, script, service, device, tail })
     } else if (commands?.delete(commandId) && commands.size === 0) {
       this.forget(node)
     }

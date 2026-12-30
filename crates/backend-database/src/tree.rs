@@ -1161,6 +1161,16 @@ fn write_checkpoint(
     if written != 1 {
         return Ok(Err(StoreError::Failed(format!("the checkpoint of node {node} was not saved"))));
     }
+    // An exit may have replaced the running row already. The call keeps
+    // the last kind either way, even during a foreground handoff.
+    for (command, service) in &update.command_kinds {
+        transaction.prepare_cached(
+            "UPDATE running_commands SET service = ?3 WHERE node_id = ?1 AND command_id = ?2",
+        )?.execute(params![node.as_str(), command.as_str(), service])?;
+        transaction.prepare_cached(
+            "UPDATE blocks INDEXED BY blocks_by_command SET left_running = ?3 WHERE node_id = ?1 AND command = ?2",
+        )?.execute(params![node.as_str(), command.as_str(), if *service { "service" } else { "command" }])?;
+    }
     for input in &update.withdrawn_schedules {
         transaction.execute(
             "INSERT INTO schedule_withdrawals (node_id, input_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",

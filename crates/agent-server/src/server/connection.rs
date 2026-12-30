@@ -802,6 +802,12 @@ impl<H: DeviceResolver> Connection<H> {
                     self.reject(kind, refusal);
                 }
             }
+            ClientFrame::ShellService { command_id, service } => {
+                match tree.shell_service(&command_id, service).await {
+                    Ok(()) => return true,
+                    Err(error) => self.error(AgentCode::ShellServiceFailed, error),
+                }
+            }
             ClientFrame::ShellAbort { command_id } => {
                 match tree.shell_abort(&command_id).await {
                     Ok(()) => return true,

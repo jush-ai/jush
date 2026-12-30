@@ -88,6 +88,7 @@ switchBack()
       @interrupt-pending-steer="flow.interruptPendingSteer"
       @abort-subagents="flow.abortSubagents"
       @abort-subagent="flow.abortSubagent"
+      :set-terminal-service="flow.setTerminalService"
       @abort-terminal="flow.abortTerminal"
       @regenerate="productWould('Regenerate the Answer')"
       @switch-version="productWould('Show the Other Version')"

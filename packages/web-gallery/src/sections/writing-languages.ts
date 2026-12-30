@@ -35,6 +35,7 @@ export interface LanguageWriting {
   glossary: readonly (readonly [string, string, string?])[]
 }
 
+const commandKind = 'Finder names the result of a conversion. Claude Code and VS Code call work that continues in a terminal background work. Name both destinations: neither command starts a new process.'
 const saveConfirmation = 'Excel distinguishes a lost confirmation from a failed save. Use Stop and Restart as elsewhere. Name the conversation because the reader may have switched to another one.'
 
 const SIMPLIFIED: LanguageWriting = {
@@ -169,6 +170,7 @@ const SIMPLIFIED: LanguageWriting = {
     ['Run', '运行', 'ChatGPT, Apple'],
     ['Running', '正在运行', 'ChatGPT'],
     ['Service', '服务', 'Microsoft Learn’s Windows 服务, a 长时间运行的可执行应用程序; Apple’s Mac help uses 服务 for another sense'],
+    ['Convert to Service / Convert to Background Command', '转为服务 / 转为后台命令', commandKind],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
     ['Save Not Confirmed', '无法确认是否已保存', saveConfirmation],
     ['Resume', '恢复', 'ChatGPT, one of its two words; 继续 stays for Continue'],
@@ -364,6 +366,7 @@ const TRADITIONAL: LanguageWriting = {
     ['Run', '執行', 'ChatGPT, Apple'],
     ['Running', '執行中', 'ChatGPT. Apple’s 跑步 is a workout'],
     ['Service', '服務', 'Microsoft Learn’s Windows 服務, 長時間執行的進程; Apple’s Mac help uses 服務 for another sense'],
+    ['Convert to Service / Convert to Background Command', '轉為服務 / 轉為背景指令', commandKind],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
     ['Save Not Confirmed', '無法確認是否已儲存', saveConfirmation],
     ['Resume', '恢復', 'ChatGPT and Apple use 繼續 for both; Jush shows both together, so Resume (after a stop) is 恢復'],
@@ -557,6 +560,7 @@ const JAPANESE: LanguageWriting = {
     ['Run', '実行', 'ChatGPT, Apple'],
     ['Running', '実行中', 'ChatGPT; Apple’s ランニング is a sport'],
     ['Service', 'サービス', 'Microsoft Learn’s Windows サービス, an 実行時間の長い実行可能アプリケーション; Apple’s Mac help uses サービス for another sense'],
+    ['Convert to Service / Convert to Background Command', 'サービスに変更 / バックグラウンドコマンドに変更', commandKind],
     ['Stop', '停止', 'Codex, ChatGPT, Apple'],
     ['Save Not Confirmed', '保存を確認できませんでした', saveConfirmation],
     ['Resume', '再開', 'ChatGPT, Apple'],
@@ -752,6 +756,7 @@ const KOREAN: LanguageWriting = {
     ['Run', '실행', 'ChatGPT, Apple, not 달리기'],
     ['Running', '실행 중', 'ChatGPT'],
     ['Service', '서비스', 'Microsoft Learn’s Windows 서비스, a 장기 실행 프로세스; Apple’s Mac help uses 서비스 for another sense'],
+    ['Convert to Service / Convert to Background Command', '서비스로 전환 / 백그라운드 명령으로 전환', commandKind],
     ['Stop', '중지', 'Codex, ChatGPT, not Apple’s 중단'],
     ['Save Not Confirmed', '저장 여부를 확인할 수 없음', saveConfirmation],
     ['Resume', '재개', 'Apple, ChatGPT'],
@@ -959,6 +964,7 @@ const GERMAN: LanguageWriting = {
     ['Run', 'Ausführen', 'VS Code, Windows'],
     ['Running', 'Läuft', 'ChatGPT'],
     ['Service', 'Dienst', 'Windows Dienste, a long-running process'],
+    ['Convert to Service / Convert to Background Command', 'In Dienst umwandeln / In Hintergrundbefehl umwandeln', commandKind],
     ['Stop', 'Stoppen', 'ChatGPT, VS Code'],
     ['Save Not Confirmed', 'Speichern nicht bestätigt', saveConfirmation],
     ['Resume', 'Fortsetzen', 'macOS'],
@@ -1165,6 +1171,7 @@ const SPANISH: LanguageWriting = {
     ['Run', 'Ejecutar', 'VS Code, Windows'],
     ['Running', 'En ejecución', 'VS Code'],
     ['Service', 'servicio', 'Windows Servicios, a long-running process'],
+    ['Convert to Service / Convert to Background Command', 'Convertir en servicio / Convertir en comando en segundo plano', commandKind],
     ['Stop', 'Detener', 'ChatGPT, VS Code'],
     ['Save Not Confirmed', 'No se pudo confirmar el guardado', saveConfirmation],
     ['Resume', 'Reanudar', 'macOS'],
@@ -1371,6 +1378,7 @@ const FRENCH: LanguageWriting = {
     ['Run', 'Exécuter', 'VS Code, Windows'],
     ['Running', 'En cours', 'ChatGPT'],
     ['Service', 'service', 'Windows Services, a long-running process'],
+    ['Convert to Service / Convert to Background Command', 'Convertir en service / Convertir en commande en arrière-plan', commandKind],
     ['Stop', 'Arrêter', 'ChatGPT, VS Code'],
     ['Save Not Confirmed', 'Enregistrement non confirmé', saveConfirmation],
     ['Resume', 'Reprendre', 'macOS'],
@@ -1577,6 +1585,7 @@ const PORTUGUESE: LanguageWriting = {
     ['Run', 'Executar', 'VS Code, Windows'],
     ['Running', 'Em execução', 'VS Code'],
     ['Service', 'serviço', 'Windows Serviços, a long-running process'],
+    ['Convert to Service / Convert to Background Command', 'Converter em serviço / Converter em comando em segundo plano', commandKind],
     ['Stop', 'Parar', 'ChatGPT, VS Code'],
     ['Save Not Confirmed', 'Não foi possível confirmar o salvamento', saveConfirmation],
     ['Resume', 'Retomar', 'macOS'],

@@ -51,6 +51,7 @@ use std::{
 };
 
 use jush_agent_store::{CommandWatch, Watch};
+use jush_device_interface::{ShellEnvironment, ShellError};
 use jush_shared_types::{CommandId, ReportEvent};
 use tokio_util::task::AbortOnDropHandle;
 
@@ -189,12 +190,45 @@ impl Watched {
     }
 }
 
+/// Change the record, the call's hold and the watch without yielding to
+/// Stop, the call's result or the job's exit in between.
+pub(super) fn set_service(
+    s: &Rc<SessionShared>, core: &mut SessionCore, environment: &dyn ShellEnvironment,
+    command: &CommandId, service: bool,
+) -> Result<(), ShellError> {
+    let call = core.calls.values().find(|call| call.command().is_some_and(|started| &started.command == command));
+    let watched = core.watched.get(command);
+    if core.disposing || core.editing.is_some() || core.watched.is_ending(command)
+        || (watched.is_none() && (call.is_none() || core.active_turn().is_none()))
+    {
+        return Err(ShellError::NotRunning(command.clone()));
+    }
+    // A foreground command isn't in the background just because neither
+    // is a service. An explicit background request releases its wait too.
+    if !environment.set_service(command, service)? && (service || watched.is_some()) {
+        return Ok(());
+    }
+    if let Some(call) = call {
+        call.hand_off(service, || environment.status(command).expect("the live command is still held"));
+    }
+    if service {
+        core.withdraw_silence(command);
+    }
+    core.persist.command_kinds.push((command.clone(), service));
+    let rule = CommandWatch { command_id: command.clone(), watch: Watch::started(service) };
+    let task = start_watch(s, core, &rule, !service);
+    core.watched.install(rule, Some(task));
+    session_log!(core, info, event = "command.kind_changed", node = %core.id, %command, service,
+        "a running command changed kind");
+    Ok(())
+}
+
 /// Register the command and its task in the update that completes the
 /// call. Stopping a turn leaves the command running, but closing a session
 /// keeps only its watch.
 pub(super) fn watch_running(s: &Rc<SessionShared>, core: &mut SessionCore, command: CommandId, service: bool) {
     let rule = CommandWatch { command_id: command, watch: Watch::started(service) };
-    let task = (!core.disposing).then(|| start_watch(s, core, &rule));
+    let task = (!core.disposing).then(|| start_watch(s, core, &rule, false));
     core.watched.install(rule, task);
 }
 
@@ -206,13 +240,13 @@ pub(super) fn resume_watches(s: &Rc<SessionShared>) {
     }
     s.update(|core| {
         for index in 0..core.watched.commands.len() {
-            let task = start_watch(s, core, &core.watched.commands[index].rule);
+            let task = start_watch(s, core, &core.watched.commands[index].rule, false);
             core.watched.commands[index].task = Some(task);
         }
     });
 }
 
-fn start_watch(s: &Rc<SessionShared>, core: &SessionCore, rule: &CommandWatch) -> AbortOnDropHandle<()> {
+fn start_watch(s: &Rc<SessionShared>, core: &SessionCore, rule: &CommandWatch, fresh: bool) -> AbortOnDropHandle<()> {
     let silence = s.config.silence;
     session_log!(
         core,
@@ -226,14 +260,14 @@ fn start_watch(s: &Rc<SessionShared>, core: &SessionCore, rule: &CommandWatch) -
         "a command was watched for its end"
     );
     AbortOnDropHandle::new(tokio::task::spawn_local(
-        watch_command(Rc::downgrade(s), rule.command_id.clone(), rule.watch, silence).instrument(s.span.clone()),
+        watch_command(Rc::downgrade(s), rule.command_id.clone(), rule.watch, silence, fresh).instrument(s.span.clone()),
     ))
 }
 
 /// Reports `command`'s silence once, if it is not a service and has
 /// not been reported, and its end once it ends; then the session no longer
 /// watches it. The task holds the session only while it hands it a report.
-async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: Watch, silence: Duration) {
+async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: Watch, silence: Duration, mut fresh: bool) {
     let Some(s) = session.upgrade() else {
         return;
     };
@@ -246,7 +280,8 @@ async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: 
         // A silence the node has nothing to tell of, such as a command whose
         // device is away, is looked at again after another silence.
         loop {
-            let silent = next_silence(&*runtime, &command, silence);
+            let silent = next_silence(&*runtime, &command, silence, fresh);
+            fresh = false;
             tokio::select! {
                 biased;
                 () = &mut ended => {
@@ -284,9 +319,15 @@ async fn watch_command(session: Weak<SessionShared>, command: CommandId, watch: 
 }
 
 /// Waits until `command` has printed nothing for `silence`.
-async fn next_silence(runtime: &dyn SessionRuntime, command: &CommandId, silence: Duration) {
-    let quiet = runtime.quiet(command).unwrap_or_default();
-    tokio::time::sleep(silence.saturating_sub(quiet)).await;
+async fn next_silence(runtime: &dyn SessionRuntime, command: &CommandId, silence: Duration, fresh: bool) {
+    // A service's earlier quiet time doesn't count. Output while the
+    // timer runs can move the deadline again, without waking this task.
+    let mut quiet = if fresh { Duration::ZERO } else { runtime.quiet(command).unwrap_or_default() };
+    while quiet < silence {
+        tokio::time::sleep(silence - quiet).await;
+        let Some(elapsed) = runtime.quiet(command) else { break };
+        quiet = elapsed;
+    }
 }
 
 /// Asks the node for `command`'s report now, and admits it as input when
@@ -314,7 +355,7 @@ async fn report(session: &Weak<SessionShared>, command: &CommandId) -> bool {
         };
         let ending = core.watched.is_ending(command);
         let opens = match (&report.event, watch) {
-            (ReportEvent::Running { .. }, _) if ending => return false,
+            (ReportEvent::Running { .. }, _) if ending || watch != Watch::Unreported => return false,
             // Nothing waits for it.
             (ReportEvent::Lost { .. }, Watch::Service) => Opens::Nothing,
             _ if ending => Opens::Nothing,

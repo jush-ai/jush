@@ -293,6 +293,7 @@
     "save_failed": "チャットを保存できませんでした。",
     "subagent_failed": "サブエージェントを開始または停止できませんでした。",
     "shell_stop_failed": "コマンドを停止できませんでした。",
+    "shell_service_failed": "コマンドを変更できませんでした。",
     "nothing_to_retry": "再試行するものはありません。",
     "nothing_to_clear": "クリアするものはありません。",
     "summary_missing": "モデルが要約を作成しませんでした。",

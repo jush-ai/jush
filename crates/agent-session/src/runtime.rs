@@ -6,7 +6,7 @@
 //! outcome.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -20,9 +20,9 @@ use jush_shared_types::{
     ShellToolView, ToolView, TurnId,
 };
 use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
-use jush_device_interface::ShellError;
+use jush_device_interface::{CommandStatus, ShellError};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// A system prompt by its layers: a request carries their texts joined,
 /// and the context card weighs the capability index apart from the rest.
@@ -302,9 +302,10 @@ pub trait SessionRuntime {
     /// It is the command's output since the node's last look, as a result shows
     /// it within `budget`, which moves the node's place in it, and the user's
     /// view of the call. None when the node's shells do not hold the command,
-    /// and by default.
-    fn look(&self, command: &CommandId, budget: TextBudget) -> Option<CommandLook> {
-        let _ = (command, budget);
+    /// and by default. A handoff already read `snapshot`: use it rather
+    /// than moving the same reader a second time.
+    fn look(&self, command: &CommandId, snapshot: Option<CommandStatus>, budget: TextBudget) -> Option<CommandLook> {
+        let _ = (command, snapshot, budget);
         None
     }
 
@@ -423,7 +424,19 @@ type Registration = Shared<LocalBoxFuture<'static, Result<StartedCommand, ShellE
 #[derive(Debug, Default)]
 struct CallCommandState {
     registration: RefCell<Option<Registration>>,
-    keep: Cell<bool>,
+    hold: RefCell<CommandHold>,
+}
+
+/// What dropping a running call does with its command. A handoff releases
+/// the wait with the result as it was then, even if the command exits before
+/// the tool is polled again.
+#[derive(Debug, Default)]
+enum CommandHold {
+    #[default]
+    Call,
+    Waiting(oneshot::Sender<()>),
+    HandedOff { service: bool, snapshot: Option<Box<CommandStatus>> },
+    Shutdown,
 }
 
 /// A command a call started: its number and how it wakes the node. Its
@@ -457,17 +470,58 @@ impl CallCommand {
 
     /// The command the call started, once it did.
     pub fn command(&self) -> Option<StartedCommand> {
-        self.0.registration.borrow().as_ref()?.peek()?.as_ref().ok().cloned()
+        let mut started = self.0.registration.borrow().as_ref()?.peek()?.as_ref().ok().cloned()?;
+        if let CommandHold::HandedOff { service, .. } = *self.0.hold.borrow() {
+            started.service = service;
+        }
+        Some(started)
     }
 
-    /// Whether the call ends with the backend's shutdown, which leaves its
-    /// command running.
+    /// Signals that the running result is ready. The call and Stop race
+    /// for the result, not the receiver: Stop can drop a ready receiver.
+    pub fn handoff(&self) -> oneshot::Receiver<()> {
+        let (send, receive) = oneshot::channel();
+        self.0.hold.replace(CommandHold::Waiting(send));
+        receive
+    }
+
+    pub(crate) fn hand_off(&self, service: bool, snapshot: impl FnOnce() -> CommandStatus) {
+        let mut hold = self.0.hold.borrow_mut();
+        let snapshot = match &mut *hold {
+            CommandHold::HandedOff { service: current, .. } => {
+                *current = service;
+                return;
+            }
+            // A completed call can still be listing files for its result.
+            // It already took its own snapshot.
+            CommandHold::Waiting(send) if !send.is_closed() => Some(Box::new(snapshot())),
+            _ => None,
+        };
+        if let CommandHold::Waiting(send) = std::mem::replace(&mut *hold, CommandHold::HandedOff { service, snapshot }) {
+            let _ = send.send(());
+        }
+    }
+
+    /// The result to deliver, once, through the call or its interruption.
+    pub fn take_handoff(&self) -> Option<CommandStatus> {
+        let mut hold = self.0.hold.borrow_mut();
+        let CommandHold::HandedOff { snapshot, .. } = &mut *hold else { return None };
+        snapshot.take().map(|status| *status)
+    }
+
+    pub(crate) fn handed_off(&self) -> bool {
+        matches!(*self.0.hold.borrow(), CommandHold::HandedOff { .. })
+    }
+
+    /// The command outlives its call on shutdown or after a handoff.
     pub fn keeps_running(&self) -> bool {
-        self.0.keep.get()
+        matches!(*self.0.hold.borrow(), CommandHold::Shutdown | CommandHold::HandedOff { .. })
     }
 
     pub(crate) fn keep_running(&self) {
-        self.0.keep.set(true);
+        if !self.handed_off() {
+            self.0.hold.replace(CommandHold::Shutdown);
+        }
     }
 
     pub(crate) async fn registered(&self) {

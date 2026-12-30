@@ -247,6 +247,8 @@
   "terminals": {
     "none": "実行中のものはありません",
     "endCommand": "コマンドを終了",
+    "toService": "サービスに変更",
+    "toBackground": "バックグラウンドコマンドに変更",
     "closeTab": "タブを閉じる",
     "loading": "ターミナルを読み込んでいます…",
     "unavailable": "ターミナルを読み込めませんでした。",

@@ -5207,6 +5207,14 @@ export const useConversations = defineStore('conversations', () => {
      */
     streamsSubagents: (conversation: Conversation) =>
       conversation.load === 'opening' || (cache.get(conversation.id)?.runtime != null && conversation.load !== 'failed'),
+    terminalService: (conversation: Conversation) => {
+      const role = conversation.metadata.shown.value?.role
+      if (role?.kind !== 'conversation' || role.revision < conversation.roleRevision || conversation.archived
+        || !cache.get(conversation.id)?.runtime?.supportsShellService) {
+        return undefined
+      }
+      return (id: string, service: boolean) => action(conversation, (runtime) => runtime.setTerminalService(id, service))
+    },
     abortTerminal: (conversation: Conversation, id: string) => {
       const { subagentId, commandId } = parseScopedCommandId(id)
       const targetSubagent = subagentId ?? conversation.terminals.find((item) => item.id === id)?.subagentId

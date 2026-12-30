@@ -143,9 +143,8 @@ CREATE TABLE blocks (
   summary_tokens INTEGER,
   dictionary     INTEGER REFERENCES dictionaries (id),
   body           BLOB NOT NULL,
-  -- The kind of the command a completed shell call left running, its view
-  -- saying it still ran as the call returned: `command`, or `service` when
-  -- the call started it as one. Null for every other row.
+  -- The latest kind of a command left running, including one handed off
+  -- while its call is still returning. Null for every other row.
   left_running   TEXT CHECK (left_running IN ('command', 'service')),
   UNIQUE (node_id, idx)
 ) STRICT;
@@ -310,7 +309,7 @@ CREATE TABLE command_outputs (
 -- that device, the call that started it, when it started, how far each
 -- node that looked at it has seen its output, a JSON object of each node's
 -- bytes of stdout and stderr by the node's id, the title of the call that
--- started it, whether that call started it as a service, and the call's
+-- started it, whether the command is now a service, and the call's
 -- script, which the pages' view of it carries with its title (rendering.md
 -- § Frame protocol).
 CREATE TABLE running_commands (

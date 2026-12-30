@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use jush_shared_types::{CommandId, OutputChunk, OutputView, StreamKind, StreamView};
+use jush_shared_types::{BlockId, CommandId, OutputChunk, OutputView, StreamKind, StreamView};
 use tokio::time::Instant;
 
 use crate::{
@@ -27,6 +27,7 @@ pub const TAIL_CHARS: usize = 4096;
 #[derive(Debug)]
 pub struct CommandRecord {
     command_id: CommandId,
+    block_id: Option<BlockId>,
     /// The `shell` call that started the command.
     tool_use_id: String,
     /// That call's title, its `description`, which every report of the
@@ -35,7 +36,7 @@ pub struct CommandRecord {
     /// That call's script, which the pages' view of the command carries
     /// with its title.
     script: Arc<str>,
-    /// Whether the call started it as a service, a command that runs until
+    /// Whether it is a service, a command that runs until
     /// stopped, which the conversation does not wait for.
     service: bool,
     /// The name of the device its call named, which the pages' view of it
@@ -99,6 +100,7 @@ impl PageText {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageView {
     pub command_id: CommandId,
+    pub block_id: Option<BlockId>,
     pub tool_use_id: String,
     pub title: String,
     pub script: Arc<str>,
@@ -182,8 +184,12 @@ pub enum Ending {
 impl CommandRecord {
     /// A running command that the `shell` call `tool_use_id`, titled
     /// `title`, started with `script`, as a service when `service`.
-    pub fn new(command_id: CommandId, tool_use_id: String, title: String, script: &str, service: bool) -> Self {
-        Self::taken_up(command_id, tool_use_id, title, script, service, std::time::Duration::ZERO, Seen::default())
+    pub fn new(
+        command_id: CommandId, block_id: Option<BlockId>, tool_use_id: String, title: String, script: &str, service: bool,
+    ) -> Self {
+        let mut record = Self::taken_up(command_id, tool_use_id, title, script, service, std::time::Duration::ZERO, Seen::default());
+        record.block_id = block_id;
+        record
     }
 
     /// A running command that the `shell` call `tool_use_id`, titled
@@ -204,6 +210,7 @@ impl CommandRecord {
         let now = Instant::now();
         Self {
             command_id,
+            block_id: None,
             tool_use_id,
             title,
             script: Arc::from(script),
@@ -239,9 +246,18 @@ impl CommandRecord {
         &self.title
     }
 
-    /// Whether its call started it as a service.
+    /// Whether the conversation leaves this command running without waiting.
     pub fn is_service(&self) -> bool {
         self.service
+    }
+
+    /// Only a command that runs can change kind. A stop already in
+    /// progress must not appear to have been undone.
+    pub fn set_service(&mut self, service: bool) -> Result<bool, crate::ShellError> {
+        if !matches!(self.phase, Phase::Running) {
+            return Err(crate::ShellError::NotRunning(self.command_id.clone()));
+        }
+        Ok(std::mem::replace(&mut self.service, service) != service)
     }
 
     /// Whether it runs while its start waits for its device.
@@ -473,7 +489,9 @@ impl CommandRecord {
         );
         let now = Instant::now();
         let state = match &self.phase {
-            Phase::Running | Phase::Waiting { .. } | Phase::Stopping => CommandState::Running { hint, outliving },
+            Phase::Running | Phase::Waiting { .. } | Phase::Stopping => CommandState::Running {
+                service: self.service, hint, outliving,
+            },
             Phase::Exited {
                 exit_code,
                 binary_stdout,
@@ -516,6 +534,7 @@ impl CommandRecord {
     pub fn page_view(&self) -> PageView {
         PageView {
             command_id: self.command_id.clone(),
+            block_id: self.block_id.clone(),
             tool_use_id: self.tool_use_id.clone(),
             title: self.title.clone(),
             script: Arc::clone(&self.script),

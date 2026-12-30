@@ -10,7 +10,7 @@ import { shellDevice } from '@jush-ai/web-ui/agent/tool-rendering'
  * its output shows under that call, and it prints as it runs
  * (`useLiveGalleryCommand`).
  */
-export const LIVE_TERMINAL_ID = 'term-watch'
+export const LIVE_TERMINAL_ID = '17'
 
 /** The command the running run's newest call started, a minute and a half ago (`runningRunBlocks`). */
 export function runningRunCommand(): TerminalRecord {
@@ -22,6 +22,7 @@ export function runningRunCommand(): TerminalRecord {
     startedAt: ago(92_000),
     output: 'Merge made by the \'ort\' strategy.\nbun test v1.3.14\n',
     toolUseId: `${RUNNING_RUN_CALL}-use`,
+    blockId: RUNNING_RUN_CALL,
   }
 }
 
@@ -29,7 +30,7 @@ export function runningRunCommand(): TerminalRecord {
 export function steppedRunCommands(stage: number): TerminalRecord[] {
   const call = steppedRunCall(stage)
   return call
-    ? [{ id: `term-${call.id}`, title: call.description, script: call.script, phase: 'running', startedAt: ago(14_000), output: '', toolUseId: `${call.id}-use` }]
+    ? [{ id: `term-${call.id}`, title: call.description, script: call.script, phase: 'running', startedAt: ago(14_000), output: '', toolUseId: `${call.id}-use`, blockId: call.id }]
     : []
 }
 
@@ -117,13 +118,14 @@ export function readGalleryOutput(terminal: TerminalRecord): void {
 export function galleryTerminals(): TerminalRecord[] {
   return [
     {
-      id: 'term-test',
+      id: '12',
       title: 'Run the auth tests',
       script: 'bun test src/auth.test.ts',
       phase: 'running',
       startedAt: ago(60_000),
       output: DEMO_BUN_TEST,
       toolUseId: returnedShellTool.toolUseId,
+      blockId: returnedShellTool.id,
       // As its live frames say, the name of the device its call named.
       device: shellDevice(parseToolCallInput(returnedShellTool)),
     },
@@ -165,6 +167,7 @@ export function galleryTerminals(): TerminalRecord[] {
       output: '',
       chars: 0,
       toolUseId: runningShellTool.toolUseId,
+      blockId: runningShellTool.id,
     },
   ]
 }

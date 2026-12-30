@@ -90,7 +90,7 @@ import { credentialMarkdown, galleryCredentials } from '../fixtures/credentials'
 import GalleryAgentLinks from '../components/GalleryAgentLinks.vue'
 import { attachmentMarkdown, audioAttachmentMarkdown, sentAttachment, frameMediaMarkdown, edgedImagesMarkdown, fiveMediaMarkdown, devicePicturesKept, devicePicturesMarkdown, listAttachmentMarkdown, loneImageMarkdown, twoMediaMarkdown, unloadedImageMarkdown, unloadedImageReached } from '../fixtures/attachments'
 import { reloadFailedMedia } from '@jush-ai/web-ui/files/media-reload'
-import { productWould } from '../product-would'
+import { changeCommandKind, productWould } from '../product-would'
 import { useGalleryShares } from '../fixtures/sharing'
 import { useAgentContext } from '../agent-context'
 import { showRecalled } from '@jush-ai/web-ui/agent/recalled-toast'
@@ -483,6 +483,7 @@ function resetWindows(): void {
     const fresh = freshTerminals.find((entry) => entry.id === terminal.id)
     if (fresh) {
       terminal.phase = fresh.phase
+      terminal.service = fresh.service
       terminal.endedAt = fresh.endedAt
       delete terminal.stopping
     }
@@ -1235,7 +1236,13 @@ function toggleLeftRunning(): void {
 // call's and the Turn's, whose flow runs its own command.
 const commandOf = useCallTerminals(() =>
   [...terminals, ...turnFlow.state.terminals, ...workFlow.state.terminals, returnedFailingCommand, runningRun.command, leftRunning.command, ...passedRun.commands, ...steppedRunCommands(steppedStage.value)])
-provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId))
+provideLiveCalls((toolUseId) => commandOf(undefined, toolUseId), () => (id, service) => {
+  const flow = [sessionFlow, turnFlow, workFlow].find((item) => item.state.terminals.some((terminal) => terminal.id === id))
+  if (flow)
+    flow.setTerminalService(id, service)
+  else
+    changeCommandKind(id, service)
+})
 /** The devices an offline primary device's card offers, as Run On lists them: it shows the online ones. */
 const offlineMenuDevices: DeviceOption[] = shownAmong([
   { id: 'mac', name: 'MacBook Pro', state: 'online', path: 'thisComputer', mark: GALLERY_MARKS.mac },
@@ -3632,6 +3639,7 @@ onBeforeUnmount(() => {
             fill
             @abort="sessionFlow.abortSubagents"
             @abort-agent="sessionFlow.abortSubagent"
+            :set-terminal-service="sessionFlow.setTerminalService"
             @abort-terminal="sessionFlow.abortTerminal"
           />
         </div>
@@ -3796,7 +3804,7 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection
         title="Terminals"
-        note="The Running window. Tabs are running jobs, each titled by its call’s description, cut at the end and whole in its tooltip; the body is a read-only xterm with ANSI color from bun, rg and git. The terminal opens with the script as a terminal shows what was typed: a muted $ and the first line, a muted > before each further line (Show the auth test changes), long lines wrapped at the terminal’s width (Find where the old cookie name is still used), the script highlighted as Bash in the colors all code shows in (Count the old cookie name and list the changed files), then the output. A command its call ran on another device (Run the auth tests, on build-box) carries that device’s tag after its title, and the others then the conversation’s own device’s. The watch tab’s output comes live: the terminal adds only what is new and keeps its scrollback, and after a burst longer than a frame holds, it shows the frame’s tail anew. A click on a tab only selects it; its menu, from a right-click or the Menu key or Shift+F10, ends a running command (End Command) or closes an ended one’s tab (Close Tab). A command being stopped shows a spinner in its tab’s mark until its runner says that it ended, and End Command is off meanwhile. Completed in the title bar lists the commands of the window’s kind that ended, newest first, as Agents does its children, those of this page and those the conversation keeps from before, each with how long it ran, a failed one tagged Failed, a stopped one Stopped and a lost one Lost; the command picked there shows as the window’s ended tab, reading its output the first time (Loading output… here for a moment), or saying why the conversation did not store it (Print the release archive); Services lists the component previews stopped earlier. The taskbar’s Running and Services buttons, after Open, count the commands that run, and show or hide their windows; once a conversation has had a command of a kind, its button stays, its icon alone while none runs, and a count that comes or goes slides the buttons beside it. Running's icon wears the accent's steady dot while a command runs, and Services none, a running service being settled. End every command here to see the buttons stay without a number."
+        note="The Running window. Tabs are running jobs, each titled by its call’s description, cut at the end and whole in its tooltip; the body is a read-only xterm with ANSI color from bun, rg and git. The terminal opens with the script as a terminal shows what was typed: a muted $ and the first line, a muted > before each further line (Show the auth test changes), long lines wrapped at the terminal’s width (Find where the old cookie name is still used), the script highlighted as Bash in the colors all code shows in (Count the old cookie name and list the changed files), then the output. A command its call ran on another device (Run the auth tests, on build-box) carries that device’s tag after its title, and the others then the conversation’s own device’s. The watch tab’s output comes live: the terminal adds only what is new and keeps its scrollback, and after a burst longer than a frame holds, it shows the frame’s tail anew. Open a tab’s menu with a right-click, the Menu key or Shift+F10. Convert to Service moves the same command to Services. Convert to Background Command moves it back. The selected tab keeps showing its output. The expanded call offers the same action, even while it waits. Only the independent conversation’s own running commands can change kind. End Command stops a running command. Close Tab closes an ended one’s tab. A command being stopped shows a spinner in its tab’s mark until its runner says that it ended, and End Command is off meanwhile. Completed in the title bar lists the commands of the window’s kind that ended, newest first, as Agents does its children, those of this page and those the conversation keeps from before, each with how long it ran, a failed one tagged Failed, a stopped one Stopped and a lost one Lost; the command picked there shows as the window’s ended tab, reading its output the first time (Loading output… here for a moment), or saying why the conversation did not store it (Print the release archive); Services lists the component previews stopped earlier. The taskbar’s Running and Services buttons, after Open, count the commands that run, and show or hide their windows; a button stays while its window has live or completed commands to show, its icon alone while none runs, and a count that comes or goes slides the buttons beside it. Running's icon wears the accent's steady dot while a command runs, and Services none, a running service being settled. End every command here to see the buttons stay without a number."
       >
         <div class="mb-3 flex flex-wrap gap-2">
           <Button variant="ghost" size="sm" @click="resetWindows">Run Them Again</Button>
@@ -3807,6 +3815,7 @@ onBeforeUnmount(() => {
             :terminals="terminalWindowCommands"
             shows="running"
             fill
+            :set-terminal-service="sessionFlow.setTerminalService"
             @abort-terminal="sessionFlow.abortTerminal"
             @read-output="readEndedOutput"
           />
@@ -4183,6 +4192,7 @@ onBeforeUnmount(() => {
                 @rename="session.title = $event"
                 @abort-subagents="sessionFlow.abortSubagents"
                 @abort-subagent="sessionFlow.abortSubagent"
+                :set-terminal-service="sessionFlow.setTerminalService"
                 @abort-terminal="sessionFlow.abortTerminal"
                 @recall-queued="sessionFlow.recallQueued"
                 @send-queued="sessionFlow.sendQueued"
@@ -4642,6 +4652,7 @@ onBeforeUnmount(() => {
         @reveal="(at) => (sessionReveal = at)"
         @abort-subagents="sessionFlow.abortSubagents"
         @abort-subagent="sessionFlow.abortSubagent"
+        :set-terminal-service="sessionFlow.setTerminalService"
         @abort-terminal="sessionFlow.abortTerminal"
         @recall-queued="sessionFlow.recallQueued"
         @send-queued="sessionFlow.sendQueued"

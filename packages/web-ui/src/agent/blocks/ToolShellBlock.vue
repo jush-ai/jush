@@ -12,6 +12,7 @@ import { commandStatusLine } from '../command-end'
 import ToolCallFace from './ToolCallFace.vue'
 import { toolRowIcon } from './tool-row-icon'
 import { useShellRow } from '../shell-row'
+import { commandKindAction, useTerminalService } from '../live-calls'
 import { shellDevice, shellTitle } from '../tool-rendering'
 import { useDeviceNames, type DeviceName } from '../device-names'
 import { deviceIcon } from '../../targets/icons'
@@ -56,6 +57,15 @@ const { started, end, elapsedMs, running } = useShellRow(() => props.block)
  * Above the output: how long it has run, or how it ended and after how long.
  */
 const statusLine = computed(() => commandStatusLine(end.value, elapsedMs.value))
+const setService = useTerminalService()
+const changeKind = computed(() => {
+  const live = started.value
+  // A provider can reuse a tool-use ID before this call's first frame.
+  // Only the block or the command number proves which process we own.
+  const stored = storedShellView(props.block)?.commandId
+  const owns = stored !== undefined ? stored === live?.id : live?.blockId === props.block.id
+  return owns ? commandKindAction(live, setService()) : undefined
+})
 /** While the call runs, its command's output as it comes. */
 const liveOutput = computed(() =>
   props.block.status === 'executing' ? started.value?.output ?? '' : '',
@@ -166,7 +176,16 @@ function toggleCommand(): void {
       <!--
         Above the output, which scrolls under it as it follows the newest line.
       -->
-      <div v-if="statusLine" class="mt-1 px-3 text-xs leading-5 text-fg-subtle">{{ statusLine }}</div>
+      <div v-if="statusLine" class="mt-1 flex items-center justify-between gap-2 px-3 text-xs leading-5 text-fg-subtle">
+        <span :class="changeKind ? 'shrink-0' : ''">{{ statusLine }}</span>
+        <button
+          v-if="changeKind"
+          type="button"
+          class="min-w-0 truncate rounded-sm text-accent-fill hover:underline"
+          :title="changeKind.label"
+          @click="changeKind.run"
+        >{{ changeKind.label }}</button>
+      </div>
     </template>
 
     <template v-if="terminalOutputText" #body>

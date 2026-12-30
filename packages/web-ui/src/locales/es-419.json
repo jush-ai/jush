@@ -293,6 +293,7 @@
     "save_failed": "No se pudo guardar el chat.",
     "subagent_failed": "No se pudo iniciar ni detener un subagente.",
     "shell_stop_failed": "No se pudo detener el comando.",
+    "shell_service_failed": "No se pudo convertir el comando.",
     "nothing_to_retry": "No hay nada que reintentar.",
     "nothing_to_clear": "No hay nada que borrar.",
     "summary_missing": "El modelo no escribió un resumen.",

@@ -21,6 +21,7 @@ pub fn shell_output(node: NodeId, view: PageView) -> ServerFrame {
 pub fn shell_status(view: PageView) -> ShellStatus {
     let command = CommandView {
         command_id: view.command_id,
+        block_id: view.block_id,
         tool_use_id: view.tool_use_id,
         title: view.title,
         script: view.script.to_string(),

@@ -909,6 +909,7 @@ onBeforeUnmount(() => {
             @rename="(title) => activeId && patch(activeId, (c) => ({ ...c, title }))"
             @abort-subagents="sessionFlow.abortSubagents"
             @abort-subagent="sessionFlow.abortSubagent"
+            :set-terminal-service="sessionFlow.setTerminalService"
             @abort-terminal="sessionFlow.abortTerminal"
             @edit-submission="sessionFlow.editSubmission"
             @delete-unsent="sessionFlow.deleteUnsent"
