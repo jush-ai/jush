@@ -335,10 +335,10 @@ pub(super) struct ActionRun {
     /// The worker takes the start, but the session still needs the kind
     /// for Stop, checkpointing and the final log entry.
     kind: Rc<ActionKind>,
-    /// The transcript's revision when the action started: an action that
-    /// wrote nothing since has not begun. None for one that goes on with a turn
-    /// already begun.
-    started_at: Option<u64>,
+    /// The action has changed the path or continued a turn already on it.
+    /// Finishing a file or picture lookup in an old reply only updates a
+    /// block in place. It cannot open the action waiting for admission.
+    opened: bool,
     /// The message a send started with, until its `user` block is written:
     /// clients show it as the turn's starting message, so the state holds
     /// every message the session accepted, and its held bytes stay.
@@ -622,8 +622,7 @@ enum AfterFailure {
     Stays,
     /// The turn goes on with it once nothing runs.
     GoesOn,
-    /// The turn went on. It does once for each failure, since what ends it
-    /// again may leave no new record, as a save that fails.
+    /// The turn went on. Admission can fail before a new turn begins.
     WentOn,
 }
 
@@ -1395,7 +1394,7 @@ impl SessionCore {
             cancel: cancel.clone(),
             stage: TurnStage::Preparing,
             kind: kind.clone(),
-            started_at: Some(self.transcript.version().revision),
+            opened: false,
             unwritten,
             giving_back: false,
             send_now: None,
@@ -1878,11 +1877,11 @@ impl SessionCore {
         self.release_media();
     }
 
-    /// Admission can wait or be revoked. Until it succeeds a concurrent
-    /// checkpoint still describes the failed turn at rest, not a new run.
-    pub(super) fn continue_taken(&mut self) {
-        if let Activity::Running(run) = &mut self.activity {
-            run.started_at = None;
+    /// Admission lets the action continue input already on the path, even
+    /// when there was nothing to unwind before the first request.
+    pub(super) fn continue_turn(&mut self) {
+        if let Activity::Running(run) = &mut self.activity && !run.opened {
+            run.opened = true;
             self.mark_state_changed();
         }
     }
@@ -1891,10 +1890,7 @@ impl SessionCore {
     /// turn already begun: any other has begun no turn, so nothing of it is
     /// left unfinished.
     fn action_began(&self) -> bool {
-        matches!(
-            &self.activity,
-            Activity::Running(run) if run.started_at != Some(self.transcript.version().revision)
-        )
+        matches!(&self.activity, Activity::Running(run) if run.opened)
     }
 
     /// Dispose stopped the running action, and the worker ends with it.
@@ -2217,13 +2213,30 @@ impl SessionCore {
         cancel.give_back(message);
     }
 
-    /// A failed action writes the agent messages and the command reports
-    /// that wait, and completes the calls it did not run, then reports the
-    /// failure. The human steers open the next turn: the user's own act ends
-    /// the failure's hold, as a message sent then does.
+    /// A response asking for tools is not the turn's end if a later step
+    /// fails. Record the failure before the input the turn can go on with.
+    /// A manual compaction reports a failure but ends no turn, and a
+    /// refusal before a turn begins leaves the previous turn alone.
     fn fail(&mut self, report: &ErrorReport) {
-        self.write_inputs(Take::Opening, "failure");
-        self.abort_executing_calls(&CallEnd::Failed(&report.message));
+        let Activity::Running(run) = &self.activity else { unreachable!("only a running action fails") };
+        let turn = run.kind.runs_turn();
+        if (turn && run.opened) || matches!(run.kind.as_ref(), ActionKind::Compact { idle: false }) {
+            let id = self.transcript.push_error(
+                &self.model,
+                report.message.clone(),
+                report.code.clone(),
+                report.diagnostics.clone(),
+                !turn,
+                self.account.as_ref().map(|account| account.credential_id.clone()),
+            );
+            if turn {
+                self.wrote_terminal(id);
+            }
+        }
+        if turn {
+            self.write_inputs(Take::Opening, "failure");
+            self.abort_executing_calls(&CallEnd::Failed(&report.message));
+        }
         self.commit();
         self.outbox.push(SessionEvent::Error {
             report: report.clone(),
@@ -3473,7 +3486,7 @@ impl SessionCore {
                 };
                 return Some(self.transcript.push_response(&self.model, usage, times));
             }
-            ProviderEvent::Error(failure) => self.push_failure(&(&failure).into()),
+            ProviderEvent::Error(_) => unreachable!("the request handles errors before applying events"),
             ProviderEvent::Account(account) => self.take_account(account),
             ProviderEvent::AccountSwitch(switch) => {
                 self.transcript.push_account_switch(&self.model, switch)
@@ -3550,33 +3563,6 @@ impl SessionCore {
     /// The calls the model is writing, oldest first.
     pub(super) fn pending_calls(&self) -> Vec<PendingCall> {
         self.writing.iter().map(|writing| writing.call.clone()).collect()
-    }
-
-    /// Records a failed provider request, the turn's own or a compaction's
-    /// summary request, as an `error` block.
-    pub(super) fn record_failure(&mut self, failure: &ErrorReport) {
-        self.push_failure(failure);
-        self.commit();
-    }
-
-    /// A failure of an action that has not begun ended no turn, as a
-    /// `compact` action whose summary request failed: its record says
-    /// so.
-    fn push_failure(&mut self, failure: &ErrorReport) {
-        let outside_turn = !self.action_began();
-        let id = self.transcript.push_error(
-            &self.model,
-            failure.message.clone(),
-            failure.code.clone(),
-            failure.diagnostics.clone(),
-            outside_turn,
-            self.account
-                .as_ref()
-                .map(|account| account.credential_id.clone()),
-        );
-        if !outside_turn {
-            self.wrote_terminal(id);
-        }
     }
 
     /// Marks the answer text at the end complete, and answers whether it
@@ -4100,6 +4086,9 @@ impl SessionCore {
         let Some(batch) = self.transcript.take_patches() else {
             return;
         };
+        if batch.rows.floor().is_some() && let Activity::Running(run) = &mut self.activity {
+            run.opened = true;
+        }
         self.persist.rows.merge(batch.rows);
         self.persist.dirty = true;
         self.requests.save = true;
@@ -4149,6 +4138,13 @@ impl SessionCore {
     /// replaced and published as one `replace` patch, and the rows the save
     /// wrote are current.
     pub(super) fn adopt_rewrite(&mut self, blocks: Vec<Block>, version: bool) {
+        // Only edits make versions. Other rewrites only remove blocks:
+        // unwinding to a final stop can leave the path intact before admission.
+        if (version || blocks.len() != self.transcript.blocks().len())
+            && let Activity::Running(run) = &mut self.activity
+        {
+            run.opened = true;
+        }
         let batch = self.transcript.replace_all(blocks, version);
         if version {
             self.audio_eviction = None;

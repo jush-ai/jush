@@ -458,14 +458,7 @@ pub(super) async fn context_usage(
 ) -> Result<ContextUsage, TurnError> {
     let model = s.read(|core| core.model.clone());
     let window = cancel.guard(window_in_use(s, &model)).await?;
-    // The usage is only read: a prompt that cannot be rendered fails the
-    // read, and the request that needs it records the failure.
-    let prompt = cancel
-        .guard(s.runtime.system_prompt(&model))
-        .await?
-        .map_err(|message| {
-            TurnError::Failed(Box::new(ErrorReport::agent(AgentCode::PromptUnavailable, message)))
-        })?;
+    let prompt = turn::system_prompt(s, &model, cancel).await?;
     super::media::warm_held_audio(s, cancel).await?;
     held(s, cancel, |core| usage_at(core, &prompt, window)).await
 }
@@ -765,13 +758,6 @@ async fn pass(
     idle: bool,
     began: Timestamp,
 ) -> Result<bool, TurnError> {
-    let record_failure = |s: &SessionShared, report: Box<ErrorReport>| {
-        if idle {
-            TurnError::Failed(report)
-        } else {
-            record_failure(s, report)
-        }
-    };
     let model = s.read(|core| core.model.clone());
     let window_tokens = cancel.guard(window_in_use(s, &model)).await?;
     let budget = window_tokens.map_or(KEPT_WORK, |window| {
@@ -853,19 +839,14 @@ async fn pass(
         let can_retire_reasoning = !retire_reasoning && has_signed_reasoning;
         let retry_after_allowed =
             |wait: Option<Duration>| !wait.is_some_and(|delay| delay > s.config.retry.max_delay);
-        let summary = match summarize(
+        let summary = summarize(
             s,
             history,
             held,
             audio_eviction,
             retire_reasoning,
             cancel,
-        )
-        .await
-        {
-            Err(TurnError::Failed(report)) => return Err(record_failure(s, report)),
-            summary => summary?,
-        };
+        ).await?;
         match summary {
             Summary::Written(summary) if summary.is_empty() => return Ok(false),
             Summary::Written(summary) => {
@@ -922,7 +903,7 @@ async fn pass(
                 continue;
             }
             Summary::RefusedWithReasoning { report, .. } => {
-                return Err(record_failure(s, report));
+                return Err(TurnError::Failed(report));
             }
             Summary::TooLong {
                 report,
@@ -949,7 +930,7 @@ async fn pass(
                     continue;
                 }
                 if cut <= first + 1 {
-                    return Err(record_failure(s, report));
+                    return Err(TurnError::Failed(report));
                 }
                 cut = (start + (cut - start) / 2).max(first + 1);
             }
@@ -990,13 +971,6 @@ fn log_retire_reasoning(s: &SessionShared, report: &ErrorReport, whole: bool, cu
             "summary request failed with signed reasoning; retrying once without signed reasoning"
         );
     });
-}
-
-/// A failed summary request fails the pass as a failed request fails a
-/// turn: it is recorded as an `error` block.
-fn record_failure(s: &SessionShared, report: Box<ErrorReport>) -> TurnError {
-    s.update(|core| core.record_failure(&report));
-    TurnError::Failed(report)
 }
 
 /// Joins the summary instruction to the user input before it, as one more text

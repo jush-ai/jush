@@ -44,7 +44,7 @@ pub(crate) async fn continue_taken(
 ) -> Result<(), TurnError> {
     let turn = Turn { session: s, cancel };
     if turn.open_after_failure(error).await?.is_none() { return Ok(()) }
-    s.update(SessionCore::continue_taken);
+    s.update(SessionCore::continue_turn);
     persist::save_input(s, cancel).await?;
     run_opened(turn).await
 }
@@ -98,6 +98,7 @@ pub(crate) async fn retry(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Result<
 async fn rerun(turn: Turn<'_>, id: TurnId, source: TurnSource) -> Result<(), TurnError> {
     turn.session.update(|core| core.take_over_turn(id));
     turn.begin_turn(source).await?;
+    turn.session.update(SessionCore::continue_turn);
     run_opened(turn).await
 }
 
@@ -217,6 +218,7 @@ async fn continue_unwound(
     // rewrite, and no `resume` block without a turn is left.
     cancel.check()?;
     s.update(|core| {
+        core.continue_turn();
         if let Some(at) = saved.started_at {
             core.latch_turn_started_at(at);
         }
