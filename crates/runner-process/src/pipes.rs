@@ -21,11 +21,11 @@ mod resumed;
 mod uploads;
 
 pub use moves::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
-pub use uploads::{UPLOADS_AT_ONCE, UploadBody, causes};
+pub use uploads::{CheckedSource, UPLOADS_AT_ONCE, UploadBody, UploadTurn, causes};
 
 use bytes::Bytes;
 use crate::backend::Backend;
-use jush_runner_protocol::{values::DeviceToken, wire::{self, PipePath}};
+use jush_runner_protocol::{values::DeviceToken, wire::{self, PipePath, RECONNECT_FOR, RECONNECT_PAUSE}};
 use futures_util::{Stream, StreamExt, stream::BoxStream};
 use std::{io, sync::Arc, time::Duration};
 use tokio::sync::{mpsc, watch};
@@ -45,13 +45,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// fails its requests within 35 seconds, inside [`RECONNECT_FOR`].
 const PING_EVERY: Duration = Duration::from_secs(15);
 const PING_ANSWER: Duration = Duration::from_secs(20);
-/// How long a pipe request that fails on its connection before the backend
-/// received any of it is tried again on new connections, as a download's
-/// connections are (`crates/shared-artifacts/src/download.rs`): a link through a
-/// proxy that fails a request now and then must not end the pipe.
-const RECONNECT_FOR: Duration = Duration::from_secs(60);
-/// The pause between two such attempts.
-const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 
 /// The most of a pipe's answer the runner reads: a confirmation, or the words
 /// of a refusal, which a server that answers without end could otherwise grow
@@ -865,25 +858,37 @@ impl<S: Stream<Item = io::Result<Bytes>>> Stream for BodyAttempt<S> {
     }
 }
 
+/// A pipe result goes to the owner of the operation, not necessarily the
+/// connection it started on.
+pub trait Reports {
+    fn report(&self, frame: wire::Frame) -> bool;
+}
+
+impl Reports for mpsc::UnboundedSender<wire::Frame> {
+    fn report(&self, frame: wire::Frame) -> bool {
+        self.send(frame).is_ok()
+    }
+}
+
 /// Tells the backend that this runner's upload into pipe `id` waits for its
 /// turn (`uploads`).
-pub fn report_queued(output: &mpsc::UnboundedSender<wire::Frame>, id: &str) {
+pub fn report_queued(output: &impl Reports, id: &str) {
     match wire::encode(&wire::Outbound::PipeQueued { pipe_id: id.to_owned() }) {
         // A connection that ended takes nothing more.
-        Ok(message) => drop(output.send(message)),
+        Ok(message) => { output.report(message); }
         Err(error) => tracing::warn!(event = "reply.encode_failed", what = "pipe_queued", %error, "a queued pipe was not encoded"),
     }
 }
 
 /// Reports a pipe end's outcome to the backend, a failure with its causes.
-pub fn report_pipe(output: &mpsc::UnboundedSender<wire::Frame>, id: String, result: io::Result<()>) {
+pub fn report_pipe(output: &impl Reports, id: String, result: io::Result<()>) {
     match wire::encode(&wire::Outbound::PipeDone {
         pipe_id: id,
         ok: result.is_ok(),
         error: result.err().map(|error| causes(&error)),
     }) {
         // A connection that ended takes nothing more.
-        Ok(message) => drop(output.send(message)),
+        Ok(message) => { output.report(message); }
         Err(error) => tracing::warn!(event = "reply.encode_failed", what = "pipe_result", %error, "a pipe result was not encoded"),
     }
 }

@@ -64,6 +64,7 @@ const STREAM_OUTPUT: usize = 4;
 /// its peers' channels carry out. `Send` and `Sync`: the peers run on a
 /// thread of their own.
 pub struct DeviceOperations {
+    pub link: crate::connection::LinkState,
     pub home: String,
     pub watches: Watches,
     pub requests: PageRequests,
@@ -228,12 +229,13 @@ impl Operations for DeviceOperations {
 
     fn read(&self, scope: Scope, path: String, offset: u64, length: Option<u64>, proof: Option<jush_runner_protocol::direct::ReadProof>) -> Answer<FileRange> {
         let cancel = self.closed.child_token();
+        let session = self.link.number();
         Box::pin(async move {
             let _guard = cancel.clone().drop_guard();
             let target = resolve(&scope.cwd, &path);
             // Taken before the read, as every read of what a subscription covers.
             let read_at = jush_runner_device::numbers::read_at();
-            let read = open_read(target, offset, length, None, proof, &cancel)
+            let read = open_read(target, offset, length, None, proof, session, &cancel)
                 .await
                 .map_err(|error| match error.kind() {
                     // A path that is not a regular file is no file to read.

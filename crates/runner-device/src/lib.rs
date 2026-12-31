@@ -44,8 +44,9 @@
 //! | Computations | 2 |
 //! | Syncs | 4 |
 //!
-//! A request beyond that waits for a slot, still ending when its connection
-//! closes. The slots bound the blocking threads and the disk and processor
+//! A request beyond that waits for a slot. An ordinary request ends with
+//! the connection; a registered transfer belongs to its session instead.
+//! The slots bound the blocking threads and the disk and processor
 //! load that a flood of requests would otherwise take without limit.
 //!
 //! The crate knows no jobs, commands or the connection that carries the

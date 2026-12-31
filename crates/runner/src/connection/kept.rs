@@ -43,7 +43,7 @@ use jush_runner_jobs::{
     job_directories::JobDirectories,
     tasks::{Commands, JobConfig, JobTable, WorkId},
 };
-use jush_runner_device::worktrees::Worktrees;
+use jush_runner_device::{files::FileTransfers, worktrees::Worktrees};
 use jush_runner_protocol::wire;
 use tokio::{
     sync::{mpsc, watch},
@@ -62,6 +62,7 @@ pub struct Kept {
     pub watches: JoinSet<Ended>,
     /// The link's numbers, which each connection carries on.
     pub link: LinkState,
+    files: Option<FileTransfers>,
     /// How the jobs' commands reach the backend.
     pub handle: ConnectionHandle,
     /// The projects' worktrees, which the backlog reports ahead of a message
@@ -141,6 +142,7 @@ impl Kept {
             relay: Relay::default(),
             watches: JoinSet::new(),
             link,
+            files: None,
             handle,
             worktrees,
             requests,
@@ -171,6 +173,9 @@ impl Kept {
     /// The connection ended: the jobs run on, and so do their commands'
     /// calls, whose events come over the next connection.
     pub fn disconnected(&mut self) {
+        if let Some(files) = &self.files {
+            files.disconnected();
+        }
         self.output.send_replace(None);
         self.reach.send_if_modified(|reach| {
             if matches!(reach, Reach::Connected(_)) {
@@ -184,7 +189,15 @@ impl Kept {
     /// The link's session ended, as a backend that started again ends it:
     /// the calls in flight end with `reason`.
     pub fn session_ended(&mut self, reason: &str) {
+        self.files = None;
         self.relay.lose_calls(reason);
+    }
+
+    /// The hello established the session before its first request.
+    pub fn files(&mut self, registered: &Registered) -> &FileTransfers {
+        self.files.get_or_insert_with(|| FileTransfers::session(
+            self.link.number().expect("a file request follows the hello"), self.link.backlog().sender(), registered.pipes.clone(),
+        ))
     }
 
     /// The next thing that happened; cancel-safe.
@@ -269,6 +282,9 @@ impl Kept {
     /// (`crates/runner-shell/src/remote/mod.rs`); the registration ends.
     pub async fn leave(&mut self) {
         self.reach.send_replace(Reach::Unreached);
+        if let Some(files) = self.files.take() {
+            files.close().await;
+        }
         self.contexts.leave();
         self.jobs.leave().await;
     }
@@ -276,6 +292,9 @@ impl Kept {
     /// Ends every job and waits for each; the registration ends.
     pub async fn close(&mut self) {
         self.reach.send_replace(Reach::Unreached);
+        if let Some(files) = self.files.take() {
+            files.close().await;
+        }
         self.jobs.close().await;
     }
 }

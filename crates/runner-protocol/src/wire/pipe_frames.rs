@@ -30,12 +30,14 @@
 //! - Each names the offset of its first byte in [`UPLOAD_OFFSET`], and the last
 //!   says `?1` in [`UPLOAD_COMPLETE`].
 //! - The backend answers a chunk that is not the last with `204` and the offset
-//!   it took in [`UPLOAD_OFFSET`]; the last with the pipe's outcome, as a whole
-//!   body is answered.
+//!   it took in [`UPLOAD_OFFSET`]. Only a drained final chunk gets `200`,
+//!   its final offset and `?1` in [`UPLOAD_COMPLETE`].
 //! - A chunk whose offset is not the one the backend took is answered `409` with
 //!   that offset; the runner sends from there.
-//! - `HEAD` answers the offset the backend took, so a chunk whose connection
-//!   broke goes again from there on a new one.
+//! - `HEAD` fences the previous writer and answers the accepted offset,
+//!   the Files prefix receipt when needed, and the state of a final PUT:
+//!   `?0` while the reader drains, `?1` when done. Without that header a
+//!   racing PUT must still claim the writer at exactly that offset.
 //! - A request without [`UPLOAD_OFFSET`] is the whole pipe, which a refusal or a
 //!   break ends.
 //!
@@ -107,6 +109,9 @@ pub const UPLOAD_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The header of a chunk's offset, and of the offset the backend took.
 pub const UPLOAD_OFFSET: &str = "upload-offset";
+/// Digest of accepted blocks, including the last partial one, on a Files
+/// read. A resumed sender checks it before reading another mutable byte.
+pub const UPLOAD_RECEIPT: &str = "x-jush-upload-receipt";
 
 /// The header of a chunk that ends the pipe's bytes, `?1`, as a structured
 /// field's true.

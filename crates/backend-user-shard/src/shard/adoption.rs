@@ -1086,6 +1086,9 @@ impl Shard {
         let mut devices = control.paired_devices(self.user().clone()).await?;
         devices.extend(control.managed_device(self.user().clone()).await?);
         for device in devices {
+            // Disabling ends the authority, not just the socket. In
+            // particular an upload might still have its HTTP connection.
+            self.devices().session(&device.id).end(reason);
             self.devices().disconnect(&device.id, reason);
         }
         Ok(())

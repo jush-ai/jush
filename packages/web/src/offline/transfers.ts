@@ -2,7 +2,8 @@
  * page offers a direct path. Keep the old reader until its replacement
  * has proved the next bytes. A failed direct read takes the same exit as
  * a new window of a snapshot that no longer has a local copy. */
-import { TRANSFER_IDLE_MS, UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
+import { errorBodySchema, RECONNECT_FOR_MS, RECONNECT_PAUSE_MS, TRANSFER_IDLE_MS, UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
+import { delay } from '@jush-ai/utils'
 import { blobRoute, gitRoute } from '../direct/routes'
 import { Transfer, type Path, type RelayReason } from '../direct/traffic'
 import { Offer, pageRead, ReadFailed, type Answer, type Resume, type Sender } from './read-port'
@@ -53,9 +54,45 @@ async function progress<T>(pending: Promise<T>, signal: AbortSignal): Promise<T>
   }
 }
 
+// Only Fetch and a fetch body's reader identify a transport error by
+// TypeError. A malformed response or a hashing error must never retry.
+class Disconnected extends Error {}
+
+function lost(error: unknown): never {
+  if (error instanceof TypeError)
+    throw new Disconnected()
+  throw error
+}
+
+/** One clock per missing window, shared by both paths. Reopening or
+ * replaying an unverified prefix must not buy another minute. */
+class Recovery {
+  readonly signal: AbortSignal
+  private readonly timeout = new AbortController()
+  private timer?: ReturnType<typeof setTimeout>
+  private furthest = -1
+
+  constructor(signal: AbortSignal) {
+    this.signal = AbortSignal.any([signal, this.timeout.signal])
+    this.received(0)
+  }
+
+  received(bytes: number): void {
+    if (bytes > this.furthest) {
+      this.furthest = bytes
+      this.close()
+      this.timer = setTimeout(() => this.timeout.abort(new ReadFailed('stalled')), RECONNECT_FOR_MS)
+    }
+  }
+
+  close(): void {
+    clearTimeout(this.timer)
+  }
+}
+
 /** Read at most the exact window. Don't trust a declared length or
  * consume an unbounded body when a proxy ignores the range. */
-async function checkedWindow(response: Response, length: number, signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+async function checkedWindow(response: Response, length: number, signal: AbortSignal, recovery?: Recovery): Promise<Uint8Array<ArrayBuffer>> {
   if (!response.body || length > UPLOAD_CHUNK_BYTES)
     throw new ReadFailed('failed')
   const reader = response.body.getReader()
@@ -63,7 +100,7 @@ async function checkedWindow(response: Response, length: number, signal: AbortSi
   let used = 0
   try {
     for (;;) {
-      const chunk = await progress(reader.read(), signal)
+      const chunk = await progress(reader.read().catch(lost), signal)
       if (chunk.done) {
         if (used !== length)
           throw new ReadFailed('failed')
@@ -73,6 +110,7 @@ async function checkedWindow(response: Response, length: number, signal: AbortSi
         throw new ReadFailed('failed')
       bytes.set(chunk.value, used)
       used += chunk.value.length
+      recovery?.received(used)
     }
   } finally {
     void reader.cancel().catch(() => {})
@@ -111,20 +149,28 @@ interface Read {
  * hash and all the response headers must agree before returning a byte. */
 async function resumeAt(
   read: Read, part: Span, offset: number, receipt: Receipt | null, direct: boolean,
+  resume = receipt?.proof(), recovery?: Recovery,
 ): Promise<{ bytes: Uint8Array; path: Path } | { response: Response }> {
-  const { client, request, signal, file } = read
+  const { client, request, file } = read
+  const signal = recovery?.signal ?? read.signal
   if (file && !receipt)
     throw new ReadFailed('unsupported')
   const end = part.offset + part.length
   const through = file ? Math.min(end, offset + UPLOAD_CHUNK_BYTES) : end
   const range = `bytes=${offset}-${through - 1}`
-  const resume = await receipt?.proof()
+  const proof = await resume
   signal.throwIfAborted()
-  const answer = direct ? await pageRead(client, request, range, signal, resume)
-    : { response: await progress(network(request, signal, range, resume), signal) }
+  const answer = direct ? await pageRead(client, request, range, signal, proof)
+    : { response: await progress(network(request, signal, range, proof).catch(lost), signal) }
   if ('reason' in answer)
     throw new ReadFailed(answer.reason)
   const { response } = answer
+  if (proof && !direct && response.status === 409) {
+    const failure = errorBodySchema.safeParse(await progress(response.json(), signal))
+    if (failure.success && failure.data.code === 'device_offline')
+      throw new Disconnected()
+    throw new ReadFailed('refused')
+  }
   const actual = span(response, range, file)
   if (!actual || actual.size !== part.size || actual.offset !== offset || actual.length !== through - offset) {
     discard(response)
@@ -139,7 +185,7 @@ async function resumeAt(
     }
     return { bytes: answer.window, path: answer.cached ? 'cache' : 'direct' }
   }
-  const bytes = await checkedWindow(response, actual.length, signal)
+  const bytes = await checkedWindow(response, actual.length, signal, recovery)
   await receipt!.check(response, bytes)
   return { bytes, path: direct ? 'direct' : 'relay' }
 }
@@ -181,12 +227,14 @@ function stream(
     finish(response.ok || status === 304 ? 'complete' : 'failed')
     return response
   }
+  let rejoining: Recovery | undefined
   const next = async (): Promise<Uint8Array | undefined> => {
     if (first) {
       const bytes = first
       first = undefined
       return bytes
     }
+    const disconnected = () => rejoining ??= new Recovery(signal)
     if (reader) {
       // An optional move must not lose the old reader's outstanding chunk.
       const pending = reader.read()
@@ -220,8 +268,10 @@ function stream(
         throw new ReadFailed('failed')
       } catch (error) {
         signal.throwIfAborted()
-        if (!movable || reason(error) === 'changed')
+        if (!movable || reason(error) === 'changed' || (file && reason(error) === 'refused'))
           throw error
+        if (receipt)
+          disconnected()
         transfer.reason = reason(error)
         stopReader()
         path = path === 'direct' ? 'relay' : 'direct'
@@ -229,17 +279,19 @@ function stream(
     }
     if (!part || !movable)
       throw new ReadFailed('unsupported')
-    // One attempt per path at this position. A failed read of a resumed
-    // relay body must break the loop rather than start it all over again.
+    // This proof names only the bytes already delivered to the consumer.
+    // A failed window contributes nothing, even after a partial fetch.
+    const proof = receipt?.proof()
     const resume = async (direct: boolean) => {
-      const moved = await resumeAt(read, part, offset, receipt, direct)
+      const moved = await resumeAt(read, part, offset, receipt, direct, proof, rejoining)
+      rejoining?.signal.throwIfAborted()
       if ('bytes' in moved) {
         path = moved.path
         return moved.bytes
       }
       path = 'relay'
       reader = moved.response.body!.getReader()
-      const chunk = await progress(reader.read(), signal)
+      const chunk = await progress(reader.read().catch(lost), signal)
       if (chunk.done)
         throw new ReadFailed('failed')
       return chunk.value
@@ -252,21 +304,37 @@ function stream(
       } catch (error) {
         signal.throwIfAborted()
         transfer.reason = reason(error)
-        if (transfer.reason === 'changed')
+        if (transfer.reason === 'changed' || (file && transfer.reason === 'refused'))
           throw error
+        if (receipt)
+          disconnected()
       }
     }
     // A move need not be the last. Subscribe once while on the relay,
     // rather than asking the page again on every window.
     if (!offer && mayConnect(transfer.reason))
       offer = new Offer(read.client, read.request.url, receipt?.device)
-    return resume(false)
+    for (;;) {
+      try {
+        return await resume(false)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!receipt || !(error instanceof Disconnected))
+          throw error
+        const recovery = disconnected()
+        await delay(RECONNECT_PAUSE_MS, recovery.signal)
+        recovery.signal.throwIfAborted()
+      }
+    }
   }
   const body = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         signal.throwIfAborted()
-        const bytes = await next()
+        const bytes = await next().finally(() => {
+          rejoining?.close()
+          rejoining = undefined
+        })
         signal.throwIfAborted()
         if (!bytes) {
           finish(response.ok ? 'complete' : 'failed')

@@ -56,8 +56,10 @@
 //!   connection reads what it needs from the device's kept output
 //!   (`crates/runner/src/connection/kept.rs`); sent again, a message of output
 //!   is harmless, since the backend takes output by its offset.
-//! - A device request in flight fails as offline when the connection drops, as
-//!   it does without a session.
+//! - An ordinary device request fails as offline on a drop. A file request
+//!   marked by its initiating owner keeps the accepted work and answer, but
+//!   never repeats the request. After a drop `file_check` asks for that ID
+//!   in the original session. Only a current connection can grant publication.
 //! - A different runner start or backend start begins a new session: what the
 //!   old one kept is dropped, and its calls end with the reason.
 //!
@@ -76,9 +78,8 @@
 //!
 //! # A connection's end
 //!
-//! A connection's end ends what it carries but the device's session: a device
-//! request fails as offline, a process ends as lost, and an `rpc` call goes on,
-//! since it belongs to the session. The backend's work for the connection, such
+//! A lost connection ends a raw process, not an `rpc` call or a registered
+//! file transfer. The backend's work for the connection, such
 //! as a conversation's release, gets [`END_GRACE`] to finish and the rest is
 //! aborted. Only then is the device offline and a new hello for it answered.
 //!
@@ -104,6 +105,7 @@
 //! connection.
 
 mod encoding;
+mod recovery;
 mod kept;
 mod messages;
 mod pipe_connection;
@@ -122,7 +124,7 @@ pub use messages::{
     ArtifactOwner, AutostartUnavailable, ControlGrant, ChangeKind, Elevation, ElevationOutcome, Descriptor, DirEntry, DirectoryFile, FileHash, FileRead, FileStat, OpenedFile, file_version, names_version, GitBranches, GitChange, GitChanges,
     GitCommit, GitCommitEntry, GitCommitFile, GitLog, GitLogEntry, GitRepositories, commit_time,
     HelloErrorCode, DeviceArtifact, DeviceDownload, DeviceIdentity, Inbound, JobArtifactOwner, ProgramsArtifactOwner, JobFileChange, JobPathChange, KeptEnd, KeptJob, Kernel, LinkTarget, LinkedWorktree,
-    LookPath, Looked, SymbolicLink, OperatingSystem, Outbound, Hardware, Gpu, Usage, OutputLengths, OutputStream, PipeRef, FileOffer,
+    FileState, ReadTransfer, LookPath, Looked, SymbolicLink, OperatingSystem, Outbound, Hardware, Gpu, Usage, OutputLengths, OutputStream, PipeRef, FileOffer,
     Resume, RunnerInfo, RunnerPlatform, ResidentErrorCode, Signal, SpawnError, SpawnErrorKind,
     StreamArtifactOwner, WriteExists, StorageRules, StorageRule, StorageAction, StorageReport,
     ConversationStorage, StorageCleanup, CleanupCause,
@@ -131,12 +133,13 @@ pub use jush_shared_types::{DeviceLogLine, LogLevel, LogLine, LogOrigin, ReadAt,
 pub use pipe_connection::{PIPE_CONNECTION_ROUTE, PIPE_LANE_CREDIT, PipeLaneRefusal, PipeLaneTarget};
 pub use pipe_frames::{
     CALL_OUTPUT_ROUTE, PIPE_DATA_BYTES, PIPE_IDLE, PIPE_SESSION_MESSAGE_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_COMPLETE,
-    UPLOAD_OFFSET, PipeEnd, PipeFrame, PipeMove, PipePath, PipeSink, moved_frame, PipeFrameDecoder,
+    UPLOAD_OFFSET, UPLOAD_RECEIPT, PipeEnd, PipeFrame, PipeMove, PipePath, PipeSink, moved_frame, PipeFrameDecoder,
     PipeFrameError, decode_message, encode_data, end_frame, idle_frame,
 };
+pub use recovery::{Recovery, ReadReceipt};
 pub use replies::{FsOk, FsResult, GitOk, GitResult};
 pub use session::{
-    ACK_DELAY, Carriage, Backlog, NUMBERED_HEAD_BYTES, Read, Reporter, Session, SessionError, own_frame,
+    ACK_DELAY, Carriage, Backlog, SessionSender, NUMBERED_HEAD_BYTES, Read, Reporter, Session, SessionError, own_frame,
 };
 pub use write_watch::{Watched, WriteProgress};
 
@@ -147,7 +150,12 @@ use serde::de::DeserializeOwned;
 
 /// The wire's version, which a runner's hello names. A hello of another
 /// version is refused, whatever release headers the socket opened with.
-pub const VERSION: u32 = 81;
+pub const VERSION: u32 = 82;
+/// Like an artifact download, a detached transfer keeps its place for a
+/// minute after loss is detected. A connected slow reader isn't detached.
+pub const RECONNECT_FOR: Duration = Duration::from_secs(60);
+/// Give the network a chance to come back between unsuccessful opens.
+pub const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 /// How long a stopped job has after `TERM` before a stop sends `KILL`, the
 /// backend's stop and the runner's own alike (`crates/runner-shell/src/job.rs`).
 pub const STOP_GRACE: Duration = Duration::from_secs(5);

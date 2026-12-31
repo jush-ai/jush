@@ -27,10 +27,10 @@ use std::{
 
 use jush_device_interface::{DeviceError, DeviceErrorKind};
 use jush_runner_protocol::wire::{self, Inbound, Resume};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
-    link::END_GRACE,
+    link::{END_GRACE, FileRequests},
     pipes::{PipeRefusal, Pipes, SinkSession, Sinks},
     relay::{CallEntry, Stop},
 };
@@ -72,6 +72,9 @@ struct Inner {
     /// The runner start whose session this is.
     instance: Cell<Option<u64>>,
     calls: RefCell<HashMap<String, Rc<CallEntry>>>,
+    files: FileRequests,
+    replaced: RefCell<CancellationToken>,
+    recovery: RefCell<wire::Recovery>,
     /// The messages of calls, which wait for a connection to write them.
     backlog: wire::Backlog,
     /// The standard outputs of the calls that resume, which outlive their
@@ -92,6 +95,9 @@ impl DeviceSession {
             numbers: RefCell::new(wire::Session::new()),
             instance: Cell::new(None),
             calls: RefCell::default(),
+            files: FileRequests::default(),
+            replaced: RefCell::default(),
+            recovery: RefCell::default(),
             backlog: wire::Backlog::default(),
             sinks: Arc::new(Mutex::new(HashMap::new())),
             tasks: TaskTracker::new(),
@@ -156,7 +162,10 @@ impl DeviceSession {
     /// Starts the session's numbers anew; its calls, when it ended for
     /// `reason`, stop, and a resumable one comes back when `returns`.
     fn restart(&self, reason: Option<&str>, returns: bool) {
+        self.0.replaced.take().cancel();
+        self.0.recovery.take();
         self.0.numbers.borrow_mut().restart();
+        self.0.files.end(reason.unwrap_or("device session replaced"), None);
         self.0.backlog.clear();
         self.forget_sinks();
         if let Some(reason) = reason {
@@ -177,6 +186,7 @@ impl DeviceSession {
     /// Leaves each call registered until its handler or grace-abort path
     /// removes it and sends the terminal `RpcExit` to the runner.
     pub fn stop_all_calls(&self, reason: &str) {
+        self.0.files.end(reason, Some(self));
         for call in self.calls() {
             tracing::info!(
                 event = "call.stopped",
@@ -197,6 +207,7 @@ impl DeviceSession {
     /// ([`Self::add_call`]): this waits only for calls told to stop.
     pub async fn drain(&self, reason: &str) {
         *self.0.drained.borrow_mut() = Some(reason.to_owned());
+        self.0.files.end(reason, Some(self));
         self.stop_calls(reason, true);
         self.0.tasks.close();
         self.0.tasks.wait().await;
@@ -275,6 +286,43 @@ impl DeviceSession {
                 aborted();
             }
         });
+    }
+
+    /// An existing operation between admissions must not enter a different
+    /// session after waiting for a gate or a deduplicated copy.
+    pub fn replaced(&self) -> CancellationToken {
+        self.0.replaced.borrow().child_token()
+    }
+
+    pub(crate) fn detached(&self) {
+        self.0.recovery.borrow().lost();
+        self.files().disconnected();
+    }
+
+    pub(crate) fn connected(&self, link: &crate::Link) {
+        if !self.0.recovery.borrow().joined() {
+            self.0.recovery.replace(wire::Recovery::default());
+        }
+        self.files().check(link);
+    }
+
+    pub fn interrupted(&self) -> impl Future<Output = ()> + 'static {
+        let replaced = self.replaced();
+        let recovery = self.0.recovery.borrow().clone();
+        async move {
+            tokio::select! {
+                () = replaced.cancelled() => {}
+                () = recovery.expired() => {}
+            }
+        }
+    }
+
+    pub(crate) fn files(&self) -> &FileRequests {
+        &self.0.files
+    }
+
+    pub(crate) fn follow_file(&self, work: impl Future<Output = ()> + 'static) {
+        self.0.tasks.spawn_local(work);
     }
 
     /// The standard output of call `id` as the runner reads it: the session

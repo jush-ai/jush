@@ -35,7 +35,7 @@ use super::body::JsonBody;
 use super::content::content_headers;
 use super::device_writes::WriteOn;
 use super::error::{ApiError, READ_AT, read_at_value};
-use super::gate::AuthUser;
+use super::gate::{AuthUser, CurrentSession};
 use super::listener::Peer;
 use super::query::QueryParams;
 use super::transfer::{TRANSFER_IDLE, UploadEnd, copy_upload, paced_body};
@@ -335,26 +335,28 @@ async fn text_on(
 pub(super) async fn raw(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    session: CurrentSession,
     ConnectInfo(peer): ConnectInfo<Peer>,
     method: Method,
     headers: HeaderMap,
     Path(id): Path<String>,
     QueryParams(query): QueryParams<RawFileQuery>,
 ) -> Result<Response, ApiError> {
-    raw_on(&state, &user.id, &peer, method, &headers, &id, None, query).await
+    raw_on(&state, &user.id, session, &peer, method, &headers, &id, None, query).await
 }
 
 /// A file's bytes on one of the conversation's attached devices.
 pub(super) async fn raw_on_device(
     State(state): State<AppState>,
     AuthUser(user): AuthUser,
+    session: CurrentSession,
     ConnectInfo(peer): ConnectInfo<Peer>,
     method: Method,
     headers: HeaderMap,
     Path((id, device)): Path<(String, String)>,
     QueryParams(query): QueryParams<RawFileQuery>,
 ) -> Result<Response, ApiError> {
-    raw_on(&state, &user.id, &peer, method, &headers, &id, Some(&device), query).await
+    raw_on(&state, &user.id, session, &peer, method, &headers, &id, Some(&device), query).await
 }
 
 /// A file's bytes as a transfer (§ device operations): by range, under the
@@ -363,6 +365,7 @@ pub(super) async fn raw_on_device(
 async fn raw_on(
     state: &AppState,
     user: &UserId,
+    session: CurrentSession,
     peer: &Peer,
     method: Method,
     headers: &HeaderMap,
@@ -402,22 +405,39 @@ async fn raw_on(
         range: header(headers, RANGE),
         if_none_match: header(headers, IF_NONE_MATCH),
     };
-    let download = state
-        .shards
-        .of(user)
-        .call(move |shard, cancel| async move {
-            shard
-                .device_shard()
-                .open_download(&conversation, device.as_ref(), request, &cancel)
-                .await
-        })
-        .await??;
+    let download = open_download(state, user, &session.token, conversation, device, request).await?;
     let content = content_headers(
         preview_media_type(&path),
         query.download.0,
         file_name(&path).as_deref(),
     );
     download_answer(download, peer, versioned, content)
+}
+
+/// Register before checking again: a sign-out between the request gate and
+/// this watch must not leave an unobserved stream. The watch moves into the
+/// transfer, including when the browser stops pulling the response.
+pub(super) async fn open_download(
+    state: &AppState,
+    user: &UserId,
+    token: &jush_backend_database::accounts::TokenHash,
+    conversation: ConversationId,
+    device: Option<DeviceId>,
+    request: DownloadRequest,
+) -> Result<Download, ApiError> {
+    let services = state.services.clone();
+    let watch = services.sync.watch_session(user, token.clone());
+    let session = services.sessions.check(token).await?.ok_or_else(ApiError::unauthenticated)?;
+    let expiry = super::connection::session_expiry(services, token.clone(), session.expires_at);
+    let signed_out = async move {
+        tokio::select! {
+            () = watch.marked() => {}
+            _ = expiry => {}
+        }
+    };
+    Ok(state.shards.of(user).call(move |shard, cancel| async move {
+        shard.device_shard().open_download(&conversation, device.as_ref(), request, &cancel, signed_out).await
+    }).await??)
 }
 
 /// What a read of a file's bytes answers, with the `content` headers that say

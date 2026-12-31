@@ -115,7 +115,7 @@ fn scan(
 /// A move has no stored attachment. Pin just the original range, then
 /// use the same checked windows and memory budget as a stored snapshot.
 pub(crate) async fn resume(
-    mut file: File, size: u64, at: u64, length: u64, proof: ReadProof, cancel: CancellationToken,
+    mut file: File, size: u64, at: u64, length: u64, proof: ReadProof, session: u64, cancel: CancellationToken,
 ) -> io::Result<(BlobRef, BlobRef, Bytes)> {
     let start = proof.start;
     let end = proof.end;
@@ -141,7 +141,7 @@ pub(crate) async fn resume(
         };
         let mut reader = CopyReader::at(file, start, size, &digest, cancel)?;
         let bytes = reader.part(at - start, length)?;
-        if crate::marks::stamp(&reader.file)? != proof.stamp {
+        if crate::marks::stamp(&reader.file, session)? != proof.stamp {
             return Err(unavailable());
         }
         Ok((digest, BlobRef::of(&bytes), Bytes::from_owner(Delivery { bytes, _permit: permit })))

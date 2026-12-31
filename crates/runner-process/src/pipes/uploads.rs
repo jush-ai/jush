@@ -24,7 +24,7 @@ use std::{
 
 use bytes::Bytes;
 use jush_runner_protocol::wire;
-use futures_util::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt, future::BoxFuture};
 use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -38,11 +38,19 @@ pub const UPLOADS_AT_ONCE: usize = 5;
 /// How much of a file one read of an upload takes.
 const READ_BYTES: usize = 64 * 1024;
 
+/// A mutable source that can't safely be spliced after a disconnect.
+/// The reader checks the accepted prefix once, then checks every window
+/// against the same pinned digest. Immutable buffers need no such check.
+pub trait CheckedSource: Send + Sync {
+    fn window(&mut self, from: u64, len: u64, receipt: Option<String>) -> BoxFuture<'_, io::Result<Bytes>>;
+}
+
 /// What an upload sends, which it can send again from any offset: bytes, and
 /// ranges of open files, in order.
 #[derive(Default)]
 pub struct UploadBody {
     parts: Vec<Part>,
+    checked: Option<Box<dyn CheckedSource>>,
     len: u64,
 }
 
@@ -81,7 +89,11 @@ impl UploadBody {
         self
     }
 
-    /// Its bytes in all.
+    pub fn checked(mut self, source: impl CheckedSource + 'static) -> Self {
+        self.checked = Some(Box::new(source));
+        self
+    }
+
     pub fn len(&self) -> u64 {
         self.len
     }
@@ -284,36 +296,25 @@ impl Drop for Turn {
     }
 }
 
-impl PipeClient {
-    /// Uploads `body` into the content pipe `pipe` in its turn, in chunks
-    /// that go again from where a broken connection left them, and answers
-    /// the pipe's outcome. `queued` runs when the upload has to wait.
-    pub async fn upload(
-        &self,
-        pipe: &wire::PipeRef,
-        body: UploadBody,
-        queued: impl FnOnce(),
-        cancel: &CancellationToken,
-    ) -> io::Result<()> {
-        let began = Instant::now();
+/// A reservation made before opening a checked window. Every relay
+/// upload takes its turn before a window permit, including a resumption
+/// that needs its first permit in the middle of an upload.
+pub struct UploadTurn<'a> {
+    client: &'a PipeClient,
+    pipe: &'a wire::PipeRef,
+    turn: Turn,
+    waited_ms: u64,
+}
+
+impl UploadTurn<'_> {
+    pub async fn send(self, body: UploadBody, cancel: &CancellationToken) -> io::Result<()> {
+        let Self { client, pipe, turn, waited_ms } = self;
         let bytes = body.len();
-        let turn = match self.uploads.turn(pipe.shown) {
-            Ok(turn) => turn,
-            Err(waiting) => {
-                queued();
-                tracing::info!(event = "upload.queued", pipe = %pipe.id, shown = pipe.shown, bytes, "an upload waits for its turn");
-                tokio::select! {
-                    () = cancel.cancelled() => return Err(cancelled()),
-                    turn = waiting => turn.map_err(|_| io::Error::other("the runner's uploads ended"))?,
-                }
-            }
-        };
-        let waited_ms = began.elapsed().as_millis() as u64;
         tracing::info!(event = "upload.started", pipe = %pipe.id, shown = pipe.shown, bytes, waited_ms, "an upload started");
         let started = Instant::now();
         let sent = tokio::select! {
             () = cancel.cancelled() => Err(cancelled()),
-            sent = self.send_chunks(pipe, &body) => sent,
+            sent = client.send_chunks(pipe, body) => sent,
         };
         drop(turn);
         let ms = started.elapsed().as_millis() as u64;
@@ -329,52 +330,96 @@ impl PipeClient {
             }
         }
     }
+}
+
+impl PipeClient {
+    /// Uploads `body` into the content pipe `pipe` in its turn, in chunks
+    /// that go again from where a broken connection left them, and answers
+    /// the pipe's outcome. `queued` runs when the upload has to wait.
+    pub async fn upload(
+        &self,
+        pipe: &wire::PipeRef,
+        body: UploadBody,
+        queued: impl FnOnce(),
+        cancel: &CancellationToken,
+    ) -> io::Result<()> {
+        self.upload_turn(pipe, queued, cancel).await?.send(body, cancel).await
+    }
+
+    pub async fn upload_turn<'a>(
+        &'a self, pipe: &'a wire::PipeRef, queued: impl FnOnce(), cancel: &CancellationToken,
+    ) -> io::Result<UploadTurn<'a>> {
+        let began = Instant::now();
+        let turn = match self.uploads.turn(pipe.shown) {
+            Ok(turn) => turn,
+            Err(waiting) => {
+                queued();
+                tracing::info!(event = "upload.queued", pipe = %pipe.id, shown = pipe.shown, "an upload waits for its turn");
+                tokio::select! {
+                    () = cancel.cancelled() => return Err(cancelled()),
+                    turn = waiting => turn.map_err(|_| io::Error::other("the runner's uploads ended"))?,
+                }
+            }
+        };
+        Ok(UploadTurn { client: self, pipe, turn, waited_ms: began.elapsed().as_millis() as u64 })
+    }
 
     /// Sends `body` into `pipe` chunk by chunk to its end, and answers how
     /// many times it went again from the backend's offset.
-    async fn send_chunks(&self, pipe: &wire::PipeRef, body: &UploadBody) -> io::Result<u32> {
+    async fn send_chunks(&self, pipe: &wire::PipeRef, mut body: UploadBody) -> io::Result<u32> {
         let total = body.len();
         let mut offset = 0u64;
         let mut resumed = 0u32;
         let mut lost_since: Option<Instant> = None;
         let mut backoff = jush_command_sdk::descriptors::Backoff::default();
+        let mut receipt = None;
+        let mut checked: Option<(u64, Bytes)> = None;
         loop {
-            let end = (offset + wire::UPLOAD_CHUNK_BYTES).min(total);
+            let mut end = offset.saturating_add(wire::UPLOAD_CHUNK_BYTES).min(total);
+            let payload = if resumed != 0 && offset < total && let Some(source) = &mut body.checked {
+                if let Some((start, bytes)) = &checked && offset < *start + bytes.len() as u64 {
+                    end = *start + bytes.len() as u64;
+                    reqwest::Body::from(bytes.slice((offset - *start) as usize..))
+                } else {
+                    // Release the old window's permit before acquiring another.
+                    drop(checked.take());
+                    let bytes = source.window(offset, end - offset, receipt.take()).await?;
+                    if bytes.len() as u64 != end - offset {
+                        return Err(io::Error::other("the checked window changed length"));
+                    }
+                    checked = Some((offset, bytes.clone()));
+                    reqwest::Body::from(bytes)
+                }
+            } else {
+                reqwest::Body::wrap_stream(body.range(offset, end))
+            };
             let complete = end == total;
             let request = self
                 .request(reqwest::Method::PUT, &pipe.url)?
                 .header(wire::UPLOAD_OFFSET, offset)
                 .header(wire::UPLOAD_COMPLETE, if complete { "?1" } else { "?0" })
                 .header(reqwest::header::CONTENT_LENGTH, end - offset)
-                .body(reqwest::Body::wrap_stream(body.range(offset, end)));
+                .body(payload);
             // Why the chunk goes again, when it does.
             let again = match request.send().await {
                 Ok(response) => {
                     let status = response.status();
                     let taken = taken_offset(&response);
                     match (status, taken) {
-                        (reqwest::StatusCode::OK, _) if complete => {
-                            // The confirmation, which carries no payload.
-                            expect_ok(response).await?.bytes().await.map_err(io::Error::other)?;
+                        (reqwest::StatusCode::OK, Some(taken)) if complete && taken == end
+                            && response.headers().get(wire::UPLOAD_COMPLETE).is_some_and(|value| value == "?1") => {
                             return Ok(resumed);
                         }
-                        (reqwest::StatusCode::NO_CONTENT, Some(taken)) if !complete && taken <= total => {
+                        (reqwest::StatusCode::NO_CONTENT, Some(taken)) if !complete && taken == end
+                            && !response.headers().contains_key(wire::UPLOAD_COMPLETE) => {
                             offset = taken;
                             lost_since = None;
                             continue;
                         }
-                        // Another offset than the backend took: from there.
-                        (reqwest::StatusCode::CONFLICT, Some(taken)) if taken <= total && taken != offset => {
-                            if taken > offset {
-                                lost_since = None;
-                            }
-                            offset = taken;
-                            continue;
-                        }
-                        // A chunk before, whose connection broke, is still
-                        // being taken.
-                        (reqwest::StatusCode::CONFLICT, Some(_)) => {
-                            "the chunk before is still being taken".to_owned()
+                        (reqwest::StatusCode::CONFLICT, Some(taken)) if (offset..=end).contains(&taken) => {
+                            // The old chunk may still be writing. Only HEAD
+                            // pairs the authoritative offset with its receipt.
+                            "the preceding chunk was interrupted".to_owned()
                         }
                         _ => return Err(expect_ok(response).await.err().unwrap_or_else(|| {
                             io::Error::other(format!("the backend answered a chunk with {status}"))
@@ -398,38 +443,61 @@ impl PipeClient {
                 }
             };
             let since = *lost_since.get_or_insert_with(Instant::now);
-            if since.elapsed() >= RECONNECT_FOR {
-                return Err(io::Error::other(again));
-            }
-            tokio::time::sleep(RECONNECT_PAUSE).await;
-            match self.taken(&pipe.url).await {
-                Ok(taken) if taken <= total => {
-                    // Bytes taken are progress, whichever chunk took them.
-                    if taken > offset {
-                        lost_since = None;
+            let mut until = since + RECONNECT_FOR;
+            loop {
+                let next = tokio::time::timeout_at(until, async {
+                    tokio::time::sleep(RECONNECT_PAUSE).await;
+                    self.taken(&pipe.url).await
+                }).await.map_err(|_| io::Error::other(again.clone()))?;
+                match next {
+                    Ok((taken, hash, done)) if (offset..=end).contains(&taken) => {
+                        if let Some(drained) = done {
+                            if taken != total {
+                                return Err(io::Error::other("the receiver ended an incomplete upload"));
+                            }
+                            if drained {
+                                return Ok(resumed + 1);
+                            }
+                            // Both ends agree that the writer finished. The
+                            // reader can take its time. Only query the result.
+                            offset = taken;
+                            until = Instant::now() + RECONNECT_FOR;
+                            continue;
+                        }
+                        if taken > offset {
+                            lost_since = None;
+                        }
+                        resumed += 1;
+                        tracing::info!(event = "upload.resumed", pipe = %pipe.id, offset = taken,
+                            ms = since.elapsed().as_millis() as u64, "an upload resumes at the receiver's offset");
+                        receipt = hash;
+                        offset = taken;
+                        break;
                     }
-                    resumed += 1;
-                    tracing::info!(event = "upload.resumed", pipe = %pipe.id, offset = taken, cause = %again, "an upload goes again from the backend's offset");
-                    offset = taken;
+                    Ok(_) => return Err(io::Error::other("the receiver reported an offset outside the offered interval")),
+                    Err(Attempt::Lost(_)) => continue,
+                    Err(Attempt::Refused(error)) => return Err(error),
                 }
-                Ok(taken) => {
-                    return Err(io::Error::other(format!(
-                        "the backend took {taken} bytes of an upload of {total}"
-                    )));
-                }
-                // The next chunk asks again, and a 409 names the offset.
-                Err(Attempt::Lost(_)) => {}
-                Err(Attempt::Refused(error)) => return Err(error),
             }
         }
     }
 
     /// The offset of `path`'s upload the backend took.
-    async fn taken(&self, path: &str) -> Result<u64, Attempt> {
+    async fn taken(&self, path: &str) -> Result<(u64, Option<String>, Option<bool>), Attempt> {
         let request = self.request(reqwest::Method::HEAD, path).map_err(Attempt::Refused)?;
         let response = request.send().await.map_err(Attempt::of)?;
         match taken_offset(&response) {
-            Some(taken) if response.status().is_success() => Ok(taken),
+            Some(taken) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                let receipt = response.headers().get(wire::UPLOAD_RECEIPT)
+                    .and_then(|value| value.to_str().ok()).map(str::to_owned);
+                let done = match response.headers().get(wire::UPLOAD_COMPLETE).map(|value| value.as_bytes()) {
+                    None => None,
+                    Some(b"?0") => Some(false),
+                    Some(b"?1") => Some(true),
+                    _ => return Err(Attempt::Refused(io::Error::other("invalid upload completion flag"))),
+                };
+                Ok((taken, receipt, done))
+            }
             _ => Err(Attempt::Refused(io::Error::other(format!(
                 "the backend answered the upload's offset with {}",
                 response.status()

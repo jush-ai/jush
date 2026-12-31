@@ -1,8 +1,8 @@
 //! File contents: a file's bytes travel through a pipe, never in a message, the
 //! way command IO does.
 //!
-//! A pipe that fails, because its reader went away or the connection closed,
-//! ends the transfer and closes the file.
+//! Only a registered transfer belongs to the session. Its reply and open
+//! handles survive a lost connection. Other requests end with the socket.
 //!
 //! # Reads and writes
 //!
@@ -35,11 +35,12 @@
 //! night; the deadline turns such a stall into one failed start and a retry.
 //! The pipe itself keeps no deadline.
 
+mod kept;
+
 use std::{
-    collections::HashMap,
     io::{self, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -55,24 +56,26 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use jush_command_sdk::paths::resolve;
 
 use jush_runner_process::{
-    pipes::{PipeClient, UploadBody, report_pipe, report_queued},
+    pipes::{CheckedSource, PipeClient, Reports, UploadBody, report_pipe, report_queued},
     private_files::{chmod, io_error},
 };
-use jush_runner_protocol::direct::{ReadMark, ReadProof};
+use jush_runner_protocol::direct::{ReadCheck, ReadMark, ReadProof};
+use jush_shared_types::BlobRef;
 use jush_runner_protocol::wire::{self, Inbound, PipeRef, ReadAt};
 
+use kept::{Operations, Registration, Replies};
 use crate::{fs::error_code, git::GitService, search::Search};
 
 /// What one read of the file hands to the upload.
 const CHUNK_BYTES: usize = 64 * 1024;
 
 pub struct FileTransfers {
-    output: mpsc::UnboundedSender<wire::Frame>,
+    session: Option<u64>,
+    output: Replies,
     pipes: PipeClient,
     transfers: TaskTracker,
-    proofs: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    /// Ends every transfer: cancelled by `close` and by the device connection's
-    /// shutdown.
+    operations: Operations,
+    /// Ends the work of the owning connection or session.
     cancel: CancellationToken,
 }
 
@@ -82,19 +85,51 @@ impl FileTransfers {
         pipes: PipeClient,
         cancel: CancellationToken,
     ) -> Self {
-        Self {
-            output,
-            pipes,
-            transfers: TaskTracker::new(),
-            proofs: Arc::default(),
-            cancel,
-        }
+        Self::with_output(None, Replies::Connection(output), pipes, cancel)
     }
 
-    pub fn cancel_read(&self, id: &str) {
-        if let Some(cancel) = self.proofs.lock().expect("the proof table is intact").get(id) {
-            cancel.cancel();
-        }
+    pub fn session(number: u64, output: wire::SessionSender, pipes: PipeClient) -> Self {
+        Self::with_output(Some(number), Replies::Session(output), pipes, CancellationToken::new())
+    }
+
+    fn with_output(session: Option<u64>, output: Replies, pipes: PipeClient, cancel: CancellationToken) -> Self {
+        Self { session, output, pipes, transfers: TaskTracker::new(), operations: Operations::default(), cancel }
+    }
+
+    pub fn disconnected(&self) {
+        self.operations.lost();
+    }
+
+    pub fn cancel(&self, id: &str) {
+        self.operations.cancel(id);
+    }
+
+    pub fn check(&self, id: String, attempt: u64) -> io::Result<()> {
+        self.operations.check(id, attempt, &self.output)
+    }
+
+    pub fn publish(&self, id: &str, attempt: u64) {
+        self.operations.publish(id, attempt);
+    }
+
+    /// Keep the filesystem admission with the hash across a reconnect.
+    pub(crate) fn hash(
+        &self, message: Inbound, cwd: PathBuf, slots: Arc<Semaphore>, reports: crate::fs::ListingReports,
+    ) -> io::Result<()> {
+        let cancel = self.cancel.child_token();
+        let id = message.transfer_id().ok_or_else(|| io::Error::other("not a kept hash"))?;
+        let registration = self.operations.insert(id, cancel.clone())?;
+        let reply = self.output.clone();
+        self.transfers.spawn(async move {
+            let _registration = registration;
+            let _slot = tokio::select! {
+                () = cancel.cancelled() => return,
+                slot = slots.acquire_owned() => slot.expect("filesystem admission remains open"),
+            };
+            let answer = crate::fs::handle(&message, &cwd, &cancel, &reports).await.expect("file hash");
+            send(&reply, answer);
+        });
+        Ok(())
     }
 
     /// `fs_readFile`: the byte range into the output pipe, after the reply;
@@ -107,6 +142,7 @@ impl FileTransfers {
             offset,
             length,
             version: held,
+            transfer: owner,
             proof,
             output,
         } = message
@@ -120,17 +156,31 @@ impl FileTransfers {
         let reply = self.output.clone();
         let pipes = self.pipes.clone();
         let transfer = self.cancel.child_token();
-        // Register before returning to the ordered control channel. The
-        // very next message can cancel this read, even before it runs.
-        let proofs = proof.as_ref().map(|_| {
-            self.proofs.lock().expect("the proof table is intact").insert(id.clone(), transfer.clone());
-            self.proofs.clone()
-        });
+        // A cancel or a rejoin can be the very next control message.
+        let session = self.session;
+        if proof.is_some() && owner != Some(wire::ReadTransfer::Files) {
+            return Err(io::Error::other("a read proof needs a Files transfer"));
+        }
+        let registration = owner.map(|_| self.operations.insert(&id, transfer.clone())).transpose()?;
         self.transfers.spawn(async move {
-            let read = open_upload(target, offset.unwrap_or(0), length, held.as_deref(), proof, &transfer).await;
-            if let Some(proofs) = proofs {
-                proofs.lock().expect("the proof table is intact").remove(&id);
-            }
+            let _registration = registration;
+            let queued = || report_queued(&reply, &output.id);
+            // A checked read holds its window until the upload ends. Never
+            // wait for a turn holding a window that a current turn needs.
+            let reserved = if proof.is_some() {
+                match pipes.upload_turn(&output, queued, &transfer).await {
+                    Ok(turn) => Some(turn),
+                    Err(error) => {
+                        send(&reply, fs_error(id, read_at, &error));
+                        report_pipe(&reply, output.id, Err(error));
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+            let read = open_upload(target, offset.unwrap_or(0), length, held.as_deref(), proof,
+                owner == Some(wire::ReadTransfer::Files), session, &transfer).await;
             let read = match read {
                 Ok(read) => read,
                 Err(error) => {
@@ -155,7 +205,10 @@ impl FileTransfers {
                 report_pipe(&reply, output.id, result);
                 return;
             };
-            let result = pipes.upload(&output, body, || report_queued(&reply, &output.id), &transfer).await;
+            let result = match reserved {
+                Some(turn) => turn.send(body, &transfer).await,
+                None => pipes.upload(&output, body, queued, &transfer).await,
+            };
             report_pipe(&reply, output.id, result);
         });
         Ok(())
@@ -407,6 +460,7 @@ impl FileTransfers {
             path,
             cwd,
             exists,
+            transfer: kept,
             source,
         } = message
         else {
@@ -419,9 +473,10 @@ impl FileTransfers {
         let reply = self.output.clone();
         let pipes = self.pipes.clone();
         let transfer = self.cancel.child_token();
+        let registration = kept.then(|| self.operations.insert(&id, transfer.clone())).transpose()?;
         self.transfers.spawn(async move {
             let result = match target {
-                Ok(target) => download_file(&pipes, &source, &target, exists, &transfer).await,
+                Ok(target) => download_file(&pipes, &source, &target, exists, &transfer, registration.as_ref(), &reply).await,
                 Err(error) => Err(error),
             };
             let message = match result {
@@ -520,6 +575,13 @@ impl FileTransfers {
     }
 }
 
+impl Drop for FileTransfers {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.transfers.close();
+    }
+}
+
 /// A file a read opened: what the read answers, and its bytes unless the
 /// file still has the version the read named.
 pub struct OpenedRead {
@@ -542,9 +604,10 @@ pub async fn open_read(
     length: Option<u64>,
     held: Option<&str>,
     proof: Option<ReadProof>,
+    session: Option<u64>,
     cancel: &CancellationToken,
 ) -> io::Result<OpenedRead> {
-    let (opened, source) = source(target, offset, length, held, proof, cancel).await?;
+    let (opened, source) = source(target, offset, length, held, proof, session, cancel).await?;
     let body: Option<FileBody> = source.map(|source| match source {
         Source::File(file, len) => Box::pin(chunks(file.take(len))) as FileBody,
         Source::Checked(bytes) => Box::pin(futures_util::stream::iter([Ok(bytes)])),
@@ -562,7 +625,7 @@ pub struct OpenText {
 pub async fn open_text(target: io::Result<PathBuf>, held: Option<&str>, cancel: &CancellationToken) -> io::Result<OpenText> {
     // One extra byte distinguishes a complete file at the limit from a prefix.
     let limit = jush_command_protocol::EDIT_FILE_BYTES as u64 + 1;
-    let read = open_read(target, 0, Some(limit), held, None, cancel).await?;
+    let read = open_read(target, 0, Some(limit), held, None, None, cancel).await?;
     let bytes = if let Some(mut body) = read.body {
         let mut bytes = Vec::new();
         while let Some(chunk) = body.next().await {
@@ -584,7 +647,7 @@ enum Source {
 
 async fn source(
     target: io::Result<PathBuf>, offset: u64, length: Option<u64>, held: Option<&str>,
-    proof: Option<ReadProof>, cancel: &CancellationToken,
+    proof: Option<ReadProof>, session: Option<u64>, cancel: &CancellationToken,
 ) -> io::Result<(wire::OpenedFile, Option<Source>)> {
     let (file, len, stat) = open_range(target, offset, length, cancel).await?;
     let version = wire::file_version(stat.size, stat.mtime.0);
@@ -593,12 +656,13 @@ async fn source(
     if unchanged {
         return Ok((opened, None));
     }
-    if len == 0 && proof.is_none() {
+    if (session.is_none() || len == 0) && proof.is_none() {
         return Ok((opened, Some(Source::File(file, len))));
     }
+    let session = session.ok_or_else(|| io::Error::other("no session for a resumed read"))?;
     let file = file.into_std().await;
     let (file, stamp) = tokio::task::spawn_blocking(move || {
-        let stamp = crate::marks::stamp(&file).ok();
+        let stamp = crate::marks::stamp(&file, session).ok();
         (file, stamp)
     }).await.map_err(io::Error::other)?;
     let Some(proof) = proof else {
@@ -609,7 +673,7 @@ async fn source(
         return Err(io::Error::other("The open file changed"));
     }
     let stamp = proof.stamp.clone();
-    let (digest, window, bytes) = crate::copies::resume(file, opened.stat.size, offset, len, proof, cancel.clone()).await?;
+    let (digest, window, bytes) = crate::copies::resume(file, opened.stat.size, offset, len, proof, session, cancel.clone()).await?;
     opened.mark = Some(ReadMark { stamp, digest: Some(digest), window: Some(window) });
     Ok((opened, Some(Source::Checked(bytes))))
 }
@@ -618,15 +682,86 @@ async fn source(
 /// body, which goes again from any offset (`jush_runner_process::pipes`).
 async fn open_upload(
     target: io::Result<PathBuf>, offset: u64, length: Option<u64>, held: Option<&str>,
-    proof: Option<ReadProof>, cancel: &CancellationToken,
+    proof: Option<ReadProof>, checked: bool, session: Option<u64>, cancel: &CancellationToken,
 ) -> io::Result<UploadRead> {
-    let (opened, source) = source(target, offset, length, held, proof, cancel).await?;
+    let (opened, source) = source(target, offset, length, held, proof, session, cancel).await?;
     let body = match source {
         None => None,
-        Some(Source::File(file, len)) => Some(UploadBody::new().file(file.into_std().await, offset, len)),
+        Some(Source::File(file, len)) => {
+            let file = file.into_std().await;
+            let mut body = UploadBody::new();
+            if checked && len > 0 {
+                body = body.checked(MutableRange {
+                    file: file.try_clone()?, size: opened.stat.size, start: offset, end: offset + len,
+                    session: session.expect("the session owns a checked transfer"),
+                    stamp: opened.mark.as_ref().map(|mark| mark.stamp.clone()),
+                    pinned: None, cancel: cancel.clone(),
+                });
+            }
+            Some(body.file(file, offset, len))
+        }
         Some(Source::Checked(bytes)) => Some(UploadBody::new().bytes(bytes)),
     };
     Ok(UploadRead { opened, body })
+}
+
+/// The first failed chunk turns an ordinary streaming read into the same
+/// verified windows as a browser path change. Never reopen the pathname.
+struct MutableRange {
+    session: u64,
+    file: std::fs::File,
+    size: u64,
+    start: u64,
+    end: u64,
+    stamp: Option<BlobRef>,
+    pinned: Option<BlobRef>,
+    cancel: CancellationToken,
+}
+
+impl CheckedSource for MutableRange {
+    fn window(&mut self, from: u64, len: u64, receipt: Option<String>) -> futures_util::future::BoxFuture<'_, io::Result<Bytes>> {
+        Box::pin(async move {
+            let stamp = self.stamp.clone().ok_or_else(|| io::Error::other("no file identity for resumption"))?;
+            let check = match &self.pinned {
+                Some(hash) => ReadCheck::Interval { hash: hash.clone() },
+                None => {
+                    let receipt = receipt.ok_or_else(|| io::Error::other("no receipt for the file prefix"))?;
+                    ReadCheck::Prefix { hash: BlobRef::try_from(receipt).map_err(io::Error::other)? }
+                }
+            };
+            let proof = ReadProof { stamp, start: self.start, end: self.end, check };
+            let (digest, _, bytes) = crate::copies::resume(scan_handle(&self.file)?, self.size,
+                self.start + from, len, proof, self.session, self.cancel.clone()).await?;
+            self.pinned = Some(digest);
+            Ok(bytes)
+        })
+    }
+}
+
+// A read handed off by a canceled PUT can still run. Unix `read_at`
+// leaves the position alone. Windows `seek_read` moves it even through a
+// duplicate handle, so give the scan its own cursor on the same file.
+#[cfg(unix)]
+fn scan_handle(file: &std::fs::File) -> io::Result<std::fs::File> {
+    file.try_clone()
+}
+
+#[cfg(windows)]
+fn scan_handle(file: &std::fs::File) -> io::Result<std::fs::File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile},
+    };
+    // The borrowed handle is live. A successful reopen returns a new
+    // owned handle, which `File` closes once.
+    let handle = unsafe {
+        ReOpenFile(file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0)
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
 /// A file an upload's read opened: what the read answers, and its bytes
@@ -882,11 +1017,16 @@ async fn download_file(
     target: &Path,
     exists: wire::WriteExists,
     cancel: &CancellationToken,
+    registration: Option<&Registration>,
+    reply: &Replies,
 ) -> io::Result<String> {
     let mut staged = staged_write(target, exists, cancel).await?;
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let staging = target.with_file_name(format!(".{name}.{}.download", uuid::Uuid::new_v4().simple()));
     pipes.download(offer, &staging, staged.file(), cancel, |_| {}).await?;
+    if let Some(registration) = registration {
+        registration.ready(reply, cancel).await?;
+    }
     publish_write(staged, target, exists).await
 }
 
@@ -1129,7 +1269,7 @@ fn fs_error(id: String, read_at: ReadAt, error: &io::Error) -> Result<wire::Fram
 }
 
 /// Sends one reply; false when it could not be sent.
-fn send(output: &mpsc::UnboundedSender<wire::Frame>, message: Result<wire::Frame, wire::WireError>) -> bool {
+fn send(output: &Replies, message: Result<wire::Frame, wire::WireError>) -> bool {
     let message = match message {
         Ok(message) => message,
         Err(error) => {
@@ -1137,5 +1277,5 @@ fn send(output: &mpsc::UnboundedSender<wire::Frame>, message: Result<wire::Frame
             return false;
         }
     };
-    output.send(message).is_ok()
+    output.report(message)
 }

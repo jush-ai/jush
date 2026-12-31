@@ -89,8 +89,15 @@ impl DeviceServer {
         }
     }
 
-    pub fn cancel_read(&self, id: &str) {
-        self.files.cancel_read(id);
+    /// Only a request marked by its initiating owner takes this route.
+    pub fn transfer(&self, kept: &FileTransfers, message: Inbound) -> io::Result<()> {
+        match message {
+            Inbound::FsHashFile { .. } => kept.hash(message, self.default_cwd.clone(),
+                self.filesystem_capacity.clone(), self.listings.clone()),
+            Inbound::FsReadFile { .. } => kept.read(message, &self.default_cwd),
+            Inbound::FsDownloadFile { .. } => kept.download(message, &self.default_cwd),
+            _ => Err(io::Error::other("not a file transfer")),
+        }
     }
 
     /// Filesystem work never blocks the connection's control-message loop.

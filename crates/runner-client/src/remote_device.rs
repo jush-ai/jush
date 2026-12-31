@@ -22,7 +22,7 @@ use jush_runner_protocol::direct::{ReadMark, ReadProof};
 use jush_runner_protocol::files::{ChangeSides, GitFile, GitQuery};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::{
-    self, FsResult, GitResult, Inbound, PipeRef, ReadAt, STDIN_CHUNK_BYTES,
+    self, FsResult, GitResult, Inbound, PipeRef, ReadAt, ReadTransfer, STDIN_CHUNK_BYTES,
     WireBytes,
 };
 use jush_shared_gates::GateLease;
@@ -297,7 +297,7 @@ impl RemoteDevice {
     /// before any byte. A range is read up to the end the file had when it was
     /// opened. Dropping the reader stops the read.
     pub async fn read_pipe(&self, path: &str, range: ByteRange) -> Result<OpenedRead, DeviceError> {
-        opened(self.read_pipe_held(self.cwd(), path, range, None, true, None).await?)
+        opened(self.read_pipe_held(self.cwd(), path, range, None, true, None, None).await?)
     }
 
     /// [`RemoteDevice::read_pipe`], with a relative `path` resolved against
@@ -309,9 +309,10 @@ impl RemoteDevice {
         cwd: &str,
         path: &str,
         range: ByteRange,
+        transfer: Option<ReadTransfer>,
     ) -> Result<OpenedRead, DeviceError> {
         opened(
-            self.read_pipe_held(Some(cwd.to_owned()), path, range, None, false, None)
+            self.read_pipe_held(Some(cwd.to_owned()), path, range, None, false, None, transfer)
                 .await?,
         )
     }
@@ -324,14 +325,15 @@ impl RemoteDevice {
         cwd: &str,
         path: &str,
         limit: u64,
+        transfer: bool,
     ) -> Result<wire::FileHash, DeviceError> {
-        self.hash_beside(Some(cwd.to_owned()), path, limit).await
+        self.hash_beside(Some(cwd.to_owned()), path, limit, transfer).await
     }
 
     /// [`RemoteDevice::hash_file_in`], with a relative `path` resolved against
     /// the directory the device's work starts in.
     pub async fn hash_file(&self, path: &str, limit: u64) -> Result<wire::FileHash, DeviceError> {
-        self.hash_beside(self.cwd(), path, limit).await
+        self.hash_beside(self.cwd(), path, limit, false).await
     }
 
     async fn hash_beside(
@@ -339,12 +341,13 @@ impl RemoteDevice {
         cwd: Option<String>,
         path: &str,
         limit: u64,
+        transfer: bool,
     ) -> Result<wire::FileHash, DeviceError> {
         let link = self.link()?;
         let _lease = self.admit()?;
         let hashed = link
             .call(Expected::Fs("hashFile"), |id| Inbound::FsHashFile {
-                id,
+                id, transfer,
                 path: path.into(),
                 cwd,
                 limit,
@@ -365,15 +368,15 @@ impl RemoteDevice {
         range: ByteRange,
         held: &str,
     ) -> Result<ConditionalRead, DeviceError> {
-        self.read_pipe_held(self.cwd(), path, range, Some(held), true, None).await
+        self.read_pipe_held(self.cwd(), path, range, Some(held), true, None, None).await
     }
 
-    /// Only the named device can resume a read. Check the very link used
-    /// for the call, before sending any part of the earlier receipt.
-    pub async fn resume_read(
-        &self, device: &str, path: &str, range: ByteRange, proof: ReadProof,
+    /// A raw Files response has an owner that survives a lost connection.
+    /// Check the actual device before sending any part of an earlier receipt.
+    pub async fn read_transfer(
+        &self, path: &str, range: ByteRange, held: Option<&str>, resume: Option<(&str, ReadProof)>,
     ) -> Result<ConditionalRead, DeviceError> {
-        self.read_pipe_held(self.cwd(), path, range, None, true, Some((device, proof))).await
+        self.read_pipe_held(self.cwd(), path, range, held, true, resume, Some(ReadTransfer::Files)).await
     }
 
     /// A read of `path`'s `range` unless the file still has the version
@@ -387,15 +390,20 @@ impl RemoteDevice {
         held: Option<&str>,
         shown: bool,
         resume: Option<(&str, ReadProof)>,
+        transfer: Option<ReadTransfer>,
     ) -> Result<ConditionalRead, DeviceError> {
         let link = self.link()?;
         if resume.as_ref().is_some_and(|(device, _)| *device != link.device()) {
             return Err(DeviceError::interrupted("The device changed"));
         }
         let _lease = self.admit()?;
-        let (answer, reader) = answered(&link, Expected::Fs("readFile"), |id, output| {
+        let pipe = match transfer {
+            Some(owner) => link.pipes().file(link.device(), owner),
+            None => link.pipes().from_device(link.device()),
+        };
+        let (answer, reader) = answered_on(&link, pipe, Expected::Fs("readFile"), |id, output| {
             Inbound::FsReadFile {
-                id,
+                id, transfer,
                 path: path.into(),
                 cwd,
                 offset: (range.offset > 0).then_some(range.offset),
@@ -404,8 +412,7 @@ impl RemoteDevice {
                 proof: resume.map(|(_, proof)| proof),
                 output: PipeRef { shown, ..output },
             }
-        })
-        .await?;
+        }).await?;
         let Answer::Fs(FsResult::ReadFile(opened), read_at) = answer else {
             return Err(mismatch());
         };
@@ -525,7 +532,7 @@ impl RemoteDevice {
         let link = self.link()?;
         let _lease = self.admit()?;
         let offer = link.pipes().offers().offer(link.device(), bytes, sha256);
-        self.send_download(&link, path, offer, options).await
+        self.send_download(&link, path, offer, options, None).await
     }
 
     /// Streams a file of `size` bytes from `stream` onto the device under
@@ -537,6 +544,7 @@ impl RemoteDevice {
         stream: std::sync::Arc<dyn crate::OfferStream>,
         sha256: String,
         options: WriteOptions,
+        cancel: Option<&CancellationToken>,
     ) -> Result<String, DeviceError> {
         let link = self.link()?;
         let _lease = self.admit()?;
@@ -544,7 +552,7 @@ impl RemoteDevice {
             .pipes()
             .offers()
             .offer_stream(link.device(), size, stream, sha256);
-        self.send_download(&link, path, offer, options).await
+        self.send_download(&link, path, offer, options, cancel).await
     }
 
     async fn send_download(
@@ -553,11 +561,12 @@ impl RemoteDevice {
         path: &str,
         offer: crate::Offer,
         options: WriteOptions,
+        cancel: Option<&CancellationToken>,
     ) -> Result<String, DeviceError> {
         let written = link
             // The runner answers as it answers a write.
-            .call(Expected::Fs("writeFile"), |id| Inbound::FsDownloadFile {
-                id,
+            .call_until(Expected::Fs("writeFile"), cancel, |id| Inbound::FsDownloadFile {
+                id, transfer: cancel.is_some(),
                 path: path.into(),
                 cwd: self.cwd(),
                 exists: match options.exists {
@@ -1509,7 +1518,7 @@ impl DeviceFs for RemoteDevice {
     // What the backend reads for itself goes after what a page shows.
     fn read_file<'a>(&'a self, path: &'a str) -> LocalBoxFuture<'a, Result<Bytes, DeviceError>> {
         Box::pin(async move {
-            let read = self.read_pipe_held(self.cwd(), path, ByteRange::default(), None, false, None).await?;
+            let read = self.read_pipe_held(self.cwd(), path, ByteRange::default(), None, false, None, None).await?;
             collect_pipe(opened(read)?.body, usize::MAX).await
         })
     }
@@ -1520,7 +1529,7 @@ impl DeviceFs for RemoteDevice {
         range: ByteRange,
     ) -> LocalBoxFuture<'a, Result<ByteStream, DeviceError>> {
         Box::pin(async move {
-            let read = self.read_pipe_held(self.cwd(), path, range, None, false, None).await?;
+            let read = self.read_pipe_held(self.cwd(), path, range, None, false, None, None).await?;
             Ok(byte_stream(opened(read)?.body))
         })
     }
@@ -1960,7 +1969,15 @@ async fn answered(
     expected: Expected,
     message: impl FnOnce(String, PipeRef) -> Inbound,
 ) -> Result<(Answer, PipeReader), DeviceError> {
-    let pipe = link.pipes().from_device(link.device());
+    answered_on(link, link.pipes().from_device(link.device()), expected, message).await
+}
+
+async fn answered_on(
+    link: &Link,
+    pipe: crate::Pipe,
+    expected: Expected,
+    message: impl FnOnce(String, PipeRef) -> Inbound,
+) -> Result<(Answer, PipeReader), DeviceError> {
     let reader = pipe.reader().map_err(pipe_error)?;
     let output = pipe.wire_ref();
     match link.call(expected, |id| message(id, output)).await {

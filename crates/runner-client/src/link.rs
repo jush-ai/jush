@@ -28,6 +28,10 @@
 //! ([`LinkDriver::serve`]); the driver routes each message synchronously, so
 //! a burst of replies never waits for the work they wake.
 
+mod files;
+
+pub(crate) use files::FileRequests;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
@@ -844,6 +848,7 @@ impl Link {
             "a runner connection opened"
         );
         link.send_programs();
+        options.session.connected(&link);
         let listed = options.hello.jobs.len();
         let adoption = options.jobs.adopt(&link, options.hello);
         if listed > 0 || adoption.lost > 0 || !adoption.resend.is_empty() {
@@ -1591,6 +1596,15 @@ impl Link {
         expected: Expected,
         message: impl FnOnce(String) -> Inbound,
     ) -> Result<Answer, DeviceError> {
+        self.call_until(expected, None, message).await
+    }
+
+    pub(crate) async fn call_until(
+        &self,
+        expected: Expected,
+        cancel: Option<&CancellationToken>,
+        message: impl FnOnce(String) -> Inbound,
+    ) -> Result<Answer, DeviceError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let operation = match expected {
             Expected::Fs(name) | Expected::Git(name) => name,
@@ -1631,13 +1645,17 @@ impl Link {
             send_ms: None,
             bytes: None,
         };
-        let mut answered = self.wait_for(id.clone(), expected).inspect_err(|error| ending.fail(error))?;
-        let message = message(id);
+        let message = message(id.clone());
         ending.bytes = frame(&message).map(|frame| frame.encoded_len()).ok();
-        self.send(&message).inspect_err(|error| ending.fail(error))?;
-        answered.cancel_read = matches!(message, Inbound::FsReadFile { proof: Some(_), .. });
-        ending.send_ms = Some(ending.began.elapsed().as_millis() as u64);
-        let answer = answered.receive().await.inspect_err(|error| ending.fail(error))?;
+        let answer = if message.transfer_id().is_some() {
+            ending.send_ms = Some(ending.began.elapsed().as_millis() as u64);
+            self.file_request(&message, expected, cancel).await
+        } else {
+            let answered = self.wait_for(id, expected).inspect_err(|error| ending.fail(error))?;
+            self.send(&message).inspect_err(|error| ending.fail(error))?;
+            ending.send_ms = Some(ending.began.elapsed().as_millis() as u64);
+            answered.receive().await
+        }.inspect_err(|error| ending.fail(error))?;
         ending.outcome = "ok";
         Ok(answer)
     }
@@ -1662,7 +1680,6 @@ impl Link {
             link: self.clone(),
             id,
             receiver,
-            cancel_read: false,
         })
     }
 
@@ -1817,6 +1834,9 @@ impl Link {
             Outbound::DirectRefused { id, code, message } => {
                 let answer = Answer::Direct(DirectAnswer::Refused(code, message));
                 self.answer(&id, Expected::DirectOffer, answer);
+            }
+            Outbound::FileStatus { id, attempt, state } => {
+                self.0.session.files().status(self, id, attempt, state);
             }
             Outbound::FsOk(reply) => {
                 let op = reply.result.op();
@@ -2100,7 +2120,8 @@ impl Link {
     /// Delivers a reply to what waits for `id`: the answer when it is the
     /// kind asked for, a protocol failure of that request when not.
     fn answer(&self, id: &str, answered: Expected, answer: Answer) {
-        let Some(waiting) = self.0.state.borrow_mut().waiting.remove(id) else {
+        let Some(waiting) = self.0.state.borrow_mut().waiting.remove(id)
+            .or_else(|| self.0.session.files().take(id)) else {
             return;
         };
         let result = if waiting.expected == answered {
@@ -2119,7 +2140,8 @@ impl Link {
     }
 
     fn refuse(&self, id: &str, error: DeviceError) {
-        let Some(waiting) = self.0.state.borrow_mut().waiting.remove(id) else {
+        let Some(waiting) = self.0.state.borrow_mut().waiting.remove(id)
+            .or_else(|| self.0.session.files().take(id)) else {
             return;
         };
         // The requester may have given up; nothing then waits for it.
@@ -2542,6 +2564,7 @@ impl Link {
                 let _ = done.send(Err(DeviceError::offline(reason)));
             }
         }
+        self.0.session.detached();
         self.0.pipes.device_gone(&self.0.device);
         self.0.tasks.close();
         aborted
@@ -2640,9 +2663,6 @@ pub(crate) struct Registration {
     link: Link,
     id: String,
     receiver: oneshot::Receiver<Result<Answer, DeviceError>>,
-    /// Before a proof answers, closing its pipe can't stop the scan: the
-    /// runner hasn't opened its end yet.
-    cancel_read: bool,
 }
 
 impl Registration {
@@ -2665,9 +2685,6 @@ impl Drop for Registration {
         let waiting = &mut self.link.0.state.borrow_mut().waiting;
         if waiting.get(&self.id).is_some_and(|waiting| waiting.answer.is_closed()) {
             waiting.remove(&self.id);
-            if self.cancel_read {
-                self.link.post(&Inbound::FsCancelRead { id: self.id.clone() });
-            }
         }
     }
 }

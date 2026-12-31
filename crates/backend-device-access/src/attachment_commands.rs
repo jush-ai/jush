@@ -69,7 +69,7 @@ use jush_backend_database::conversation_attachments::{
 use jush_backend_database::conversations::ConversationDb;
 use jush_backend_database::{StorageError, sequences};
 use jush_runner_client::OfferStream;
-use jush_runner_protocol::wire::FileHash;
+use jush_runner_protocol::wire::{FileHash, ReadTransfer};
 use jush_device_interface::{
     ByteRange, Call, GroupBuilder, Device as _, DeviceError, DeviceErrorKind, LeafBuilder, RpcError, RpcPort, TypedRpc, WhenExists, WriteOptions,
 };
@@ -84,7 +84,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::{DeviceShard, root_of};
-use crate::access::{ConversationDevice, DeviceAccessError};
+use crate::access::{ConversationDevice, DeviceAccessError, Refusal, Waits};
+use crate::transfer::OpenTransfer;
 use crate::device_commands::{conversation_of, verb};
 
 const SUMMARY: &str = "Give the user files of this device as attachments of the conversation, which your messages show, and fetch the conversation's attachments as files.";
@@ -170,6 +171,109 @@ pub fn attachment_group(shard: Weak<dyn DeviceShard>) -> GroupBuilder {
         )
 }
 
+/// The invocation holds one registration even while waiting for a blob or
+/// moving between files. Each disk operation takes its own file admission.
+struct Batch {
+    open: OpenTransfer,
+    cancel: CancellationToken,
+    interrupted: Pin<Box<dyn Future<Output = ()>>>,
+    stopped: Option<u8>,
+}
+
+/// Before publication, dropping the future is sufficient. From publication
+/// on, tell the owner to stop and collect its answer. A database transaction
+/// already submitted can finish; a pending device grant can be withdrawn.
+#[derive(Default)]
+struct Step {
+    cancel: CancellationToken,
+    committing: std::cell::Cell<bool>,
+}
+
+impl Step {
+    fn commit(&self) -> &CancellationToken {
+        self.committing.set(true);
+        &self.cancel
+    }
+}
+
+impl Batch {
+    async fn open(
+        shard: &dyn DeviceShard, conversation: &ConversationId, device: &DeviceId, port: &RpcPort,
+    ) -> Result<Self, RpcError> {
+        // Capture the session before the first await, not after a gate opens.
+        let interrupted = Box::pin(shard.devices().session(device).interrupted());
+        let record = shard.owned_conversation(conversation).await.map_err(|error| RpcError::Failed(error.to_string()))?;
+        let open = shard.conversations().slot(&record.id).transfers.open()
+            .map_err(|_| RpcError::Failed(Refusal::Busy.to_string()))?;
+        open.bind(device).map_err(|_| RpcError::Failed(Refusal::Busy.to_string()))?;
+        Ok(Self { open, cancel: port.cancellation(), interrupted, stopped: None })
+    }
+
+    /// Poll cancellation before the operation itself. A separate watcher
+    /// could run after a grant that was already waiting to be sent.
+    async fn run<T>(&mut self, operation: impl AsyncFnOnce(&Step) -> T) -> Option<T> {
+        if self.stopped.is_some() { return None }
+        let step = Step::default();
+        let work = operation(&step);
+        tokio::pin!(work);
+        let status = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => 130,
+            () = self.open.ended.cancelled() => 1,
+            () = &mut self.interrupted => 1,
+            result = &mut work => return Some(result),
+        };
+        self.stopped = Some(status);
+        step.cancel.cancel();
+        if step.committing.get() { Some(work.await) } else { None }
+    }
+
+    async fn report<'a>(
+        self,
+        port: RpcPort,
+        printed: String,
+        failed: bool,
+        json: bool,
+        completed: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Result<u8, RpcError> {
+        let status = self.stopped.unwrap_or(u8::from(failed));
+        // Stopping an RPC closes stdout. A failed --json command also
+        // withholds its captured stdout, even if the pipe is still open.
+        let diagnostics = self.cancel.is_cancelled() || (json && status != 0);
+        drop(self);
+        if diagnostics {
+            for (id, path) in completed {
+                port.stderr(format!("Completed {id}: {path}\n")).await?;
+            }
+        } else {
+            port.stdout(printed).await?;
+        }
+        Ok(status)
+    }
+}
+
+/// Only for an invocation already running on this device, under `Batch`.
+/// A disconnect during admission can require another admission. Once the
+/// operation starts, only its own original request can recover.
+async fn with_invoking_device<T>(
+    shard: &dyn DeviceShard,
+    conversation: &ConversationId,
+    device: &DeviceId,
+    cancel: &CancellationToken,
+    operation: impl AsyncFnOnce(&ConversationDevice) -> T,
+) -> Result<T, DeviceAccessError> {
+    loop {
+        shard.devices().until_online(device).await;
+        match shard.admit_device(conversation, Some(device), Waits::request(cancel)).await {
+            Ok(admitted) if admitted.device.device.online() => return Ok(operation(&admitted.device).await),
+            Ok(_) => continue,
+            Err(DeviceAccessError::Device(error)) if error.kind == DeviceErrorKind::Offline
+                && !shard.devices().connected(device) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn download(
     shard: Rc<dyn DeviceShard>,
     call: Call<DownloadArgs>,
@@ -179,14 +283,14 @@ async fn download(
     let conversation = conversation_of(&invocation)?;
     let device = DeviceId::try_from(invocation.device.as_str())
         .map_err(|_| RpcError::Failed(format!("{}: names no device", invocation.device)))?;
+    let mut batch = Batch::open(&*shard, &conversation, &device, &port).await?;
     let directory = args.dir.as_deref().unwrap_or(".");
     let mut written = Vec::new();
     let mut failed = false;
     for id in args.id {
-        let fetched = tokio::select! {
-            fetched = fetch(&*shard, &conversation, &device, &invocation.cwd, directory, &id) => fetched,
-            () = port.cancelled() => return Ok(130),
-        };
+        let Some(fetched) = batch.run(async |step| {
+            fetch(&*shard, &conversation, &device, &invocation.cwd, directory, &id, step).await
+        }).await else { break };
         match fetched {
             Ok(name) => written.push(DownloadedAttachment {
                 path: if directory == "." { name } else { format!("{}/{name}", directory.trim_end_matches(['/', '\\'])) },
@@ -210,8 +314,8 @@ async fn download(
         }
         table.render()
     };
-    port.stdout(printed).await?;
-    Ok(u8::from(failed))
+    batch.report(port, printed, failed, invocation.json,
+        written.iter().map(|item| (item.id.as_str(), item.path.as_str()))).await
 }
 
 /// Writes the conversation's attachment `id` into `directory`, beside `cwd`,
@@ -224,6 +328,7 @@ async fn fetch(
     cwd: &str,
     directory: &str,
     id: &str,
+    step: &Step,
 ) -> Result<String, String> {
     let resolved = |outcome: &'static str| {
         tracing::info!(
@@ -258,35 +363,33 @@ async fn fetch(
     let options = WriteOptions {
         exists: WhenExists::Rename,
     };
-    // The admission waits only as long as the call: a stopped call drops it.
-    shard
-        .with_device(conversation, Some(device), &CancellationToken::new(), async |admitted| {
-            let paths = admitted.device.identity().paths;
-            let directory = paths.resolve(cwd, directory);
-            let path = paths.join(&directory, &row.name);
-            let name = admitted.device
-                .download_stream(&path, size, stream, row.blob.as_str().to_owned(), options)
-                .await?;
-            // Keep the file admission through the write: deletion waits for
-            // it before removing the database. A hint never fails a download.
-            let copy = AttachmentSource { device: device.clone(), path: paths.join(&directory, &name) };
-            let saved = shard.conversation_db(conversation).call(move |connection| {
-                let transaction = connection.transaction()?;
-                let added = row.source.as_ref() != Some(&copy)
-                    && conversation_attachments::remember_copy(&transaction, &row.blob, &copy)?;
-                transaction.commit()?;
-                Ok(added)
-            }).await;
-            match saved {
-                Ok(true) => shard.summary_changed(conversation),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(event = "attachment.copy_not_saved", %error, "could not record the downloaded copy"),
-            }
-            Ok::<_, DeviceError>(name)
-        })
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.message)
+    with_invoking_device(shard, conversation, device, &step.cancel, async |admitted| {
+        let paths = admitted.device.identity().paths;
+        let directory = paths.resolve(cwd, directory);
+        let path = paths.join(&directory, &row.name);
+        let name = admitted.device
+            .download_stream(&path, size, stream, row.blob.as_str().to_owned(), options, Some(step.commit()))
+            .await?;
+        // Keep the file admission through the write: deletion waits for
+        // it before removing the database. A hint never fails a download.
+        let copy = AttachmentSource { device: device.clone(), path: paths.join(&directory, &name) };
+        let saved = shard.conversation_db(conversation).call(move |connection| {
+            let transaction = connection.transaction()?;
+            let added = row.source.as_ref() != Some(&copy)
+                && conversation_attachments::remember_copy(&transaction, &row.blob, &copy)?;
+            transaction.commit()?;
+            Ok(added)
+        }).await;
+        match saved {
+            Ok(true) => shard.summary_changed(conversation),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(event = "attachment.copy_not_saved", %error, "could not record the downloaded copy"),
+        }
+        Ok::<_, DeviceError>(name)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.message)
 }
 
 async fn upload(
@@ -301,13 +404,13 @@ async fn upload(
     // The node of the agent that runs the command, a side question's
     // included, is recorded as the files' uploader; none when the user runs it.
     let node = invocation.caller.as_ref().map(|caller| caller.node.clone());
+    let mut batch = Batch::open(&*shard, &conversation, &device, &port).await?;
     let mut uploaded = Vec::new();
     let mut failed = false;
     for path in args.path {
-        let stored = tokio::select! {
-            stored = store(&*shard, &conversation, &device, &invocation.cwd, node.clone(), &path, Purpose::Upload) => stored,
-            () = port.cancelled() => return Ok(130),
-        };
+        let Some(stored) = batch.run(async |step| {
+            store(&*shard, &conversation, &device, &invocation.cwd, node.clone(), &path, Purpose::Upload, step).await
+        }).await else { break };
         match stored {
             Ok(row) => uploaded.push(UploadedAttachment {
                 id: row.number.to_string(),
@@ -338,8 +441,8 @@ async fn upload(
         }
         table.render()
     };
-    port.stdout(printed).await?;
-    Ok(u8::from(failed))
+    batch.report(port, printed, failed, invocation.json,
+        uploaded.iter().map(|item| (item.id.as_str(), item.path.as_str()))).await
 }
 
 /// Why a file of the device is copied into the conversation, which decides how
@@ -437,13 +540,13 @@ async fn on_device<T>(
     conversation: &ConversationId,
     device: &DeviceId,
     purpose: Purpose,
+    cancel: &CancellationToken,
     operation: impl AsyncFnOnce(&ConversationDevice) -> T,
 ) -> Result<T, CopyError> {
-    let cancel = CancellationToken::new();
     match purpose {
-        Purpose::Upload => Ok(shard.with_device(conversation, Some(device), &cancel, operation).await?),
+        Purpose::Upload => Ok(with_invoking_device(shard, conversation, device, cancel, operation).await?),
         Purpose::Picture => shard
-            .look_at_reachable_device(conversation, device, &cancel, operation)
+            .look_at_reachable_device(conversation, device, cancel, operation)
             .await?
             .ok_or_else(|| {
                 CopyError::DeviceUnavailable("the conversation no longer works on the device the reply was written on".to_owned())
@@ -464,7 +567,7 @@ pub async fn copy_picture(
     node: NodeId,
     path: &str,
 ) -> Result<String, PictureFailure> {
-    let row = store(shard, conversation, device, cwd, Some(node), path, Purpose::Picture)
+    let row = store(shard, conversation, device, cwd, Some(node), path, Purpose::Picture, &Step::default())
         .await
         .map_err(|error| {
             tracing::warn!(event = "reply_picture.copy_failed", %conversation, %path, %error, "a picture of a reply was not copied");
@@ -488,10 +591,12 @@ async fn store(
     node: Option<NodeId>,
     path: &str,
     purpose: Purpose,
+    step: &Step,
 ) -> Result<AttachmentRow, CopyError> {
-    let hash = on_device(shard, conversation, device, purpose, async |admitted| {
+    let cancel = &step.cancel;
+    let hash = on_device(shard, conversation, device, purpose, cancel, async |admitted| {
         admitted.device
-            .hash_file_in(cwd, path, u64::MAX)
+            .hash_file_in(cwd, path, u64::MAX, purpose == Purpose::Upload)
             .await
     })
     .await??;
@@ -518,8 +623,9 @@ async fn store(
             // A copy of the same bytes under way is waited for, not made twice.
             let fetched = blobs
                 .fetch_once_stream(&sha256, Some(file_size), async |upload| {
-                    on_device(shard, conversation, device, purpose, async |admitted| {
-                        stream_pipe_into(&admitted.device, cwd, path, upload).await
+                    on_device(shard, conversation, device, purpose, cancel, async |admitted| {
+                        stream_pipe_into(&admitted.device, cwd, path, upload,
+                            (purpose == Purpose::Upload).then_some(ReadTransfer::Attachment)).await
                     })
                     .await?
                 })
@@ -570,6 +676,7 @@ async fn store(
         move || shard.summary_changed(&conversation)
     };
     let node_id = attachment.node.clone();
+    step.commit();
     let stored = commit(shard.tasks(), shard.conversation_db(conversation), attachment, Numbering::SameBytes, announce)
         .await
         .map_err(CopyError::Unreadable)?;
@@ -743,8 +850,9 @@ pub(crate) async fn stream_pipe_into(
     cwd: &str,
     path: &str,
     upload: &mut BlobUpload,
+    transfer: Option<ReadTransfer>,
 ) -> Result<(), CopyError> {
-    let mut opened = device.read_pipe_in(cwd, path, ByteRange::default()).await?;
+    let mut opened = device.read_pipe_in(cwd, path, ByteRange::default(), transfer).await?;
     while let Some(chunk) = opened.body.next().await {
         let bytes = chunk.map_err(|failure| DeviceError::interrupted(failure.to_string()))?;
         upload

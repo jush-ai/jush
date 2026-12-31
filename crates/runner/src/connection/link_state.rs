@@ -49,9 +49,13 @@ impl LinkState {
         &self.0.backlog
     }
 
+    pub fn number(&self) -> Option<u64> {
+        *self.0.number.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What the next hello says of the session it carries on.
     pub fn resume(&self) -> Option<Resume> {
-        let session = (*self.0.number.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let session = self.number()?;
         Some(Resume {
             session,
             received: self.session().received(),

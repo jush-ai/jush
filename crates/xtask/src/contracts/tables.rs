@@ -7,7 +7,7 @@
 
 use std::fmt::Write as _;
 
-use jush_runner_protocol::direct;
+use jush_runner_protocol::{direct, wire};
 use jush_shared_types::{
     ATTACHMENT_FILE_EXTENSIONS, CONTEXT_LIMIT_STEPS, HTML_SANDBOX, IDLE_COMPACTION_CONTEXT,
     IDLE_COMPACTION_CONTEXT_FLOOR, IMAGE_CONTENT_POLICY, PREVIEW_TYPES, VIDEO_FILE_EXTENSIONS,
@@ -260,6 +260,16 @@ pub fn module(header: &str) -> String {
             "TRANSFER_IDLE_MS",
             "How long a transfer waits without progress.",
             u64::try_from(direct::TRANSFER_IDLE.as_millis()).expect("a timeout fits"),
+        ),
+        (
+            "RECONNECT_FOR_MS",
+            "How long a disconnected end keeps a live transfer.",
+            u64::try_from(wire::RECONNECT_FOR.as_millis()).expect("a timeout fits"),
+        ),
+        (
+            "RECONNECT_PAUSE_MS",
+            "How long to wait before retrying a lost transfer connection.",
+            u64::try_from(wire::RECONNECT_PAUSE.as_millis()).expect("a timeout fits"),
         ),
         (
             "READ_BLOCK_BYTES",

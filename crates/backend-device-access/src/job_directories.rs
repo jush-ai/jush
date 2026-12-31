@@ -133,7 +133,7 @@ async fn read(
             } else {
                 blobs
                     .fetch_once_stream(&blob, Some(size), async |upload| {
-                        stream_pipe_into(device, root, &full, upload).await
+                        stream_pipe_into(device, root, &full, upload, None).await
                     })
                     .await
                     .map_err(|error| match error {

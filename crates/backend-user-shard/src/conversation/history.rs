@@ -1487,7 +1487,7 @@ async fn save<A>(
             }
             let written = admitted
                 .device
-                .download_stream(&path, size, stream, blob.as_str().to_owned(), options)
+                .download_stream(&path, size, stream, blob.as_str().to_owned(), options, None)
                 .await
                 .map_err(|error| error.message)?;
             Ok(identity.paths.join(&scratch, &written))

@@ -266,6 +266,7 @@ pub async fn serve(
     let inbound = crate::pairs::InboundPipes::default();
     let controls = Controls::default();
     let operations = DeviceOperations {
+        link: kept.link.clone(),
         controls: controls.clone(),
         forwards,
         pipes: inbound.clone(),
@@ -975,7 +976,12 @@ impl Owner<'_> {
             }
             Inbound::Sync { id } => self.volumes.sync(id)?,
             Inbound::ElevationRequest { id } => self.elevation_request(id)?,
-            Inbound::FsCancelRead { id } => self.device.cancel_read(&id),
+            Inbound::FileCancel { id } => self.kept.files(self.registered).cancel(&id),
+            Inbound::FilePublish { id, attempt } => self.kept.files(self.registered).publish(&id, attempt),
+            Inbound::FileCheck { id, attempt } => self.kept.files(self.registered).check(id, attempt)?,
+            message if message.transfer_id().is_some() => {
+                self.device.transfer(self.kept.files(self.registered), message)?;
+            }
             message if message.fs_request_id().is_some() => self.device.handle_filesystem(message)?,
             message if message.git_request_id().is_some() => self.device.handle_git(message)?,
             Inbound::FsSubscribe { .. } | Inbound::FsUnsubscribe { .. } | Inbound::FsRenew { .. } => {

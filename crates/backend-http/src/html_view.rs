@@ -34,7 +34,7 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use super::AppState;
 use super::body::JsonBody;
 use super::error::ApiError;
-use super::files::{conversation_id, download_answer, header};
+use super::files::{conversation_id, download_answer, header, open_download};
 use super::gate::{AuthUser, CurrentSession};
 use super::listener::Peer;
 
@@ -227,16 +227,7 @@ async fn answer(
             range: header(&headers, RANGE),
             if_none_match: header(&headers, IF_NONE_MATCH),
         };
-        let download = state
-            .shards
-            .of(&session.user.id)
-            .call(move |shard, cancel| async move {
-                shard
-                    .device_shard()
-                    .open_download(&conversation, None, request, &cancel)
-                    .await
-            })
-            .await??;
+        let download = open_download(&state, &session.user.id, &grant.session, conversation, None, request).await?;
         if !matches!(download, Download::NotAFile) {
             return download_answer(download, &peer, false, content_type(&place));
         }

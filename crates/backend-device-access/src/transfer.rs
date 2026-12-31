@@ -160,6 +160,7 @@ impl dyn DeviceShard + '_ {
         device: Option<&DeviceId>,
         request: DownloadRequest,
         cancel: &CancellationToken,
+        signed_out: impl Future<Output = ()> + 'static,
     ) -> Result<Download, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
@@ -168,7 +169,12 @@ impl dyn DeviceShard + '_ {
         let mut open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
         let ended = open.ended.clone();
         let waits = Waits::until_ended(cancel, &ended);
-        let admitted = self.admit_for(&record.id, device, waits, crate::access::Reach::Page).await?;
+        open.end_when(self, signed_out);
+        let reach = match &request.resume {
+            Some((source, _)) => crate::access::Reach::Continuation(source),
+            None => crate::access::Reach::Page,
+        };
+        let admitted = self.admit_for(&record.id, device, waits, reach).await?;
         bind_to(&open, &admitted)?;
         open.until(self, admitted.borrowed.as_ref())?;
         let request = request.from_home(&admitted.device);
@@ -196,17 +202,9 @@ impl dyn DeviceShard + '_ {
             offset: 0,
             length: Some(0),
         });
-        let opened = waits
-            .wait(async {
-                if let Some((id, proof)) = request.resume {
-                    return device.resume_read(id.as_str(), &path, read, proof).await;
-                }
-                match request.if_none_match.as_deref() {
-                    Some(held) => device.read_pipe_unless(&path, read, held).await,
-                    None => device.read_pipe(&path, read).await.map(ConditionalRead::Opened),
-                }
-            })
-            .await?;
+        let resume = request.resume.as_ref().map(|(id, proof)| (id.as_str(), proof.clone()));
+        let held = request.if_none_match.as_deref().filter(|_| resume.is_none());
+        let opened = waits.wait(device.read_transfer(&path, read, held, resume)).await?;
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) if error.code() == Some("EISDIR") => return Ok(Download::NotAFile),
@@ -256,7 +254,9 @@ impl dyn DeviceShard + '_ {
         // A part counted from the end, which the size decides, is read once
         // the size is known, of the version that size is of.
         if asked.map(|asked| asked.offset) != Some(range.offset) {
-            let part = waits.wait(device.read_pipe(&path, range)).await??;
+            let ConditionalRead::Opened(part) = waits.wait(device.read_transfer(&path, range, None, None)).await?? else {
+                return Ok(Download::Changed);
+            };
             if part.version != version || part.device != source || part.read_at.epoch != read_at.epoch {
                 return Ok(Download::Changed);
             }
@@ -456,7 +456,7 @@ pub struct OpenTransfer {
     set: Rc<TransferSet>,
     id: u64,
     pub ended: CancellationToken,
-    borrow_watch: Option<tokio_util::task::AbortOnDropHandle<()>>,
+    watches: Vec<tokio_util::task::AbortOnDropHandle<()>>,
 }
 
 /// A detach's hold that keeps new transfers and streams from reaching a
@@ -472,12 +472,16 @@ impl OpenTransfer {
     pub(crate) fn until(&mut self, shard: &dyn DeviceShard, borrowed: Option<&CancellationToken>) -> Result<(), Refusal> {
         let Some(borrowed) = borrowed.cloned() else { return Ok(()) };
         if borrowed.is_cancelled() { return Err(Refusal::NotAttached) }
+        self.end_when(shard, borrowed.cancelled_owned());
+        Ok(())
+    }
+
+    fn end_when(&mut self, shard: &dyn DeviceShard, stop: impl Future<Output = ()> + 'static) {
         let ended = self.ended.clone();
-        self.borrow_watch = Some(tokio_util::task::AbortOnDropHandle::new(shard.tasks().spawn_local(async move {
-            borrowed.cancelled().await;
+        self.watches.push(tokio_util::task::AbortOnDropHandle::new(shard.tasks().spawn_local(async move {
+            stop.await;
             ended.cancel();
         })));
-        Ok(())
     }
 
     /// Says which device the admitted transfer reaches, so a detach of it
@@ -544,7 +548,7 @@ impl TransferSet {
             set: self.clone(),
             id,
             ended,
-            borrow_watch: None,
+            watches: Vec::new(),
         })
     }
 

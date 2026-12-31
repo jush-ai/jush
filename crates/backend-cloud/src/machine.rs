@@ -380,6 +380,10 @@ impl Machine {
         }
     }
 
+    fn available(&self) -> bool {
+        self.is_running() && !self.stop_first.get() && self.transition().is_none()
+    }
+
     pub(crate) fn is_running(&self) -> bool {
         matches!(&*self.phase.borrow(), Phase::Running(_))
     }
@@ -546,6 +550,17 @@ impl dyn CloudShard {
         }
     }
 
+    /// Take an existing machine for a continuation. Losing its runner is
+    /// transient, but a stop or reset invalidates the original operation.
+    pub fn resume_cloud(&self, device: &DeviceRecord) -> Result<Option<CloudAdmission>, DeviceError> {
+        let Some(machine) = self.cloud().made(device) else { return Ok(None) };
+        if machine.available() && !self.devices().connected(&device.id)
+        {
+            return Err(DeviceError::offline("The Cloud runner is offline"));
+        }
+        Ok(self.admit_running(&machine))
+    }
+
     /// The admission of `machine` if it runs now, its runner connected and
     /// nothing changing it, taken without an await between the check and the
     /// lease, so that it wakes nothing and no stop slips between them; none
@@ -569,10 +584,7 @@ impl dyn CloudShard {
     /// Whether `machine` runs, its runner connected and nothing changing it,
     /// so that work it admits now wakes nothing.
     fn takes_work_now(&self, machine: &Machine) -> bool {
-        machine.is_running()
-            && !machine.stop_first.get()
-            && machine.transition().is_none()
-            && self.devices().connected(&machine.device.id)
+        machine.available() && self.devices().connected(&machine.device.id)
     }
 
     /// Makes the machine run, for an admission that holds a lease.

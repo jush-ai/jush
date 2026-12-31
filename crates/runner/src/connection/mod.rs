@@ -7,7 +7,7 @@
 //!
 //! What outlives a connection, the registration keeps ([`Kept`]), and each
 //! connection serves it while it lasts: the jobs with their execution contexts,
-//! the installed manifest and their commands' calls.
+//! the installed manifest, their commands' calls, and registered file transfers.
 //!
 //! The link's numbers outlive each connection ([`LinkState`]): a connection
 //! that replaces another carries on from the message the backend got to, and

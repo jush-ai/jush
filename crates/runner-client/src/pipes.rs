@@ -27,7 +27,10 @@
 //! record keeps the source's writer and the bytes it took ([`UploadHold`]), so
 //! a chunk whose connection broke goes again from there. A runner whose upload
 //! waits for its turn says so, and the pipe then waits for its source without
-//! its arrival window.
+//! its arrival window. An admitted file request is bounded by its session
+//! and its reader instead. Its offset, prefix receipt and writer move under
+//! one lock. A recovery HEAD fences the preceding request even if the old
+//! socket hasn't noticed the break yet.
 //!
 //! A pipe between two devices whose runners may talk directly, as its minter
 //! says ([`Pipe::may_go_direct`]), moves its bytes to their direct channel and
@@ -44,7 +47,6 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc, Mutex, OnceLock, PoisonError,
-        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -73,6 +75,9 @@ pub struct Pipes(Rc<Inner>);
 
 struct Inner {
     slots: RefCell<HashMap<Arc<str>, Slot>>,
+    /// A lost final HTTP response can be recovered without another writer.
+    receipts: RefCell<HashMap<Arc<str>, (String, u64)>>,
+    closing: CancellationToken,
     /// The files offered to the devices for download.
     offers: crate::offers::FileOffers,
     arrival: Duration,
@@ -142,6 +147,7 @@ enum End {
 #[derive(Clone, Copy)]
 enum Kind {
     Timed(Duration),
+    File(wire::ReadTransfer),
     CallInput(CallStreams),
     CallOutput(CallStreams),
 }
@@ -150,7 +156,7 @@ impl Kind {
     fn deadline(self) -> Option<Instant> {
         match self {
             Self::Timed(arrival) => Some(Instant::now() + arrival),
-            Self::CallInput(_) | Self::CallOutput(_) => None,
+            Self::File(_) | Self::CallInput(_) | Self::CallOutput(_) => None,
         }
     }
 
@@ -307,6 +313,8 @@ impl Pipes {
     pub fn new(arrival: Duration) -> Self {
         Self(Rc::new(Inner {
             slots: RefCell::default(),
+            receipts: RefCell::default(),
+            closing: CancellationToken::new(),
             offers: crate::offers::FileOffers::default(),
             arrival,
             tasks: TaskTracker::new(),
@@ -359,7 +367,7 @@ impl Pipes {
                 source_arrived: false,
                 source_queued: false,
                 sink_arrived: false,
-                upload: Arc::default(),
+                upload: Arc::new(UploadHold::new(matches!(kind, Kind::File(wire::ReadTransfer::Files)))),
                 sender: Some(sender),
                 receiver: Some(receiver),
                 route: PairRoute::Relay,
@@ -394,6 +402,10 @@ impl Pipes {
         self.mint(Some(device), None)
     }
 
+    pub(crate) fn file(&self, device: &str, transfer: wire::ReadTransfer) -> Pipe {
+        self.mint_pipe(Some(device), None, Kind::File(transfer))
+    }
+
     /// A pipe this process fills and `device`'s runner reads.
     pub fn to_device(&self, device: &str) -> Pipe {
         self.mint(None, Some(device))
@@ -415,7 +427,7 @@ impl Pipes {
     pub fn claim_source(&self, id: &str, device: &str) -> Result<DeviceSource, PipeRefusal> {
         let mut slots = self.0.slots.borrow_mut();
         let slot = slots.get_mut(id).ok_or(PipeRefusal::NotFound)?;
-        if slot.source != End::Device(device.into()) || !slot.core.is_open() {
+        if slot.source != End::Device(device.into()) || !slot.core.is_open() || matches!(slot.core.kind, Kind::File(_)) {
             return Err(PipeRefusal::NotFound);
         }
         let sender = slot.sender.take().ok_or(PipeRefusal::AlreadyConnected)?;
@@ -442,37 +454,72 @@ impl Pipes {
             return Err(ChunkRefusal::NotFound);
         }
         let hold = slot.upload.clone();
-        let taken = hold.taken.load(Ordering::Acquire);
-        if offset != taken {
-            return Err(ChunkRefusal::Offset(taken));
-        }
-        let writer = match slot.sender.take() {
-            Some(sender) => {
-                slot.source_arrived = true;
-                slot.update_deadline();
-                PipeWriter {
-                    sender: Some(sender),
-                    core: slot.core.clone(),
-                    abandoned: slot.source_gone(),
-                }
+        let replaced = CancellationToken::new();
+        let writer = {
+            // Check the offset and take the idle writer under one lock. The
+            // preceding HTTP task can return it on another thread.
+            let mut state = hold.lock();
+            let taken = state.taken;
+            if offset != taken {
+                return Err(ChunkRefusal::Offset(taken));
             }
-            // A chunk still sends: the next goes once it ended.
-            None => hold.take().ok_or(ChunkRefusal::Offset(taken))?,
+            let writer = match slot.sender.take() {
+                Some(sender) => {
+                    slot.source_arrived = true;
+                    slot.update_deadline();
+                    PipeWriter {
+                        sender: Some(sender), core: slot.core.clone(), abandoned: slot.source_gone(),
+                    }
+                }
+                None if matches!(state.source, UploadSource::Idle(_)) => {
+                    let UploadSource::Idle(writer) = std::mem::take(&mut state.source) else { unreachable!() };
+                    writer
+                }
+                None => return Err(ChunkRefusal::Offset(taken)),
+            };
+            state.source = UploadSource::Writing { replaced: replaced.clone(), released: CancellationToken::new() };
+            writer
         };
-        Ok(DeviceChunk {
-            writer: Some(writer),
-            hold,
-        })
+        Ok(DeviceChunk { writer: Some(writer), hold, replaced })
     }
 
-    /// The bytes of pipe `id` that `device`'s upload into it took.
-    pub fn taken_by(&self, id: &str, device: &str) -> Result<u64, PipeRefusal> {
-        let slots = self.0.slots.borrow();
-        let slot = slots.get(id).ok_or(PipeRefusal::NotFound)?;
-        if slot.source != End::Device(device.into()) || !slot.core.is_open() {
-            return Err(PipeRefusal::NotFound);
+    /// Fence the old request before reporting a position. A write that
+    /// already won its race with cancellation still owns those bytes.
+    pub async fn taken_by(&self, id: &str, device: &str) -> Result<UploadPosition, PipeRefusal> {
+        let (hold, core, released) = {
+            let slots = self.0.slots.borrow();
+            let Some(slot) = slots.get(id) else {
+                let receipts = self.0.receipts.borrow();
+                let (_, offset) = receipts.get(id).filter(|(source, _)| source == device).ok_or(PipeRefusal::NotFound)?;
+                return Ok(UploadPosition { offset: *offset, receipt: None, complete: Some(true) });
+            };
+            if slot.source != End::Device(device.into()) {
+                return Err(PipeRefusal::NotFound);
+            }
+            let released = match &slot.upload.lock().source {
+                UploadSource::Writing { replaced, released } => {
+                    replaced.cancel();
+                    Some(released.clone())
+                }
+                _ => None,
+            };
+            (slot.upload.clone(), slot.core.clone(), released)
+        };
+        if let Some(released) = released {
+            released.cancelled().await;
         }
-        Ok(slot.upload.taken.load(Ordering::Acquire))
+        let state = hold.lock();
+        let complete = match &*core.state.borrow() {
+            Outcome::Failed(_) => return Err(PipeRefusal::NotFound),
+            Outcome::Drained => Some(true),
+            Outcome::Open if matches!(state.source, UploadSource::Ended) => Some(false),
+            Outcome::Open => None,
+        };
+        Ok(UploadPosition {
+            offset: state.taken,
+            receipt: state.receipt.as_ref().map(wire::ReadReceipt::hash),
+            complete,
+        })
     }
 
     /// A device's report that its upload into pipe `id` waits for its turn:
@@ -557,13 +604,11 @@ impl Pipes {
         }
     }
 
-    /// Fails every pipe `device` is an end of: its runner went away.
+    /// Only connection-local pipes end with the socket.
     pub fn device_gone(&self, device: &str) {
         let party = End::Device(device.into());
         let reason = format!("device {device} disconnected");
         for slot in self.0.slots.borrow().values() {
-            // A call's pipes outlive the connection; its session's end and its
-            // own failures end them.
             if (slot.source == party || slot.sink == party) && matches!(slot.core.kind, Kind::Timed(_)) {
                 slot.core.fail(&reason);
             }
@@ -607,6 +652,7 @@ impl Pipes {
     /// each has let go of its record.
     pub async fn close(&self) {
         self.0.closed.set(true);
+        self.0.closing.cancel();
         let cores: Vec<_> = self
             .0
             .slots
@@ -698,8 +744,28 @@ async fn watch_arrival(
             },
         }
     }
-    if let Some(pipes) = pipes.upgrade() {
-        pipes.slots.borrow_mut().remove(&id);
+    if let Some(owner) = pipes.upgrade() {
+        let slot = owner.slots.borrow_mut().remove(&id);
+        if let Some(slot) = slot
+            && matches!(slot.core.kind, Kind::File(_)) && slot.core.failure().is_none()
+            && let End::Device(device) = slot.source
+        {
+            let state = slot.upload.lock();
+            if matches!(state.source, UploadSource::Ended) {
+                owner.receipts.borrow_mut().insert(id.clone(), (device, state.taken));
+                let weak = pipes.clone();
+                let closing = owner.closing.clone();
+                owner.tasks.spawn_local(async move {
+                    tokio::select! {
+                        () = closing.cancelled() => {}
+                        () = tokio::time::sleep(wire::RECONNECT_FOR) => {}
+                    }
+                    if let Some(owner) = weak.upgrade() {
+                        owner.receipts.borrow_mut().remove(&id);
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -752,7 +818,10 @@ impl Pipe {
                 receiver,
                 core: slot.core.clone(),
                 ended: false,
-                abandoned: Abandoned::Drain,
+                abandoned: match slot.core.kind {
+                    Kind::File(_) => Abandoned::Fail(Cow::Borrowed("the file reader left")),
+                    _ => Abandoned::Drain,
+                },
             })
         })
     }
@@ -842,6 +911,10 @@ impl Pipe {
     /// Resolves once the pipe is over: its sink drained it, or why it failed.
     pub fn done(&self) -> impl Future<Output = Result<(), PipeFailure>> + Send + 'static {
         self.core.done()
+    }
+
+    pub(crate) fn delivered(&self) -> bool {
+        matches!(*self.core.state.borrow(), Outcome::Drained)
     }
 
     /// Why the pipe failed, when it has.
@@ -1137,21 +1210,50 @@ impl SinkState {
     }
 }
 
-/// A device source's writer while no chunk of its upload sends, and the
-/// bytes its chunks took.
+/// A consistent answer to a recovery HEAD, including a final lost answer.
+pub struct UploadPosition {
+    pub offset: u64,
+    pub receipt: Option<jush_shared_types::BlobRef>,
+    /// Absent until the last PUT ends its writer, false while the reader
+    /// drains, true only after it took the end.
+    pub complete: Option<bool>,
+}
+
+struct UploadHold(Mutex<Progress>);
+
 #[derive(Default)]
-struct UploadHold {
-    writer: Mutex<Option<PipeWriter>>,
-    taken: AtomicU64,
+struct Progress {
+    source: UploadSource,
+    taken: u64,
+    receipt: Option<wire::ReadReceipt>,
+}
+
+#[derive(Default)]
+enum UploadSource {
+    #[default]
+    New,
+    Idle(PipeWriter),
+    Writing { replaced: CancellationToken, released: CancellationToken },
+    Ended,
+}
+
+impl Progress {
+    fn release(&mut self, next: UploadSource) {
+        if let UploadSource::Writing { released, .. } = std::mem::replace(&mut self.source, next) {
+            released.cancel();
+        }
+    }
 }
 
 impl UploadHold {
-    fn take(&self) -> Option<PipeWriter> {
-        self.writer.lock().unwrap_or_else(PoisonError::into_inner).take()
+    fn new(checked: bool) -> Self {
+        Self(Mutex::new(Progress {
+            receipt: checked.then(wire::ReadReceipt::default), ..Progress::default()
+        }))
     }
 
-    fn keep(&self, writer: PipeWriter) {
-        *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = Some(writer);
+    fn lock(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -1174,12 +1276,13 @@ pub enum ChunkEnd {
     /// Its request broke off: the upload goes on from the offset taken.
     Broken,
     /// The pipe is over: drained, or failed with why.
-    Over(Result<(), PipeFailure>),
+    Over(Result<u64, PipeFailure>),
 }
 
 /// A chunk of a device's upload, for the edge to feed. Dropped before its
 /// end, it leaves the writer for the next chunk.
 pub struct DeviceChunk {
+    replaced: CancellationToken,
     writer: Option<PipeWriter>,
     hold: Arc<UploadHold>,
 }
@@ -1195,12 +1298,14 @@ impl DeviceChunk {
         let Some(core) = self.writer.as_ref().map(|writer| writer.core.clone()) else {
             return ChunkEnd::Broken;
         };
+        let settled = |outcome: Result<(), PipeFailure>| ChunkEnd::Over(outcome.map(|()| self.hold.lock().taken));
         let over = core.done();
         tokio::pin!(body, over);
         loop {
             let chunk = tokio::select! {
                 biased;
-                outcome = &mut over => return ChunkEnd::Over(outcome),
+                () = self.replaced.cancelled() => return ChunkEnd::Broken,
+                outcome = &mut over => return settled(outcome),
                 chunk = body.next() => chunk,
             };
             let Some(writer) = self.writer.as_mut() else {
@@ -1208,21 +1313,31 @@ impl DeviceChunk {
             };
             match chunk {
                 Some(Ok(bytes)) => {
-                    let count = bytes.len() as u64;
-                    if writer.write(bytes).await.is_err() {
-                        return ChunkEnd::Over(core.done().await);
+                    tokio::select! {
+                        biased;
+                        () = self.replaced.cancelled() => return ChunkEnd::Broken,
+                        result = writer.write(bytes.clone()) => if result.is_err() {
+                            return settled(core.done().await);
+                        },
                     }
-                    self.hold.taken.fetch_add(count, Ordering::AcqRel);
+                    // No cancellation point between queue ownership and the
+                    // progress update. The edge hashes the actual accepted bytes.
+                    let mut state = self.hold.lock();
+                    if let Some(receipt) = &mut state.receipt {
+                        receipt.add(&bytes);
+                    }
+                    state.taken += bytes.len() as u64;
                 }
                 // Dropping the chunk leaves the writer for the next.
                 Some(Err(_)) => return ChunkEnd::Broken,
                 None if complete => {
                     if let Some(writer) = self.writer.take() {
+                        self.hold.lock().release(UploadSource::Ended);
                         writer.end();
                     }
-                    return ChunkEnd::Over(core.done().await);
+                    return settled(core.done().await);
                 }
-                None => return ChunkEnd::Taken(self.hold.taken.load(Ordering::Acquire)),
+                None => return ChunkEnd::Taken(self.hold.lock().taken),
             }
         }
     }
@@ -1232,7 +1347,7 @@ impl DeviceChunk {
 impl Drop for DeviceChunk {
     fn drop(&mut self) {
         if let Some(writer) = self.writer.take() {
-            self.hold.keep(writer);
+            self.hold.lock().release(UploadSource::Idle(writer));
         }
     }
 }

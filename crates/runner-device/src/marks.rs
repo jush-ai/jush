@@ -1,22 +1,24 @@
 //! An early veto on reopening a changed file, not a content proof.
 //! Take identity and change times from the handle, not the path. The
 //! stamp travels outside the device; don't disclose inode or volume IDs.
+//! A new session in the same process must reject an old page's receipt
+//! even if it still sees the same file.
 
 use std::{fs::File, io};
 
 use jush_shared_types::BlobRef;
 
 #[cfg(unix)]
-pub(super) fn stamp(file: &File) -> io::Result<BlobRef> {
+pub(super) fn stamp(file: &File, session: u64) -> io::Result<BlobRef> {
     use std::os::unix::fs::MetadataExt;
     let info = file.metadata()?;
-    let value = format!("{}:{}:{}:{}:{}:{}:{}:{}", crate::numbers::epoch(), info.dev(),
+    let value = format!("{session}:{}:{}:{}:{}:{}:{}:{}:{}", crate::numbers::epoch(), info.dev(),
         info.ino(), info.size(), info.ctime(), info.ctime_nsec(), info.mtime(), info.mtime_nsec());
     Ok(BlobRef::of(value.as_bytes()))
 }
 
 #[cfg(windows)]
-pub(super) fn stamp(file: &File) -> io::Result<BlobRef> {
+pub(super) fn stamp(file: &File, session: u64) -> io::Result<BlobRef> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
@@ -33,7 +35,7 @@ pub(super) fn stamp(file: &File) -> io::Result<BlobRef> {
             return Err(io::Error::last_os_error());
         }
     }
-    let value = format!("{}:{}:{:?}:{}:{}:{}", crate::numbers::epoch(), id.VolumeSerialNumber,
+    let value = format!("{session}:{}:{}:{:?}:{}:{}:{}", crate::numbers::epoch(), id.VolumeSerialNumber,
         id.FileId.Identifier, file.metadata()?.len(), info.ChangeTime, info.LastWriteTime);
     Ok(BlobRef::of(value.as_bytes()))
 }

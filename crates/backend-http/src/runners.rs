@@ -38,7 +38,7 @@ use jush_runner_protocol::release::{
 };
 use jush_runner_protocol::renamed;
 use jush_runner_protocol::values::DeviceToken;
-use jush_runner_protocol::wire::{LINK_FRAME_BYTES, UPLOAD_COMPLETE, UPLOAD_OFFSET};
+use jush_runner_protocol::wire::{LINK_FRAME_BYTES, UPLOAD_COMPLETE, UPLOAD_OFFSET, UPLOAD_RECEIPT};
 use jush_web_api_protocol::devices::DeviceKind;
 use futures_util::StreamExt as _;
 use tracing::Instrument as _;
@@ -187,7 +187,11 @@ pub(super) async fn put(
         let Some(offset) = offset.to_str().ok().and_then(|offset| offset.parse::<u64>().ok()) else {
             return (StatusCode::BAD_REQUEST, "the upload's offset is not a number").into_response();
         };
-        let complete = headers.get(UPLOAD_COMPLETE).is_some_and(|complete| complete == "?1");
+        let complete = match headers.get(UPLOAD_COMPLETE).map(|value| value.as_bytes()) {
+            Some(b"?0") => false,
+            Some(b"?1") => true,
+            _ => return (StatusCode::BAD_REQUEST, "the upload needs a completion flag").into_response(),
+        };
         let chunk = match claim_chunk(&state, id, device, offset).await {
             Ok(chunk) => chunk,
             Err(refusal) => return *refusal,
@@ -196,7 +200,9 @@ pub(super) async fn put(
             ChunkEnd::Taken(taken) => (StatusCode::NO_CONTENT, [(UPLOAD_OFFSET, taken.to_string())]).into_response(),
             // Nobody reads the answer of a request that broke off.
             ChunkEnd::Broken => StatusCode::BAD_REQUEST.into_response(),
-            ChunkEnd::Over(Ok(())) => (StatusCode::OK, "drained").into_response(),
+            ChunkEnd::Over(Ok(taken)) => (StatusCode::OK, [
+                (UPLOAD_OFFSET, taken.to_string()), (UPLOAD_COMPLETE, "?1".to_owned()),
+            ]).into_response(),
             ChunkEnd::Over(Err(failure)) => (StatusCode::CONFLICT, failure.reason().to_owned()).into_response(),
         };
     }
@@ -355,11 +361,22 @@ pub(super) async fn head(
         .shards
         .of(&owner)
         .call_while_closing(move |shard, _| async move {
-            shard.pipes().taken_by(&id, device.id.as_str())
+            shard.pipes().taken_by(&id, device.id.as_str()).await
         })
         .await;
     match taken {
-        Ok(Ok(taken)) => (StatusCode::NO_CONTENT, [(UPLOAD_OFFSET, taken.to_string())]).into_response(),
+        Ok(Ok(taken)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(UPLOAD_OFFSET, taken.offset.into());
+            if let Some(hash) = taken.receipt {
+                headers.insert(UPLOAD_RECEIPT, hash.as_str().parse().expect("a hex digest is a header value"));
+            }
+            if let Some(complete) = taken.complete {
+                let flag = if complete { "?1" } else { "?0" };
+                headers.insert(UPLOAD_COMPLETE, axum::http::HeaderValue::from_static(flag));
+            }
+            (StatusCode::NO_CONTENT, headers).into_response()
+        }
         Ok(Err(refusal)) => refused(refusal),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }

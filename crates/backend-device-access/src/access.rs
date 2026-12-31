@@ -751,9 +751,12 @@ impl<'a> Waits<'a> {
 
 /// Only a request from the user's page can borrow a private descendant's device.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reach {
+pub(crate) enum Reach<'a> {
     Work,
     Page,
+    /// A verified read may come back to the same device, but may not
+    /// start or recover a machine just to check the old stamp.
+    Continuation(&'a DeviceId),
 }
 
 /// The device an operation reaches, before any Cloud admission.
@@ -898,7 +901,7 @@ impl dyn DeviceShard + '_ {
         id: &ConversationId,
         device: Option<&DeviceId>,
         waits: Waits<'_>,
-        reach: Reach,
+        reach: Reach<'_>,
     ) -> Result<Admitted, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
@@ -913,7 +916,18 @@ impl dyn DeviceShard + '_ {
             if let Some(reason) = waiting.as_ref().and_then(HeldWait::failed) {
                 return Err(DeviceError::new(DeviceErrorKind::Unavailable, reason).into());
             }
-            let mut selected = self.select_device(&record.id, device, true, waits, reach).await?;
+            let continuation = matches!(reach, Reach::Continuation(_));
+            let mut selected = self.select_device(&record.id, device, !continuation, waits, reach).await?;
+            if let Reach::Continuation(previous) = reach {
+                if previous != &selected.device.id {
+                    return Err(Refusal::NotAttached.into());
+                }
+                if selected.device.kind == DeviceKind::Managed {
+                    cloud = Some(self.cloud_shard().resume_cloud(&selected.device)?.ok_or(Refusal::Stopped)?);
+                } else if !self.devices().connected(previous) {
+                    return Err(self.offline(&selected.device).into());
+                }
+            }
             // A read of a Cloud conversation's directory makes it, once the
             // gate is let go (`with_unheld_device`).
             let unmade = (!waits.creates && matches!(selected.typed, Some(TypedDirectory::Cloud(_))))
@@ -1023,7 +1037,7 @@ impl dyn DeviceShard + '_ {
         device: Option<&DeviceId>,
         attention: Attention,
         cancel: &CancellationToken,
-        reach: Reach,
+        reach: Reach<'_>,
     ) -> Result<StreamAccess, DeviceAccessError> {
         let record = self.owned_conversation(id).await?;
         let slot = self.conversations().slot(&record.id);
@@ -1126,7 +1140,7 @@ impl dyn DeviceShard + '_ {
         device: Option<&DeviceId>,
         allocate: bool,
         waits: Waits<'_>,
-        reach: Reach,
+        reach: Reach<'_>,
     ) -> Result<Selected, DeviceAccessError> {
         let control = self.control();
         let record = self.owned_conversation(id).await?;
@@ -1146,7 +1160,7 @@ impl dyn DeviceShard + '_ {
                 match reached {
                     Some(reached) => Some(reached),
                     // Its owner is checked below, as every device's is.
-                    None if reach == Reach::Page => {
+                    None if matches!(reach, Reach::Page | Reach::Continuation(_)) => {
                         borrowed = Some(self.page_placement(&record, device).await?.ok_or(Refusal::NotAttached)?);
                         Some(ReachableDevice {
                             name: String::new(),

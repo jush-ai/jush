@@ -311,12 +311,46 @@ pub type Reporter = Box<dyn Fn(&Backlog) + Send + Sync>;
 
 #[derive(Default)]
 struct BacklogInner {
-    queue: std::sync::Mutex<VecDeque<super::Frame>>,
+    queue: std::sync::Mutex<Queue>,
     pushed: tokio::sync::Notify,
     reporter: std::sync::OnceLock<Reporter>,
 }
 
+#[derive(Default)]
+struct Queue {
+    frames: VecDeque<super::Frame>,
+    epoch: std::sync::Arc<()>,
+}
+
+/// A producer that belongs to one session. The epoch check and enqueue
+/// share the lock with `clear`: an old disk task finishing during hello
+/// can never put its reply into the replacement session.
+#[derive(Clone)]
+pub struct SessionSender {
+    backlog: Backlog,
+    epoch: std::sync::Arc<()>,
+}
+
+impl SessionSender {
+    pub fn push(&self, mut frame: super::Frame) -> bool {
+        let mut queue = self.backlog.0.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !std::sync::Arc::ptr_eq(&self.epoch, &queue.epoch) {
+            return false;
+        }
+        frame.2 = Carriage::Outlasting;
+        queue.frames.push_back(frame);
+        drop(queue);
+        self.backlog.0.pushed.notify_one();
+        true
+    }
+}
+
 impl Backlog {
+    pub fn sender(&self) -> SessionSender {
+        let queue = self.0.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        SessionSender { backlog: self.clone(), epoch: queue.epoch.clone() }
+    }
+
     /// Sets what [`Backlog::report`] runs, once for the backlog's life: a second
     /// reporter is dropped.
     pub fn set_reporter(&self, reporter: Reporter) {
@@ -337,7 +371,7 @@ impl Backlog {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(frame);
+            .frames.push_back(frame);
         self.0.pushed.notify_one();
     }
 
@@ -360,15 +394,12 @@ impl Backlog {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front()
+            .frames.pop_front()
     }
 
     /// Drops what waits: the messages of a session that ended.
     pub fn clear(&self) {
-        self.0
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        let mut queue = self.0.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *queue = Queue::default();
     }
 }

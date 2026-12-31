@@ -43,6 +43,25 @@ pub struct ControlGrant {
     pub unavailable: String,
 }
 
+/// The owner that can keep a read alive. An attachment has an expected
+/// whole hash. For Files the relay proves its delivered prefix instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadTransfer {
+    Attachment,
+    Files,
+}
+
+/// A check follows the original start on the ordered link. Completed
+/// requests have their answer ahead of `Missing` on that same session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileState {
+    Running,
+    Ready,
+    Missing,
+}
+
 /// A message from the backend to the runner.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, garde::Validate)]
 #[serde(
@@ -474,6 +493,7 @@ pub enum Inbound {
     #[serde(rename = "fs_readFile")]
     FsReadFile {
         id: String,
+        transfer: Option<ReadTransfer>,
         path: String,
         #[serde(
             default,
@@ -504,16 +524,18 @@ pub enum Inbound {
         proof: Option<crate::direct::ReadProof>,
         output: PipeRef,
     },
-    /// Stop a pending proof of `fs_readFile` on this connection. The read
-    /// still reports its own result and pipe end. A late cancel does nothing.
-    #[serde(rename = "fs_cancelRead")]
-    FsCancelRead { id: String },
+    /// Query an accepted file operation, never ask for another start.
+    FileCheck { id: String, attempt: u64 },
+    /// Only this connection can authorize publication of a prepared file.
+    FilePublish { id: String, attempt: u64 },
+    FileCancel { id: String },
     /// The file's size and SHA-256, and none of its bytes, so the backend
     /// can tell whether it holds them already; a file over `limit` bytes
     /// answers its size alone, before a byte is read (`crates/runner-device/src/files.rs`).
     #[serde(rename = "fs_hashFile")]
     FsHashFile {
         id: String,
+        transfer: bool,
         path: String,
         #[serde(
             default,
@@ -549,6 +571,7 @@ pub enum Inbound {
     #[serde(rename = "fs_downloadFile")]
     FsDownloadFile {
         id: String,
+        transfer: bool,
         path: String,
         #[serde(
             default,
@@ -1022,6 +1045,16 @@ pub enum Inbound {
 }
 
 impl Inbound {
+    /// Which file operations the initiating owner kept under this session.
+    pub fn transfer_id(&self) -> Option<&str> {
+        match self {
+            Self::FsReadFile { id, transfer: Some(_), .. }
+            | Self::FsHashFile { id, transfer: true, .. }
+            | Self::FsDownloadFile { id, transfer: true, .. } => Some(id),
+            _ => None,
+        }
+    }
+
     /// Whether the message is a stream of bytes someone wrote, which the
     /// backend writes behind every control message
     /// (`crates/runner-protocol/src/wire/mod.rs`): a command's or a process's
@@ -1056,7 +1089,8 @@ impl Inbound {
             | Self::Claimed { .. }
             | Self::Revoked { .. }
             | Self::Ping { .. } => Carriage::Connection,
-            Self::JobKill { .. }
+            Self::FileCancel { .. }
+            | Self::JobKill { .. }
             | Self::JobFollow { .. }
             | Self::JobRelease { .. }
             | Self::Manifest { .. }
@@ -1087,7 +1121,8 @@ impl Inbound {
             | Self::ArtifactLocation { .. }
             | Self::NumbersReserved { .. }
             | Self::FsReadFile { .. }
-            | Self::FsCancelRead { .. }
+            | Self::FileCheck { .. }
+            | Self::FilePublish { .. }
             | Self::FsHashFile { .. }
             | Self::FsWriteFile { .. }
             | Self::FsDownloadFile { .. }
@@ -1303,6 +1338,7 @@ pub enum Outbound {
         )]
         error: Option<String>,
     },
+    FileStatus { id: String, attempt: u64, state: FileState },
     FsOk(FsOk),
     /// A failed fs call; `code` is the errno-style code when there is one,
     /// and `readAt` the device's number as the runner received the call.
@@ -2961,6 +2997,7 @@ impl Outbound {
             | Self::JobMedium { .. }
             | Self::RpcCall { .. }
             | Self::RpcCancel { .. }
+            | Self::FileStatus { .. }
             | Self::PipeDone { .. }
             | Self::PipeQueued { .. }
             | Self::Worktrees { .. } => Carriage::Outlasting,
