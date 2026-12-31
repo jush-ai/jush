@@ -107,7 +107,7 @@ fn on_disk(path: &Path) -> Result<Reclaim, StorageError> {
     )?;
     connection.busy_timeout(Duration::ZERO)?;
     let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != schema::CONVERSATION.version() {
+    if !schema::CONVERSATION.opens_as_is(version) {
         return Ok(Reclaim::Done);
     }
     sqlite::reclaim(&connection, BATCH)

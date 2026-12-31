@@ -83,6 +83,8 @@ pub(crate) struct Shipped {
 
 /// What turns a database of one schema into one of the next.
 pub(crate) enum Migration {
+    /// The text changed, but both releases read and write the same format.
+    Unchanged,
     Sql(&'static str),
     /// A change SQL cannot express, such as re-encoding a stored value,
     /// which may read the blobs the database's values name.
@@ -165,10 +167,9 @@ impl DatabaseKind {
 /// (`crates/server/src/main.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaFit {
-    /// It records this build's schema and opens as it is.
+    /// It opens as it is, keeping its recorded version.
     Current,
-    /// It holds nothing yet or records a schema in the history: opening
-    /// gives it this build's schema.
+    /// It holds nothing yet or needs a migration to this build's schema.
     Migrates {
         /// The size after a checkpoint. The last committed pages may still
         /// be in the write-ahead log when an upgrade checks for room.
@@ -229,8 +230,16 @@ pub(crate) fn version_of(sql: &str) -> i32 {
 }
 
 impl Schema {
-    pub(crate) fn version(&self) -> i32 {
+    fn version(&self) -> i32 {
         version_of(self.sql)
+    }
+
+    /// Keep the recorded version until a change to the stored format needs
+    /// a snapshot. Otherwise a rollback couldn't open the unsaved database.
+    pub(crate) fn opens_as_is(&self, recorded: i32) -> bool {
+        recorded == self.version() || self.history.iter().rev()
+            .take_while(|step| matches!(step.migration, Migration::Unchanged))
+            .any(|step| version_of(step.sql) == recorded)
     }
 
     #[cfg(feature = "testing")]
@@ -302,7 +311,7 @@ impl Schema {
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let recorded: i32 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if recorded == self.version() {
+        if self.opens_as_is(recorded) {
             return Ok(());
         }
         if recorded == 0 && tables(&transaction)? == 0 {
@@ -328,6 +337,7 @@ impl Schema {
             .iter()
             .try_for_each(|shipped| {
                 match shipped.migration {
+                    Migration::Unchanged => Ok(()),
                     Migration::Sql(sql) => transaction.execute_batch(sql),
                     Migration::Code(migrate) => migrate(&transaction, blobs),
                     Migration::Reseal(migrate) => migrate(&transaction, seals),
@@ -365,7 +375,7 @@ impl Schema {
     /// Whether a database that records `recorded` opens as it is, or must be
     /// migrated by `apply` first; `None` for one this build cannot open.
     pub(crate) fn current(&self, recorded: i32) -> Option<bool> {
-        if recorded == self.version() {
+        if self.opens_as_is(recorded) {
             return Some(true);
         }
         self.migrations(recorded).map(|_| false)

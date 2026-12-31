@@ -83,6 +83,9 @@
 //!   written and tested on real upgrades long before a user depends on them.
 //!   The crate's test takes every step of each history to the current schema
 //!   and compares the result with a new database (`schema/mod.rs`).
+//! - When only the wording of a comment changes, mark the step `Unchanged`.
+//!   Until the next change to the stored format, either version opens without
+//!   a snapshot or a change to `user_version`.
 //! - A migration is SQL, or Rust where SQL cannot express the change, such as
 //!   re-encoding a stored value. It stands alone: it uses none of the types
 //!   and functions the rest of Jush serves with, which change after it
