@@ -6900,6 +6900,7 @@ dependencies = [
  "jush-shared-openh264",
  "jush-shared-recording-protocol",
  "openh264",
+ "self_cell",
  "serde",
  "serde_json",
  "thiserror 2.0.20",

@@ -28,10 +28,11 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
+    rc::Rc,
 };
 
-use ab_glyph::{Font as _, FontArc, GlyphId, PxScale, ScaleFont as _};
+use ab_glyph::{Font as _, FontRef, GlyphId, PxScale, ScaleFont as _};
 use tiny_skia::{FillRule, PathBuilder, PixmapMut, Transform};
 
 use crate::overlay::{blend, paint, rounded};
@@ -107,13 +108,28 @@ struct Layout {
     em: f32,
 }
 
+// The parsed faces of a collection borrow the same file, even when the
+// fallback for a later character selects a different face in it.
+self_cell::self_cell!(
+    struct Loaded {
+        owner: Rc<Vec<u8>>,
+        #[covariant]
+        dependent: FontRef,
+    }
+);
+
+type Files = HashMap<PathBuf, Rc<Vec<u8>>>;
+
 /// The notes of an export, with the fonts they loaded, and what they could
 /// not show.
 pub(crate) struct Caption {
-    fonts: Vec<FontArc>,
+    fonts: Vec<Loaded>,
+    files: Files,
     /// The system's fonts not loaded yet, for text and for emoji.
     unloaded: std::slice::Iter<'static, &'static str>,
     unloaded_emoji: std::slice::Iter<'static, &'static str>,
+    #[cfg(target_os = "linux")]
+    fallback: Option<Vec<Face>>,
     /// Whether the crate's own font, the last, is loaded.
     own: bool,
     /// Which font draws each character met, none for one no font has.
@@ -129,8 +145,11 @@ impl Caption {
     pub(crate) fn new() -> Self {
         Self {
             fonts: Vec::new(),
+            files: Files::new(),
             unloaded: SYSTEM.iter(),
             unloaded_emoji: EMOJI.iter(),
+            #[cfg(target_os = "linux")]
+            fallback: None,
             own: false,
             chosen: HashMap::new(),
             layouts: HashMap::new(),
@@ -287,7 +306,7 @@ impl Caption {
         }
         match self.font(character) {
             Some(index) => {
-                let font = &self.fonts[index];
+                let font = self.fonts[index].borrow_dependent();
                 let scaled = font.as_scaled(scale(font, size));
                 scaled.h_advance(font.glyph_id(character))
             }
@@ -301,10 +320,17 @@ impl Caption {
         if let Some(chosen) = self.chosen.get(&character) {
             return *chosen;
         }
-        let has = |font: &FontArc| font.glyph_id(character) != GlyphId(0);
+        let has = |loaded: &Loaded| {
+            let font = loaded.borrow_dependent();
+            let id = font.glyph_id(character);
+            // A color font may have a glyph but only layered paint, which
+            // neither the outline nor the PNG renderer can draw.
+            id != GlyphId(0) && (character.is_whitespace() || font.outline(id).is_some()
+                || picture(font, id, u16::MAX).is_some())
+        };
         let mut found = self.fonts.iter().position(has);
         while found.is_none() {
-            let Some(font) = self.load_next(pictograph(character)) else {
+            let Some(font) = self.load_next(character) else {
                 break;
             };
             self.fonts.push(font);
@@ -320,25 +346,40 @@ impl Caption {
     /// The next of the system's fonts there is, its emoji font first for a
     /// pictograph and last for another character, and then the crate's own:
     /// an emoji font is the largest by far.
-    fn load_next(&mut self, pictograph: bool) -> Option<FontArc> {
-        let (first, then) = match pictograph {
+    fn load_next(&mut self, character: char) -> Option<Loaded> {
+        let (first, then) = match pictograph(character) {
             true => (&mut self.unloaded_emoji, &mut self.unloaded),
             false => (&mut self.unloaded, &mut self.unloaded_emoji),
         };
-        if let Some(font) = first.chain(then).find_map(|path| load(Path::new(path))) {
+        if let Some(font) = first.chain(then).find_map(|path| load(&mut self.files, Path::new(path), 0)) {
             return Some(font);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let faces = self.fallback.get_or_insert_with(Face::installed);
+            while let Some(at) = faces.iter().position(|face| face.covers(character)) {
+                let face = faces.remove(at);
+                if let Some(font) = load(&mut self.files, &face.path, face.index) {
+                    return Some(font);
+                }
+            }
         }
         if std::mem::replace(&mut self.own, true) {
             return None;
         }
-        Some(FontArc::try_from_slice(crate::overlay::FONT).expect("the crate's font is a font"))
+        Some(Loaded::new(Rc::new(crate::overlay::FONT.to_vec()), |bytes| {
+            FontRef::try_from_slice(bytes).expect("the crate's font is a font")
+        }))
     }
 
     /// Draws `text` with its line's top at `y`, each character in the font
     /// that has it, a box for one no font has.
     fn text(&mut self, pixmap: &mut PixmapMut<'_>, text: &str, x: f32, y: f32, size: f32, color: [u8; 3]) {
         let ascent = match self.font('A').or_else(|| text.chars().find_map(|character| self.font(character))) {
-            Some(index) => self.fonts[index].as_scaled(scale(&self.fonts[index], size)).ascent(),
+            Some(index) => {
+                let font = self.fonts[index].borrow_dependent();
+                font.as_scaled(scale(font, size)).ascent()
+            }
             None => size * 0.8,
         };
         let baseline = y + (LINE * size - size * 1.2) / 2.0 + ascent;
@@ -346,14 +387,14 @@ impl Caption {
         for character in text.chars().filter(|character| !ignorable(*character)) {
             match self.font(character) {
                 Some(index) => {
-                    let font = self.fonts[index].clone();
-                    let px = scale(&font, size);
+                    let font = self.fonts[index].borrow_dependent();
+                    let px = scale(font, size);
                     let id = font.glyph_id(character);
                     let glyph = id.with_scale_and_position(px, ab_glyph::point(caret, baseline));
                     let advance = font.as_scaled(px).h_advance(id);
                     // A color font's emoji has an empty outline beside its
                     // picture.
-                    if !draw_picture(pixmap, &font, id, caret, baseline, size)
+                    if !draw_picture(pixmap, font, id, caret, baseline, size)
                         && let Some(outline) = font.outline_glyph(glyph)
                     {
                         blend(pixmap, &outline, color, 1.0);
@@ -395,15 +436,14 @@ fn ignorable(character: char) -> bool {
     matches!(u32::from(character), 0x200B..=0x200F | 0x2060..=0x2064 | 0xFE00..=0xFE0F | 0xE0100..=0xE01EF)
 }
 
+fn picture<'a>(font: &'a FontRef<'_>, id: GlyphId, size: u16) -> Option<ab_glyph::v2::GlyphImage<'a>> {
+    font.glyph_raster_image2(id, size).filter(|image| matches!(image.format, ab_glyph::GlyphImageFormat::Png))
+}
+
 /// Draws the picture a color font gives for `id`, such as an emoji, an em
 /// high on the line of `baseline` at `x`; whether it has one.
-fn draw_picture(pixmap: &mut PixmapMut<'_>, font: &FontArc, id: GlyphId, x: f32, baseline: f32, size: f32) -> bool {
-    let Some(picture) = font.glyph_raster_image2(id, size.ceil() as u16) else {
-        return false;
-    };
-    if !matches!(picture.format, ab_glyph::GlyphImageFormat::Png) {
-        return false;
-    }
+fn draw_picture(pixmap: &mut PixmapMut<'_>, font: &FontRef<'_>, id: GlyphId, x: f32, baseline: f32, size: f32) -> bool {
+    let Some(picture) = picture(font, id, size.ceil() as u16) else { return false };
     let Ok(decoded) = image::load_from_memory_with_format(picture.data, image::ImageFormat::Png) else {
         return false;
     };
@@ -448,18 +488,64 @@ fn box_width(size: f32) -> f32 {
 }
 
 /// The scale that makes one em of `font` `size` pixels, whatever its units.
-fn scale(font: &FontArc, size: f32) -> PxScale {
+fn scale(font: &FontRef<'_>, size: f32) -> PxScale {
     font.pt_to_px_scale(size * 72.0 / 96.0).unwrap_or(PxScale::from(size))
 }
 
-fn load(path: &Path) -> Option<FontArc> {
-    let bytes = std::fs::read(path).ok()?;
-    match ab_glyph::FontVec::try_from_vec_and_index(bytes, 0) {
-        Ok(font) => Some(FontArc::new(font)),
+fn load(files: &mut Files, path: &Path, index: u32) -> Option<Loaded> {
+    let bytes = match files.entry(path.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(Rc::new(std::fs::read(path).ok()?)),
+    };
+    match Loaded::try_new(bytes.clone(), |data| FontRef::try_from_slice_and_index(data, index)) {
+        Ok(font) => Some(font),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "a system font did not load, so notes are drawn without it");
             None
         }
+    }
+}
+
+/// Linux distributions and users install fonts outside the usual paths.
+/// Ask Fontconfig once per export, only on a miss. Read its coverage first:
+/// an unsupported character must not load every font into memory.
+#[cfg(target_os = "linux")]
+struct Face {
+    path: PathBuf,
+    index: u32,
+    coverage: Vec<std::ops::RangeInclusive<u32>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Face {
+    fn installed() -> Vec<Self> {
+        // Sorting with pruning would discard an outline font if a color
+        // font claimed the same characters but had no renderable glyphs.
+        let Ok(list) = std::process::Command::new("fc-match")
+            .args(["--all", "--format", "%{file}\t%{index}\t%{charset}\n", "sans-serif"])
+            .output()
+        else { return Vec::new() };
+        if !list.status.success() { return Vec::new() }
+        let mut seen = BTreeSet::new();
+        let listing = String::from_utf8_lossy(&list.stdout);
+        listing.lines().filter_map(|line| {
+            let mut fields = line.rsplitn(3, '\t');
+            let charset = fields.next()?;
+            // FreeType packs the named variation above the collection
+            // index. The outline parser takes just the face number.
+            let index = fields.next()?.parse::<u32>().ok()? & 0xffff;
+            let path = Path::new(fields.next()?);
+            if !path.is_absolute() || !seen.insert((path, index)) { return None }
+            let coverage = charset.split_ascii_whitespace().filter_map(|range| {
+                let (low, high) = range.split_once('-').unwrap_or((range, range));
+                Some(u32::from_str_radix(low, 16).ok()?..=u32::from_str_radix(high, 16).ok()?)
+            }).collect();
+            Some(Self { path: path.to_owned(), index, coverage })
+        }).collect()
+    }
+
+    fn covers(&self, character: char) -> bool {
+        self.coverage.iter().any(|range| range.contains(&u32::from(character)))
     }
 }
 

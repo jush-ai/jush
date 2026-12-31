@@ -20,6 +20,7 @@ jush-shared-recording-protocol = { path = "../shared-recording-protocol" }
 ab_glyph = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 openh264 = { version = "0.9", default-features = false, features = ["libloading"] }
+self_cell = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
