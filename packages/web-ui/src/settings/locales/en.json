@@ -482,6 +482,7 @@
       "restartKeywords": "restart,update,continue",
       "retryKeywords": "usage limit,quota,reset",
       "shareLocalTimeKeywords": "time zone,timezone,date,clock,privacy",
+      "compactionKeywords": "compaction,compact,context,summary,history",
       "compactIdleKeywords": "compaction,compact,prompt cache,idle,summary",
       "idleLifetimeKeywords": "prompt cache,lifetime,TTL",
       "idleContextKeywords": "context,tokens,threshold,minimum"

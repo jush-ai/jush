@@ -6,7 +6,7 @@ use jush_conversation_lane_protocol::{
     AgentCost, AgentEntry, BlockVersions, CacheChart, ConversationAttachment, Failures, Refusal, ReplyBlockFacts,
     RequestOutput, SendMessage, ShellStatus, TurnSpeed, Version,
 };
-use jush_shared_types::{Block, BlockId, CommandId, InstructionEntry, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, WorkflowChoice};
+use jush_shared_types::{Block, BlockId, CommandId, CompactionMethod, InstructionEntry, MAX_SAFE_INTEGER, NodeId, Nullable, Timestamp, WorkflowChoice};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::rust::{double_option, unwrap_or_skip};
@@ -270,6 +270,11 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<ModelSettings>")]
     pub model: Option<ModelSettings>,
+    /// Null while the conversation follows the user's default.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(with = "Nullable<CompactionMethod>")]
+    #[garde(skip)]
+    pub compaction_method: Option<CompactionMethod>,
     /// The conversation's Workflow menu choice
     /// (`crates/backend-user-shard/src/conversation/workflows.rs`), kept as its
     /// model is.
@@ -1071,6 +1076,11 @@ pub struct ConversationPatch {
     #[schemars(with = "Option<String>")]
     #[garde(length(chars, min = 1))]
     pub service_tier_id: Option<Option<String>>,
+    /// Null restores the user's default for the next compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[schemars(with = "Option<CompactionMethod>")]
+    #[garde(skip)]
+    pub compaction_method: Option<Option<CompactionMethod>>,
     /// The conversation's Workflow menu choice, from its next spawn on.
     #[serde(
         default,
@@ -1111,6 +1121,7 @@ pub enum PatchField {
     Model,
     ThinkingEffort,
     ServiceTierId,
+    CompactionMethod,
     Workflow,
     Target,
 }

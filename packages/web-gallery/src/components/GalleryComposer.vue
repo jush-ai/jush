@@ -51,7 +51,7 @@ import { demoProviders, usageAt } from '../fixtures/catalog'
 import { composerModels, setGalleryContextLimit, withContextLimits } from '../fixtures/context-limits'
 import { productWould } from '../product-would'
 import type { SendWay, SendWhileRunning } from '@jush-ai/web-ui/agent/send-way'
-import { galleryMessages } from '../fixtures/send-while-running'
+import { galleryMessages, useGalleryCompaction } from '../fixtures/send-while-running'
 import { demoInstructions, demoOpenInstruction } from '../fixtures/instructions'
 import type { SentMessage, RecallComposer } from '../turn-flow'
 import { createGalleryRemoteFileDevices } from '../fixtures/files'
@@ -216,6 +216,7 @@ function moveDevice(choice: DeviceChoice) {
 }
 /** Counts the drafts shown from outside, here the restored ones. */
 const shown = ref(0)
+const compaction = useGalleryCompaction()
 /** Compact from the meter's card: the specimen's own conversation, or a toast when it has none. */
 function compact() {
   if (props.onCompact) {
@@ -785,7 +786,7 @@ onBeforeUnmount(() => {
 <template>
   <SessionComposer
     ref="composer"
-    v-bind="composerProps"
+    v-bind="{ ...composerProps, ...compaction }"
     v-model:draft="draft"
     :send-while-running="props.sendWhileRunning ?? galleryMessages.sendWhileRunning"
     :message-edit="messageEdit"

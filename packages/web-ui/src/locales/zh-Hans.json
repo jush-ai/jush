@@ -47,8 +47,15 @@
       "context": "上下文",
       "shareLocalTime": "共享本地时间",
       "shareLocalTimeDescription": "告诉智能体当前日期、时间和你的时区，并将它的浏览器设为你的时区。",
+      "compaction": {
+        "label": "压缩方式",
+        "description": "让智能体生成摘要，或清空上下文后自行读取原始对话。可以为单个对话另选压缩方式。",
+        "summary": "生成摘要",
+        "history": "读取历史",
+        "default": "跟随默认（{method}）"
+      },
       "compactIdle": "压缩闲置对话",
-      "compactIdleDescription": "长对话的提示缓存即将过期前，先为它生成摘要，这样你的下一条消息就不必重新发送全部内容。",
+      "compactIdleDescription": "长对话的提示缓存即将过期时，先压缩上下文，这样你的下一条消息就不必重新发送全部内容。",
       "idleLifetime": "最短缓存有效期",
       "idleLifetimeDescription": "只压缩供应商缓存保留时间不短于此值的对话。",
       "idleContext": "最小上下文长度",

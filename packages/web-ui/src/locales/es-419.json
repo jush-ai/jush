@@ -47,8 +47,15 @@
       "context": "Contexto",
       "shareLocalTime": "Compartir tu hora local",
       "shareLocalTimeDescription": "Le indica al agente la fecha, la hora y tu zona horaria, y configura su navegador con tu zona horaria.",
+      "compaction": {
+        "label": "Compactación",
+        "description": "Elige si el agente escribe un resumen o empieza de cero y lee el chat original. Puedes elegir otro método en cada chat.",
+        "summary": "Resumir",
+        "history": "Leer historial",
+        "default": "Predeterminada ({method})"
+      },
       "compactIdle": "Compactar chats inactivos",
-      "compactIdleDescription": "Poco antes de que venza la caché del prompt de un chat largo, lo resume para que tu próximo mensaje no vuelva a enviarlo completo.",
+      "compactIdleDescription": "Poco antes de que venza la caché del prompt de un chat largo, lo compacta para que tu próximo mensaje no vuelva a enviarlo completo.",
       "idleLifetime": "Duración mínima de la caché",
       "idleLifetimeDescription": "Solo se compactan los chats cuyo proveedor conserva la caché al menos este tiempo.",
       "idleContext": "Tamaño mínimo del contexto",

@@ -100,6 +100,7 @@ pub fn protocol() -> Vec<Root> {
         receives::<core::QuotaSnapshot>(),
         receives::<core::WireApi>(),
         receives::<core::PreviewType>(),
+        receives::<core::CompactionMethod>(),
         receives::<core::ContextLimitStep>(),
         receives::<core::ConversationBoard>(),
         sends::<api::attachments::BlobPreview>(),

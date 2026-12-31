@@ -47,8 +47,15 @@
       "context": "Contexte",
       "shareLocalTime": "Partager votre heure locale",
       "shareLocalTimeDescription": "Indique à l’agent la date, l’heure et votre fuseau horaire, et règle son navigateur sur votre fuseau horaire.",
+      "compaction": {
+        "label": "Compactage",
+        "description": "Choisissez si l’agent rédige un résumé ou repart de zéro et relit la conversation d’origine. Vous pouvez choisir une autre méthode pour chaque conversation.",
+        "summary": "Résumer",
+        "history": "Lire l’historique",
+        "default": "Par défaut ({method})"
+      },
       "compactIdle": "Compacter les conversations inactives",
-      "compactIdleDescription": "Peu avant l’expiration du cache de prompt d’une longue conversation, la résume pour que votre prochain message ne la renvoie pas en entier.",
+      "compactIdleDescription": "Compacte une longue conversation juste avant l’expiration du cache de prompt pour que votre prochain message ne la renvoie pas en entier.",
       "idleLifetime": "Durée de vie minimale du cache",
       "idleLifetimeDescription": "Seules les conversations dont le fournisseur conserve le cache au moins aussi longtemps sont compactées.",
       "idleContext": "Taille minimale du contexte",

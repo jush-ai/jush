@@ -482,6 +482,7 @@
       "restartKeywords": "重启,更新,继续",
       "retryKeywords": "用量限制,额度,重置",
       "shareLocalTimeKeywords": "时区,日期,时钟,隐私",
+      "compactionKeywords": "压缩,上下文,摘要,历史,对话记录",
       "compactIdleKeywords": "压缩,提示缓存,闲置,摘要",
       "idleLifetimeKeywords": "提示缓存,有效期,TTL",
       "idleContextKeywords": "上下文,长度,token,阈值,门槛"

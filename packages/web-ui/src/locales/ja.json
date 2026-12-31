@@ -47,8 +47,15 @@
       "context": "コンテキスト",
       "shareLocalTime": "現地時刻を共有",
       "shareLocalTimeDescription": "エージェントに日付、時刻、タイムゾーンを伝え、エージェントのブラウザもそのタイムゾーンに設定します。",
+      "compaction": {
+        "label": "圧縮方法",
+        "description": "エージェントが要約を作成するか、コンテキストをクリアして元の会話を読み直すかを選びます。会話ごとに別の方法を選べます。",
+        "summary": "要約する",
+        "history": "履歴を読む",
+        "default": "デフォルト（{method}）"
+      },
       "compactIdle": "アイドル状態の会話を圧縮",
-      "compactIdleDescription": "長い会話のプロンプトキャッシュが期限切れになる直前に会話を要約し、次のメッセージで全体を再送信せずに済むようにします。",
+      "compactIdleDescription": "長い会話のプロンプトキャッシュが期限切れになる直前に会話を圧縮し、次のメッセージで全体を再送信せずに済むようにします。",
       "idleLifetime": "キャッシュの最短保持期間",
       "idleLifetimeDescription": "プロバイダーがキャッシュをこの期間以上保持する会話だけを圧縮します。",
       "idleContext": "最小コンテキストサイズ",

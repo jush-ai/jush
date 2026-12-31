@@ -4,7 +4,7 @@ import { takeComposerFocus } from './composer-focus'
 import { t as shared } from '../locales/text'
 import { computed, inject, ref, useSlots, watch } from 'vue'
 import { isFocusedElementEditable, useElementSize } from '@vueuse/core'
-import type { ContextUsage, InstructionEntry } from '@jush-ai/protocol'
+import type { CompactionMethod, ContextUsage, InstructionEntry } from '@jush-ai/protocol'
 import { ArrowUp, File as FileIcon, HardDrive, NotebookPen, Paperclip, Pencil, RotateCcw, Save, Square, X } from '@lucide/vue'
 import type { ModelInfo, ProviderInfo } from '../transport/protocol'
 import { appOverlayStore } from '../overlay/appOverlay'
@@ -29,7 +29,7 @@ import SavedEntry from './SavedEntry.vue'
 import SavedList from './SavedList.vue'
 import { asksSaveForLater, saveForLaterKeys, type SavedRow } from './saved'
 import ContextUsageIndicator from './ContextUsageIndicator.vue'
-import { compactAfterTurn, type UsageLimits } from './context-usage'
+import { compactAfterTurn, type CompactionChoice, type UsageLimits } from './context-usage'
 import type { CostShown } from './context-cost'
 import ModelSelector from './ModelSelector.vue'
 import WorkflowMenu from './WorkflowMenu.vue'
@@ -115,6 +115,7 @@ const props = withDefaults(
     modelSettings?: ModelSettings | null
     /** How full the next request is, as the backend reports it. */
     usage?: ContextUsage | null
+    compaction?: CompactionChoice
     /**
      * The unfinished turn failed for its size, so the context card offers
      * Compact at any share.
@@ -216,6 +217,7 @@ const emit = defineEmits<{
    * Keep the message, its files included, for later, and empty the composer.
    */
   saveForLater: []
+  changeCompactionMethod: [method: CompactionMethod | null]
   compact: []
   clear: []
   /** Opens where an instructions entry of the context card is written. */
@@ -897,6 +899,8 @@ function changeDraft(markdown: string, attachments: MessageCapsule[]): void {
           </div>
           <ContextUsageIndicator
             :usage="usage"
+            :compaction="compaction"
+            @change-compaction-method="emit('changeCompactionMethod', $event)"
             :size-refused="sizeRefused"
             :is-compacting="compacting"
             :unavailable-reason="compactUnavailable"

@@ -16,7 +16,7 @@ use jush_agent_transcript::TextBudget;
 use jush_provider_common::{RequestLimits, ResultPart, ToolDefinition};
 use jush_shared_gates::{GateLease, Reservation};
 use jush_shared_types::{
-    BlockId, CapabilityRecord, CommandId, CommandReport, InstructionEntry, ModelSelection, NodeId,
+    BlockId, CapabilityRecord, CommandId, CommandReport, CompactionMethod, InstructionEntry, ModelSelection, NodeId,
     ShellToolView, ToolView, TurnId,
 };
 use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
@@ -123,6 +123,11 @@ pub trait SessionRuntime {
     /// window, output limit, thinking capabilities and file types, while the
     /// thinking and tier stay `model`'s.
     fn current_model<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, ModelSelection>;
+
+    /// Resolve at the start of a pass so a running turn follows a changed choice.
+    fn compaction_method(&self) -> LocalBoxFuture<'_, Result<CompactionMethod, String>> {
+        Box::pin(async { Ok(CompactionMethod::default()) })
+    }
 
     /// The window the session's token thresholds use for `model`: the model's
     /// context window, or the limit the user set on it

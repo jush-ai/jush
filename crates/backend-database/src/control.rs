@@ -869,7 +869,7 @@ fn pending_challenge(
     }))
 }
 
-fn saved_preferences(connection: &Connection, user: &UserId) -> Result<Preferences, StorageError> {
+pub(super) fn saved_preferences(connection: &Connection, user: &UserId) -> Result<Preferences, StorageError> {
     let saved: Option<String> = connection
         .query_row(
             "SELECT preferences FROM user_preferences WHERE user_id = ?1",

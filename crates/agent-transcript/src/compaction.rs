@@ -1,13 +1,11 @@
 //! What a compaction pass reads of the blocks.
 //!
-//! It reads two things: the window it summarizes, which ends where the content
-//! of a request the vendor answered ends, and the user's own messages it keeps
-//! beside the summary, each as text that names the message it came from. Each
-//! is a pure reading of the blocks: the window weighed by the token estimates
-//! of the request the pass serves, the kept messages by the text the model
-//! reads of them, as `jush_shared_types::choose_kept` chooses them.
+//! A summary pass weighs the window and chooses the user's messages to keep
+//! beside the summary. A history pass instead points to the last exchange,
+//! without copying it into the next request. Both keep unanswered input.
 
-use jush_shared_types::{Block, KeptMessage, ModelSelection, choose_kept, comments_content};
+use jush_agent_store::{Kind, SessionStore, StoreError};
+use jush_shared_types::{Block, CompactionHistory, KeptMessage, ModelSelection, choose_kept, comments_content, is_blank, text_tokens};
 
 use super::{
     cuts_context,
@@ -16,6 +14,90 @@ use super::{
     replay::RequestView,
     replay_start,
 };
+
+/// What replaces the omitted prefix in replay.
+pub enum Compaction {
+    Summary { text: String, kept: Vec<KeptMessage> },
+    History(CompactionHistory),
+}
+
+impl Compaction {
+    pub fn summary_tokens(&self) -> u64 {
+        match self {
+            Self::Summary { text, .. } => text_tokens(text),
+            Self::History(_) => 0,
+        }
+    }
+}
+
+pub(crate) fn history_note(history: CompactionHistory) -> String {
+    format!("Context was compacted without a summary. Before continuing, read `jush conversation history read {history}` for the task and recent work. If paged, check the end of the range too. Use `search` for earlier messages and `open` for details.")
+}
+
+/// Where a history pass cuts, in absolute positions, and the exchange the
+/// agent can look up. `blocks` starts at `first` in the transcript.
+pub async fn history_cut(
+    blocks: &[Block],
+    first: usize,
+    store: &dyn SessionStore,
+) -> Result<Option<(usize, CompactionHistory)>, StoreError> {
+    let start = replay_start(blocks);
+    let window = &blocks[start..];
+    let base = first + start;
+    let Some(cut) = history_end(window) else { return Ok(None) };
+    let omitted = &window[..cut];
+    // A kept tool step may still be last when another pass is requested.
+    // Do not pile up notes without having an exchange to replace.
+    let readable = omitted.iter().position(|block| match block {
+        Block::CompactionBoundary(boundary) => boundary.history.is_none(),
+        Block::Text(text) => !is_blank(&text.text),
+        Block::User(_) | Block::Steer(_) | Block::AgentMessage(_)
+        | Block::ToolCall(_) | Block::Wakeup(_) => true,
+        _ => false,
+    });
+    let Some(readable) = readable else { return Ok(None) };
+    let from = if let Some(user) = omitted.iter().rposition(|block| Kind::User.holds(block)) {
+        (base + user) as u64
+    } else if let Some(Block::CompactionBoundary(boundary)) = omitted.first() {
+        if let Some(range) = boundary.history {
+            range.from
+        } else {
+            // A summary can keep a steer but not its request, or no words at
+            // all. Locate the request in the saved prefix without reading it.
+            let user = store.last_of(Kind::User, base).await?.unwrap_or(0);
+            let after_clear = store.last_of(Kind::Clear, base).await?.map_or(0, |at| at + 1);
+            user.max(after_clear) as u64
+        }
+    } else {
+        (base + readable) as u64
+    };
+    Ok(Some((base + cut, CompactionHistory { from, through: (base + cut - 1) as u64 })))
+}
+
+/// A fork ends at the completed text itself, before its response record.
+/// Input after either kind of end still awaits an answer.
+fn history_end(window: &[Block]) -> Option<usize> {
+    let end = window.iter().rposition(|block| {
+        Kind::Response.holds(block) || Kind::CompletedText.holds(block)
+    });
+    let Some(end) = end else {
+        // With no answer, only a previous summary can be left out.
+        return matches!(window.first(), Some(Block::CompactionBoundary(b)) if b.history.is_none()).then_some(1);
+    };
+    // Tools finish after the response was recorded. Only the next request
+    // can have read their results. Keep the step whole.
+    let answer = answer_start(&window[..end]);
+    if window[answer..end].iter().any(|block| Kind::ToolCall.holds(block)) {
+        Some(answer)
+    } else {
+        Some(end + 1)
+    }
+}
+
+/// The run of answer blocks immediately before a response.
+fn answer_start(before: &[Block]) -> usize {
+    before.iter().rposition(|block| !is_answer(block)).map_or(0, |index| index + 1)
+}
 
 /// What the model reads first of a `compaction_boundary`, before the
 /// messages it kept and its summary.
@@ -159,10 +241,7 @@ fn answered_requests(blocks: &[Block]) -> Vec<(usize, &ModelSelection)> {
         let Block::Response(response) = block else {
             continue;
         };
-        let end = blocks[floor..index]
-            .iter()
-            .rposition(|block| !is_answer(block))
-            .map_or(floor, |before| floor + before + 1);
+        let end = floor + answer_start(&blocks[floor..index]);
         if answered.last().map(|(last, _)| *last) != Some(end) {
             answered.push((end, &response.model));
         }

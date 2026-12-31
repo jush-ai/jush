@@ -1,12 +1,19 @@
 import type { Ref } from 'vue'
 import type { ShownError } from '../infra/errors'
 import { useLocalStorage } from '@vueuse/core'
-import type { ContextRowKind, ContextUsage } from '@jush-ai/protocol'
+import type { CompactionMethod, ContextRowKind, ContextUsage } from '@jush-ai/protocol'
 import type { SettingsQuotaWindow } from '../settings/types'
 import { pageLanguage } from '../i18n/text'
 import { formatPercent } from '../ui/percent'
 import { formatTokens } from '../ui/token-count'
 import { t } from './locales/text'
+
+/** The choice shown in a conversation's context card, not a provider or model setting. */
+export interface CompactionChoice {
+  method: CompactionMethod | null
+  defaultMethod: CompactionMethod
+  saving?: boolean
+}
 
 /**
  * How full the context is, from 0 to 1 of its window, full at most; null
@@ -184,8 +191,7 @@ export interface ContextCardParts {
 /**
  * What the context card shows: the context part while its usage and its
  * window are known, or while it compacts, and the usage limits when the
- * account has them. With neither there is no indicator, as for a new
- * conversation on an API key.
+ * account has them. A conversation can also have a compaction menu alone.
  */
 export function contextCardParts(usage: ContextUsage | null, limits: UsageLimits | null, compacting: boolean): ContextCardParts {
   return { context: compacting || usage?.window != null, limits: limits != null }

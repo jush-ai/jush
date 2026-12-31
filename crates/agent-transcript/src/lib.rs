@@ -20,7 +20,7 @@ mod reports;
 pub mod testing;
 
 pub use compaction::{
-    COMPACTION_NOTE, CompactionWindow, answered_ends, compaction_window, kept_messages,
+    COMPACTION_NOTE, Compaction, CompactionWindow, answered_ends, compaction_window, history_cut, kept_messages,
     summary_text,
 };
 pub use cut::{
@@ -35,7 +35,7 @@ pub use journal::{DirtyRows, PatchBatch};
 pub use log::{AskedEnd, PendingCall, RequestTimes, TranscriptLog, kept};
 pub use replay::{
     AudioEviction, REPLAY_CHARS, ReasoningWindow, Replay, ReplayedBlock, RequestView, TextBudget,
-    bound_text, has_audio, reasoning_window, replay, tool_input, uncached_audio_blobs,
+    agent_message_origin, bound_text, has_audio, reasoning_window, replay, tool_input, uncached_audio_blobs,
 };
 pub use reply_markdown::{PicturePlace, has_scheme, markdown_options, named_pictures, picture_place};
 pub use reports::{duration, labelled_output, report_text, reports_text};

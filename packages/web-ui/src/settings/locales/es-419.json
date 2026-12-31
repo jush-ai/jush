@@ -482,6 +482,7 @@
       "restartKeywords": "reiniciar,actualización,continuar",
       "retryKeywords": "límite de uso,cuota,restablecer",
       "shareLocalTimeKeywords": "zona horaria,fecha,reloj,privacidad",
+      "compactionKeywords": "compactación,compactar,contexto,resumen,historial",
       "compactIdleKeywords": "compactación,compactar,caché del prompt,inactivo,resumen",
       "idleLifetimeKeywords": "caché del prompt,duración,TTL",
       "idleContextKeywords": "contexto,tokens,umbral,mínimo"

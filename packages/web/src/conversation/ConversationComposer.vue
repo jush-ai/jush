@@ -186,6 +186,18 @@ const execution = keptComputed(() => executionFor(props.conversation))
  * the record.
  */
 const record = computed(() => props.conversation.metadata.shown.value)
+// Compact travels on the conversation lane, not the settings write's HTTP
+// connection. It must not overtake the choice shown in the same card.
+const compaction = computed(() => {
+  const saved = props.conversation.metadata.read.value
+  if (!record.value || !saved || props.conversation.archived) return undefined
+  const method = record.value.compactionMethod
+  return {
+    method,
+    defaultMethod: preferences.compactionMethod,
+    saving: saved.compactionMethod !== method || (method === null && preferences.savingCompactionMethod),
+  }
+})
 const workflowList = useConversationWorkflows(() => props.conversation)
 /**
  * The record's choice, with the changes on their way; a new conversation's
@@ -405,6 +417,8 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       :models="resources.models"
       :model-settings="conversation.model"
       :usage="conversation.contextUsage"
+      :compaction="compaction"
+      @change-compaction-method="store.changeCompactionMethod(conversation, $event)"
       :size-refused="sizeRefused"
       :nothing-to-clear="clearDone"
       :instructions="instructions"

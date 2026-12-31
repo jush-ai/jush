@@ -1834,8 +1834,8 @@ pub struct ErrorDevice {
     pub name: String,
 }
 
-/// Compaction's summary of the history before it, inserted where the kept
-/// history begins.
+/// Where replay resumes after a compaction, with a summary or a reference to
+/// the original exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CompactionBoundaryBlock {
@@ -1857,6 +1857,12 @@ pub struct CompactionBoundaryBlock {
     pub request: Option<BlockId>,
     #[garde(dive)]
     pub model: ModelSelection,
+    /// With a history reference there is no summary and no copied text. The
+    /// counts and empty fields still have the shape older pages understand.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "crate::CompactionHistory")]
+    #[garde(dive)]
+    pub history: Option<crate::CompactionHistory>,
     #[garde(skip)]
     pub summary: String,
     #[garde(range(max = MAX_SAFE_INTEGER))]

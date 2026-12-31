@@ -16,7 +16,7 @@
 //! in and compared without case, so an id another conversation holds in any
 //! spelling is taken.
 
-use jush_shared_types::{ModelSelection, Timestamp, WorkflowChoice};
+use jush_shared_types::{CompactionMethod, ModelSelection, Timestamp, WorkflowChoice};
 use jush_web_api_protocol::conversations::{ConversationTarget, ModelChoice};
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, ProjectId, UserId, WorkspaceId};
 use jush_web_api_protocol::projects::PoolMemberSummary;
@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::StorageError;
 use super::columns::{decode, instant, json, to_json, workflow_choice, workflow_columns};
-use super::control::ControlService;
+use super::control::{ControlService, saved_preferences};
 use super::devices::CLOUD_NAME;
 use super::selection::{Selected, Selection, Unselectable, Worktree, execution_target, select};
 use super::projects::ProjectRecord;
@@ -87,6 +87,8 @@ pub struct ConversationRecord {
     /// The conversation's model selection; none until its first model is
     /// chosen.
     pub model: Option<ModelSelection>,
+    /// None follows the user's default; the choice is not part of the model.
+    pub compaction_method: Option<CompactionMethod>,
     /// Its Workflow menu choice (`crates/backend-user-shard/src/conversation/workflows.rs`).
     pub workflow: WorkflowChoice,
     pub created_at: Timestamp,
@@ -263,6 +265,7 @@ pub enum RecordChange {
     Pinned(bool),
     /// The conversation's new model selection.
     Model(ModelSelection),
+    CompactionMethod(Option<CompactionMethod>),
     /// The conversation's new Workflow menu choice.
     Workflow(WorkflowChoice),
     /// A device of the user's attached; one attached already stays as it is.
@@ -391,7 +394,7 @@ const CONVERSATION_COLUMNS: &str = concat!(
      conversations.read_revision, conversations.unread_revision, conversations.unread_failed, conversations.notified,
      conversations.target_kind, conversations.target_device_id, conversations.target_path,
      conversations.target_project_id, conversations.target_worktree_name, conversations.target_worktree_path,
-     conversations.context_version, conversations.model, conversations.workflow_kind,
+     conversations.context_version, conversations.model, conversations.compaction_method, conversations.workflow_kind,
      conversations.workflow_id, conversations.workflow_worktree, conversations.created_at,
      conversations.updated_at, conversations.devices_revision,
      COALESCE((SELECT revision FROM conversation_drafts WHERE conversation_id = conversations.id), 0) AS draft_revision,
@@ -572,6 +575,25 @@ impl ControlService {
     ) -> Result<Option<ConversationRecord>, StorageError> {
         self.call(move |connection, _| conversation_by_id(connection, &id))
             .await
+    }
+
+    /// Resolve both scopes in one control read, only when a pass starts.
+    pub async fn compaction_method(
+        &self,
+        user: UserId,
+        id: ConversationId,
+    ) -> Result<CompactionMethod, StorageError> {
+        self.call(move |connection, _| {
+            let selected = connection.query_row(
+                "SELECT compaction_method FROM conversations WHERE id = ?1 AND user_id = ?2",
+                params![id.as_str(), user.as_str()],
+                |row| row.get(0),
+            )?;
+            match compaction_choice(selected)? {
+                Some(method) => Ok(method),
+                None => Ok(saved_preferences(connection, &user)?.compaction_method.unwrap_or_default()),
+            }
+        }).await
     }
 
     /// The conversation's latest target switch with the execution-context
@@ -964,6 +986,10 @@ impl ControlService {
                     "UPDATE conversations SET model = ?2 WHERE id = ?1",
                     params![id.as_str(), to_json(model)],
                 )?,
+                RecordChange::CompactionMethod(method) => transaction.execute(
+                    "UPDATE conversations SET compaction_method = ?2 WHERE id = ?1",
+                    params![id.as_str(), method.map(|choice| choice.to_string())],
+                )?,
                 RecordChange::Workflow(choice) => {
                     let (kind, workflow, worktree) = workflow_columns(choice);
                     transaction.execute(
@@ -1240,6 +1266,10 @@ pub(crate) fn conversation_workspace(
         .transpose()
 }
 
+fn compaction_choice(value: Option<String>) -> Result<Option<CompactionMethod>, StorageError> {
+    value.map(|text| decode("conversations", "compaction_method", text.parse())).transpose()
+}
+
 pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, StorageError> {
     const TABLE: &str = "conversations";
     let model: Option<String> = row.get("model")?;
@@ -1285,6 +1315,7 @@ pub(crate) fn conversation_row(row: &Row<'_>) -> Result<ConversationRecord, Stor
             u64::try_from(row.get::<_, i64>("context_version")?),
         )?,
         model,
+        compaction_method: compaction_choice(row.get("compaction_method")?)?,
         workflow: workflow_row(row)?,
         created_at: instant(row, TABLE, "created_at")?,
         updated_at: instant(row, TABLE, "updated_at")?,

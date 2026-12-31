@@ -521,6 +521,11 @@ pub fn replay(request: &RequestView) -> Replay {
                     });
                 }
             }
+            Block::CompactionBoundary(boundary) if let Some(range) = boundary.history => {
+                items.push(InferenceItem::UserMessage {
+                    content: vec![UserPart::Text(super::compaction::history_note(range))],
+                });
+            }
             // The note, each message it kept as a user message of its own,
             // oldest first, then the summary.
             Block::CompactionBoundary(boundary) => {
@@ -1743,7 +1748,18 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
         outcome,
     };
     let json = serde_json::to_string(&envelope).expect("an agent message serializes to JSON");
-    let origin = match (&message.sender, &message.event) {
+    [
+        agent_message_origin(message).as_str(),
+        "Use this information to continue your work; no separate acknowledgement is required.",
+        &json,
+    ]
+    .join("\n")
+}
+
+/// How to interpret the sender, including how a reply reaches it. A history
+/// read needs the same delivery instructions as the original message.
+pub fn agent_message_origin(message: &AgentMessage) -> String {
+    match (&message.sender, &message.event) {
         (Some(sender), AgentMessageEvent::Completion { .. }) if sender.conversation.is_some() => {
             "Another conversation of the user, where this agent sent a message that asked to wake it: how the work the message started there ended, with its last answer, or why it never will.".to_owned()
         }
@@ -1763,13 +1779,7 @@ pub fn agent_message_envelope(message: &AgentMessage) -> String {
         }
         (None, AgentMessageEvent::Plugin { plugin, .. }) => format!("A notice from Jush\u{2019}s {plugin} plugin."),
         (None, _) => "The user\u{2019}s decision on a permission request of this conversation.".to_owned(),
-    };
-    [
-        origin.as_str(),
-        "Use this information to continue your work; no separate acknowledgement is required.",
-        &json,
-    ]
-    .join("\n")
+    }
 }
 
 /// The line before a message from the subagent `sender` of another

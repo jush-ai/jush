@@ -35,6 +35,7 @@ export interface LanguageWriting {
   glossary: readonly (readonly [string, string, string?])[]
 }
 
+const compactionMethods = 'Mail and ChatGPT offer to summarize, while Safari calls the record itself history. Use verbs for both choices: it is the agent that reads, not a link for the user to open.'
 const commandKind = 'Finder names the result of a conversion. Claude Code and VS Code call work that continues in a terminal background work. Name both destinations: neither command starts a new process.'
 const saveConfirmation = 'Excel distinguishes a lost confirmation from a failed save. Use Stop and Restart as elsewhere. Name the conversation because the reader may have switched to another one.'
 
@@ -133,6 +134,7 @@ const SIMPLIFIED: LanguageWriting = {
     ['Context', '上下文', 'ChatGPT; Apple’s 情境 is a Focus mode'],
     ['Context window', '上下文窗口', 'ChatGPT, Codex'],
     ['Compaction', '压缩', 'ChatGPT; 紧凑 is a density'],
+    ['Summarize / Read History', '生成摘要 / 读取历史', compactionMethods],
     ['Equivalent API price', '按 API 计价', 'Says what the figure is, the price the vendor’s API would charge; a literal 等价 API 价格 makes the reader translate it back'],
     ['Cache hit rate, Cache miss', '缓存命中率、缓存未命中', 'Alibaba Cloud and Volcano Engine’s prompt-cache pages, and every CDN console'],
     ['1H, 1D, All (the cost’s range)', '1 小时、1 天、全部', 'Apple’s Stocks on the Mac writes 1 天 (1D) … 全部 (ALL) in its range selector, and its chosen range applies to every symbol as ours applies to every conversation; the hour takes the same number and unit, 1 小时, as Chrome’s and Google Cloud’s time ranges write it without their leading 过去'],
@@ -329,6 +331,7 @@ const TRADITIONAL: LanguageWriting = {
     ['Context', '上下文', 'ChatGPT. Apple’s 內容 is Content'],
     ['Context window', '上下文視窗', 'ChatGPT'],
     ['Compaction', '壓縮', 'No product has the word; ChatGPT’s 精簡 is a density setting'],
+    ['Summarize / Read History', '產生摘要 / 讀取記錄', compactionMethods],
     ['Equivalent API price', '依 API 計價', 'As Simplified Chinese: the price the vendor’s API would charge, in words read at once'],
     ['Cache hit rate, Cache miss', '快取命中率、快取未命中', 'Microsoft and AWS Taiwan documentation; 快取 as Apple and Microsoft say cache'],
     ['1H, 1D, All (the cost’s range)', '1 小時、1 天、全部', 'Apple’s Stocks on the Mac writes 1 天 (1D) and 1 週; its last range, 完整記錄 (ALL), is too long for a mini switch, so 全部 stands for it, as Chrome’s time range does; the hour takes the same number and unit'],
@@ -523,6 +526,7 @@ const JAPANESE: LanguageWriting = {
     ['Context', 'コンテキスト', 'ChatGPT; Apple’s コンテクスト is rarer'],
     ['Context window', 'コンテキストウィンドウ', 'The window is the model’s limit, not ChatGPT’s 画面'],
     ['Compaction', '圧縮', 'ChatGPT; not コンパクト'],
+    ['Summarize / Read History', '要約する / 履歴を読む', compactionMethods],
     ['Equivalent API price', 'API 換算価格', '換算 as a price converted to another basis; 相当価格 is rarer in pricing pages'],
     ['Cache hit rate, Cache miss', 'キャッシュヒット率、キャッシュミス', 'AWS and Google Cloud Japan, as developers say them'],
     ['1H, 1D, All (the cost’s range)', '1 時間、1 日、すべて', 'Apple’s Stocks on the Mac writes 「1日」, 「1週間」 … 「すべて」 (ALL) in its range selector; the hour takes the same number and unit, and the space between a number and its unit follows the rest of Jush’s Japanese'],
@@ -716,6 +720,7 @@ const KOREAN: LanguageWriting = {
     ['Context', '컨텍스트', 'ChatGPT, Apple, not 문맥'],
     ['Context window', '컨텍스트 길이', 'ChatGPT, not 컨텍스트 창'],
     ['Compaction', '압축', 'ChatGPT'],
+    ['Summarize / Read History', '요약하기 / 기록 읽기', compactionMethods],
     ['Equivalent API price', 'API 환산 가격', '환산 as a price converted to another basis, as Korean pricing pages say it'],
     ['Cache hit rate, Cache miss', '캐시 적중률, 캐시 미스', 'AWS and Microsoft Korea documentation'],
     ['1H, 1D, All (the cost’s range)', '1시간, 1일, 전체', 'Number and unit as Chrome’s and Google Cloud’s Korean time ranges write them, without their leading 지난; 전체 as macOS’s 전체 beside a part. Apple’s Korean Stocks guide was not found to compare'],
@@ -924,6 +929,7 @@ const GERMAN: LanguageWriting = {
     ['Context', 'Kontext', 'ChatGPT, VS Code'],
     ['Context window', 'Kontextfenster', 'OpenAI’s and Anthropic’s German pages'],
     ['Compaction', 'Komprimierung', 'The everyday word for making a thing smaller; Kompaktierung is not German'],
+    ['Summarize / Read History', 'Zusammenfassen / Verlauf lesen', compactionMethods],
     ['Equivalent API price', 'Entsprechender API-Preis', 'entsprechend as a price on another basis'],
     ['Cache hit rate, Cache miss', 'Cache-Trefferquote, Cache-Fehltreffer', 'Microsoft’s and AWS’s German documentation'],
     ['1H, 1D, All (the cost’s range)', '1 Std., 1 Tag, Alle', 'Duden’s abbreviation Std. for Stunde; Alle as beside a part'],
@@ -1131,6 +1137,7 @@ const SPANISH: LanguageWriting = {
     ['Context', 'contexto', 'ChatGPT'],
     ['Context window', 'ventana de contexto', 'OpenAI’s and Anthropic’s Spanish pages'],
     ['Compaction', 'compactación', 'As Codex’s compact'],
+    ['Summarize / Read History', 'Resumir / Leer historial', compactionMethods],
     ['Equivalent API price', 'Precio equivalente de la API', 'equivalente as a price on another basis'],
     ['Cache hit rate, Cache miss', 'tasa de aciertos de caché, fallo de caché', 'Microsoft’s and AWS’s Spanish documentation'],
     ['1H, 1D, All (the cost’s range)', '1 h, 1 d, Todo', 'The SI symbols of the units'],
@@ -1338,6 +1345,7 @@ const FRENCH: LanguageWriting = {
     ['Context', 'contexte', 'ChatGPT'],
     ['Context window', 'fenêtre de contexte', 'OpenAI’s and Anthropic’s French pages'],
     ['Compaction', 'compactage', 'The everyday word for packing a thing smaller'],
+    ['Summarize / Read History', 'Résumer / Lire l’historique', compactionMethods],
     ['Equivalent API price', 'Prix API équivalent', 'équivalent as a price on another basis'],
     ['Cache hit rate, Cache miss', 'taux de succès du cache, défaut de cache', 'Microsoft’s and AWS’s French documentation'],
     ['1H, 1D, All (the cost’s range)', '1 h, 1 j, Tout', 'The symbols h and j of French usage'],
@@ -1545,6 +1553,7 @@ const PORTUGUESE: LanguageWriting = {
     ['Context', 'contexto', 'ChatGPT'],
     ['Context window', 'janela de contexto', 'OpenAI’s and Anthropic’s Portuguese pages'],
     ['Compaction', 'compactação', 'As Codex’s compact'],
+    ['Summarize / Read History', 'Resumir / Ler histórico', compactionMethods],
     ['Equivalent API price', 'Preço equivalente da API', 'equivalente as a price on another basis'],
     ['Cache hit rate, Cache miss', 'taxa de acertos do cache, falha de cache', 'Microsoft’s and AWS’s Portuguese documentation'],
     ['1H, 1D, All (the cost’s range)', '1 h, 1 d, Tudo', 'The SI symbols of the units'],

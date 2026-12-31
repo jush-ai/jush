@@ -1,6 +1,6 @@
 //! `jush conversation history`: an agent finds and reads a transcript, its
 //! own, another agent's of its conversation, or an agent's of another
-//! conversation of the user, which keeps every block a compaction summarized,
+//! conversation of the user, which keeps every block after compaction,
 //! from the conversation's database.
 //!
 //! - `read` prints a range of blocks as plain text, each message and text whole
@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
 use std::rc::{Rc, Weak};
 
-use jush_agent_tools::duration;
+use jush_agent_transcript::{agent_message_origin, duration, reports_text};
 use jush_backend_database::search::{HistoryBound, HistoryQuery, SearchKind, occurrences, searchable_text};
 use jush_backend_database::running::{self, Standing};
 use jush_backend_database::tree::{self, Transcript};
@@ -39,7 +39,7 @@ use jush_device_interface::{
 };
 use jush_shared_types::{
     AgentMessageEvent, Block, CommandEnd, CommandId, DocumentSource, MediaSource, NodeId, ShellViewStatus, Timestamp,
-    ToolCallBlock, ToolView, UserContentBlock,
+    MessageComment, ToolCallBlock, ToolView, UserContentBlock, comments_content, is_blank,
     output::{self, Cell, Table},
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
@@ -69,13 +69,13 @@ const GROUP_SUMMARY: &str = "A transcript, which keeps every block, also what a 
 
 const SEARCH_SUMMARY: &str = "Find your messages, your user's or parent's messages and steers, incoming agent messages, subagent reports and notices, your texts and the titles of the commands you ran that hold every word, or any with --any; a word matches anywhere in a text, in any language, case aside. The newest come first, five to a page, each a row with its index, who wrote it, when and its text cut around the words, which are marked **like this**, between rows of the message before and after it; stderr names the page and the search of the next. Thinking, scripts and command output are not searched. Filters narrow the search, so a common word does not bury what was asked: --from user keeps your user's or parent's messages and steers, --from agent your texts and commands (omit --from to include incoming agent messages, reports and notices); --after and --before keep what lies after or before a block, 4213, or a day, 2026-10-14, in the user's time zone, and both may be given; --oldest lists the oldest first. For example, search --from user --before 2026-10-15 README finds what the user asked of the README in the days before.";
 
-const READ_SUMMARY: &str = "Print the transcript in a range of block indices, 4213..4260, 4213.. or ..4260: each message and each of your texts whole, every other block as one line saying what it is and how to open it, such as [4214 command: Run the tests · exit 0 · 3s]; thinking and context blocks are left out. With --from user only your user's or parent's messages are printed, with --from agent only your texts and command lines, as search --from counts them. A read stops at about 8,000 characters, at a block's end, and its last line says where to go on.";
+const READ_SUMMARY: &str = "Print the transcript in a range of block indices, 4213..4260, 4213.. or ..4260: each message with its comments and each of your texts whole, every other block as one line saying what it is and how to open it, such as [4214 command: Run the tests · exit 0 · 3s]; thinking and context blocks are left out. With --from user only your user's or parent's messages are printed, with --from agent only your texts and command lines, as search --from counts them. A read stops at about 8,000 characters, at a block's end, and its last line says where to go on.";
 
 const TIMING_SUMMARY: &str = "Print where the time of each turn that starts in a range of block indices went, 4213..4260, 4213.. or ..4260: one row per turn, by the index of its first block, with its time and how many requests it made, and the time of each part in milliseconds. preparing is Jush's own before a request left, waiting from a request leaving to its first output, thinking, text the model writing its answer, calls the model writing tool calls, tools the calls running, compacting, retrying a failed request and the wait after it, and other the time no part covers, so the parts add up to the turn; time two parts share counts once. Fifty turns a page; stderr names the next page.";
 
 const COST_SUMMARY: &str = "Print what each turn that starts in a range of block indices cost, 4213..4260, 4213.. or ..4260: one row per turn, by the index of its first block, with its calls to the model's vendor, the prompt tokens of its first and last turn call, the tokens it sent uncached (input), wrote to the cache, read from it and the output, the share of the prompt the cache served, and the price in dollars at API prices, which a subscription's calls are priced at too and which is no bill; notes say why a call missed the cache, a compaction, a call not answered and the media made. --calls prints one row per call instead: its number among your turn calls, purpose, model, the subscription account that answered it, its tokens, price, how it ended and why it missed the cache. Fifty turns a page; stderr names the next page. `jush conversation cost` sums the whole conversation.";
 
-const OPEN_SUMMARY: &str = "Print what a read names in one line, by its index: a command's script, exit code, duration and output, the output a page at a time as jush shell output pages it; a thinking block's text; a subagent's report; a compaction's summary. An attachment or an image of a message, such as 4213/a1, is saved under $JUSH_SCRATCH and its path printed, for jush file view or the ordinary tools. --page <n> takes the next page.";
+const OPEN_SUMMARY: &str = "Print what a read names in one line, by its index: a command's script, exit code, duration and output, the output a page at a time as jush shell output pages it; a thinking block's text; a command report; a subagent's report; a compaction's summary. An attachment or an image of a message, such as 4213/a1, is saved under $JUSH_SCRATCH and its path printed, for jush file view or the ordinary tools. --page <n> takes the next page.";
 
 /// Whose texts a search or a read keeps: the agent's user's or parent's,
 /// or the agent's own.
@@ -693,10 +693,11 @@ fn said(reader: &Reader, block: &Block) -> Option<(String, String)> {
 /// counts it: a message or a steer is the user's or parent's, a text or a
 /// command the agent's; none for incoming agent messages or any other block.
 fn side_of(block: &Block) -> Option<Side> {
-    match searchable_text(block)?.kind {
-        SearchKind::Message => Some(Side::User),
-        SearchKind::Answer | SearchKind::Command => Some(Side::Agent),
-        SearchKind::AgentMessage => None,
+    // A message of comments or attachments alone has no searchable text.
+    match block {
+        Block::User(_) | Block::Steer(_) => Some(Side::User),
+        Block::Text(_) | Block::ToolCall(_) if searchable_text(block).is_some() => Some(Side::Agent),
+        _ => None,
     }
 }
 
@@ -1074,9 +1075,21 @@ impl Shown {
 fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
     let line = |text: String| Some(Shown::line(text));
     match block {
-        Block::User(user) => Some(message(reader, at, reader.author(user), user.created_at, &user.content)),
-        Block::Steer(steer) => Some(message(reader, at, "user", steer.created_at, &steer.content)),
-        Block::Text(text) if !text.text.trim().is_empty() => Some(Shown {
+        Block::User(_) | Block::Steer(_) => {
+            let author = match block {
+                Block::User(user) => reader.author(user),
+                _ => "user",
+            };
+            let message = Message::of(block)?;
+            Some(Shown {
+                head: format!("[{at} {author} · {}]", reader.when(block.created_at())),
+                body: Some(message.text(at)),
+            })
+        }
+        Block::Wakeup(_) => line(format!(
+            "[{at} command report: jush conversation history open {at}{}]", reader.flags()
+        )),
+        Block::Text(text) if !is_blank(&text.text) => Some(Shown {
             head: format!("[{at} agent · {}]", reader.when(text.created_at)),
             body: Some(text.text.clone()),
         }),
@@ -1088,10 +1101,12 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
                 AgentMessageEvent::Message {} => "message",
                 _ => "notice",
             };
-            Some(Shown {
-                head: format!("[{at} {kind} from {from} · {when}]"),
-                body: Some(message.message.content.clone()),
-            })
+            let body = if message.message.sender.as_ref().is_some_and(|sender| sender.conversation.is_some()) {
+                format!("{}\n{}", agent_message_origin(&message.message), message.message.content)
+            } else {
+                message.message.content.clone()
+            };
+            Some(Shown { head: format!("[{at} {kind} from {from} · {when}]"), body: Some(body) })
         }
         Block::ToolCall(call) => line(call_line(reader, at, call)),
         Block::Resume(_) => line(format!("[{at} turn resumed]")),
@@ -1099,6 +1114,10 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         Block::Error(error) => line(format!("[{at} error: {}]", error.message)),
         Block::AccountSwitch(switch) => line(format!("[{at} account switched from {} to {}]", switch.from, switch.to)),
         Block::Clear(clear) => line(format!("[{at} context cleared by the user · {}]", reader.when(clear.created_at))),
+        Block::CompactionBoundary(boundary) if let Some(range) = boundary.history => line(format!(
+            "[{at} compacted without a summary: jush conversation history read{} {range}]",
+            reader.flags()
+        )),
         Block::CompactionBoundary(_) => line(format!(
             "[{at} summary of the earlier conversation: jush conversation history open {at}{}]",
             reader.flags()
@@ -1108,51 +1127,66 @@ fn item(reader: &Reader, at: usize, block: &Block) -> Option<Shown> {
         | Block::Opaque(_)
         | Block::Context(_)
         | Block::ReasoningUpdate(_)
-        | Block::Wakeup(_)
         | Block::Response(_)
         | Block::CompactionMarker(_) => None,
     }
 }
 
-/// A message under the line that names it, its files each as a line.
-fn message(reader: &Reader, at: usize, author: &str, time: Timestamp, content: &[UserContentBlock]) -> Shown {
-    let mut lines = Vec::new();
-    for part in content {
-        match part {
-            UserContentBlock::Text { text } => lines.push(text.clone()),
-            UserContentBlock::Reference { reference } => lines.push(reference.clone()),
-            _ => {}
+/// What was sent, including a request made solely in comments. The runtime's
+/// preamble is not part of the user's message.
+struct Message<'a> {
+    comments: &'a [MessageComment],
+    content: &'a [UserContentBlock],
+}
+
+impl<'a> Message<'a> {
+    fn of(block: &'a Block) -> Option<Self> {
+        let (comments, content) = match block {
+            Block::User(user) => (&user.comments, &user.content),
+            Block::Steer(steer) => (&steer.comments, &steer.content),
+            _ => return None,
+        };
+        Some(Self { comments, content })
+    }
+
+    fn text(&self, at: usize) -> String {
+        let mut lines = Vec::new();
+        for part in comments_content(self.comments).iter().chain(self.content) {
+            match part {
+                UserContentBlock::Text { text } => lines.push(text.clone()),
+                UserContentBlock::Reference { reference } => lines.push(reference.clone()),
+                _ => {}
+            }
         }
+        for (index, part) in self.files().enumerate() {
+            lines.push(format!("[{at}/a{} {}]", index + 1, file_kind(&part)));
+        }
+        lines.join("\n")
     }
-    for (number, part) in files(content) {
-        lines.push(format!("[{at}/a{number} {}]", file_kind(part)));
-    }
-    Shown {
-        head: format!("[{at} {author} · {}]", reader.when(time)),
-        body: Some(lines.join("\n")),
+
+    /// Preserve the message's file numbers. A picture a comment quotes is
+    /// a separate file, never a model view of the comment's first upload.
+    fn files(&self) -> impl Iterator<Item = UserContentBlock> + '_ {
+        uploads(self.content).chain(self.comments.iter().flat_map(|comment| {
+            let picture = comment.picture.iter().map(|source| UserContentBlock::Image { source: source.clone() });
+            picture.chain(uploads(&comment.content))
+        }))
     }
 }
 
-/// The files of a message, numbered from 1: each attachment, and each
-/// image, video, recording or PDF that is not the model's view of the
-/// attachment after it, which an upload becomes before its record.
-fn files(content: &[UserContentBlock]) -> Vec<(usize, &UserContentBlock)> {
-    let mut found = Vec::new();
-    for (position, part) in content.iter().enumerate() {
-        let view_of_next = matches!(content.get(position + 1), Some(UserContentBlock::Attachment(_)));
-        let numbered = match part {
+/// A medium immediately before its attachment is the model's view of that file.
+fn uploads(content: &[UserContentBlock]) -> impl Iterator<Item = UserContentBlock> + '_ {
+    content.iter().enumerate().filter_map(|(index, part)| {
+        let listed = match part {
             UserContentBlock::Attachment(_) => true,
             UserContentBlock::Image { .. }
             | UserContentBlock::Video { .. }
             | UserContentBlock::Audio { .. }
-            | UserContentBlock::Document { .. } => !view_of_next,
+            | UserContentBlock::Document { .. } => !matches!(content.get(index + 1), Some(UserContentBlock::Attachment(_))),
             UserContentBlock::Text { .. } | UserContentBlock::Reference { .. } => false,
         };
-        if numbered {
-            found.push((found.len() + 1, part));
-        }
-    }
-    found
+        listed.then(|| part.clone())
+    })
 }
 
 fn file_kind(part: &UserContentBlock) -> String {
@@ -1276,16 +1310,13 @@ async fn open(shard: Rc<Shard>, call: Call<OpenArgs>, port: RpcPort) -> Result<u
         }));
     };
     if let Some(file) = named.file {
-        let content = match &block {
-            Block::User(user) => &user.content,
-            Block::Steer(steer) => &steer.content,
-            _ => return Err(failed(format!("{at} is not a message, which has no files"))),
-        };
-        let Some((_, part)) = files(content).into_iter().find(|(number, _)| *number == file) else {
+        let message = Message::of(&block)
+            .ok_or_else(|| failed(format!("{at} is not a message, which has no files")))?;
+        let Some(part) = file.checked_sub(1).and_then(|index| message.files().nth(index)) else {
             return Err(failed(format!("{at} has no file a{file}")));
         };
-        let saved = save(&shard, &call, &format!("{at}-a{file}"), part, &port.cancellation()).await?;
-        port.stdout(format!("[{at}/a{file} {}] saved to {saved}\n", file_kind(part)))
+        let saved = save(&shard, &call, &format!("{at}-a{file}"), &part, &port.cancellation()).await?;
+        port.stdout(format!("[{at}/a{file} {}] saved to {saved}\n", file_kind(&part)))
             .await?;
         return Ok(0);
     }
@@ -1313,11 +1344,14 @@ async fn open(shard: Rc<Shard>, call: Call<OpenArgs>, port: RpcPort) -> Result<u
             }
             _ => return Err(failed(format!("{at} is a {} call, which has nothing to open", tool.tool_name))),
         },
+        Block::Wakeup(wakeup) => {
+            paged(&reader, &format!("[{at} command report]"), &reports_text(&wakeup.reports), at, page)?
+        }
         Block::Thinking(thinking) => paged(&reader, &format!("[{at} thinking]"), &thinking.text, at, page)?,
         Block::AgentMessage(message) if matches!(message.message.event, AgentMessageEvent::Completion { .. }) => {
             paged(&reader, &report_line(at, message), &message.message.content, at, page)?
         }
-        Block::CompactionBoundary(boundary) => {
+        Block::CompactionBoundary(boundary) if boundary.history.is_none() => {
             paged(&reader, &format!("[{at} summary of the earlier conversation]"), &boundary.summary, at, page)?
         }
         block => match item(&reader, at, block) {

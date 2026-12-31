@@ -118,6 +118,7 @@ pub fn merge(mut preferences: Preferences, CheckedPatch(patch): CheckedPatch) ->
     preferences.enter_on_phone = patch.enter_on_phone.or(preferences.enter_on_phone);
     preferences.resume_at_retry = patch.resume_at_retry.or(preferences.resume_at_retry);
     preferences.resume_after_restart = patch.resume_after_restart.or(preferences.resume_after_restart);
+    preferences.compaction_method = patch.compaction_method.or(preferences.compaction_method);
     preferences.compact_idle = patch.compact_idle.or(preferences.compact_idle);
     preferences.idle_compaction_lifetime = patch
         .idle_compaction_lifetime

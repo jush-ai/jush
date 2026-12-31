@@ -2,10 +2,9 @@ import type { Block } from '@jush-ai/protocol'
 import { demoModel, inRequests } from './blocks'
 
 /**
- * A compaction as the transcript shows it: running, finished, finished while
- * the conversation was idle, or failed.
+ * The divider during a pass, after either kind of pass, while idle or on failure.
  */
-export type CompactionCase = 'running' | 'done' | 'idle' | 'failed'
+export type CompactionCase = 'running' | 'done' | 'history' | 'idle' | 'failed'
 
 const createdAt = '2026-09-24T12:00:00.000Z'
 
@@ -32,11 +31,8 @@ const SECOND = user('compaction-u2', 'Update the assertion and leave the helper 
 const SECOND_ANSWER = answer('compaction-a2', 'Updated `auth.test.ts` to expect `session`. `cookie.ts` is unchanged.')
 
 /**
- * The user compacts after the second answer. The pass inserts its summary
- * before that answer, where the request it summarized ended, and appends the
- * marker at the end, where the divider shows; a running pass shows there
- * too, and a failed one leaves its error record there. An idle pass, which
- * ran shortly before the prompt cache expired, says so on its divider.
+ * Both dividers follow the second answer. A summary goes before that
+ * answer; the direction to read the exchange goes after it.
  */
 export function compactionTranscript(state: CompactionCase): Block[] {
   const history = [FIRST, ...FIRST_ANSWER, SECOND]
@@ -46,18 +42,21 @@ export function compactionTranscript(state: CompactionCase): Block[] {
   if (state === 'failed') {
     return failedCompactionTranscript(true)
   }
+  const read = state === 'history'
   return inRequests([
     ...history,
+    ...(read ? SECOND_ANSWER : []),
     {
       type: 'compaction_boundary',
       id: 'compaction-boundary',
       createdAt,
       model: demoModel,
-      summary: 'The login test expected the old cookie name; the assertion was to be updated.',
-      summaryTokens: 2_400,
+      ...(read ? { history: { from: history.length - 1, through: history.length + SECOND_ANSWER.length - 1 } } : {}),
+      summary: read ? '' : 'The login test expected the old cookie name; the assertion was to be updated.',
+      summaryTokens: read ? 0 : 2_400,
       kept: [],
     },
-    ...SECOND_ANSWER,
+    ...(read ? [] : SECOND_ANSWER),
     {
       type: 'compaction_marker',
       id: 'compaction-marker',

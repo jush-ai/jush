@@ -1,6 +1,5 @@
-//! Compaction: a session copy summarizes the older part of the history when it
-//! nears a model's window, and the summary replaces that part in what the model
-//! receives.
+//! Compaction replaces old context with either a summary from a session copy
+//! or a direction to read the original exchange, with no summary request.
 //!
 //! The transcript keeps every block.
 //!
@@ -12,8 +11,7 @@
 //! kept light where they enter, audio is bounded by replay-time eviction rather
 //! than summary compaction, and a request the vendor still refuses for its size
 //! or combined audio fails the turn with `request_too_large` or
-//! `audio_too_large`, which the user's `compact` continues by summarizing the
-//! media away.
+//! `audio_too_large`. The user can still compact at any share after either.
 //!
 //! Where the vendor's harness keeps the context
 //! (`jush_provider_common::ContextKeeper`), it compacts by itself and nothing
@@ -25,11 +23,11 @@ use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration};
 
 use jush_agent_store::{
     Checkpoint, CheckpointUpdate, EarlierRows, Kind, Rows, SessionStore, StoreError, Switched,
-    media::{BlobStore, HeldMedia},
+    media::{BlobStore, HeldMedia, ModelView},
 };
 use jush_agent_transcript::{
-    AudioEviction, Replay, RequestView, TranscriptLog, compaction_window,
-    estimate::{block_tokens, context_tokens, text_tokens},
+    AudioEviction, Compaction, Replay, RequestView, TranscriptLog, compaction_window, history_cut,
+    estimate::{blocks_tokens, context_tokens, text_tokens},
     kept_messages, last_assistant_text,
 };
 use jush_conversation_lane_protocol::{AgentCode, Refusal};
@@ -38,7 +36,7 @@ use jush_provider_common::{
 };
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{Timestamp, 
-    B64Bytes, BlobRef, Block, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection, NodeId, TokenUsage,
+    B64Bytes, BlobRef, Block, CompactionMethod, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection, NodeId, TokenUsage,
     TurnId, UserContentBlock, kept_words_budget,
 };
 use futures_util::future::LocalBoxFuture;
@@ -533,7 +531,7 @@ pub(super) async fn report_context_usage(s: &SessionShared, cancel: &TurnCancel)
 ///
 /// A history whose unfinished turn failed for its size (`size_refused`) takes
 /// it at any share: its media, not its tokens, are what the vendor refused, and
-/// summarizing them away is how the user continues it.
+/// removing them from replay can let the user continue it.
 pub fn compaction_refusal(usage: &ContextUsage, size_refused: bool) -> Option<Refusal> {
     if usage.kept_by_vendor {
         return Some(Refusal::new(
@@ -629,8 +627,8 @@ pub(super) async fn preflight(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Res
 
 /// Compacts before a model switch lands, until the history fits `target`.
 ///
-/// The passes run with the current model, since the new one may not be able to
-/// load the history it would have to summarize. They go on until the history's
+/// Summary passes use the current model, since the new one may not be able to
+/// load the history it would have to summarize. Passes run until the history's
 /// estimate is under the token threshold of `target`, whose vendor takes
 /// requests within `limits`. There are at most eight, and they stop when a pass
 /// compacts nothing. Returns whether any pass compacted.
@@ -665,24 +663,8 @@ pub(super) async fn compact_to_fit(
     .await
 }
 
-/// One pass: a session copy summarizes the window.
-///
-/// The window is from the last boundary to the end of the latest request the
-/// current model answered that leaves the recent work after it. The copy's
-/// request is the session's next request, the whole history, with the
-/// instruction after it, so the vendor reads it from its cache.
-///
-/// A boundary is inserted where the window ends. It holds the summary and the
-/// user's messages it keeps, with a marker at the end and a `context` block
-/// naming what still runs after it.
-///
-/// A summary request that exceeds the context is asked again:
-///
-/// 1. for the window alone;
-/// 2. then for its first half, down to one block after the previous boundary.
-///
-/// When that one exceeds it too, the pass fails. Returns whether it compacted
-/// anything. The pass logs its `trigger` first.
+/// One pass, from its trigger to its recorded outcome. Returns whether the
+/// pass replaced any context.
 pub(super) async fn run_pass(
     s: &Rc<SessionShared>,
     cancel: &TurnCancel,
@@ -710,6 +692,7 @@ pub(super) async fn run_pass(
             node = %core.id,
             turn = turn.as_ref().map(tracing::field::display),
             trigger = trigger.name(),
+            method = facts.method.as_ref().map(tracing::field::display),
             outcome,
             code = match &result {
                 Err(TurnError::Failed(report)) => report.code.as_deref(),
@@ -737,7 +720,8 @@ pub(super) async fn run_pass(
 /// What a pass learned as it ran, for its end line.
 #[derive(Default)]
 struct PassFacts {
-    /// The tokens of the blocks the summary replaces.
+    method: Option<CompactionMethod>,
+    /// The tokens of the blocks the pass replaces.
     window_tokens: Option<u64>,
     summary_tokens: Option<u64>,
     /// The tokens of the user's messages the boundary keeps.
@@ -749,8 +733,15 @@ struct PassFacts {
     attempts: u32,
 }
 
-/// One pass; a pass while the session is `idle` marks its marker so, and
-/// records no failure, which nobody asked to see.
+struct CompactionPlan {
+    /// The absolute index of the first block to retain.
+    cut: usize,
+    content: Compaction,
+    compacted_tokens: u64,
+}
+
+/// Only the plan differs. Replay, running work, persistence and reclamation
+/// must agree on the same boundary for both methods.
 async fn pass(
     s: &Rc<SessionShared>,
     cancel: &TurnCancel,
@@ -758,6 +749,79 @@ async fn pass(
     idle: bool,
     began: Timestamp,
 ) -> Result<bool, TurnError> {
+    let method = cancel.guard(s.runtime.compaction_method()).await?.map_err(StoreError::Failed)?;
+    facts.method = Some(method);
+    if s.read(|core| !core.transcript.pending_tool_calls().is_empty()) {
+        return Ok(false);
+    }
+    let view = model_view(s, cancel).await?;
+    let plan = match method {
+        CompactionMethod::Summary => summary_plan(s, cancel, &view, facts).await?,
+        CompactionMethod::History => {
+            let cut = cancel.guard(history_cut(&view.blocks, view.start, s.store.as_ref())).await??;
+            cut.map(|(cut, range)| {
+                let compacted_tokens = s.read(|core| {
+                    blocks_tokens(&view.blocks[..cut - view.start], &core.request_view(&view))
+                });
+                facts.window_tokens = Some(compacted_tokens);
+                facts.kept_tokens = Some(0);
+                CompactionPlan { cut, content: Compaction::History(range), compacted_tokens }
+            })
+        }
+    };
+    let Some(plan) = plan else {
+        return Ok(false);
+    };
+    let running = cancel.guard(s.runtime.running_work()).await?;
+    cancel.check()?;
+    facts.summary_tokens = Some(plan.content.summary_tokens());
+    s.update(|core| {
+        let model = core.model.clone();
+        let turn = core.running_turn();
+        let boundary = core.transcript.insert_compaction_boundary(
+            plan.cut,
+            &model,
+            plan.content,
+            turn.as_ref(),
+        );
+        core.transcript
+            .push_compaction_marker(&model, boundary, plan.compacted_tokens, idle, began);
+        core.reset_audio_eviction();
+        core.commit();
+        // The next request writes its prefix anew in any case,
+        // so the agent takes an account again for it
+        // (`crates/provider-registry/src/rotation.rs`).
+        core.take_account(None);
+        if let Some(text) = running_text(&running) {
+            core.push_context(
+                NewContext {
+                    source: EXECUTION_SOURCE.to_owned(),
+                    text,
+                    instructions: Vec::new(),
+                    cwd: None,
+                    capabilities: None,
+                },
+                false,
+            );
+        }
+        // The media before the new boundary are no longer
+        // replayed.
+        core.release_media();
+    });
+    persist::flush(s).await?;
+    facts.tokens_after = report_context_usage(s, cancel).await;
+    Ok(true)
+}
+
+/// Ask the current model for a summary, extending the cached request first.
+/// If it does not fit, try the window alone and then halve it down to one
+/// block past the last boundary.
+async fn summary_plan(
+    s: &Rc<SessionShared>,
+    cancel: &TurnCancel,
+    view: &ModelView,
+    facts: &mut PassFacts,
+) -> Result<Option<CompactionPlan>, TurnError> {
     let model = s.read(|core| core.model.clone());
     let window_tokens = cancel.guard(window_in_use(s, &model)).await?;
     let budget = window_tokens.map_or(KEPT_WORK, |window| {
@@ -765,15 +829,8 @@ async fn pass(
     });
     let max_tail = window_tokens.map(|window| token_threshold(window, model.model.output_limit));
     let words = kept_words_budget(window_tokens);
-    // The window is read from the replayed blocks as the model receives
-    // them; its indices are the view's, which starts at `view.start` in the
-    // transcript.
-    let view = model_view(s, cancel).await?;
     let window = s.read(|core| {
-        if !core.transcript.pending_tool_calls().is_empty() {
-            return None;
-        }
-        let window = compaction_window(&core.request_view(&view), &core.model, budget, max_tail);
+        let window = compaction_window(&core.request_view(view), &core.model, budget, max_tail);
         // A window of a boundary and its marker, or of a clear, alone would
         // only summarize a summary again, or a note.
         let first = view.blocks[window.start..window.cut]
@@ -788,7 +845,7 @@ async fn pass(
         Some((window.start, window.cut, first))
     });
     let Some((start, mut cut, first)) = window else {
-        return Ok(false);
+        return Ok(None);
     };
     // The window always holds `first`, the block after the previous
     // boundary and its marker: `cut` never falls below `first + 1`. The
@@ -800,17 +857,14 @@ async fn pass(
     let mut retire_reasoning = false;
     loop {
         let (compacted_tokens, kept, has_signed_reasoning) = s.read(|core| {
-            let request = core.request_view(&view);
+            let request = core.request_view(view);
             let window = &view.blocks[start..cut];
             let sent = if whole {
                 &view.blocks[start..]
             } else {
                 window
             };
-            let tokens = window
-                .iter()
-                .map(|block| block_tokens(block, &request))
-                .sum::<u64>();
+            let tokens = blocks_tokens(window, &request);
             (
                 tokens,
                 kept_messages(window, view.start + start, words),
@@ -848,50 +902,12 @@ async fn pass(
             cancel,
         ).await?;
         match summary {
-            Summary::Written(summary) if summary.is_empty() => return Ok(false),
-            Summary::Written(summary) => {
-                let running = cancel.guard(s.runtime.running_work()).await?;
-                let summary_tokens = text_tokens(&summary);
-                facts.summary_tokens = Some(summary_tokens);
-                s.update(|core| {
-                    let model = core.model.clone();
-                    let turn = core.running_turn();
-                    let boundary = core.transcript.insert_compaction_boundary(
-                        view.start + cut,
-                        &model,
-                        summary,
-                        summary_tokens,
-                        kept,
-                        turn.as_ref(),
-                    );
-                    core.transcript
-                        .push_compaction_marker(&model, boundary, compacted_tokens, idle, began);
-                    core.reset_audio_eviction();
-                    core.commit();
-                    // The next request writes its prefix anew in any case,
-                    // so the agent takes an account again for it
-                    // (`crates/provider-registry/src/rotation.rs`).
-                    core.take_account(None);
-                    if let Some(text) = running_text(&running) {
-                        core.push_context(
-                            NewContext {
-                                source: EXECUTION_SOURCE.to_owned(),
-                                text,
-                                instructions: Vec::new(),
-                                cwd: None,
-                                capabilities: None,
-                            },
-                            false,
-                        );
-                    }
-                    // The media before the new boundary are no longer
-                    // replayed.
-                    core.release_media();
-                });
-                persist::flush(s).await?;
-                facts.tokens_after = report_context_usage(s, cancel).await;
-                return Ok(true);
-            }
+            Summary::Written(summary) if summary.is_empty() => return Ok(None),
+            Summary::Written(text) => return Ok(Some(CompactionPlan {
+                cut: view.start + cut,
+                content: Compaction::Summary { text, kept },
+                compacted_tokens,
+            })),
             Summary::RefusedWithReasoning {
                 report,
                 retry_after,

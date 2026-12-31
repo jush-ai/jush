@@ -11,8 +11,8 @@ import { formatTokens } from '../../ui/token-count'
  */
 defineProps<{
   /**
-   * The summary's size; unknown only for a marker whose boundary an edit
-   * removed.
+   * Zero when the agent reads history instead of a summary; unknown when
+   * an edit removed the marker's boundary.
    */
   summaryTokens?: number
   running?: boolean
@@ -27,7 +27,7 @@ defineProps<{
     <Shimmer v-if="running" active class="items-center text-row text-fg-row">
       <span>{{ t('transcript.compaction.running') }}</span>
     </Shimmer>
-    <span v-else-if="summaryTokens !== undefined" class="text-row text-fg-row">{{ t(idle ? 'transcript.compaction.doneIdleTo' : 'transcript.compaction.doneTo', { tokens: formatTokens(summaryTokens) }) }}</span>
+    <span v-else-if="summaryTokens" class="text-row text-fg-row">{{ t(idle ? 'transcript.compaction.doneIdleTo' : 'transcript.compaction.doneTo', { tokens: formatTokens(summaryTokens) }) }}</span>
     <span v-else class="text-row text-fg-row">{{ t(idle ? 'transcript.compaction.doneIdle' : 'transcript.compaction.done') }}</span>
     <div class="h-px flex-1 bg-line-subtle" />
   </div>

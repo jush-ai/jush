@@ -10,7 +10,8 @@ import { otherWayKeys, sendWayLabel, type SendWhileRunning } from '../agent/send
 import type { EnterOnPhone } from '../agent/message-editor/enter-on-phone'
 import Dropdown from '../ui/Dropdown.vue'
 import Segmented, { type SegmentedOption } from '../ui/Segmented.vue'
-import { IDLE_COMPACTION_CONTEXT_FLOOR } from '@jush-ai/protocol'
+import { IDLE_COMPACTION_CONTEXT_FLOOR, type CompactionMethod } from '@jush-ai/protocol'
+import CompactionMenu from '../agent/CompactionMenu.vue'
 import InlineError from '../ui/InlineError.vue'
 import Switch from '../ui/Switch.vue'
 import TokenInput from '../ui/TokenInput.vue'
@@ -34,6 +35,7 @@ import type { InlineDetailText } from '../ui/inline-detail'
  * - What Enter does with a message while the agent works.
  * - Whether a stopped turn goes on by itself.
  * - Whether the agent and its browser learn the user's local time.
+ * - How the agent picks up the work after compaction.
  * - Whether an idle conversation compacts before its prompt cache expires,
  *   for which least cache lifetime and from which least context; both keep
  *   their values while the switch is off. The context commits on Enter or
@@ -46,6 +48,7 @@ import type { InlineDetailText } from '../ui/inline-detail'
  */
 const props = defineProps<{
   overlayStore: OverlayStore
+  savingCompactionMethod?: boolean
   /** The providers and models the menu offers, as the composer's does. */
   providers: ProviderInfo[]
   models: Record<string, ModelInfo[]>
@@ -67,6 +70,7 @@ const enterOnPhone = defineModel<EnterOnPhone>('enterOnPhone', { required: true 
 const resumeAfterRestart = defineModel<boolean>('resumeAfterRestart', { required: true })
 const resumeAtRetry = defineModel<boolean>('resumeAtRetry', { required: true })
 const shareLocalTime = defineModel<boolean>('shareLocalTime', { required: true })
+const compactionMethod = defineModel<CompactionMethod>('compactionMethod', { required: true })
 const compactIdle = defineModel<boolean>('compactIdle', { required: true })
 const idleLifetime = defineModel<IdleLifetime>('idleLifetime', { required: true })
 /** The least context, in tokens, of a conversation that compacts while idle. */
@@ -260,6 +264,17 @@ const enterOnPhoneOptions = computed<readonly SegmentedOption<EnterOnPhone>[]>((
         :description="t('settings.agent.shareLocalTimeDescription')"
       >
         <Switch v-model="shareLocalTime" size="sm" :aria-label="t('settings.agent.shareLocalTime')" />
+      </SettingsRow>
+      <SettingsRow
+        :label="t('settings.agent.compaction.label')"
+        :description="t('settings.agent.compaction.description')"
+      >
+        <CompactionMenu
+          :overlay-store="overlayStore"
+          :method="compactionMethod"
+          :saving="savingCompactionMethod"
+          @select="compactionMethod = $event"
+        />
       </SettingsRow>
       <SettingsRow
         :label="t('settings.agent.compactIdle')"

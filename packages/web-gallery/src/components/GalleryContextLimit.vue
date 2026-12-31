@@ -16,6 +16,7 @@ import {
   withContextLimits,
 } from '../fixtures/context-limits'
 import { usageOf } from '../fixtures/catalog'
+import { useGalleryCompaction } from '../fixtures/send-while-running'
 import { productWould } from '../product-would'
 
 const props = defineProps<{
@@ -40,6 +41,7 @@ const selected = computed(() =>
   models.value[settings.value.providerId]?.find((model) => model.id === settings.value.modelId),
 )
 
+const compaction = useGalleryCompaction()
 /** The usage the backend would report: the estimate against the window in use, which the limit sets. */
 const usage = computed(() => {
   const window = contextWindowInUse(selected.value)
@@ -62,6 +64,7 @@ function change(next: ModelSettingsChange): void {
     />
     <ContextUsageIndicator
       :usage="usage"
+      v-bind="compaction"
       clearable
       @compact="productWould('Compact the Conversation')"
       @clear="productWould('Clear the Context')"

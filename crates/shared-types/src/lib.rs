@@ -175,7 +175,7 @@ pub use quota::{
     IMAGES_SCOPE, Metered, QuotaKind, QuotaPlan, QuotaScope, QuotaSeverity, QuotaSnapshot, QuotaUnit, QuotaWindow,
     QuotaWindowName, SnapshotSource, images_window_id,
 };
-pub use kept::{KeptMessage, choose_kept, kept_words_budget, text_tokens};
+pub use kept::{CompactionHistory, CompactionMethod, KeptMessage, choose_kept, kept_words_budget, text_tokens};
 pub use read_at::ReadAt;
 pub use schema::Nullable;
 pub use workflow::WorkflowChoice;

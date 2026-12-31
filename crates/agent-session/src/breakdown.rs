@@ -114,7 +114,7 @@ impl Fill {
             }
             Block::Context(context) if context.source == SKILLS_SOURCE => self.skills += tokens,
             Block::Context(_) => self.other_context += tokens,
-            Block::CompactionBoundary(_) => self.summary += tokens,
+            Block::CompactionBoundary(boundary) if boundary.history.is_none() => self.summary += tokens,
             _ => {}
         }
     }

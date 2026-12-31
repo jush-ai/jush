@@ -31,6 +31,7 @@ defineProps<{
     v-model:resume-after-restart="galleryMessages.resumeAfterRestart"
     v-model:resume-at-retry="galleryMessages.resumeAtRetry"
     v-model:share-local-time="galleryMessages.shareLocalTime"
+    v-model:compaction-method="galleryMessages.compactionMethod"
     v-model:compact-idle="galleryMessages.compactIdle"
     v-model:idle-lifetime="galleryMessages.idleLifetime"
     v-model:idle-context="galleryMessages.idleContext"

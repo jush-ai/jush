@@ -47,8 +47,15 @@
       "context": "Context",
       "shareLocalTime": "Share your local time",
       "shareLocalTimeDescription": "Tells the agent the date, the time and your time zone, and sets its browser to your time zone.",
+      "compaction": {
+        "label": "Compaction",
+        "description": "Choose whether the agent writes a summary or starts fresh and reads the original conversation. You can choose a different method in each conversation.",
+        "summary": "Summarize",
+        "history": "Read History",
+        "default": "Default ({method})"
+      },
       "compactIdle": "Compact idle conversations",
-      "compactIdleDescription": "Shortly before a long conversation’s prompt cache expires, summarizes it so your next message doesn’t resend all of it.",
+      "compactIdleDescription": "Shortly before a long conversation’s prompt cache expires, compacts it so your next message doesn’t resend all of it.",
       "idleLifetime": "Minimum cache lifetime",
       "idleLifetimeDescription": "Only conversations whose provider keeps the cache at least this long are compacted.",
       "idleContext": "Minimum context size",

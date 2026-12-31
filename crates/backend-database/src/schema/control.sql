@@ -647,6 +647,8 @@ CREATE TABLE conversations (
   notified INTEGER NOT NULL DEFAULT 0 CHECK (notified >= 0),
   -- Next 1-based agent number for subagents spawned outside any project.
   next_agent_number INTEGER NOT NULL DEFAULT 1 CHECK (next_agent_number >= 1),
+  -- Null follows the user's preference at the time of the next compaction.
+  compaction_method TEXT CHECK (compaction_method IN ('summary', 'history')),
   CHECK (
     (target_kind = 'cloud'
       AND target_device_id IS NULL AND target_project_id IS NULL)

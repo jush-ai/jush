@@ -75,7 +75,7 @@ use jush_device_interface::{
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
 use jush_shared_types::{
-    Clock, CommandEnd, CommandId, CommandReport, ModelSelection, NODE_CAPABILITIES_SOURCE,
+    Clock, CommandEnd, CommandId, CommandReport, CompactionMethod, ModelSelection, NODE_CAPABILITIES_SOURCE,
     NodeId, QueuedMessage, ReportEvent, TurnId, USER_TIME_SOURCE, WORKING_DIRECTORY_SOURCE,
     is_shared_prefix_source,
 };
@@ -802,6 +802,10 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
 
     fn current_model<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, ModelSelection> {
         self.providers.current_model(model)
+    }
+
+    fn compaction_method(&self) -> LocalBoxFuture<'_, Result<CompactionMethod, String>> {
+        self.providers.compaction_method(&self.root)
     }
 
     /// The window the product gives `model`, with the Context the node's

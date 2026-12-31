@@ -11,7 +11,7 @@ use jush_conversation_lane_protocol::{TranscriptPatch, Version, Versions};
 use jush_provider_common::{AccountSwitch, OpaqueStep, ToolCall};
 use jush_shared_types::{ScheduleMark, CodeFile, MessageComment, PictureCopy, ReplyPicture, 
     AbortBlock, AccountSwitchBlock, AgentMessage, AgentMessageBlock, Block, BlockId, ClearBlock, Clock, CompactionBoundaryBlock,
-    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, KeptMessage, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
+    CompactionMarkerBlock, ContextBlock, Entry, ErrorBlock, InstructionEntry, ModelSelection, ProviderErrorDiagnostics, ReasoningUpdateBlock,
     OpaqueBlock, OpaqueStatus, ResponseBlock, ResumeBlock, SteerBlock, TextBlock, ThinkingBlock,
     Timestamp, TokenUsage, ToolCallBlock, ToolCallStatus, ToolResultContentBlock, ToolView, TurnId,
     UserBlock, UserContentBlock, WakeupBlock, WakeupPlacement, CommandReport,
@@ -20,7 +20,7 @@ use jush_agent_store::changes::{request_of, run_of};
 use serde_json::Value;
 
 use super::{
-    PatchBatch, is_interruption, reply_markdown::named_pictures,
+    Compaction, PatchBatch, is_interruption, reply_markdown::named_pictures,
     cut::ends_turn,
     earlier::Earlier,
     journal::{DirtyRows, Journal, patch_index},
@@ -481,15 +481,12 @@ impl TranscriptLog {
         }
     }
 
-    /// Inserts compaction's summary, with the user's messages it keeps, at
-    /// `index`, where the kept history begins, and returns its id.
+    /// Inserts the new replay boundary at `index` and returns its id.
     pub fn insert_compaction_boundary(
         &mut self,
         index: usize,
         model: &ModelSelection,
-        summary: String,
-        summary_tokens: u64,
-        kept: Vec<KeptMessage>,
+        compaction: Compaction,
         turn: Option<&TurnId>,
     ) -> BlockId {
         let (id, created_at) = self.stamp();
@@ -525,11 +522,17 @@ impl TranscriptLog {
                 .filter(|after| !matches!(after, Block::User(_)))
                 .and_then(|after| after.request().cloned()),
         };
+        let summary_tokens = compaction.summary_tokens();
+        let (summary, kept, history) = match compaction {
+            Compaction::Summary { text, kept } => (text, kept, None),
+            Compaction::History(range) => (String::new(), Vec::new(), Some(range)),
+        };
         let block = Block::CompactionBoundary(CompactionBoundaryBlock {
             id: id.clone(),
             created_at,
             request,
             model: model.clone(),
+            history,
             summary,
             summary_tokens,
             kept,

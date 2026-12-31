@@ -1,5 +1,5 @@
-import { reactive } from 'vue'
-import { IDLE_COMPACTION_CONTEXT } from '@jush-ai/protocol'
+import { computed, reactive, ref } from 'vue'
+import { IDLE_COMPACTION_CONTEXT, type CompactionMethod } from '@jush-ai/protocol'
 import { DEFAULT_SEND_WHILE_RUNNING, type SendWhileRunning } from '@jush-ai/web-ui/agent/send-way'
 import { DEFAULT_ENTER_ON_PHONE, type EnterOnPhone } from '@jush-ai/web-ui/agent/message-editor/enter-on-phone'
 import type { IdleLifetime } from '@jush-ai/web-ui/settings/types'
@@ -15,6 +15,7 @@ import type { IdleLifetime } from '@jush-ai/web-ui/settings/types'
  * - Whether a turn a usage limit stopped resumes by itself once the limit
  *   resets.
  * - Whether the agent and its browser learn the user's local time.
+ * - How a conversation compacts when it follows the default.
  * - Whether an idle conversation compacts before its prompt cache expires,
  *   and for which least lifetime.
  *
@@ -29,6 +30,7 @@ export const galleryMessages = reactive<{
   resumeAfterRestart: boolean
   resumeAtRetry: boolean
   shareLocalTime: boolean
+  compactionMethod: CompactionMethod
   compactIdle: boolean
   idleLifetime: IdleLifetime
   /** The least context, in tokens, of a conversation that compacts while idle. */
@@ -39,7 +41,17 @@ export const galleryMessages = reactive<{
   resumeAfterRestart: true,
   resumeAtRetry: false,
   shareLocalTime: true,
+  compactionMethod: 'summary',
   compactIdle: false,
   idleLifetime: '1h',
   idleContext: IDLE_COMPACTION_CONTEXT,
 })
+
+/** A specimen's choice is independent, but Default follows the settings specimen. */
+export function useGalleryCompaction() {
+  const choice = ref<CompactionMethod | null>(null)
+  return computed(() => ({
+    compaction: { method: choice.value, defaultMethod: galleryMessages.compactionMethod },
+    onChangeCompactionMethod: (method: CompactionMethod | null) => { choice.value = method },
+  }))
+}

@@ -1,6 +1,6 @@
-//! The user's own words a compaction keeps beside its summary.
+//! What a compaction leaves for the next request.
 //!
-//! A pass keeps each of the user's messages as text that names the message it
+//! A summary pass keeps each of the user's messages as text that names the message it
 //! came from, and chooses the newest that fit the kept words' budget. The
 //! session's pass and the conversation database's migration of boundaries
 //! stored before the text was kept this way choose the same.
@@ -9,6 +9,35 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{MAX_SAFE_INTEGER, UserContentBlock};
+
+/// How an agent picks up the conversation after compaction.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionMethod {
+    #[default]
+    Summary,
+    History,
+}
+
+serde_plain::derive_display_from_serialize!(CompactionMethod);
+serde_plain::derive_fromstr_from_deserialize!(CompactionMethod);
+
+/// An inclusive range of original block indices for `jush conversation history read`.
+/// It stays absolute when a session copy or a restored window starts at the boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompactionHistory {
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub from: u64,
+    #[garde(range(max = MAX_SAFE_INTEGER))]
+    pub through: u64,
+}
+
+impl std::fmt::Display for CompactionHistory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}", self.from, self.through)
+    }
+}
 
 /// The user's words a pass keeps: at most this many estimated tokens, or this
 /// share of the window in use when that is less.

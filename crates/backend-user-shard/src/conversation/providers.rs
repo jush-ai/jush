@@ -29,7 +29,7 @@ use jush_provider_common::{
 };
 use jush_provider_registry::rotation::{Candidate, Choice, ReadAgain, Running, USED_UP_FOR_MS, window_used_up};
 use jush_shared_types::{
-    AccountSwitchCause, AgentAccount, Metered, Model, ModelSelection, ModelWire, NodeId,
+    AccountSwitchCause, AgentAccount, CompactionMethod, Metered, Model, ModelSelection, ModelWire, NodeId,
     PERSISTENT_EFFORT, QuotaWindowName, Rotation, ThinkingCapability, Timestamp, UnavailableSetting, session_context_window,
 };
 use jush_web_api_protocol::conversations::ModelSettings;
@@ -181,6 +181,17 @@ impl ProviderResolver for ConversationProviders {
             current_selection(&self.services, &entry, model.clone())
                 .await
                 .unwrap_or_else(|_| model.clone())
+        })
+    }
+
+    fn compaction_method<'a>(
+        &'a self,
+        root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<CompactionMethod, String>> {
+        Box::pin(async move {
+            self.services.control.compaction_method(self.user.clone(), conversation_of(root))
+                .await
+                .map_err(|error| error.to_string())
         })
     }
 

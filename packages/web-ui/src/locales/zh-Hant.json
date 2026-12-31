@@ -47,8 +47,15 @@
       "context": "上下文",
       "shareLocalTime": "分享本地時間",
       "shareLocalTimeDescription": "告訴智慧體目前的日期、時間和你的時區，並將它的瀏覽器設為你的時區。",
+      "compaction": {
+        "label": "壓縮方式",
+        "description": "讓智慧體產生摘要，或清除上下文後自行讀取原始對話。可以為個別對話另選壓縮方式。",
+        "summary": "產生摘要",
+        "history": "讀取記錄",
+        "default": "跟隨預設（{method}）"
+      },
       "compactIdle": "壓縮閒置對話",
-      "compactIdleDescription": "長對話的提示快取即將過期前，先為它產生摘要，讓你的下一則訊息不必重新傳送全部內容。",
+      "compactIdleDescription": "長對話的提示快取即將過期時，先壓縮上下文，讓你的下一則訊息不必重新傳送全部內容。",
       "idleLifetime": "最短快取有效期",
       "idleLifetimeDescription": "只壓縮供應商快取保留時間不短於此值的對話。",
       "idleContext": "最小上下文長度",

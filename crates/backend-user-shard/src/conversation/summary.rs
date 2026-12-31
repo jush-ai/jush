@@ -198,6 +198,7 @@ impl Shard {
         Ok(ConversationMetadata {
             lifetime: record.role.lifetime,
             model: record.model.as_ref().map(settings).transpose()?,
+            compaction_method: record.compaction_method,
             workflow: effective.choice(),
             cwd: resolved.path().to_owned(),
             last_turn: facts.last_turn.as_ref().map(last_turn),

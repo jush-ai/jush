@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use jush_command_protocol::{COMMAND_LOCALE_LANGUAGES, ColorScheme, CommandLocale};
-use jush_shared_types::{IDLE_COMPACTION_CONTEXT_FLOOR, MAX_SAFE_INTEGER, Nullable, WorkflowChoice};
+use jush_shared_types::{CompactionMethod, IDLE_COMPACTION_CONTEXT_FLOOR, MAX_SAFE_INTEGER, Nullable, WorkflowChoice};
 use garde::Validate;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -876,6 +876,11 @@ pub struct Preferences {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub resume_after_restart: Option<bool>,
+    /// How a conversation without its own choice compacts. Initially Summary.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "CompactionMethod")]
+    #[garde(skip)]
+    pub compaction_method: Option<CompactionMethod>,
     /// Whether an idle conversation compacts shortly before its prompt
     /// cache expires, when its window is large enough and its cache lives at
     /// least `idle_compaction_lifetime`. Absent means no.
@@ -1246,6 +1251,11 @@ pub struct PreferencesPatch {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub resume_after_restart: Option<bool>,
+    /// How a conversation without its own choice compacts. Initially Summary.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    #[schemars(with = "CompactionMethod")]
+    #[garde(skip)]
+    pub compaction_method: Option<CompactionMethod>,
     /// Whether an idle conversation compacts shortly before its prompt
     /// cache expires, when its window is large enough and its cache lives at
     /// least `idle_compaction_lifetime`. Absent means no.

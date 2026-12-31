@@ -114,7 +114,7 @@ import {
   type ScheduleChange,
   type SuggestedReplyUse,
 } from '../api/generated/web-api'
-import type { BoardSort, WorkflowChoice } from '@jush-ai/protocol'
+import type { BoardSort, CompactionMethod, WorkflowChoice } from '@jush-ai/protocol'
 import { isEmptyMessage, joinMessageContent, storedMessageContent } from '@jush-ai/web-ui/agent/message-input/message-content'
 import type { RememberedChoices } from '@jush-ai/web-ui/agent/starting-choices'
 import { blobPicture, commentFileIds, createConversationUploads, pendingFileIds, referenced, sendingFileIds } from './uploads'
@@ -3559,6 +3559,24 @@ export const useConversations = defineStore('conversations', () => {
     }
   }
 
+  /** A null choice follows the preference again, even after it changes. */
+  async function changeCompactionMethod(conversation: Conversation, compactionMethod: CompactionMethod | null): Promise<void> {
+    if (conversation.persistence !== 'synced' || conversation.metadata.shown.value?.compactionMethod === compactionMethod) {
+      return
+    }
+    const shown = conversation.metadata.change((metadata) => ({ ...metadata, compactionMethod }))
+    const signal = lifetime.signal
+    try {
+      await writes.run(conversation.id, () => {
+        signal.throwIfAborted()
+        return patch(conversation.id, { compactionMethod }, undefined, shown)
+      })
+    } catch (error) {
+      shown.drop()
+      report('failures.fieldsNotUpdated', t('failures.fieldsNotUpdated'), error)
+    }
+  }
+
   /**
    * The user makes `workflow` the conversation's Workflow menu choice, which
    * its project's next conversation starts with; settles once it is written or
@@ -5137,6 +5155,7 @@ export const useConversations = defineStore('conversations', () => {
       ),
     unpin,
     changeModel,
+    changeCompactionMethod,
     changeWorkflow,
     pauseSchedule,
     deleteSchedule,

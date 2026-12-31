@@ -36,7 +36,7 @@ use jush_agent_transcript::{ForkEnd, IdSource};
 use jush_provider_common::{Ahead, ProviderRuntime};
 use jush_device_interface::{CommandSet, RegisterError};
 use jush_shared_gates::{KeyedPermit, KeyedSerialGate};
-use jush_shared_types::{BlockId, Clock, ModelSelection, NodeId, SessionPhase, UserContentBlock};
+use jush_shared_types::{BlockId, Clock, CompactionMethod, ModelSelection, NodeId, SessionPhase, UserContentBlock};
 use futures_util::future::{LocalBoxFuture, join_all};
 use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
@@ -74,6 +74,14 @@ pub trait ProviderResolver {
     /// `model` with the facts its entry's catalog states now, which a
     /// session takes before each request (`crates/shared-types/src/model.rs`).
     fn current_model<'a>(&'a self, model: &'a ModelSelection) -> LocalBoxFuture<'a, ModelSelection>;
+
+    /// The compaction method in use for the conversation of `root`.
+    fn compaction_method<'a>(
+        &'a self,
+        _root: &'a NodeId,
+    ) -> LocalBoxFuture<'a, Result<CompactionMethod, String>> {
+        Box::pin(async { Ok(CompactionMethod::default()) })
+    }
 
     /// The window the token thresholds and the usage of a session that infers
     /// with `model` use.

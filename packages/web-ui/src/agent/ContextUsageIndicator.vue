@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { keptComputed } from '../infra/keep-same'
 import { t } from './locales/text'
+import { t as shared } from '../locales/text'
+import CompactionMenu from './CompactionMenu.vue'
 import { computed, onScopeDispose, ref, watch } from 'vue'
 import { FileText, Network, RefreshCw, UserRound } from '@lucide/vue'
-import type { ContextRowKind, ContextUsage, InstructionEntry } from '@jush-ai/protocol'
+import type { CompactionMethod, ContextRowKind, ContextUsage, InstructionEntry } from '@jush-ai/protocol'
 import ProviderQuota from '../settings/ProviderQuota.vue'
 import Button from '../ui/Button.vue'
 import Dropdown from '../ui/Dropdown.vue'
@@ -22,6 +24,7 @@ import { useLayerElevation } from '../overlay/layerElevation'
 import { usePhone } from '../ui/phone'
 import { formatTokens } from '../ui/token-count'
 import {
+  type CompactionChoice,
   type ContextCardRow,
   type ContextCardSection,
   type UsageLimits,
@@ -57,7 +60,7 @@ import { type CostRange, type CostShown, hasCost, shownRange, useCostRange, useC
  * 2. a header that opens and closes the list of rows
  * 3. a bar of what fills the context
  * 4. the rows, largest first, while the list is open
- * 5. the room before compaction, with Clear for the conversation's own agent,
+ * 5. the compaction method and room left, with Clear for the conversation's own agent,
  *    and Compact
  * 6. what the conversation cost, whose caption opens and closes its details
  *    and, once the conversation is more than an hour old, switches between
@@ -69,11 +72,12 @@ import { type CostRange, type CostShown, hasCost, shownRange, useCostRange, useC
  *
  * One part stands open at most: opening one closes the other.
  *
- * While the usage or the window is unknown, the card holds the cost and the
- * usage limits. With no limits, there is no meter, cost or none.
+ * A conversation can choose how to compact even without a known window.
+ * Until the first estimate only an account with limits has a card.
  */
 const props = defineProps<{
   usage?: ContextUsage | null
+  compaction?: CompactionChoice
   isCompacting?: boolean
   /**
    * Why Compact cannot run now apart from the usage, such as a running turn.
@@ -138,6 +142,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
+  changeCompactionMethod: [method: CompactionMethod | null]
   compact: []
   clear: []
   /**
@@ -156,7 +161,9 @@ const emit = defineEmits<{
  * Whether the card shows the context's part, the usage limits, or neither, when
  * the meter is not there.
  */
+const method = computed(() => props.usage && !props.usage.keptByVendor && !props.isCompacting ? props.compaction : undefined)
 const parts = keptComputed(() => contextCardParts(props.usage ?? null, props.limits ?? null, props.isCompacting === true))
+const hasContext = computed(() => parts.value.context || !!method.value)
 /** The account's windows the conversation's turns count against: an image window does not. */
 const turnWindows = computed(() => (props.limits?.windows ?? []).filter((window) => !onImages(window.name)))
 const rows = computed<ContextCardRow[]>(() => (parts.value.context && props.usage ? contextCardRows(props.usage) : []))
@@ -278,12 +285,13 @@ function tokensLabel(tokens: number, estimated: boolean): string {
 
 const percent = computed(() => contextPercent(props.usage ?? null))
 const ratio = computed(() => contextRatio(props.usage ?? null) ?? 0)
-const blockedReason = computed(() => props.unavailableReason ?? compactionRefusal(props.usage ?? null, props.sizeRefused))
+const blockedReason = computed(() => props.unavailableReason ?? compactionRefusal(props.usage ?? null, props.sizeRefused)
+  ?? (props.compaction?.saving ? t('composer.saved.saving') : null))
 /**
  * While compacting the card holds no Compact; it has details while anything
  * else is left to show.
  */
-const hasDetails = computed(() => (parts.value.context && !props.isCompacting) || rows.value.length > 0 || costShown.value || parts.value.limits || instructionList.value.length > 0)
+const hasDetails = computed(() => (hasContext.value && !props.isCompacting) || rows.value.length > 0 || costShown.value || parts.value.limits || instructionList.value.length > 0)
 
 /**
  * The ring's tip is Context and the card header's figure; without a usage or a
@@ -309,7 +317,7 @@ const ringColor = computed(() => {
 </script>
 
 <template>
-  <Tooltip v-if="parts.context || parts.limits" :content="tip" tag="div" class="flex">
+  <Tooltip v-if="hasContext || parts.limits" :content="tip" tag="div" class="flex">
     <Dropdown v-model:open="open" :overlay-store="appOverlayStore" side="top" :offset="8">
       <template #trigger="{ isOpen }">
         <button
@@ -415,6 +423,19 @@ const ringColor = computed(() => {
                     </ul>
                   </Fold>
                 </div>
+                <div
+                  v-if="method"
+                  class="flex items-center justify-between gap-2 px-3 pt-2"
+                  :class="{ 'pb-2': !parts.context }"
+                >
+                  <span class="shrink-0 text-fg-muted">{{ shared('settings.agent.compaction.label') }}</span>
+                  <CompactionMenu
+                    :overlay-store="appOverlayStore"
+                    v-bind="method"
+                    @select="emit('changeCompactionMethod', $event)"
+                    @follow-default="emit('changeCompactionMethod', null)"
+                  />
+                </div>
                 <!--
                   The last line of the context section: its actions end where
                   the figures above it end.
@@ -444,13 +465,13 @@ const ringColor = computed(() => {
                   v-if="costShown && cost"
                   :state="cost"
                   :open="expanded === 'cost'"
-                  :first="!parts.context"
+                  :first="!hasContext"
                   v-model:range="costRange"
                   :pinned-tip="costTip"
                   :profiles="costProfiles"
                   @toggle="toggle('cost')"
                 />
-                <CardSection v-if="limits" :divided="parts.context || costShown">
+                <CardSection v-if="limits" :divided="hasContext || costShown">
                   <SectionRow>
                     <span class="shrink-0">{{ t('context.usageLimits') }}</span>
                     <template v-if="limits.accountLabel">

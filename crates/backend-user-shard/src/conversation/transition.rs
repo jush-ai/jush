@@ -703,6 +703,12 @@ impl Shard {
             };
             changes.push((settings_fields, ConversationChange::Settings(change)));
         }
+        if let Some(method) = patch.compaction_method {
+            changes.push((
+                vec![PatchField::CompactionMethod],
+                RecordChange::CompactionMethod(method).into(),
+            ));
+        }
         if let Some(workflow) = patch.workflow {
             changes.push((
                 vec![PatchField::Workflow],

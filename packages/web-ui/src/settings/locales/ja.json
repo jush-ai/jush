@@ -482,6 +482,7 @@
       "restartKeywords": "再起動,アップデート,続行",
       "retryKeywords": "使用量の上限,クォータ,リセット",
       "shareLocalTimeKeywords": "タイムゾーン,時間帯,日付,時計,プライバシー",
+      "compactionKeywords": "圧縮,コンテキスト,要約,履歴,会話",
       "compactIdleKeywords": "圧縮,プロンプトキャッシュ,アイドル,要約",
       "idleLifetimeKeywords": "プロンプトキャッシュ,保持期間,TTL",
       "idleContextKeywords": "コンテキスト,トークン,しきい値,最小"

@@ -118,6 +118,10 @@ export const usePreferences = defineStore('preferences', () => {
    * interrupted goes on by itself once the backend is back; absent means yes.
    */
   const resumeAfterRestart = computed(() => product.snapshot?.preferences?.resumeAfterRestart ?? true)
+  const compactionMethod = computed(() => product.snapshot?.preferences?.compactionMethod ?? 'summary')
+  const savingCompactionMethod = computed(() =>
+    (product.read?.preferences?.compactionMethod ?? 'summary') !== compactionMethod.value,
+  )
   /** Whether an idle conversation compacts before its prompt cache expires; absent means no. */
   const compactIdle = computed(() => product.snapshot?.preferences?.compactIdle ?? false)
   /** The least prompt cache lifetime an idle conversation compacts for; absent means an hour. */
@@ -399,6 +403,8 @@ export const usePreferences = defineStore('preferences', () => {
     enterOnPhone,
     resumeAtRetry,
     resumeAfterRestart,
+    compactionMethod,
+    savingCompactionMethod,
     compactIdle,
     idleCompactionLifetime,
     idleCompactionContext,
