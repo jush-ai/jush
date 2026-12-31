@@ -150,8 +150,8 @@ The backend's definition of each holds.
 | `JUSH_MANAGED_PROOT` | The proot executable; default `bin/proot` in the manager's release. A deployment leaves it out. |
 | `JUSH_MANAGED_DNS` | The IPv4 resolvers a Cloud uses. Optional: see [DNS](#dns). |
 | `JUSH_MANAGED_LIMITS` | `on` (default) or `off`: whether gVisor sandboxes run under the cgroup CPU, memory and PID limits. |
-| `JUSH_MANAGED_CPUS`, `JUSH_MANAGED_MEM_MIB` | Per-sandbox CPU budget and total memory limit, with the limits on. Either one with `JUSH_MANAGED_LIMITS=off` fails configuration. |
-| `JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB` | The memory limit of the Subscriptions machine, which runs every user's subscription CLIs, with the limits on; default 4096. With `JUSH_MANAGED_LIMITS=off` it fails configuration. |
+| `JUSH_MANAGED_CPUS`, `JUSH_MANAGED_MEM_MIB` | CPU budget for each sandbox and memory limit for each user's Cloud, with the limits on. Either one with `JUSH_MANAGED_LIMITS=off` fails configuration. |
+| `JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB` | Optional positive memory limit in MiB for the shared Subscriptions machine. By default Jush limits neither its memory nor its swap. When set, the same limit applies to memory and to memory plus swap where the host supports it. With `JUSH_MANAGED_LIMITS=off` it fails configuration. |
 | `JUSH_MANAGED_ACCOUNT_MEM_MIB` | The memory limit of each machine of a subscription account's own, with the limits on; default 1024. With `JUSH_MANAGED_LIMITS=off` it fails configuration. |
 | `JUSH_MANAGED_SUBNET`, `JUSH_MANAGED_SLOTS` | The IPv4 address pool and the maximum number of network slots. |
 

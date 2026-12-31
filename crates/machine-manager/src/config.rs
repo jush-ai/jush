@@ -135,14 +135,13 @@ struct Cli {
     /// The CPU budget of one sandbox, with the limits on.
     #[arg(long, env = "JUSH_MANAGED_CPUS", value_name = "JUSH_MANAGED_CPUS", default_value = "2", value_parser = decimal::<NonZeroU32>)]
     cpus: NonZeroU32,
-    /// The memory limit of one sandbox, in MiB, with the limits on.
+    /// The memory limit of a user's Cloud, in MiB, with the limits on.
     #[arg(long, env = "JUSH_MANAGED_MEM_MIB", value_name = "JUSH_MANAGED_MEM_MIB", default_value = "2048", value_parser = decimal::<NonZeroU32>)]
     mem_mib: NonZeroU32,
-    /// The memory limit of the Subscriptions machine's sandbox, in MiB, with
-    /// the limits on: every user's CLI processes share it
-    /// (`crates/backend-cloud/src/lib.rs`).
-    #[arg(long, env = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", value_name = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", default_value = "4096", value_parser = decimal::<NonZeroU32>)]
-    subscriptions_mem_mib: NonZeroU32,
+    /// The shared Subscriptions machine's memory limit in MiB. By default
+    /// the machine shares the host's memory without a separate limit.
+    #[arg(long, env = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", value_name = "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB", value_parser = decimal::<NonZeroU32>)]
+    subscriptions_mem_mib: Option<NonZeroU32>,
     /// The memory limit of an account machine's sandbox, in MiB, with the
     /// limits on: an idle Claude Code process takes about 100 MB, so the
     /// default holds the runner and several of them.
@@ -223,7 +222,7 @@ pub struct Config {
     pub dns: Option<Vec<Ipv4Addr>>,
 }
 
-/// One sandbox's cgroup limits.
+/// The manager's cgroup settings for all three kinds of machine.
 ///
 /// They are a capability the operator turns on or off with one setting,
 /// `JUSH_MANAGED_LIMITS`: the choice belongs to the execution host, not to the
@@ -234,11 +233,11 @@ pub struct Config {
 ///
 /// With them on:
 ///
-/// - Each sandbox runs in a cgroup of its own, limited to the CPU budget (a
-///   scheduling budget, not a virtual CPU allocation), the memory limit with no
-///   swap, which the sandbox sees as its total memory, and a host `pids.max`,
-///   covering the Sentry and the Gofer too.
-/// - The temporary mounts count toward memory.
+/// - Each sandbox's cgroup covers the Sentry and the Gofer. It sets a CPU
+///   budget (not a virtual CPU allocation) and a host `pids.max`.
+/// - A memory limit counts temporary mounts and is the total memory the
+///   sandbox sees. The Subscriptions machine runs every user's shared
+///   CLIs, so it has a limit only if the operator sets one.
 ///
 /// With them off:
 ///
@@ -265,32 +264,25 @@ pub struct Config {
 pub struct Limits {
     pub cpus: NonZeroU32,
     pub memory_mib: NonZeroU32,
-    /// The Subscriptions machine's memory limit.
-    pub subscriptions_memory_mib: NonZeroU32,
-    /// An account machine's memory limit.
+    pub subscriptions_memory_mib: Option<NonZeroU32>,
     pub account_memory_mib: NonZeroU32,
 }
 
-impl Limits {
-    /// The limits of a sandbox of `machine`: the Subscriptions machine's
-    /// and an account machine's memory are settings of their own.
-    pub fn of(self, machine: SandboxMachine) -> Self {
-        match machine {
-            SandboxMachine::Cloud => self,
-            SandboxMachine::Subscriptions => Self {
-                memory_mib: self.subscriptions_memory_mib,
-                ..self
-            },
-            SandboxMachine::Account => Self {
-                memory_mib: self.account_memory_mib,
-                ..self
-            },
-        }
-    }
+/// The budgets for one boot. A cgroup does not require a memory limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxLimits {
+    pub cpus: NonZeroU32,
+    pub memory_bytes: Option<NonZeroU64>,
+}
 
-    /// The memory limit in bytes.
-    pub fn memory_bytes(&self) -> NonZeroU64 {
-        mebibytes(self.memory_mib)
+impl Limits {
+    pub fn of(self, machine: SandboxMachine) -> SandboxLimits {
+        let memory_mib = match machine {
+            SandboxMachine::Cloud => Some(self.memory_mib),
+            SandboxMachine::Subscriptions => self.subscriptions_memory_mib,
+            SandboxMachine::Account => Some(self.account_memory_mib),
+        };
+        SandboxLimits { cpus: self.cpus, memory_bytes: memory_mib.map(mebibytes) }
     }
 }
 
@@ -373,7 +365,7 @@ impl Invocation {
                     ("subscriptions_mem_mib", "JUSH_MANAGED_SUBSCRIPTIONS_MEM_MIB"),
                     ("account_mem_mib", "JUSH_MANAGED_ACCOUNT_MEM_MIB"),
                 ] {
-                    if matches.value_source(id) != Some(ValueSource::DefaultValue) {
+                    if matches.value_source(id).is_some_and(|source| source != ValueSource::DefaultValue) {
                         return Err(ConfigError::LimitsOff(variable));
                     }
                 }

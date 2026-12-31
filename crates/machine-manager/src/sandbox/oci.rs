@@ -57,7 +57,7 @@ use oci_spec::{
 };
 
 use super::files::{RuntimeDirectory, USER_ID};
-use crate::config::Limits;
+use crate::config::SandboxLimits;
 
 /// The capabilities setuid programs such as sudo may gain; the process
 /// itself starts with none.
@@ -107,7 +107,7 @@ pub struct Boot<'a> {
 /// limits.
 pub struct Cgroup<'a> {
     pub name: &'a str,
-    pub limits: Limits,
+    pub limits: SandboxLimits,
 }
 
 pub fn spec(boot: &Boot<'_>) -> Result<Spec, OciSpecError> {
@@ -193,32 +193,17 @@ pub fn spec(boot: &Boot<'_>) -> Result<Spec, OciSpecError> {
     let linux = match &boot.cgroup {
         Some(cgroup) => {
             let quota = i64::from(cgroup.limits.cpus.get()) * CPU_PERIOD as i64;
-            let memory = i64::try_from(cgroup.limits.memory_bytes().get())
-                .expect("a memory limit fits in i64");
+            let mut resources = LinuxResourcesBuilder::default()
+                .cpu(LinuxCpuBuilder::default().period(CPU_PERIOD).quota(quota).build()?)
+                .pids(LinuxPidsBuilder::default().limit(PROCESS_LIMIT as i64).build()?);
+            if let Some(bytes) = cgroup.limits.memory_bytes {
+                let memory = i64::try_from(bytes.get()).expect("a memory limit fits in i64");
+                // OCI's swap field is the combined budget for memory and swap.
+                resources = resources.memory(LinuxMemoryBuilder::default().limit(memory).swap(memory).build()?);
+            }
             linux
                 .cgroups_path(format!("/jush-cloud/{}", cgroup.name))
-                .resources(
-                    LinuxResourcesBuilder::default()
-                        .cpu(
-                            LinuxCpuBuilder::default()
-                                .period(CPU_PERIOD)
-                                .quota(quota)
-                                .build()?,
-                        )
-                        // The same limit for memory and memory with swap: no swap.
-                        .memory(
-                            LinuxMemoryBuilder::default()
-                                .limit(memory)
-                                .swap(memory)
-                                .build()?,
-                        )
-                        .pids(
-                            LinuxPidsBuilder::default()
-                                .limit(PROCESS_LIMIT as i64)
-                                .build()?,
-                        )
-                        .build()?,
-                )
+                .resources(resources.build()?)
         }
         None => linux,
     };
