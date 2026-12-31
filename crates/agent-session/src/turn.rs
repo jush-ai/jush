@@ -62,7 +62,7 @@ use jush_provider_common::{
     ErrorCode, InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun,
 };
 use jush_shared_types::{
-    Block, BlockId, InstructionEntry, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
+    Block, BlockId, ModelSelection, OpaqueStatus, OpaqueView, ShellToolView,
     PERSISTENT_MODE_SOURCE, ToolCallStatus, ToolView, USER_TIME_SOURCE,
 };
 use futures_util::StreamExt;
@@ -78,7 +78,7 @@ use super::{
     media::model_view,
     persist, reports,
     runtime::{
-        Arrival, CallCommand, SeenContext, SystemPrompt, ToolEffect, ToolInvocation,
+        Arrival, CallCommand, NewContext, SeenContext, SystemPrompt, ToolEffect, ToolInvocation,
         ToolOutcome,
     },
 };
@@ -136,7 +136,7 @@ async fn run_turn(turn: Turn<'_>, mut switch_first: bool) -> Result<(), TurnErro
         // a step's calls, or a response that the input arriving meanwhile
         // continues.
         s.update(|core| core.start_waiting(again));
-        if switch_first && apply_switch(s, cancel).await? {
+        if switch_first && apply_switch(s, cancel, AfterSwitch::Resume(None)).await? {
             s.update(|core| core.push_resume(None));
         }
         switch_first = true;
@@ -212,6 +212,10 @@ async fn run_turn(turn: Turn<'_>, mut switch_first: bool) -> Result<(), TurnErro
         if ends_for_message(&turn).await? {
             return Ok(());
         }
+        // A switch recorded during the stream or its tools owns the next
+        // window. Running the old model's automatic pass here could fail
+        // the turn before the switch gets a chance to fit it.
+        let reached = reached.filter(|_| !s.read(SessionCore::changing_model));
         if let Some(trigger) = reached
             .clone()
             .filter(|_| consecutive_auto_compactions < MAX_AUTO_COMPACTIONS)
@@ -291,7 +295,7 @@ async fn estimate(s: &SessionShared, cancel: &TurnCancel) -> Result<u64, TurnErr
 /// Gives every selection the session holds the facts its entry states for
 /// its model now (`crates/shared-types/src/model.rs`), before anything reads
 /// them for a request: its thresholds, its replay or a switch's compaction.
-async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
+pub(super) async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Result<(), TurnError> {
     let held = s.read(SessionCore::held_models);
     let mut current = Vec::with_capacity(held.len());
     for model in &held {
@@ -301,26 +305,35 @@ async fn refresh_facts(s: &SessionShared, cancel: &TurnCancel) -> Result<(), Tur
     Ok(())
 }
 
-/// Lands the recorded model switch, once every selection has its current
-/// facts.
-///
-/// The history is first compacted to fit the new model with the current one,
-/// then the switch becomes current and the runtimes it replaced are closed.
-/// Returns whether it compacted; a switch whose compaction failed stays
-/// recorded.
+/// What still has to enter the next request after compaction.
+#[derive(Clone)]
+pub(super) enum AfterSwitch {
+    Message,
+    Resume(Option<String>),
+}
+
+/// A selection can change during a summary, a save or even the close of
+/// the previous runtime. Never apply a newer selection against an older
+/// selection's budget. A failed switch stays recorded for Resume.
 async fn apply_switch(
     s: &Rc<SessionShared>,
     cancel: &TurnCancel,
+    after: AfterSwitch,
 ) -> Result<bool, TurnError> {
-    refresh_facts(s, cancel).await?;
-    let Some((target, limits, reasoning_replay)) = s.read(|core| core.switch_target()) else {
-        return Ok(false);
-    };
-    let compacted =
-        compaction::compact_to_fit(s, &target, limits, reasoning_replay, cancel).await?;
-    let replaced = s.update(|core| core.install_switch());
-    for mut runtime in replaced {
-        runtime.close().await;
+    let mut compacted = false;
+    loop {
+        let changed = s.read(|core| core.switch_changed.clone());
+        refresh_facts(s, cancel).await?;
+        if changed.is_cancelled() { continue }
+        if s.read(|core| core.switch.is_none()) { break }
+        compacted |= compaction::compact_to_fit(s, &after, &changed, cancel).await?;
+        cancel.check()?;
+        if changed.is_cancelled() { continue }
+        let replaced = s.update(SessionCore::install_switch);
+        for mut runtime in replaced {
+            runtime.close().await;
+        }
+        if !changed.is_cancelled() { break }
     }
     Ok(compacted)
 }
@@ -540,7 +553,7 @@ async fn stream(
                 });
             }
             s.update(|core| core.set_last_failure_retry_after(failure.retry_after));
-            return Err(TurnError::Failed(Box::new(ErrorReport::from(&failure))));
+            return Err(TurnError::failed(Box::new(ErrorReport::from(&failure))));
         }
         let unwound_blocks = s.read(|core| core.transcript.len().saturating_sub(start));
         drop_attempt(s, start).await?;
@@ -660,6 +673,49 @@ async fn drop_attempt(s: &SessionShared, cut: usize) -> Result<(), TurnError> {
     Ok(())
 }
 
+/// Ask for just the context missing after `start`. During a switch the
+/// projected boundary and its running work aren't in the transcript yet.
+pub(super) async fn context(
+    s: &SessionShared,
+    cancel: &TurnCancel,
+    start: usize,
+    running: Option<&NewContext>,
+    model: &ModelSelection,
+    persistent_budget_seconds: Option<u32>,
+) -> Result<Vec<NewContext>, TurnError> {
+    let (contexts, turn, turn_started_at) = s.update(|core| {
+        let contexts = core.transcript.from(start).iter().filter_map(|block| match block {
+            Block::Context(context) => Some((context.clone(), core.action_wrote(&context.id))),
+            _ => None,
+        }).collect::<Vec<_>>();
+        (contexts, core.turn(), core.turn_started_at())
+    });
+    let mut seen = contexts.iter().map(|(context, current)| SeenContext {
+        source: &context.source,
+        text: &context.text,
+        instructions: &context.instructions,
+        current: *current,
+        created_at: context.created_at,
+        capabilities: context.capabilities.as_deref(),
+    }).collect::<Vec<_>>();
+    if let Some(work) = running {
+        seen.push(SeenContext {
+            source: &work.source,
+            text: &work.text,
+            instructions: &work.instructions,
+            current: true,
+            created_at: s.read(|core| core.clock().now()),
+            capabilities: work.capabilities.as_deref(),
+        });
+    }
+    let meta = crate::runtime::ContextMeta {
+        thinking_effort: model.thinking_effort(),
+        persistent_budget_seconds,
+        turn_started_at,
+    };
+    cancel.guard(s.runtime.context(&seen, &turn, meta)).await
+}
+
 /// The next request: what the context sources tell the node first, saved at
 /// once, then the system prompt, the tools and the replay.
 async fn request(
@@ -684,51 +740,14 @@ async fn request(
         persist::flush(s).await?;
         cancel.check()?;
     }
-    let (seen, turn, thinking_effort, turn_started_at) = s.update(|core| {
-        let seen: Vec<(
-            String,
-            String,
-            Vec<InstructionEntry>,
-            bool,
-            jush_shared_types::Timestamp,
-            Option<Vec<jush_shared_types::CapabilityRecord>>,
-        )> = core
-            .replayed()
-            .iter()
-            .filter_map(|block| match block {
-                Block::Context(context) => Some((
-                    context.source.clone(),
-                    context.text.clone(),
-                    context.instructions.clone(),
-                    core.action_wrote(&context.id),
-                    context.created_at,
-                    context.capabilities.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        let turn = core.turn();
-        let effort = core.model.thinking_effort().map(str::to_owned);
-        let started_at = core.turn_started_at();
-        (seen, turn, effort, started_at)
-    });
-    let seen: Vec<SeenContext<'_>> = seen
-        .iter()
-        .map(|(source, text, instructions, current, created_at, capabilities)| SeenContext {
-            source,
-            text,
-            instructions,
-            current: *current,
-            created_at: *created_at,
-            capabilities: capabilities.as_deref(),
-        })
-        .collect();
-    let meta = crate::runtime::ContextMeta {
-        thinking_effort: thinking_effort.as_deref(),
-        persistent_budget_seconds: wire.persistent_budget_seconds,
-        turn_started_at,
+    let model = s.read(|core| core.model.clone());
+    let news = match s.update(SessionCore::take_prepared_context) {
+        Some(news) => news,
+        None => {
+            let start = s.read(|core| core.transcript.replay_start());
+            context(s, cancel, start, None, &model, wire.persistent_budget_seconds).await?
+        }
     };
-    let news = cancel.guard(s.runtime.context(&seen, &turn, meta)).await?;
     if !news.is_empty() {
         s.update(|core| {
             let opening = first_attempt
@@ -746,7 +765,6 @@ async fn request(
         persist::flush(s).await?;
         cancel.check()?;
     }
-    let model = s.read(|core| core.model.clone());
     let system_prompt = system_prompt(s, &model, cancel).await?.text();
     let request_id = s.ids.next_id();
     let view = model_view(s, cancel).await?;

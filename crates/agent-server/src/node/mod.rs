@@ -69,7 +69,7 @@ use jush_agent_tools::{
 };
 use jush_agent_transcript::{IdSource, TextBudget};
 use jush_device_interface::{
-    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, DeviceError, Numbers, PageFeed, PageState, PageView, Seen,
+    CapabilityIndex, CommandSet, CommandState, CommandStatus, Ending, DeviceError, Numbers, OutputRead, PageFeed, PageState, PageView, Seen,
     ShellEnvironment,
 };
 use jush_provider_common::{ProviderRuntime, RequestLimits, ToolDefinition};
@@ -1200,19 +1200,18 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
         Some(CommandLook { output, view })
     }
 
-    /// Reads the output of a command an environment holds now, which moves
-    /// the node's place in it; an end report's end is the model's from then
-    /// on, as a look's is.
-    fn write_report(&self, report: &mut CommandReport) {
+    /// A report in a projected request has not shown the model the output
+    /// or the command's end yet.
+    fn prepare_report(&self, report: &mut CommandReport, read: OutputRead) {
         let command = report.command_id.clone();
         if let Some(status) = self
             .environments
             .owning(&command)
-            .and_then(|environment| environment.status(&command).ok())
+            .and_then(|environment| environment.read_status(&command, read).ok())
         {
             fill_output(report, &status);
         }
-        if !matches!(report.event, ReportEvent::Running { .. }) {
+        if read == OutputRead::Consume && !matches!(report.event, ReportEvent::Running { .. }) {
             self.environments.saw_end(&command);
         }
     }

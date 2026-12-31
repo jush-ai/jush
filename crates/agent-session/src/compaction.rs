@@ -19,6 +19,11 @@
 //! context Jush keeps still compacts first, when the history is too long for
 //! it.
 
+mod switch;
+
+pub(super) use switch::compact_to_fit;
+use switch::Target;
+
 use std::{future::Future, mem, rc::Rc, sync::Arc, time::Duration};
 
 use jush_agent_store::{
@@ -32,14 +37,15 @@ use jush_agent_transcript::{
 };
 use jush_conversation_lane_protocol::{AgentCode, Refusal};
 use jush_provider_common::{
-    ContextKeeper, ErrorCode, InferenceItem, ReasoningReplay, RequestLimits, ToolDefinition, UserPart,
+    ContextKeeper, ErrorCode, InferenceItem, ToolDefinition, UserPart,
 };
 use jush_shared_gates::{ActivityGate, GateLease, Purpose, Reservation};
-use jush_shared_types::{Timestamp, 
-    B64Bytes, BlobRef, Block, CompactionMethod, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection, NodeId, TokenUsage,
-    TurnId, UserContentBlock, kept_words_budget,
+use jush_shared_types::{
+    B64Bytes, BlobRef, Block, CompactionMethod, ContextUsage, EXECUTION_SOURCE, Model, ModelSelection,
+    NodeId, Timestamp, TokenUsage, TurnId, UserContentBlock, kept_words_budget,
 };
 use futures_util::future::LocalBoxFuture;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     ActionEnd, AgentSession, ErrorReport, SessionConfig, SessionDeps, SessionEvent, SessionShared,
@@ -386,37 +392,6 @@ fn over_token_threshold(
     (estimate >= threshold).then_some((estimate, threshold))
 }
 
-/// The trigger of a pass before a switch to `model`, whose vendor takes
-/// requests within `limits`, when the history's estimate for it is at or
-/// over its token threshold; none for a model whose vendor keeps the context.
-async fn over_threshold_of(
-    s: &SessionShared,
-    model: &ModelSelection,
-    limits: RequestLimits,
-    reasoning_replay: &ReasoningReplay,
-    cancel: &TurnCancel,
-) -> Result<Option<Trigger>, TurnError> {
-    if s.read(SessionCore::landing_context_keeper) == ContextKeeper::Vendor {
-        return Ok(None);
-    }
-    let window = cancel.guard(window_in_use(s, model)).await?;
-    let view = model_view(s, cancel).await?;
-    let tools = s.runtime.tools();
-    let request = RequestView::new(&view, &model.model, limits, &tools)
-        .with_provider(&model.provider_id)
-        .with_reasoning_replay(reasoning_replay.clone());
-    let system_prompt = turn::system_prompt(s, model, cancel).await?.text();
-    Ok(
-        over_token_threshold(s, &request, &system_prompt, window).map(|(estimate, threshold)| {
-            Trigger::ModelSwitch {
-                model: model.model.id.clone(),
-                estimate,
-                threshold,
-            }
-        }),
-    )
-}
-
 /// Runs `work` in the compacting stage, which clients see as the phase
 /// `compacting`, and returns to the stage before it.
 ///
@@ -625,44 +600,6 @@ pub(super) async fn preflight(s: &Rc<SessionShared>, cancel: &TurnCancel) -> Res
     .await
 }
 
-/// Compacts before a model switch lands, until the history fits `target`.
-///
-/// Summary passes use the current model, since the new one may not be able to
-/// load the history it would have to summarize. Passes run until the history's
-/// estimate is under the token threshold of `target`, whose vendor takes
-/// requests within `limits`. There are at most eight, and they stop when a pass
-/// compacts nothing. Returns whether any pass compacted.
-pub(super) async fn compact_to_fit(
-    s: &Rc<SessionShared>,
-    target: &ModelSelection,
-    limits: RequestLimits,
-    reasoning_replay: ReasoningReplay,
-    cancel: &TurnCancel,
-) -> Result<bool, TurnError> {
-    if over_threshold_of(s, target, limits, &reasoning_replay, cancel)
-        .await?
-        .is_none()
-    {
-        return Ok(false);
-    }
-    compacting(s, async {
-        let mut compacted = false;
-        for _ in 0..MAX_FIT_PASSES {
-            let Some(trigger) =
-                over_threshold_of(s, target, limits, &reasoning_replay, cancel).await?
-            else {
-                break;
-            };
-            if !run_pass(s, cancel, &trigger).await? {
-                break;
-            }
-            compacted = true;
-        }
-        Ok(compacted)
-    })
-    .await
-}
-
 /// One pass, from its trigger to its recorded outcome. Returns whether the
 /// pass replaced any context.
 pub(super) async fn run_pass(
@@ -670,17 +607,42 @@ pub(super) async fn run_pass(
     cancel: &TurnCancel,
     trigger: &Trigger,
 ) -> Result<bool, TurnError> {
+    Ok(logged_pass(s, cancel, trigger, Pass::Ordinary).await?.0)
+}
+
+#[derive(Clone, Copy)]
+enum Pass<'a> {
+    Ordinary,
+    Outgoing(&'a Target),
+    Selected(&'a Target),
+}
+
+impl<'a> Pass<'a> {
+    fn target(self) -> Option<&'a Target> {
+        match self {
+            Self::Ordinary => None,
+            Self::Outgoing(target) | Self::Selected(target) => Some(target),
+        }
+    }
+}
+
+async fn logged_pass(
+    s: &Rc<SessionShared>,
+    cancel: &TurnCancel,
+    trigger: &Trigger,
+    kind: Pass<'_>,
+) -> Result<(bool, CompactionMethod), TurnError> {
     s.read(|core| trigger.log(core));
     let began = s.read(|core| core.clock().now());
     let tokens_before = held_context_usage(s).await.map(|usage| usage.tokens);
     let mut facts = PassFacts::default();
     let idle = matches!(trigger, Trigger::Idle { .. });
-    let result = pass(s, cancel, &mut facts, idle, began).await;
+    let result = pass(s, cancel, &mut facts, idle, began, kind).await;
     let outcome = match &result {
         Ok(true) => "done",
         Ok(false) => "no_gain",
         Err(TurnError::Cancelled) => "stopped",
-        Err(TurnError::Failed(_)) => "failed",
+        Err(TurnError::Failed(..)) => "failed",
     };
     let ms = s.read(|core| u64::try_from(core.clock().now().as_millisecond() - began.as_millisecond()).unwrap_or(0));
     s.read(|core| {
@@ -695,7 +657,7 @@ pub(super) async fn run_pass(
             method = facts.method.as_ref().map(tracing::field::display),
             outcome,
             code = match &result {
-                Err(TurnError::Failed(report)) => report.code.as_deref(),
+                Err(TurnError::Failed(report, _)) => report.code.as_deref(),
                 _ => None,
             },
             tokens_before,
@@ -714,7 +676,7 @@ pub(super) async fn run_pass(
         // tells when it compacts while idle.
         s.emit(SessionEvent::IdleCompactionDue { due: None });
     }
-    result
+    result.map(|installed| (installed, facts.method.expect("a completed pass resolved its method")))
 }
 
 /// What a pass learned as it ran, for its end line.
@@ -748,15 +710,41 @@ async fn pass(
     facts: &mut PassFacts,
     idle: bool,
     began: Timestamp,
+    kind: Pass<'_>,
 ) -> Result<bool, TurnError> {
     let method = cancel.guard(s.runtime.compaction_method()).await?.map_err(StoreError::Failed)?;
     facts.method = Some(method);
-    if s.read(|core| !core.transcript.pending_tool_calls().is_empty()) {
+    let target = kind.target();
+    let obsolete = || target.is_some_and(|target| target.changed.is_cancelled());
+    if obsolete() || s.read(|core| !core.transcript.pending_tool_calls().is_empty()) {
         return Ok(false);
     }
     let view = model_view(s, cancel).await?;
     let plan = match method {
-        CompactionMethod::Summary => summary_plan(s, cancel, &view, facts).await?,
+        CompactionMethod::Summary => {
+            if let Pass::Selected(target) = kind {
+                return target.summarize(s, cancel, &view, facts, began).await;
+            }
+            let summary = summary_plan(s, cancel, &view, facts, target).await;
+            cancel.check()?;
+            if obsolete() { return Ok(false) }
+            match summary {
+                // Only an outgoing summary can fail over. Reading the method,
+                // loading the view, or saving a boundary must fail the turn.
+                Err(TurnError::Failed(report, _)) if target.is_some() && s.read(SessionCore::changing_model) => {
+                    s.read(|core| session_log!(
+                        core, info,
+                        event = "compaction.handoff",
+                        node = %core.id,
+                        code = report.code.as_deref(),
+                        model = core.landing_selection().model.id,
+                        "the outgoing model could not summarize the history"
+                    ));
+                    None
+                }
+                other => other?,
+            }
+        }
         CompactionMethod::History => {
             let cut = cancel.guard(history_cut(&view.blocks, view.start, s.store.as_ref())).await??;
             cut.map(|(cut, range)| {
@@ -772,42 +760,20 @@ async fn pass(
     let Some(plan) = plan else {
         return Ok(false);
     };
-    let running = cancel.guard(s.runtime.running_work()).await?;
+    let running = running_context(&cancel.guard(s.runtime.running_work()).await?);
     cancel.check()?;
+    if obsolete() { return Ok(false) }
     facts.summary_tokens = Some(plan.content.summary_tokens());
-    s.update(|core| {
-        let model = core.model.clone();
-        let turn = core.running_turn();
-        let boundary = core.transcript.insert_compaction_boundary(
-            plan.cut,
-            &model,
-            plan.content,
-            turn.as_ref(),
-        );
-        core.transcript
-            .push_compaction_marker(&model, boundary, plan.compacted_tokens, idle, began);
-        core.reset_audio_eviction();
-        core.commit();
-        // The next request writes its prefix anew in any case,
-        // so the agent takes an account again for it
-        // (`crates/provider-registry/src/rotation.rs`).
-        core.take_account(None);
-        if let Some(text) = running_text(&running) {
-            core.push_context(
-                NewContext {
-                    source: EXECUTION_SOURCE.to_owned(),
-                    text,
-                    instructions: Vec::new(),
-                    cwd: None,
-                    capabilities: None,
-                },
-                false,
-            );
-        }
-        // The media before the new boundary are no longer
-        // replayed.
-        core.release_media();
-    });
+    let boundary = Boundary {
+        content: plan.content, compacted_tokens: plan.compacted_tokens, idle, began, running,
+    };
+    if method == CompactionMethod::Summary && let Some(target) = target
+        && s.read(SessionCore::changing_model)
+        && !target.progress(s, &view, plan.cut - view.start, &boundary)
+    {
+        return Ok(false);
+    }
+    s.update(|core| boundary.install(core, plan.cut));
     persist::flush(s).await?;
     facts.tokens_after = report_context_usage(s, cancel).await;
     Ok(true)
@@ -821,12 +787,11 @@ async fn summary_plan(
     cancel: &TurnCancel,
     view: &ModelView,
     facts: &mut PassFacts,
+    target: Option<&Target>,
 ) -> Result<Option<CompactionPlan>, TurnError> {
     let model = s.read(|core| core.model.clone());
     let window_tokens = cancel.guard(window_in_use(s, &model)).await?;
-    let budget = window_tokens.map_or(KEPT_WORK, |window| {
-        KEPT_WORK.min(share(window, KEPT_WORK_PERCENT))
-    });
+    let budget = kept_work(window_tokens);
     let max_tail = window_tokens.map(|window| token_threshold(window, model.model.output_limit));
     let words = kept_words_budget(window_tokens);
     let window = s.read(|core| {
@@ -891,16 +856,12 @@ async fn summary_plan(
             (history, held, audio_eviction)
         });
         let can_retire_reasoning = !retire_reasoning && has_signed_reasoning;
-        let retry_after_allowed =
-            |wait: Option<Duration>| !wait.is_some_and(|delay| delay > s.config.retry.max_delay);
-        let summary = summarize(
-            s,
-            history,
-            held,
-            audio_eviction,
-            retire_reasoning,
-            cancel,
-        ).await?;
+        let source = SummarySource::Current {
+            switch: target.map(|target| &target.changed), audio_eviction, retire_reasoning,
+        };
+        let summary = summarize(s, history, held, source, cancel).await?;
+        cancel.check()?;
+        if source.obsolete() { return Ok(None) }
         match summary {
             Summary::Written(summary) if summary.is_empty() => return Ok(None),
             Summary::Written(text) => return Ok(Some(CompactionPlan {
@@ -908,32 +869,19 @@ async fn summary_plan(
                 content: Compaction::Summary { text, kept },
                 compacted_tokens,
             })),
-            Summary::RefusedWithReasoning {
-                report,
-                retry_after,
-            } if can_retire_reasoning && retry_after_allowed(retry_after) => {
-                if let Some(wait) = retry_after {
-                    cancel.guard(tokio::time::sleep(wait)).await?;
+            Summary::Refused(failure) => {
+                if can_retire_reasoning
+                    && (failure.over_window() || failure.is(ErrorCode::RequestTooLarge) || failure.is(ErrorCode::Overloaded))
+                    && failure.retry_after.is_none_or(|wait| wait <= s.config.retry.max_delay)
+                {
+                    if let Some(wait) = failure.retry_after {
+                        cancel.guard(source.wait(tokio::time::sleep(wait))).await?;
+                    }
+                    log_retire_reasoning(s, &failure.report, whole, cut);
+                    retire_reasoning = true;
+                    continue;
                 }
-                log_retire_reasoning(s, &report, whole, cut);
-                retire_reasoning = true;
-                continue;
-            }
-            Summary::RefusedWithReasoning { report, .. } => {
-                return Err(TurnError::Failed(report));
-            }
-            Summary::TooLong {
-                report,
-                retry_after,
-            } if can_retire_reasoning && retry_after_allowed(retry_after) => {
-                if let Some(wait) = retry_after {
-                    cancel.guard(tokio::time::sleep(wait)).await?;
-                }
-                log_retire_reasoning(s, &report, whole, cut);
-                retire_reasoning = true;
-                continue;
-            }
-            Summary::TooLong { report, .. } => {
+                if !failure.over_window() { return Err(TurnError::failed(failure.report)) }
                 // The request itself exceeds the context. Ask again, in this
                 // order:
                 //
@@ -947,12 +895,66 @@ async fn summary_plan(
                     continue;
                 }
                 if cut <= first + 1 {
-                    return Err(TurnError::Failed(report));
+                    return Err(TurnError::failed(failure.report));
                 }
                 cut = (start + (cut - start) / 2).max(first + 1);
             }
         }
     }
+}
+
+fn kept_work(window: Option<u64>) -> u64 {
+    window.map_or(KEPT_WORK, |window| KEPT_WORK.min(share(window, KEPT_WORK_PERCENT)))
+}
+
+/// The same boundary and marker go into a projected replay and the
+/// transcript. Only installation affects the session and its media.
+#[derive(Clone)]
+struct Boundary {
+    content: Compaction,
+    compacted_tokens: u64,
+    idle: bool,
+    began: Timestamp,
+    running: Option<NewContext>,
+}
+
+impl Boundary {
+    fn write(
+        self,
+        log: &mut TranscriptLog,
+        cut: usize,
+        model: &ModelSelection,
+        turn: Option<&TurnId>,
+    ) -> Option<NewContext> {
+        let boundary = log.insert_compaction_boundary(
+            cut, model, self.content, turn,
+        );
+        log.push_compaction_marker(model, boundary, self.compacted_tokens, self.idle, self.began);
+        self.running
+    }
+
+    fn install(self, core: &mut SessionCore, cut: usize) {
+        let turn = core.running_turn();
+        let running = self.write(&mut core.transcript, cut, &core.model, turn.as_ref());
+        core.reset_audio_eviction();
+        core.commit();
+        // The new prefix starts a cache of its own.
+        core.take_account(None);
+        if let Some(news) = running {
+            core.push_context(news, false);
+        }
+        core.release_media();
+    }
+}
+
+fn running_context(running: &RunningWork) -> Option<NewContext> {
+    Some(NewContext {
+        source: EXECUTION_SOURCE.to_owned(),
+        text: running_text(running)?,
+        instructions: Vec::new(),
+        cwd: None,
+        capabilities: None,
+    })
 }
 
 /// The text of the `context` block a pass appends after its marker.
@@ -1042,17 +1044,29 @@ pub(super) fn join_instruction(replayed: &mut Replay) {
 enum Summary {
     /// The trimmed text of the copy's answer.
     Written(String),
-    /// The request exceeded the model's context or combined audio limit.
-    TooLong {
-        report: Box<ErrorReport>,
-        retry_after: Option<Duration>,
-    },
-    /// The request failed with `request_too_large` or `overloaded`, which may
-    /// clear once signed reasoning is dropped from the summary request.
-    RefusedWithReasoning {
-        report: Box<ErrorReport>,
-        retry_after: Option<Duration>,
-    },
+    Refused(SummaryFailure),
+}
+
+struct SummaryFailure {
+    report: Box<ErrorReport>,
+    retry_after: Option<Duration>,
+    account: Option<String>,
+}
+
+impl SummaryFailure {
+    fn is(&self, code: ErrorCode) -> bool {
+        self.report.code.as_deref() == Some(code.as_str())
+    }
+
+    fn over_window(&self) -> bool {
+        self.is(ErrorCode::ContextLengthExceeded) || self.is(ErrorCode::AudioTooLarge)
+    }
+
+    fn on(self, model: &ModelSelection) -> TurnError {
+        TurnError::Failed(self.report, Some(Box::new(crate::FailedRequest {
+            model: model.clone(), account: self.account,
+        })))
+    }
 }
 
 /// What one summary request's answer held.
@@ -1065,6 +1079,36 @@ enum Answer {
 /// The failure of a summary request answered twice with a call and no text.
 const ONLY_CALLS: &str = "The model answered the summary request with a tool call and no summary.";
 
+#[derive(Clone, Copy)]
+enum SummarySource<'a> {
+    Current {
+        switch: Option<&'a CancellationToken>,
+        audio_eviction: Option<AudioEviction>,
+        retire_reasoning: bool,
+    },
+    Selected(&'a Target),
+}
+
+impl<'a> SummarySource<'a> {
+    fn changed(self) -> Option<&'a CancellationToken> {
+        match self {
+            Self::Current { switch, .. } => switch,
+            Self::Selected(target) => Some(&target.changed),
+        }
+    }
+
+    fn obsolete(self) -> bool {
+        self.changed().is_some_and(CancellationToken::is_cancelled)
+    }
+
+    async fn wait<F: Future>(self, future: F) -> Option<F::Output> {
+        match self.changed() {
+            Some(changed) => changed.run_until_cancelled(future).await,
+            None => Some(future.await),
+        }
+    }
+}
+
 /// Asks a session copy of `history`, holding `media`, for its summary. The copy runs
 /// no tool: text beside a call is the summary, and an answer of calls without text is
 /// a failed summary request, retried as one; a second such answer fails the pass.
@@ -1072,26 +1116,26 @@ async fn summarize(
     s: &Rc<SessionShared>,
     history: Vec<Block>,
     media: HeldMedia,
-    audio_eviction: Option<AudioEviction>,
-    retire_reasoning: bool,
+    source: SummarySource<'_>,
     cancel: &TurnCancel,
 ) -> Result<Summary, TurnError> {
     let policy = s.config.retry;
     let mut attempt = 1;
     loop {
+        cancel.check()?;
+        if source.obsolete() { return Ok(Summary::Written(String::new())) }
         match ask_copy(
             s,
             history.clone(),
             media.clone(),
-            audio_eviction,
-            retire_reasoning,
+            source,
             cancel,
         )
         .await?
         {
             Answer::Summary(summary) => return Ok(summary),
             Answer::OnlyCalls if attempt >= 2 => {
-                return Err(TurnError::Failed(Box::new(ErrorReport::agent(
+                return Err(TurnError::failed(Box::new(ErrorReport::agent(
                     AgentCode::SummaryMissing,
                     ONLY_CALLS,
                 ))));
@@ -1104,7 +1148,7 @@ async fn summarize(
                     code: Some(AgentCode::SummaryMissing.to_string()),
                     diagnostics: None,
                 });
-                cancel.guard(tokio::time::sleep(delay)).await?;
+                cancel.guard(source.wait(tokio::time::sleep(delay))).await?;
                 attempt += 1;
             }
         }
@@ -1118,12 +1162,11 @@ async fn ask_copy(
     s: &Rc<SessionShared>,
     history: Vec<Block>,
     media: HeldMedia,
-    audio_eviction: Option<AudioEviction>,
-    retire_reasoning: bool,
+    source: SummarySource<'_>,
     cancel: &TurnCancel,
 ) -> Result<Answer, TurnError> {
     let base = history.len();
-    let copy = session_copy(s, history, media, audio_eviction, retire_reasoning);
+    let copy = session_copy(s, history, media, source);
     let forward = {
         let session = Rc::downgrade(s);
         copy.subscribe(move |event| {
@@ -1142,15 +1185,23 @@ async fn ask_copy(
     let handle = copy
         .send(instruction, turn)
         .expect("a new session copy admits its one message");
-    let answered = cancel.guard(handle).await;
+    let answered = cancel.guard(source.wait(handle)).await;
     let outcome = match answered {
         Err(stopped) => {
             copy.abort().await;
             Err(stopped)
         }
-        Ok(Ok(ActionEnd::Completed)) => Ok(copy.shared.read(|core| {
+        Ok(None) => {
+            copy.abort().await;
+            Ok(Answer::Summary(Summary::Written(String::new())))
+        }
+        Ok(Some(Ok(ActionEnd::Completed))) => Ok(copy.shared.read(|core| {
             let blocks = core.transcript.blocks();
-            let text = last_assistant_text(blocks, base).trim().to_owned();
+            // A stream that ended after a partial delta isn't a summary.
+            if source.changed().is_some() && !matches!(blocks[base..].last(), Some(Block::Response(_))) {
+                return Answer::Summary(Summary::Written(String::new()));
+            }
+            let text = jush_shared_types::trim(last_assistant_text(blocks, base)).to_owned();
             let called = blocks[base..]
                 .iter()
                 .any(|block| matches!(block, Block::ToolCall(_)));
@@ -1160,33 +1211,14 @@ async fn ask_copy(
                 Answer::Summary(Summary::Written(text))
             }
         })),
-        Ok(Ok(_)) => Ok(Answer::Summary(Summary::Written(String::new()))),
-        Ok(Err(report)) => {
-            let retry_after = copy.shared.read(SessionCore::last_failure_retry_after);
-            if matches!(
-                report.code.as_deref(),
-                Some(code)
-                    if code == ErrorCode::ContextLengthExceeded.as_str()
-                        || code == ErrorCode::AudioTooLarge.as_str()
-            ) {
-                Ok(Answer::Summary(Summary::TooLong {
-                    report,
-                    retry_after,
-                }))
-            } else if matches!(
-                report.code.as_deref(),
-                Some(code)
-                    if code == ErrorCode::RequestTooLarge.as_str()
-                        || code == ErrorCode::Overloaded.as_str()
-            ) {
-                Ok(Answer::Summary(Summary::RefusedWithReasoning {
-                    report,
-                    retry_after,
-                }))
-            } else {
-                Err(TurnError::Failed(report))
+        Ok(Some(Ok(_))) => Ok(Answer::Summary(Summary::Written(String::new()))),
+        Ok(Some(Err(report))) => Ok(Answer::Summary(Summary::Refused(copy.shared.read(|core| {
+            SummaryFailure {
+                report,
+                retry_after: core.last_failure_retry_after(),
+                account: core.account.as_ref().map(|account| account.credential_id.clone()),
             }
-        }
+        })))),
     };
     drop(forward);
     // A copy saves nowhere, so its final save cannot fail.
@@ -1200,10 +1232,9 @@ async fn ask_copy(
 ///
 /// - the session's id, which its requests carry so that the vendor keeps them
 ///   with the session's;
-/// - the session's model (with persistent reasoning clamped), retry policy,
-///   system prompt and tools;
-/// - a compaction runtime of the same provider (`for_compaction`), which
-///   borrows transport cache state where the provider supports it;
+/// - the summarizing model (with persistent reasoning clamped), retry
+///   policy, system prompt and tools;
+/// - the existing prefix's cache and account only on the current model;
 /// - the bytes the session holds for the history's media.
 ///
 /// It sends one request and runs no tool, never compacts, saves nowhere, and
@@ -1217,48 +1248,44 @@ fn session_copy(
     s: &Rc<SessionShared>,
     history: Vec<Block>,
     media: HeldMedia,
-    audio_eviction: Option<AudioEviction>,
-    retire_reasoning: bool,
+    source: SummarySource<'_>,
 ) -> AgentSession {
     let parts = s.read(|core| {
-        let held = core
-            .provider
-            .held()
-            .expect("the provider runtime is in its slot between runs");
-        let provider = if retire_reasoning {
-            // Drop any transport continuation baseline that referenced the
-            // retired reasoning items.
-            held.fresh()
-        } else {
-            held.for_compaction()
+        let (model, provider, account) = match source {
+            SummarySource::Selected(target) => {
+                (&target.model, core.landing_runtime().fresh(), None)
+            }
+            SummarySource::Current { retire_reasoning, .. } => {
+                let held = core.provider.held().expect("no provider run during compaction");
+                let runtime = if retire_reasoning { held.fresh() } else { held.for_compaction() };
+                (&core.model, runtime, core.account.clone())
+            }
         };
         CoreParts {
-        id: core.id.clone(),
-        // A summary request is a single non-tool checkpoint, never an uncapped
-        // persistent turn. Clamp `persistent` to `low` (else the lowest
-        // non-persistent effort) while leaving fixed non-persistent efforts
-        // untouched; providers with in-band reasoning updates keep the
-        // window's baseline effort and switch via `configuration_update`.
-        model: core.model.clone().without_persistent_low(),
-        provider,
-        transcript: TranscriptLog::new(history, s.ids.clone(), core.clock()),
-        media,
-        tools: core.tools.clone(),
-        inputs: InputQueue::default(),
-        watched: Watched::default(),
-        edits: Vec::new(),
-        // The summary request extends the history the agent's account has
-        // cached.
-        account: core.account.clone(),
-        turn_speed: None,
-        assignment_progress: None,
-        one_request: true,
-        // The summary request belongs to the turn the pass runs in, which
-        // its usage ledger row names.
-        request_turn: core.running_turn(),
-        ids: s.ids.clone(),
-        clock: core.clock(),
-        runtime: s.runtime.clone(),
+            id: core.id.clone(),
+            // A summary request is a single non-tool checkpoint, never an uncapped
+            // persistent turn. Clamp `persistent` to `low` (else the lowest
+            // non-persistent effort) while leaving fixed non-persistent efforts
+            // untouched; providers with in-band reasoning updates keep the
+            // window's baseline effort and switch via `configuration_update`.
+            model: model.clone().without_persistent_low(),
+            provider,
+            transcript: TranscriptLog::new(history, s.ids.clone(), core.clock()),
+            media,
+            tools: core.tools.clone(),
+            inputs: InputQueue::default(),
+            watched: Watched::default(),
+            edits: Vec::new(),
+            account,
+            turn_speed: None,
+            assignment_progress: None,
+            one_request: true,
+            // The summary request belongs to the turn the pass runs in, which
+            // its usage ledger row names.
+            request_turn: core.running_turn(),
+            ids: s.ids.clone(),
+            clock: core.clock(),
+            runtime: s.runtime.clone(),
         }
     });
     let deps = SessionDeps {
@@ -1275,11 +1302,11 @@ fn session_copy(
         },
     };
     let mut core = SessionCore::new(parts);
-    if let Some(eviction) = audio_eviction {
-        core.set_audio_eviction(eviction);
-    }
-    if retire_reasoning {
-        core.set_retire_all_reasoning(true);
+    if let SummarySource::Current { audio_eviction, retire_reasoning, .. } = source {
+        if let Some(eviction) = audio_eviction {
+            core.set_audio_eviction(eviction);
+        }
+        core.set_retire_all_reasoning(retire_reasoning);
     }
     AgentSession::start(core, deps)
 }

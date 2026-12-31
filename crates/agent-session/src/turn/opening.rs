@@ -105,7 +105,7 @@ async fn rerun(turn: Turn<'_>, id: TurnId, source: TurnSource) -> Result<(), Tur
 }
 
 async fn run_opened(turn: Turn<'_>) -> Result<(), TurnError> {
-    super::apply_switch(turn.session, turn.cancel).await?;
+    super::apply_switch(turn.session, turn.cancel, super::AfterSwitch::Message).await?;
     super::run_turn(turn, true).await
 }
 
@@ -221,7 +221,7 @@ async fn continue_unwound(
         }
         core.mark_abort_resumed();
     });
-    super::apply_switch(s, cancel).await?;
+    super::apply_switch(s, cancel, super::AfterSwitch::Resume(reason.clone())).await?;
     s.update(|core| core.push_resume(reason));
     if admission.needs_opening_save() {
         persist::save_input(s, cancel).await?;

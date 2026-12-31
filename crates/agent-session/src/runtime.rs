@@ -20,7 +20,7 @@ use jush_shared_types::{
     ShellToolView, ToolView, TurnId,
 };
 use futures_util::{FutureExt as _, future::{LocalBoxFuture, Shared}, stream::LocalBoxStream};
-use jush_device_interface::{CommandStatus, ShellError};
+use jush_device_interface::{CommandStatus, OutputRead, ShellError};
 use serde_json::Value;
 use tokio::sync::{oneshot, watch};
 
@@ -314,13 +314,10 @@ pub trait SessionRuntime {
         None
     }
 
-    /// Readies `report` as it is written into the transcript.
-    ///
-    /// It reads the output the report carries, or marks the place what it read,
-    /// so that a report dropped before then moves no place in its command's
-    /// output (`crates/agent-session/src/reports.rs`). Nothing by default.
-    fn write_report(&self, report: &mut CommandReport) {
-        let _ = report;
+    /// Fills the output that will accompany a report. Only writing it into
+    /// the transcript consumes the output. A preview can be discarded.
+    fn prepare_report(&self, report: &mut CommandReport, read: OutputRead) {
+        let _ = (report, read);
     }
 
     /// Releases what the node's tools hold, such as its shell environments

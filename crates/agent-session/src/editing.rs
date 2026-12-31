@@ -264,7 +264,7 @@ pub(super) async fn replace(turn: &Turn<'_>) -> Result<(), TurnError> {
         .read(|core| Candidate::prepare(core, s, &submission, preamble))
         .map_err(|error| {
             let refusal = error.refusal();
-            TurnError::Failed(Box::new(ErrorReport {
+            TurnError::failed(Box::new(ErrorReport {
                 message: refusal.reason,
                 code: Some(refusal.code),
                 diagnostics: None,
@@ -348,13 +348,7 @@ impl Candidate {
             // The message stays, and the new answer follows it.
             None => blocks[..=prefix.len()].to_vec(),
         };
-        let runtime = core
-            .switch
-            .as_ref()
-            .and_then(|switch| switch.runtime.as_deref())
-            .or(core.provider.held())
-            .expect("an idle session's runtime is in its slot")
-            .fresh();
+        let runtime = core.landing_runtime().fresh();
         let receipt = EditReceipt {
             operation_id: submission.operation_id.clone(),
             digest: submission.digest.clone(),

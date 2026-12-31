@@ -16,7 +16,7 @@ use jush_shared_types::{BlockId, CommandId, OutputChunk, OutputView, StreamKind,
 use tokio::time::Instant;
 
 use crate::{
-    BinaryOutput, CommandMedium, CommandState, CommandStatus, EditedFiles, Newest, Seen, WholeOutput, WholeView,
+    BinaryOutput, CommandMedium, CommandState, CommandStatus, EditedFiles, Newest, OutputRead, Seen, WholeOutput, WholeView,
 };
 
 /// How much of a stream's end a view carries.
@@ -441,8 +441,8 @@ impl CommandRecord {
     /// most `max_output_bytes` of it (all of it when zero), and its tail.
     ///
     /// Once the command ended, the status holds its whole output and how much
-    /// of each stream the model had seen. The view moves only the model's
-    /// positions.
+    /// of each stream the model had seen. A preview advances a private
+    /// copy of the model's positions.
     ///
     /// `hint` and `outliving` are what the command's job says while it runs
     /// ([`CommandState::Running`]).
@@ -451,10 +451,12 @@ impl CommandRecord {
         max_output_bytes: usize,
         hint: Option<String>,
         outliving: Vec<String>,
+        read: OutputRead,
     ) -> CommandStatus {
+        let mut positions = self.model;
         let whole = self.whole.clone().map(|output| {
             let seen = self.seen();
-            self.model.whole = true;
+            positions.whole = true;
             WholeView { output, seen }
         });
         let unreceived = match whole {
@@ -478,7 +480,6 @@ impl CommandRecord {
         } else {
             Vec::new()
         };
-        let positions = &mut self.model;
         let stdout = stream_view(&self.stdout, &mut positions.stdout, max_output_bytes);
         let stderr = stream_view(&self.stderr, &mut positions.stderr, max_output_bytes);
         let output = merged_view(
@@ -487,6 +488,9 @@ impl CommandRecord {
             max_output_bytes,
             running,
         );
+        if read == OutputRead::Consume {
+            self.model = positions;
+        }
         let now = Instant::now();
         let state = match &self.phase {
             Phase::Running | Phase::Waiting { .. } | Phase::Stopping => CommandState::Running {

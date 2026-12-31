@@ -390,6 +390,11 @@ impl InputQueue {
         })
     }
 
+    /// What the next request would take, without claiming a reply or a steer.
+    pub(super) fn waiting(&self) -> &[Input] {
+        &self.entries
+    }
+
     /// Takes the inputs a boundary writes, in arrival order.
     pub(super) fn take(&mut self, take: Take) -> Vec<Input> {
         let (taken, kept) = std::mem::take(&mut self.entries)

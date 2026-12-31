@@ -64,7 +64,12 @@ pub trait ShellEnvironment {
     fn set_service(&self, command: &CommandId, service: bool) -> Result<bool, ShellError>;
 
     /// The command's status, with its output since the model last looked.
-    fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError>;
+    fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {
+        self.read_status(command, OutputRead::Consume)
+    }
+
+    /// A preview sees exactly the next output without moving the model's place.
+    fn read_status(&self, command: &CommandId, read: OutputRead) -> Result<CommandStatus, ShellError>;
 
     /// The title of the call that started the command, which its record keeps
     /// from its start and its reports name
@@ -252,6 +257,13 @@ impl JobDispatch {
     pub fn sent(&self) -> bool {
         matches!(self, Self::Sent | Self::Stopping)
     }
+}
+
+/// Only a view that reaches the model counts as a look at the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputRead {
+    Preview,
+    Consume,
 }
 
 /// A command's status and its output since the last look.

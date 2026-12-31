@@ -4,6 +4,10 @@
 //! beside the summary. A history pass instead points to the last exchange,
 //! without copying it into the next request. Both keep unanswered input.
 
+mod switch;
+
+pub use switch::{SwitchHistory, SwitchSummary};
+
 use jush_agent_store::{Kind, SessionStore, StoreError};
 use jush_shared_types::{Block, CompactionHistory, KeptMessage, ModelSelection, choose_kept, comments_content, is_blank, text_tokens};
 
@@ -16,6 +20,7 @@ use super::{
 };
 
 /// What replaces the omitted prefix in replay.
+#[derive(Clone)]
 pub enum Compaction {
     Summary { text: String, kept: Vec<KeptMessage> },
     History(CompactionHistory),

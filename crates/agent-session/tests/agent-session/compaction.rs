@@ -37,7 +37,7 @@ use jush_shared_types::{
 
 use super::*;
 
-/// A model whose window makes 800 tokens the threshold.
+/// A model whose window makes 500 tokens the threshold.
 fn small_model() -> ModelSelection {
     let mut model = model_of("stub", "small-model");
     model.model.context_window = 1_000;
@@ -1502,9 +1502,8 @@ fn long_answer() -> Turn {
     answer(&"s".repeat(1_400))
 }
 
-/// A session with two short messages, answered by [`long_answer`]s that
-/// the provider plays first, and a recorded switch to the 1,000-token
-/// window, which compacts before it lands.
+/// The two responses together cross the target's threshold, but its
+/// summary instruction and one complete exchange still fit.
 async fn switching_to_a_smaller_window(provider: &ScriptedRuntime, store: &Rc<MemoryTreeStore>) -> AgentSession {
     let config = SessionConfig {
         compaction: CompactionConfig::default(),
@@ -1514,21 +1513,24 @@ async fn switching_to_a_smaller_window(provider: &ScriptedRuntime, store: &Rc<Me
     for (message, id) in [("a", "t1"), ("b", "t2")] {
         session.send(text(message), turn(id)).unwrap().await.unwrap();
     }
+    let mut target = small_model();
+    target.model.context_window = 2_000;
     session
         .update_model(ModelSwitch {
-            model: Box::new(small_model()),
+            model: Box::new(target),
             runtime: None,
         })
         .unwrap();
     session
 }
 
-// One session and five scripted requests: a few milliseconds.
+// One session and six scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
 async fn a_send_whose_switch_fails_to_compact_keeps_its_message_in_a_turn_that_resume_finishes() {
     let provider = ScriptedRuntime::new([
+        answer(&"a".repeat(3_000)),
         long_answer(),
-        long_answer(),
+        Turn::Events(vec![event::error("No quota", Some(ErrorCode::UsageLimit))]),
         expired_key(),
         answer("summary by the large model"),
         answer("third"),
@@ -1548,6 +1550,7 @@ async fn a_send_whose_switch_fails_to_compact_keeps_its_message_in_a_turn_that_r
         unreachable!("the kinds end with an error");
     };
     assert!(!error.outside_turn, "{error:?}");
+    assert_eq!(error.model.model.id, "small-model");
 
     session.resume(None).unwrap().await.unwrap();
 
@@ -1563,17 +1566,18 @@ async fn a_send_whose_switch_fails_to_compact_keeps_its_message_in_a_turn_that_r
             ("test-model", false),
             ("test-model", false),
             ("test-model", true),
+            ("small-model", true),
             ("test-model", true),
             ("small-model", false)
         ]
     );
-    assert_eq!(requests[4].items.last(), Some(&user_item("short")));
+    assert_eq!(requests[5].items.last(), Some(&user_item("short")));
 }
 
 // One session and three scripted requests: a few milliseconds.
 #[tokio::test(flavor = "local")]
 async fn a_send_stopped_while_its_switch_compacts_keeps_its_message_before_the_stop() {
-    let provider = ScriptedRuntime::new([long_answer(), long_answer(), Turn::pending()]);
+    let provider = ScriptedRuntime::new([answer(&"a".repeat(3_000)), long_answer(), Turn::pending()]);
     let store = MemoryTreeStore::new();
     let session = switching_to_a_smaller_window(&provider, &store).await;
     let running = session.send(text("short"), turn("t3")).unwrap();

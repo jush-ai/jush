@@ -44,7 +44,7 @@ use jush_command_protocol::{AGENT_ENV, CommandContext, EditKind as JobEditKind};
 use jush_device_interface::{
     BinaryOutput, CommandMedium, CommandRecord, CommandSet, CommandStatus, CommandWait, DEFAULT_BINARY_LIMIT_BYTES,
     DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
-    JobCaller, JobDispatch, Missing, Numbers, OutputRecord, PageFeed, PageView, ProcessEnd, Seen,
+    JobCaller, JobDispatch, Missing, Numbers, OutputRead, OutputRecord, PageFeed, PageView, ProcessEnd, Seen,
     ShellEnvironment, ShellError, SpawnErrorKind, Streams, TakenUp, Unreachable, WholeOutput,
     binary_line,
 };
@@ -1056,7 +1056,7 @@ impl RemoteShellEnvironment {
     }
 
     /// The model's status of `command`.
-    fn view(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {
+    fn view(&self, command: &CommandId, read: OutputRead) -> Result<CommandStatus, ShellError> {
         let (hint, outliving) = match self.running_job(command)? {
             Some(job) => (job.running_hint(), job.outliving()),
             None => (None, Vec::new()),
@@ -1064,7 +1064,7 @@ impl RemoteShellEnvironment {
         let record = self.record(command)?;
         let mut record = record.borrow_mut();
         let before = record.seen();
-        let status = record.status(self.0.options.output_limit, hint, outliving);
+        let status = record.status(self.0.options.output_limit, hint, outliving, read);
         let seen = record.seen();
         // The record of a command that runs keeps the model's place; one
         // that ended has no record as running any more.
@@ -1163,8 +1163,8 @@ impl ShellEnvironment for RemoteShellEnvironment {
         Ok(changed)
     }
 
-    fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {
-        self.view(command)
+    fn read_status(&self, command: &CommandId, read: OutputRead) -> Result<CommandStatus, ShellError> {
+        self.view(command, read)
     }
 
     fn title(&self, command: &CommandId) -> Option<String> {

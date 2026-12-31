@@ -542,25 +542,46 @@ impl IdleCompactionDue {
     }
 }
 
+/// The request that failed before a switch could land. Its account is
+/// evidence for this error, not the session's choice for a later request.
+pub(crate) struct FailedRequest {
+    model: ModelSelection,
+    account: Option<String>,
+}
+
 /// Why an action's body ended early.
 pub(crate) enum TurnError {
     /// The action was stopped: by the user, or by dispose.
     Cancelled,
     /// The action failed: a provider's run, a save it waited for, or what it
     /// was asked to do, such as a retry without an input turn.
-    Failed(Box<ErrorReport>),
+    /// A switch can fail on the selected model before it becomes current.
+    Failed(Box<ErrorReport>, Option<Box<FailedRequest>>),
 }
 
 impl TurnError {
+    fn failed(report: Box<ErrorReport>) -> Self {
+        Self::Failed(report, None)
+    }
+
+    fn on(self, model: &ModelSelection) -> Self {
+        match self {
+            Self::Failed(report, None) => Self::Failed(report, Some(Box::new(FailedRequest {
+                model: model.clone(), account: None,
+            }))),
+            _ => self,
+        }
+    }
+
     /// The action cannot do what it was asked, for `code`.
     pub(crate) fn refused(code: AgentCode, message: impl Into<String>) -> Self {
-        Self::Failed(Box::new(ErrorReport::agent(code, message)))
+        Self::failed(Box::new(ErrorReport::agent(code, message)))
     }
 }
 
 impl From<StoreError> for TurnError {
     fn from(error: StoreError) -> Self {
-        Self::Failed(Box::new(error.into()))
+        Self::failed(Box::new(error.into()))
     }
 }
 
@@ -1258,7 +1279,7 @@ impl AgentSession {
         compaction::context_usage(&self.shared, &unstoppable)
             .await
             .map_err(|error| match error {
-                TurnError::Failed(report) => *report,
+                TurnError::Failed(report, _) => *report,
                 TurnError::Cancelled => unreachable!("a token nothing cancels"),
             })
     }

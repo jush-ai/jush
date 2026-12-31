@@ -320,13 +320,12 @@ impl TranscriptLog {
     /// Command reports that arrived together, in the order they arrived.
     pub fn push_wakeup(
         &mut self,
-        id: BlockId,
         turn_id: TurnId,
         model: &ModelSelection,
         placement: WakeupPlacement,
         reports: Vec<CommandReport>,
     ) {
-        let created_at = self.clock.now();
+        let (id, created_at) = self.stamp();
         self.append(Block::Wakeup(WakeupBlock {
             run: None,
             id,

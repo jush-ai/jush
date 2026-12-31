@@ -39,10 +39,13 @@ use jush_conversation_lane_protocol::{
     AgentCost, AgentCode, AgentRole, CacheChart, RequestOutput, STORED_EPOCH, ServerFrame, ShellStatus, TranscriptPatch, Version,
 };
 use jush_device_interface::{PageState, PageView, RegisterError, ShellEnvironment};
+use jush_provider_common::{
+    InferenceRequest, ProviderEvent, ProviderFailure, ProviderRun, ProviderRuntime, RequestLimits,
+};
 use jush_shared_gates::{ActivityGate, KeyedSerialGate, Reservation};
 use jush_shared_types::{
     Timestamp,
-    AgentMessage, Clock, CommandId, ModelSelection, NodeId, QueuedMessage, SessionPhase, TurnId, UserContentBlock,
+    AgentMessage, Clock, CommandId, Model, ModelSelection, NodeId, QueuedMessage, SessionPhase, TurnId, UserContentBlock,
 };
 use futures_util::future::join_all;
 use tokio::sync::watch;
@@ -59,6 +62,35 @@ use crate::{
     Node,
     node::{self, AssembleError, Instructions, NodeRole, NodeSpec, Origin},
 };
+
+/// The original selection must survive a failed switch and another
+/// restore. Its provider may be gone; no request for that selection can
+/// use the new provider's runtime, even for compaction.
+struct Unavailable(String);
+
+impl ProviderRuntime for Unavailable {
+    fn run(&mut self, _: InferenceRequest) -> ProviderRun<'_> {
+        let failure = ProviderFailure {
+            message: self.0.clone(),
+            code: None,
+            diagnostics: None,
+            retry_after: None,
+        };
+        Box::pin(futures_util::stream::iter([ProviderEvent::Error(failure)]))
+    }
+
+    fn fresh(&self) -> Box<dyn ProviderRuntime> {
+        Box::new(Self(self.0.clone()))
+    }
+
+    fn close(&mut self) -> futures_util::future::LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    fn request_limits(&self, _: &Model) -> RequestLimits {
+        RequestLimits::default()
+    }
+}
 
 /// Message used when an operation arrives while the tree is disposing.
 pub(super) const OWNER_CLOSING: &str = "the conversation is closing";
@@ -644,7 +676,7 @@ impl<H: DeviceResolver> Tree<H> {
             in_pool,
         );
         let commands = server.runtime_commands(&inherited, capability)?;
-        let mut origin = stored.unwrap_or_else(|| Origin::New {
+        let origin = stored.unwrap_or_else(|| Origin::New {
             record: NodeRecord::root(root.clone(), deps.clock.now()),
             model: model.clone(),
             first_message: None,
@@ -655,13 +687,10 @@ impl<H: DeviceResolver> Tree<H> {
         // live when the user switched. Without its provider, which the user
         // may have removed, the new model does.
         let mut switched = None;
-        if let Origin::Stored { checkpoint, .. } = &mut origin
-            && checkpoint.state.model.provider_id != model.provider_id
-        {
-            match deps.providers.runtime(root, &checkpoint.state.model).await {
-                Ok(current) => switched = Some(std::mem::replace(&mut runtime, current)),
-                Err(_) => checkpoint.state.model = model.clone(),
-            }
+        if origin.model().provider_id != model.provider_id {
+            let current = deps.providers.runtime(root, origin.model()).await
+                .unwrap_or_else(|error| Box::new(Unavailable(error.to_string())));
+            switched = Some(std::mem::replace(&mut runtime, current));
         }
         let sink = Rc::new(FrameSink::new());
         let live = LiveOutput::new(sink.clone(), root.clone());

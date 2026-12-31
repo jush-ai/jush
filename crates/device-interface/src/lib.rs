@@ -43,7 +43,7 @@ pub use commands::{CommandSet, JUSH_ROOT, Declared, RegisterError};
 pub use jush_command_declarations::{CapabilityIndex, IndexGroup};
 pub use environment::{
     BinaryOutput, CommandState, CommandStatus, CommandWait, DEFAULT_BINARY_LIMIT_BYTES,
-    DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, ExecRequest, JobCaller, JobDispatch, Newest, Numbers, PageFeed,
+    DEFAULT_OUTPUT_LIMIT_BYTES, EditedFiles, ExecRequest, JobCaller, JobDispatch, Newest, Numbers, OutputRead, PageFeed,
     ShellEnvironment, ShellError, TakenUp, Unreachable, WholeView,
 };
 pub use device::{

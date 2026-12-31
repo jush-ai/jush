@@ -187,7 +187,7 @@ async fn execute(
                 // Nobody asked for an idle pass, so its failure is the log's
                 // alone, which `run_pass` wrote: the cache it would have read
                 // has expired by any later try.
-                Err(TurnError::Failed(_)) if *idle => Ok(()),
+                Err(TurnError::Failed(..)) if *idle => Ok(()),
                 pass => pass.map(drop),
             }
         }
@@ -236,7 +236,7 @@ async fn end_switch(
     let result = match (body, persist::flush(s).await) {
         (Ok(()), _) => Ok(ActionEnd::Completed),
         (Err(TurnError::Cancelled), _) => Ok(ActionEnd::Dropped),
-        (Err(TurnError::Failed(report)), _) => Err(report),
+        (Err(TurnError::Failed(report, _)), _) => Err(report),
     };
     if let Some(reply) = reply {
         // A caller that dropped its handle wants no answer.

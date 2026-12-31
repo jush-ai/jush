@@ -40,7 +40,7 @@ use jush_command_protocol::{CommandCaller, EDIT_FILE_BYTES};
 use jush_device_interface::{
     CommandSet, CommandWait,
     CommandMedium, CommandStatus, Ending, ExecRequest, Device, DeviceError, DeviceErrorKind, DeviceKey,
-    JobDispatch, PageView, Seen, ShellEnvironment, ShellError, TakenUp, Unreachable, WholeOutput,
+    JobDispatch, OutputRead, PageView, Seen, ShellEnvironment, ShellError, TakenUp, Unreachable, WholeOutput,
 };
 use jush_runner_protocol::wire::JobFileChange;
 use jush_shared_types::{
@@ -804,8 +804,8 @@ impl ShellEnvironment for Registered {
         self.environment.set_service(command, service)
     }
 
-    fn status(&self, command: &CommandId) -> Result<CommandStatus, ShellError> {
-        self.environment.status(command)
+    fn read_status(&self, command: &CommandId, read: OutputRead) -> Result<CommandStatus, ShellError> {
+        self.environment.read_status(command, read)
     }
 
     fn title(&self, command: &CommandId) -> Option<String> {

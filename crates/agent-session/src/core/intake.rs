@@ -175,7 +175,7 @@ impl SessionShared {
     pub(crate) async fn conclude(&self, cancel: &TurnCancel, body: Result<(), TurnError>) -> Conclusion {
         let body = match body {
             Ok(()) => cancel.check(),
-            Err(TurnError::Failed(_)) => self.check_replies(cancel).await.and(body),
+            Err(TurnError::Failed(..)) => self.check_replies(cancel).await.and(body),
             Err(TurnError::Cancelled) => body,
         };
         if matches!(body, Err(TurnError::Cancelled)) && cancel.reason() == Some(CancelReason::Shutdown) {
@@ -184,7 +184,7 @@ impl SessionShared {
         }
         if self.read(SessionCore::preparing_edit) {
             let error = match body {
-                Err(TurnError::Failed(report)) => EditError::Failed(report),
+                Err(TurnError::Failed(report, _)) => EditError::Failed(report),
                 Err(TurnError::Cancelled) | Ok(()) => EditError::Stopped,
             };
             self.update(|core| core.reject_edit(error));
@@ -208,8 +208,8 @@ impl SessionShared {
                 self.read(|core| core.log_turn_ended("stopped", None));
                 Ok(ActionEnd::Aborted)
             }
-            Err(TurnError::Failed(report)) => {
-                self.update(|core| core.fail(&report));
+            Err(TurnError::Failed(report, selected)) => {
+                self.update(|core| core.fail(&report, selected.as_deref()));
                 self.read(|core| core.log_turn_ended("failed", report.code.as_deref()));
                 Err(report)
             }

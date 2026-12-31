@@ -21,7 +21,7 @@ pub mod testing;
 
 pub use compaction::{
     COMPACTION_NOTE, Compaction, CompactionWindow, answered_ends, compaction_window, history_cut, kept_messages,
-    summary_text,
+    summary_text, SwitchHistory, SwitchSummary,
 };
 pub use cut::{
     CutError, ForkEnd, ResumePoint, Rewind, before_input, ended_turn, ended_turn_answer,

@@ -39,6 +39,7 @@ use jush_agent_transcript::{
     has_audio, kept, labelled_output, reasoning_window, replay, turn_of,
 };
 use jush_conversation_lane_protocol::{AbortTarget, RequestOutput, TurnSpeed};
+use jush_device_interface::OutputRead;
 use jush_provider_common::{
     Ahead, ContextKeeper, EntriesOf, InferenceRequest, PromptCache, ProviderEvent, ProviderFailure,
     ProviderRuntime, ReasoningReplay, RequestBlock, RequestLimits, RequestPurpose, ToolDefinition,
@@ -82,6 +83,8 @@ pub(crate) struct SessionCore {
     pub(super) provider: ProviderSlot,
     /// A recorded model switch that has not landed yet.
     pub(super) switch: Option<ModelSwitch>,
+    /// Replacing the selection cancels its summary, not the user's turn.
+    pub(super) switch_changed: CancellationToken,
     /// A switch that arrived while an edit was being prepared: it waits for
     /// the edit, and is recorded once the edit is accepted or rejected.
     pub(super) waiting_switch: Option<ModelSwitch>,
@@ -351,6 +354,9 @@ pub(super) struct ActionRun {
     /// The context blocks the action wrote, which its context sources see as
     /// current.
     contexts: Vec<BlockId>,
+    /// Context already requested for the first answer after a switch.
+    /// Sources can consume notifications, so don't ask them twice.
+    prepared_context: Option<Vec<crate::runtime::NewContext>>,
     /// How long the message that started the action waited in the queue.
     queued_ms: u64,
     /// When the user stopped the action, until it records the stop.
@@ -508,6 +514,57 @@ impl Prompt {
         match self {
             Self::Schedule(mark) => Some(mark.clone()),
             Self::User | Self::Dispatch => None,
+        }
+    }
+}
+
+/// A preview and the next request must see the same input in the same
+/// order. All command reports join the first report's position.
+struct Batch {
+    inputs: Vec<Input>,
+    reports: Vec<CommandReport>,
+}
+
+impl Batch {
+    fn new(inputs: Vec<Input>) -> Self {
+        let reports = inputs.iter().filter_map(|input| match input {
+            Input::Report(report, _) => Some(report.clone()),
+            _ => None,
+        }).collect();
+        Self { inputs, reports }
+    }
+
+    fn append(
+        mut self, log: &mut TranscriptLog, turn: &TurnId, model: &ModelSelection,
+        runtime: &dyn SessionRuntime, read: OutputRead,
+    ) {
+        for input in self.inputs {
+            match input {
+                Input::Steer(steer) => {
+                    log.push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments, steer.schedule);
+                }
+                Input::Report(..) if self.reports.is_empty() => {}
+                Input::Report(..) => {
+                    for report in &mut self.reports {
+                        runtime.prepare_report(report, read);
+                    }
+                    log.push_wakeup(turn.clone(), model, WakeupPlacement::Steer, mem::take(&mut self.reports));
+                }
+                Input::Agent(input) => {
+                    // A message no agent sent is the user's or Jush's,
+                    // which ends a run wherever it stands.
+                    // A completion describes its original delegation even
+                    // when the sender has since taken another assignment.
+                    let sender_below = input.message.sender.as_ref().is_some_and(|sender| {
+                        match NoticeKind::decoded(&input.message) {
+                            NoticeKind::Report => true,
+                            NoticeKind::Requested => false,
+                            NoticeKind::Append | NoticeKind::Message => runtime.is_below(&sender.id),
+                        }
+                    });
+                    log.push_agent_message(turn.clone(), &input.model, input.message, sender_below);
+                }
+            }
         }
     }
 }
@@ -812,6 +869,7 @@ impl SessionCore {
             model: parts.model,
             provider: ProviderSlot::Held(parts.provider),
             switch: None,
+            switch_changed: CancellationToken::new(),
             waiting_switch: None,
             retired: Vec::new(),
             transcript: parts.transcript,
@@ -1339,6 +1397,7 @@ impl SessionCore {
             began: self.clock.now(),
             turn_started_at: None,
             contexts: Vec::new(),
+            prepared_context: None,
             queued_ms,
             stop_at: None,
             assignment: None,
@@ -2124,17 +2183,21 @@ impl SessionCore {
     /// fails. Record the failure before the input the turn can go on with.
     /// A manual compaction reports a failure but ends no turn, and a
     /// refusal before a turn begins leaves the previous turn alone.
-    fn fail(&mut self, report: &ErrorReport) {
+    fn fail(&mut self, report: &ErrorReport, selected: Option<&crate::FailedRequest>) {
         let Activity::Running(run) = &self.activity else { unreachable!("only a running action fails") };
         let turn = run.kind.runs_turn();
         if (turn && run.opened) || matches!(run.kind.as_ref(), ActionKind::Compact { idle: false }) {
+            let (model, account) = match selected {
+                Some(request) => (&request.model, request.account.clone()),
+                None => (&self.model, self.account.as_ref().map(|account| account.credential_id.clone())),
+            };
             let id = self.transcript.push_error(
-                &self.model,
+                model,
                 report.message.clone(),
                 report.code.clone(),
                 report.diagnostics.clone(),
                 !turn,
-                self.account.as_ref().map(|account| account.credential_id.clone()),
+                account,
             );
             if turn {
                 self.wrote_terminal(id);
@@ -2573,49 +2636,42 @@ impl SessionCore {
         if inputs.is_empty() {
             return Written::Nothing;
         }
-        let mut reports: Vec<CommandReport> = inputs
-            .iter()
-            .filter_map(|input| match input {
-                Input::Report(report, _) => Some(report.clone()),
-                _ => None,
-            })
-            .collect();
+        let batch = Batch::new(inputs);
         let mut written = Written::Buffered;
-        for input in inputs {
+        for input in &batch.inputs {
             match input {
                 Input::Steer(steer) => {
                     if steer.schedule.is_some() { written = Written::SaveBeforeUse; }
                     self.log_written(&turn, steer.id.as_str(), "steer", boundary);
-                    self.transcript
-                        .push_steer(steer.id, turn.clone(), &steer.model, steer.content, steer.comments, steer.schedule);
                 }
-                Input::Report(..) if reports.is_empty() => {}
-                Input::Report(..) => {
-                    written = Written::SaveBeforeUse;
-                    let reports = mem::take(&mut reports);
-                    self.push_reports(turn.clone(), WakeupPlacement::Steer, reports, boundary);
-                }
+                Input::Report(..) => written = Written::SaveBeforeUse,
                 Input::Agent(input) => {
                     written = Written::SaveBeforeUse;
                     self.log_written(&turn, input.message.id.as_str(), "agent_message", boundary);
-                    // A message no agent sent is the user's or Jush's,
-                    // which ends a run wherever it stands.
-                    // A completion describes its original delegation even
-                    // when the sender has since taken another assignment.
-                    let sender_below = input.message.sender.as_ref().is_some_and(|sender| {
-                        match NoticeKind::decoded(&input.message) {
-                            NoticeKind::Report => true,
-                            NoticeKind::Requested => false,
-                            NoticeKind::Append | NoticeKind::Message => self.runtime.is_below(&sender.id),
-                        }
-                    });
-                    self.transcript
-                        .push_agent_message(turn.clone(), &input.model, input.message, sender_below);
                 }
             }
         }
+        if !batch.reports.is_empty() {
+            self.log_reports(&turn, WakeupPlacement::Steer, &batch.reports, boundary);
+        }
+        batch.append(&mut self.transcript, &turn, &self.model, self.runtime.as_ref(), OutputRead::Consume);
         self.commit();
         written
+    }
+
+    /// Size the next request without taking the pending input, moving a
+    /// command's reader or marking its end seen.
+    pub(super) fn with_waiting_input(
+        &self, log: &TranscriptLog, model: &ModelSelection,
+    ) -> Result<ModelView, Vec<BlobRef>> {
+        let waiting = self.inputs.waiting();
+        if waiting.is_empty() { return ModelView::of(0, log.blocks(), &self.media) }
+        let inputs = waiting.iter().filter(|input| !matches!(input,
+            Input::Report(report, _) if end_seen(self.runtime.as_ref(), report)
+        )).cloned().collect();
+        let mut projected = TranscriptLog::new(log.blocks().to_vec(), self.ids.clone(), self.clock());
+        Batch::new(inputs).append(&mut projected, &self.turn(), model, self.runtime.as_ref(), OutputRead::Preview);
+        ModelView::of(0, projected.blocks(), &self.media)
     }
 
     /// A steer or an agent message is written into `turn` at `boundary`.
@@ -2639,10 +2695,14 @@ impl SessionCore {
     /// `wakeup` block that opens the turn, or else the waiting agent messages.
     fn open_continuation(&mut self) -> Written {
         self.drop_seen_ends();
-        let reports = self.inputs.take_reports();
+        let mut reports = self.inputs.take_reports();
         if !reports.is_empty() {
             let turn = self.turn();
-            self.push_reports(turn, WakeupPlacement::NewTurn, reports, "continuation");
+            self.log_reports(&turn, WakeupPlacement::NewTurn, &reports, "continuation");
+            for report in &mut reports {
+                self.runtime.prepare_report(report, OutputRead::Consume);
+            }
+            self.transcript.push_wakeup(turn, &self.model, WakeupPlacement::NewTurn, reports);
             self.commit();
             return Written::SaveBeforeUse;
         }
@@ -2670,15 +2730,8 @@ impl SessionCore {
         }
     }
 
-    /// A `wakeup` block of command reports, in the order they arrived, each
-    /// readied as it is written: only now does it move the node's place in
-    /// its command's output.
-    fn push_reports(
-        &mut self,
-        turn: TurnId,
-        placement: WakeupPlacement,
-        mut reports: Vec<CommandReport>,
-        boundary: &'static str,
+    fn log_reports(
+        &self, turn: &TurnId, placement: WakeupPlacement, reports: &[CommandReport], boundary: &'static str,
     ) {
         session_log!(
             self,
@@ -2693,13 +2746,6 @@ impl SessionCore {
             ends = reports.iter().filter(|report| is_end(report)).count(),
             "command reports were written into a turn"
         );
-        for report in &mut reports {
-            self.runtime.write_report(report);
-        }
-        let id = BlockId::try_from(self.ids.next_id())
-            .expect("an id source never gives an empty identity");
-        self.transcript
-            .push_wakeup(id, turn, &self.model, placement, reports);
     }
 
     // Command reports.
@@ -2803,6 +2849,8 @@ impl SessionCore {
         let slot = if self.preparing_edit() {
             &mut self.waiting_switch
         } else {
+            self.switch_changed.cancel();
+            self.switch_changed = CancellationToken::new();
             &mut self.switch
         };
         replace_switch(slot, switch, &mut self.retired);
@@ -2818,6 +2866,14 @@ impl SessionCore {
             .map_or_else(|| self.context_keeper(), |runtime| runtime.context_keeper())
     }
 
+    /// Between requests the recorded switch either has its own runtime
+    /// or continues with the provider already in the slot.
+    pub(super) fn landing_runtime(&self) -> &dyn ProviderRuntime {
+        self.switch.as_ref().and_then(|switch| switch.runtime.as_deref())
+            .or(self.provider.held())
+            .expect("the provider runtime is in its slot between runs")
+    }
+
     /// The model the recorded switch lands with at the next provider
     /// request, and what its vendor takes in one request, from the runtime
     /// it lands on.
@@ -2825,11 +2881,7 @@ impl SessionCore {
         &self,
     ) -> Option<(ModelSelection, RequestLimits, ReasoningReplay)> {
         let switch = self.switch.as_ref()?;
-        let runtime = switch
-            .runtime
-            .as_deref()
-            .or(self.provider.held())
-            .expect("the provider runtime is in its slot between runs");
+        let runtime = self.landing_runtime();
         let limits = runtime.request_limits(&switch.model.model);
         let reasoning_replay = runtime.reasoning_replay();
         Some((ModelSelection::clone(&switch.model), limits, reasoning_replay))
@@ -2886,6 +2938,7 @@ impl SessionCore {
         let Some(switch) = self.switch.take() else {
             return Vec::new();
         };
+        self.take_prepared_context();
         let mut replaced = mem::take(&mut self.retired);
         let new_runtime = switch.runtime.is_some();
         if let Some(runtime) = switch.runtime {
@@ -2912,6 +2965,11 @@ impl SessionCore {
             self.requests.save = true;
         }
         replaced
+    }
+
+    pub(super) fn changing_model(&self) -> bool {
+        let next = self.landing_selection();
+        self.model.provider_id != next.provider_id || self.model.model.id != next.model.id
     }
 
     /// The selection the next request uses once the recorded switch lands.
@@ -2962,6 +3020,19 @@ impl SessionCore {
             run.unwritten = None;
         }
         self.commit();
+    }
+
+    pub(super) fn prepare_context(&mut self, news: Vec<crate::runtime::NewContext>) {
+        if let Activity::Running(run) = &mut self.activity {
+            run.prepared_context = Some(news);
+        }
+    }
+
+    pub(super) fn take_prepared_context(&mut self) -> Option<Vec<crate::runtime::NewContext>> {
+        match &mut self.activity {
+            Activity::Running(run) => run.prepared_context.take(),
+            _ => None,
+        }
     }
 
     pub(super) fn push_context(&mut self, news: crate::runtime::NewContext, before_opening: bool) {
