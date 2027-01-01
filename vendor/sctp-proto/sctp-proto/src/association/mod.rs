@@ -2576,22 +2576,19 @@ impl Association {
             }
         }
 
-        // New rwnd value
-        // RFC 4960 sec 6.2.1.  Processing a Received SACK
-        // D)
-        //   ii) Set rwnd equal to the newly received a_rwnd minus the number
-        //       of bytes still outstanding after processing the Cumulative
-        //       TSN Ack and the Gap Ack Blocks.
-
-        // bytes acked were already subtracted by markAsAcked() method
-        let bytes_outstanding = self.outbound_queue.inflight_bytes() as u32;
-        if bytes_outstanding >= d.advertised_receiver_window_credit {
-            self.rwnd = 0;
+        // In recovery, a cumulative advance reports all gaps, even below
+        // already acknowledged blocks. Nothing beyond the last block is
+        // reported missing (RFC 9260 section 7.2.4).
+        let through = if self.in_fast_recovery && cum_tsn_ack_point_advanced {
+            let end = d.gap_ack_blocks.last().map_or(0, |block| block.end);
+            d.cumulative_tsn_ack.wrapping_add(u32::from(end))
         } else {
-            self.rwnd = d.advertised_receiver_window_credit - bytes_outstanding;
-        }
-
-        self.process_fast_retransmission(d.cumulative_tsn_ack, htna, cum_tsn_ack_point_advanced)?;
+            htna
+        };
+        self.process_fast_retransmission(d.cumulative_tsn_ack, through)?;
+        // Marked DATA consumes receiver credit again only on retransmission.
+        self.rwnd = d.advertised_receiver_window_credit
+            .saturating_sub(self.outbound_queue.flight_size() as u32);
 
         if self.use_forward_tsn {
             self.advance_peer_tsn_ack_point();
@@ -3239,75 +3236,30 @@ impl Association {
         }
     }
 
-    fn process_fast_retransmission(
-        &mut self,
-        cum_tsn_ack_point: u32,
-        htna: u32,
-        cum_tsn_ack_point_advanced: bool,
-    ) -> Result<()> {
-        // HTNA algorithm - RFC 4960 Sec 7.2.4
-        // Increment missIndicator of each chunks that the SACK reported missing
-        // when either of the following is met:
-        // a)  Not in fast-recovery
-        //     miss indications are incremented only for missing TSNs prior to the
-        //     highest TSN newly acknowledged in the SACK.
-        // b)  In fast-recovery AND the Cumulative TSN Ack Point advanced
-        //     the miss indications are incremented for all TSNs reported missing
-        //     in the SACK.
-        if !self.in_fast_recovery || cum_tsn_ack_point_advanced {
-            let max_tsn = if !self.in_fast_recovery {
-                // a) increment only for missing TSNs prior to the HTNA
-                htna
-            } else {
-                // b) increment for all TSNs reported missing
-                cum_tsn_ack_point
-                    .wrapping_add(self.outbound_queue.inflight_len() as u32)
-                    .wrapping_add(1)
-            };
-
-            let mut tsn = cum_tsn_ack_point.wrapping_add(1);
-            while sna32lt(tsn, max_tsn) {
-                if let Some(c) = self.outbound_queue.get_mut(tsn) {
-                    if !c.acked && !c.abandoned && c.miss_indicator < 3 {
-                        c.miss_indicator += 1;
-                        if c.miss_indicator == 3 && !self.in_fast_recovery {
-                            // 2)  If not in Fast Recovery, adjust the ssthresh and cwnd of the
-                            //     destination address(es) to which the missing DATA chunks were
-                            //     last sent, according to the formula described in Section 7.2.3.
-                            self.in_fast_recovery = true;
-                            self.fast_recover_exit_point = htna;
-                            self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu)
-                                .max(self.congestion_window_floor);
-                            self.cwnd = self.ssthresh;
-                            self.partial_bytes_acked = 0;
-                            self.will_retransmit_fast = true;
-
-                            trace!(
-                                "[{}] updated cwnd={} ssthresh={} inflight={} (FR)",
-                                self.side,
-                                self.cwnd,
-                                self.ssthresh,
-                                self.outbound_queue.inflight_bytes()
-                            );
-                        }
+    fn process_fast_retransmission(&mut self, cumulative: u32, through: u32) -> Result<()> {
+        let mut tsn = cumulative.wrapping_add(1);
+        while sna32lt(tsn, through) {
+            let c = self.outbound_queue.get_mut(tsn).ok_or(Error::ErrTsnRequestNotExist)?;
+            if !c.acked && !c.abandoned && c.nsent == 1 && !c.retransmit && c.miss_indicator < 3 {
+                c.miss_indicator += 1;
+                if c.miss_indicator == 3 {
+                    self.outbound_queue.mark_to_retransmit(tsn);
+                    if !self.in_fast_recovery {
+                        self.in_fast_recovery = true;
+                        self.fast_recover_exit_point = self.my_next_tsn.wrapping_sub(1);
+                        self.ssthresh = core::cmp::max(self.cwnd / 2, 4 * self.mtu)
+                            .max(self.congestion_window_floor);
+                        self.cwnd = self.ssthresh;
+                        self.partial_bytes_acked = 0;
+                        self.will_retransmit_fast = true;
                     }
-                } else {
-                    return Err(Error::ErrTsnRequestNotExist);
                 }
-
-                tsn = tsn.wrapping_add(1);
             }
+            tsn = tsn.wrapping_add(1);
         }
-
-        if self.in_fast_recovery && cum_tsn_ack_point_advanced {
-            self.will_retransmit_fast = true;
-        }
-
         Ok(())
     }
 
-    /// The caller must hold the lock. This method was only added because the
-    /// linter was complaining about the "cognitive complexity" of handle_sack.
     fn postprocess_sack(
         &mut self,
         state: AssociationState,
@@ -3553,9 +3505,8 @@ impl Association {
         let state = self.state();
         match state {
             AssociationState::Established => {
+                // Decide abandonment before selecting a message's pending tail.
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
-                // Decide fast-recovery abandonment before selecting any pending tail.
-                raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
                 raw_packets = self.gather_outbound_data_and_reconfig_packets(raw_packets, now);
                 // Pending timed DATA can expire without receiving a TSN. Release
                 // any reset it was holding back in this same poll.
@@ -3568,7 +3519,6 @@ impl Association {
             | AssociationState::ShutdownSent
             | AssociationState::ShutdownReceived => {
                 raw_packets = self.gather_data_packets_to_retransmit(raw_packets, now);
-                raw_packets = self.gather_outbound_fast_retransmission_packets(raw_packets, now);
                 raw_packets = self.gather_outbound_sack_packets(raw_packets);
                 raw_packets = self.gather_outbound_forward_tsn_packets(raw_packets);
                 self.gather_outbound_shutdown_packets(raw_packets, now)
@@ -3771,87 +3721,6 @@ impl Association {
         raw_packets
     }
 
-    fn gather_outbound_fast_retransmission_packets(
-        &mut self,
-        mut raw_packets: Vec<Bytes>,
-        now: Instant,
-    ) -> Vec<Bytes> {
-        self.expire_inflight_messages(now);
-        if self.will_retransmit_fast {
-            self.will_retransmit_fast = false;
-
-            let mut to_fast_retrans: Vec<Box<dyn Chunk + Send + Sync>> = vec![];
-            let mut fast_retrans_size = COMMON_HEADER_SIZE;
-
-            let mut i = 0;
-            loop {
-                let tsn = self
-                    .cumulative_tsn_ack_point
-                    .wrapping_add(i)
-                    .wrapping_add(1);
-                if let Some(c) = self.outbound_queue.get(tsn) {
-                    if c.acked || c.abandoned || c.nsent > 1 || c.miss_indicator < 3 {
-                        i += 1;
-                        continue;
-                    }
-
-                    // RFC 4960 Sec 7.2.4 Fast Retransmit on Gap Reports
-                    //  3)  Determine how many of the earliest (i.e., lowest TSN) DATA chunks
-                    //      marked for retransmission will fit into a single packet, subject
-                    //      to constraint of the path MTU of the destination transport
-                    //      address to which the packet is being sent.  Call this value K.
-                    //      Retransmit those K DATA chunks in a single packet.  When a Fast
-                    //      Retransmit is being performed, the sender SHOULD ignore the value
-                    //      of cwnd and SHOULD NOT delay retransmission for this single
-                    //		packet.
-
-                    if self.abandon_if_needed(tsn, now) {
-                        i += 1;
-                        continue;
-                    }
-
-                    let c = self.outbound_queue.get_mut(tsn).unwrap();
-                    let data_chunk_size = DATA_CHUNK_HEADER_SIZE + c.user_data.len() as u32;
-                    if self.mtu < fast_retrans_size + data_chunk_size {
-                        break;
-                    }
-
-                    fast_retrans_size += data_chunk_size;
-                    self.stats.inc_fast_retrans();
-                    c.nsent += 1;
-                } else {
-                    break; // end of pending data
-                }
-
-                if let Some(c) = self.outbound_queue.get_mut(tsn) {
-                    to_fast_retrans.push(Box::new(c.clone()));
-                    trace!(
-                        "[{}] fast-retransmit: tsn={} sent={} htna={}",
-                        self.side, c.tsn, c.nsent, self.fast_recover_exit_point
-                    );
-                }
-                i += 1;
-            }
-
-            to_fast_retrans.retain(|chunk| {
-                let data = chunk.as_any().downcast_ref::<ChunkPayloadData>().unwrap();
-                !self.outbound_queue.is_abandoned(data.tsn)
-            });
-            if !to_fast_retrans.is_empty() {
-                if let Ok(raw) = self.create_packet(to_fast_retrans).marshal() {
-                    raw_packets.push(raw);
-                } else {
-                    warn!(
-                        "[{}] failed to serialize a DATA packet to be fast-retransmitted",
-                        self.side
-                    );
-                }
-            }
-        }
-
-        raw_packets
-    }
-
     fn gather_outbound_sack_packets(&mut self, mut raw_packets: Vec<Bytes>) -> Vec<Bytes> {
         if self.ack_state == AckState::Immediate {
             self.ack_state = AckState::Idle;
@@ -3975,73 +3844,70 @@ impl Association {
         (raw_packets, ok)
     }
 
-    /// get_data_packets_to_retransmit is called when T3-rtx is timed
-    /// out and retransmit outstanding data chunks that are not acked
-    /// or abandoned yet.
+    /// Retransmit the earliest marked DATA before new DATA. Only the first
+    /// packet on entry into fast recovery can exceed cwnd. Further gaps
+    /// stay marked across polls until credit returns, without waiting for T3.
     fn get_data_packets_to_retransmit(&mut self, now: Instant) -> Vec<Packet> {
         self.expire_inflight_messages(now);
-        // Only a T3-rtx timeout marks chunks: until one does, the walk below
-        // over every chunk in flight would select none.
         if !self.outbound_queue.has_marked_retransmits() {
+            self.will_retransmit_fast = false;
             return vec![];
         }
-        let awnd = core::cmp::min(self.cwnd, self.rwnd);
         let mut chunks: Vec<ChunkPayloadData> = vec![];
-        let mut bytes_to_send = 0;
-        let mut done = false;
-        let mut i = 0;
-        while !done {
-            let tsn = self
-                .cumulative_tsn_ack_point
-                .wrapping_add(i)
-                .wrapping_add(1);
-            if let Some(c) = self.outbound_queue.get(tsn) {
-                if !c.retransmit {
-                    i += 1;
-                    continue;
-                }
-
-                if self.abandon_if_needed(tsn, now) {
-                    chunks.retain(|c| !self.outbound_queue.is_abandoned(c.tsn));
-                    bytes_to_send = chunks.iter().map(|c| c.user_data.len()).sum();
-                    i += 1;
-                    continue;
-                }
-
-                let c = self.outbound_queue.get_mut(tsn).unwrap();
-                if i == 0 && self.rwnd < c.user_data.len() as u32 {
-                    // Send it as a zero window probe
-                    done = true;
-                } else if bytes_to_send + c.user_data.len() > awnd as usize {
-                    break;
-                }
-
-                bytes_to_send += c.user_data.len();
-            } else {
-                // Every chunk in flight was visited: the ones still marked
-                // are in `chunks`, unmarked below.
-                self.outbound_queue.retransmits_visited();
-                break; // end of pending data
+        let mut bytes = 0;
+        let mut first_packet = self.mtu.saturating_sub(COMMON_HEADER_SIZE);
+        for i in 1..=self.outbound_queue.inflight_len() {
+            let tsn = self.cumulative_tsn_ack_point.wrapping_add(i as u32);
+            let Some(c) = self.outbound_queue.get(tsn) else { break };
+            if !c.retransmit {
+                continue;
             }
-
-            if let Some(c) = self.outbound_queue.get_mut(tsn) {
-                trace!(
-                    "[{}] retransmitting tsn={} ssn={} sent={}",
-                    self.side, c.tsn, c.stream_sequence_number, c.nsent
-                );
-
-                chunks.push(c.clone());
+            if self.abandon_if_needed(tsn, now) {
+                // A later fragment can retire a whole message, including
+                // siblings selected but not yet sent in this batch.
+                chunks.retain(|c| !self.outbound_queue.is_abandoned(c.tsn));
+                bytes = chunks.iter().map(|c| c.user_data.len()).sum();
+                first_packet = chunks.iter().fold(self.mtu.saturating_sub(COMMON_HEADER_SIZE), |space, c| {
+                    space.saturating_sub(Self::data_chunk_size(c))
+                });
+                continue;
             }
-            i += 1;
+            let c = self.outbound_queue.get(tsn).unwrap();
+            let length = c.user_data.len();
+            let flight = self.outbound_queue.flight_size();
+            let probe = flight == 0 && chunks.is_empty() && length > self.rwnd as usize;
+            let fits = Self::data_chunk_size(c) <= first_packet;
+            if !(self.will_retransmit_fast && fits) && flight + bytes + length > self.cwnd as usize {
+                break;
+            }
+            if !probe && bytes + length > self.rwnd as usize {
+                break;
+            }
+            first_packet = first_packet.saturating_sub(Self::data_chunk_size(c));
+            bytes += length;
+            chunks.push(c.clone());
+            if probe {
+                break;
+            }
         }
-
-        // A later fragment may exhaust the message's policy after an earlier
-        // fragment was selected in this pass. Neither should be retransmitted.
+        // A closed receive window can prevent the first packet from
+        // leaving. Keep its one exemption from cwnd until it actually goes.
+        if !chunks.is_empty() || !self.outbound_queue.has_marked_retransmits() {
+            self.will_retransmit_fast = false;
+        }
+        if let Some(first) = chunks.first() {
+            if Some(first.tsn) == self.outbound_queue.earliest_outstanding_tsn() {
+                self.timers.start(Timer::T3RTX, now, self.rto_mgr.get_rto());
+            }
+            self.rwnd = self.rwnd.saturating_sub(bytes as u32);
+        }
         for chunk in &mut chunks {
-            let c = self.outbound_queue.get_mut(chunk.tsn).unwrap();
-            c.retransmit = false;
-            c.nsent += 1;
-            chunk.nsent = c.nsent;
+            if chunk.nsent == 1 && chunk.miss_indicator == 3 {
+                self.stats.inc_fast_retrans();
+            }
+            self.outbound_queue.retransmitted(chunk.tsn);
+            chunk.nsent += 1;
+            chunk.retransmit = false;
         }
         self.bundle_data_chunks_into_packets(chunks)
     }
@@ -4076,6 +3942,10 @@ impl Association {
                         continue;
                     }
                 }
+                // Retransmissions preempt new sends, not expiration.
+                if self.outbound_queue.has_marked_retransmits() {
+                    break;
+                }
                 let Some(c) = self.outbound_queue.peek_pending() else {
                     break;
                 };
@@ -4108,6 +3978,11 @@ impl Association {
         chunks
     }
 
+    fn data_chunk_size(c: &ChunkPayloadData) -> u32 {
+        let len = c.user_data.len();
+        DATA_CHUNK_HEADER_SIZE + (len + get_padding_size(len)) as u32
+    }
+
     /// bundle_data_chunks_into_packets packs DATA chunks into packets. It tries to bundle
     /// DATA chunks into a packet so long as the resulting packet size does not exceed
     /// the path MTU.
@@ -4125,8 +4000,7 @@ impl Association {
             //
             // Count the whole chunk: its header, user data and the padding to a
             // 4-byte boundary that Packet::marshal_to adds after it.
-            let len = c.user_data.len();
-            let data_chunk_size = DATA_CHUNK_HEADER_SIZE + (len + get_padding_size(len)) as u32;
+            let data_chunk_size = Self::data_chunk_size(&c);
             if !chunks_to_send.is_empty() && bytes_in_packet + data_chunk_size > self.mtu {
                 packets.push(self.create_packet(chunks_to_send));
                 chunks_to_send = vec![];
@@ -4438,6 +4312,12 @@ impl Association {
                     self.side, n_rtos, self.cwnd, self.ssthresh
                 );
 
+                self.will_retransmit_fast = false;
+                self.in_fast_recovery = false;
+                self.partial_bytes_acked = 0;
+                if self.rwnd > 0 {
+                    self.rwnd = self.rwnd.saturating_add(self.outbound_queue.flight_size() as u32);
+                }
                 self.outbound_queue.mark_all_to_retransmit();
                 self.awake_write_loop();
             }

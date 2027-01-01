@@ -21,9 +21,6 @@ pub(crate) struct OutboundQueue {
     /// Whether a chunk with a deadline ever entered the flight queue. Until one
     /// does, nothing in flight can expire and `expired_inflight` has no scan to make.
     timed_inflight: bool,
-    /// Whether `mark_all_to_retransmit` marked chunks that the T3-rtx pass has yet
-    /// to visit. Nothing else marks one, so without it that pass selects nothing.
-    retransmit_marked: bool,
 }
 
 impl OutboundQueue {
@@ -89,6 +86,11 @@ impl OutboundQueue {
         *next_tsn = next_tsn.wrapping_add(1);
         chunk.since = Some(now);
         chunk.nsent = 1;
+        // A reliable tail may have no next packet to flush a delayed SACK.
+        // A channel reset has to wait for precisely that acknowledgment.
+        if self.pending_len() == 0 && matches!(chunk.reliability, None | Some((crate::ReliabilityType::Reliable, _))) {
+            chunk.immediate_sack = true;
+        }
         self.push_inflight(chunk.clone());
         Some(chunk)
     }
@@ -201,17 +203,24 @@ impl OutboundQueue {
     }
 
     pub(crate) fn mark_all_to_retransmit(&mut self) {
-        self.retransmit_marked = true;
         self.inflight.mark_all_to_retransmit();
     }
 
-    pub(crate) fn has_marked_retransmits(&self) -> bool {
-        self.retransmit_marked
+    pub(crate) fn mark_to_retransmit(&mut self, tsn: u32) {
+        self.inflight.mark_to_retransmit(tsn);
     }
 
-    /// The T3-rtx pass visited every chunk in flight: none stays marked.
-    pub(crate) fn retransmits_visited(&mut self) {
-        self.retransmit_marked = false;
+    pub(crate) fn retransmitted(&mut self, tsn: u32) {
+        self.inflight.unmark(tsn);
+        self.inflight.get_mut(tsn).unwrap().nsent += 1;
+    }
+
+    pub(crate) fn has_marked_retransmits(&self) -> bool {
+        self.inflight.marked_bytes() != 0
+    }
+
+    pub(crate) fn flight_size(&self) -> usize {
+        self.inflight_bytes() - self.inflight.marked_bytes()
     }
 
     pub(crate) fn pending_contains_stream(&self, stream: u16) -> bool {

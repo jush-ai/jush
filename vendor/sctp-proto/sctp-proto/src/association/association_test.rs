@@ -3856,10 +3856,11 @@ fn test_fast_retransmission_wraps_tsn() -> Result<()> {
         ];
         for tsn in retransmitted_tsns {
             a.outbound_queue.get_mut(tsn).unwrap().miss_indicator = 3;
+            a.outbound_queue.mark_to_retransmit(tsn);
         }
         a.will_retransmit_fast = true;
 
-        let packets = a.gather_outbound_fast_retransmission_packets(vec![], now);
+        let packets = a.gather_data_packets_to_retransmit(vec![], now);
         assert_eq!(packets.len(), 1);
         assert_retransmitted_packet(&Packet::unmarshal(&packets[0])?, &retransmitted_tsns);
         for tsn in retransmitted_tsns {
@@ -4010,10 +4011,11 @@ fn test_fast_recovery_wraps_tsn() -> Result<()> {
                     .miss_indicator = 2;
             }
 
-            a.process_fast_retransmission(cumulative_tsn, htna, true)?;
+            a.process_fast_retransmission(cumulative_tsn, htna)?;
 
             assert!(a.in_fast_recovery);
-            assert!(a.will_retransmit_fast);
+            assert_eq!(a.will_retransmit_fast, !in_fast_recovery);
+            assert!(a.outbound_queue.has_marked_retransmits());
             assert_eq!(a.fast_recover_exit_point, htna);
             for offset in [1, 2] {
                 let chunk = a
@@ -5957,10 +5959,11 @@ fn test_fast_retransmission_abandons_message_and_pending_tail() {
     a.send_next_data_chunk(now).unwrap();
     for tsn in 1..=2 {
         a.outbound_queue.get_mut(tsn).unwrap().miss_indicator = 3;
+        a.outbound_queue.mark_to_retransmit(tsn);
     }
     a.will_retransmit_fast = true;
     assert!(
-        a.gather_outbound_fast_retransmission_packets(vec![], now)
+        a.gather_data_packets_to_retransmit(vec![], now)
             .is_empty()
     );
     assert!(a.outbound_queue.is_abandoned(1));
@@ -6007,10 +6010,11 @@ fn test_fast_retry_counts_toward_timer_retransmission_limit() {
         }
         for tsn in 1..=3 {
             a.outbound_queue.get_mut(tsn).unwrap().miss_indicator = 3;
+            a.outbound_queue.mark_to_retransmit(tsn);
         }
         a.will_retransmit_fast = true;
         assert_eq!(
-            a.gather_outbound_fast_retransmission_packets(vec![], now)
+            a.gather_data_packets_to_retransmit(vec![], now)
                 .len(),
             1
         );
@@ -6124,6 +6128,7 @@ fn review_fast_abandonment_cancels_pending_fragments_in_same_poll() {
     // Three missing reports make the original a fast-recovery candidate.
     // The congestion window also permits the pending tail in this poll.
     a.outbound_queue.get_mut(1).unwrap().miss_indicator = 3;
+    a.outbound_queue.mark_to_retransmit(1);
     a.will_retransmit_fast = true;
     let (packets, _) = a.gather_outbound(now);
     assert!(a.outbound_queue.is_abandoned(1));

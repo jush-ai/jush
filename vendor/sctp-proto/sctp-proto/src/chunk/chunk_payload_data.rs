@@ -114,8 +114,7 @@ pub struct ChunkPayloadData {
     /// number of transmission made for this chunk
     pub(crate) nsent: u32,
 
-    /// Retransmission flag set when T1-RTX timeout occurred and this
-    /// chunk is still in the inflight queue
+    /// Awaiting retransmission after three gap reports or a T3-rtx timeout.
     pub(crate) retransmit: bool,
 }
 

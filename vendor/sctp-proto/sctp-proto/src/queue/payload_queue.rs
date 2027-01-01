@@ -14,6 +14,9 @@ pub(crate) struct PayloadQueue {
     pub(crate) sorted: VecDeque<u32>,
     dup_tsn: Vec<u32>,
     n_bytes: usize,
+    // Marked DATA still owns its application buffer but no longer takes
+    // space in the path's flight size (RFC 9260, sections 6.2.1 and 7.2.4).
+    marked_bytes: usize,
 }
 
 impl PayloadQueue {
@@ -64,7 +67,9 @@ impl PayloadQueue {
         if !self.sorted.is_empty() && tsn == self.sorted[0] {
             self.sorted.pop_front();
             if let Some(c) = self.chunk_map.remove(&tsn) {
-                //self.length -= 1;
+                if c.retransmit {
+                    self.marked_bytes -= c.user_data.len();
+                }
                 self.n_bytes = self.n_bytes.saturating_sub(c.user_data.len());
                 return Some(c);
             }
@@ -85,6 +90,9 @@ impl PayloadQueue {
         self.sorted.retain(|tsn| {
             if sna32lte(*tsn, cumulative_tsn) {
                 if let Some(c) = chunk_map.remove(tsn) {
+                    if c.retransmit {
+                        self.marked_bytes -= c.user_data.len();
+                    }
                     *n_bytes = n_bytes.saturating_sub(c.user_data.len());
                 }
                 false
@@ -109,6 +117,9 @@ impl PayloadQueue {
         for chunk in self.chunk_map.values_mut() {
             if chunk.message_id == message_id {
                 released += chunk.user_data.len();
+                if chunk.retransmit {
+                    self.marked_bytes -= chunk.user_data.len();
+                }
                 chunk.user_data.clear();
                 chunk.abandoned = true;
                 chunk.retransmit = false;
@@ -120,10 +131,34 @@ impl PayloadQueue {
 
     pub(crate) fn mark_all_to_retransmit(&mut self) {
         for chunk in self.chunk_map.values_mut() {
-            if !chunk.acked && !chunk.abandoned {
+            // T3 supersedes the SACKs that marked a still-unsent retry.
+            chunk.miss_indicator = 0;
+            if !chunk.acked && !chunk.abandoned && !chunk.retransmit {
                 chunk.retransmit = true;
+                self.marked_bytes += chunk.user_data.len();
             }
         }
+    }
+
+    pub(crate) fn mark_to_retransmit(&mut self, tsn: u32) {
+        let chunk = self.chunk_map.get_mut(&tsn).unwrap();
+        if !chunk.retransmit {
+            chunk.retransmit = true;
+            self.marked_bytes += chunk.user_data.len();
+        }
+    }
+
+    pub(crate) fn unmark(&mut self, tsn: u32) {
+        if let Some(c) = self.chunk_map.get_mut(&tsn) {
+            if c.retransmit {
+                self.marked_bytes -= c.user_data.len();
+                c.retransmit = false;
+            }
+        }
+    }
+
+    pub(crate) fn marked_bytes(&self) -> usize {
+        self.marked_bytes
     }
 
     /// popDuplicates returns an array of TSN values that were found duplicate.
@@ -164,9 +199,9 @@ impl PayloadQueue {
     }
 
     pub(crate) fn mark_as_acked(&mut self, tsn: u32) -> usize {
+        self.unmark(tsn);
         if let Some(c) = self.chunk_map.get_mut(&tsn) {
             c.acked = true;
-            c.retransmit = false;
             let n = c.user_data.len();
             self.n_bytes -= n;
             c.user_data.clear();
