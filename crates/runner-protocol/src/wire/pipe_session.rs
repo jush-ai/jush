@@ -16,7 +16,7 @@ use bytes::Bytes;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
-use super::{LaneControl, PipeFrame, PipeSink, Read, Session};
+use super::{LaneControl, PipeFrame, PipeProbe, PipeSink, Read, Session};
 
 // About 64 MiB across all users, directions and paths in this process.
 // Reserve capacity, not allocations. A single window grows no larger than
@@ -116,41 +116,48 @@ enum Notice {
     Failed(io::ErrorKind, String),
 }
 
+enum Control {
+    Ack(Bytes),
+    Message(LaneControl),
+}
+
 /// The socket reader never waits for a lane, including when the consumer
 /// isn't reading. The credit check runs before queueing a complete frame.
 pub struct LaneFeed {
     data: mpsc::Sender<Bytes>,
-    control: mpsc::Sender<Bytes>,
+    control: mpsc::Sender<Control>,
+    probes: watch::Sender<Option<PipeProbe>>,
     room: Arc<AtomicUsize>,
     notice: watch::Sender<Notice>,
 }
 
 impl LaneFeed {
     pub fn push(&self, bytes: Bytes) -> io::Result<()> {
-        let queue = if super::session::numbered(&bytes) {
+        if super::session::numbered(&bytes) {
             self.room.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .map_err(|_| invalid("pipe credit exceeded"))?;
-            &self.data
-        } else {
-            // Acks are nine bytes. Even a control naming a device fits in
-            // the space for a move. Don't turn control into bulk storage.
-            if bytes.len() > 1024 {
-                return Err(invalid("oversized pipe control"));
-            }
+            return enqueue(&self.data, bytes);
+        }
+        // Even a control naming a device fits in the space for a move.
+        // Don't turn control into bulk storage.
+        if bytes.len() > 1024 { return Err(invalid("oversized pipe control")); }
+        let control = if let Some(message) = super::session::own(&bytes) {
+            let message = rmp_serde::from_slice(message).map_err(invalid)?;
             if matches!(*self.notice.borrow(), Notice::Opening) {
-                let Read::Own(message) = Session::new().read(&bytes).map_err(invalid)? else {
-                    return Err(invalid("expected a pipe handshake"));
-                };
-                let hello = rmp_serde::from_slice(message).map_err(invalid)?;
-                self.notice.send_replace(Notice::Hello(hello));
+                self.notice.send_replace(Notice::Hello(message));
                 return Ok(());
             }
-            &self.control
+            if let LaneControl::Probe(probe) = message {
+                self.probes.send_replace(Some(probe));
+                return Ok(());
+            }
+            Control::Message(message)
+        } else if matches!(*self.notice.borrow(), Notice::Opening) {
+            return Err(invalid("expected a pipe handshake"));
+        } else {
+            Control::Ack(bytes)
         };
-        queue.try_send(bytes).map_err(|error| match error {
-            mpsc::error::TrySendError::Closed(_) => lost(),
-            mpsc::error::TrySendError::Full(_) => invalid("too many pipe messages"),
-        })
+        enqueue(&self.control, control)
     }
 
     pub async fn closed(&self) {
@@ -162,13 +169,48 @@ impl LaneFeed {
     }
 }
 
+fn enqueue<T>(queue: &mpsc::Sender<T>, message: T) -> io::Result<()> {
+    queue.try_send(message).map_err(|error| match error {
+        mpsc::error::TrySendError::Closed(_) => lost(),
+        mpsc::error::TrySendError::Full(_) => invalid("too many pipe messages"),
+    })
+}
+
+type Write = Arc<dyn Fn(Bytes) -> bool + Send + Sync>;
+
+/// One connection-local question or observation at a time. Newer probes
+/// supersede old ones. Neither a full handoff nor exhausted data credit
+/// can prevent an answer.
+#[derive(Clone)]
+pub struct LaneProbes {
+    incoming: watch::Receiver<Option<PipeProbe>>,
+    write: Write,
+}
+
+impl LaneProbes {
+    pub async fn next(&mut self) -> io::Result<PipeProbe> {
+        self.incoming.changed().await.map_err(|_| lost())?;
+        Ok(self.incoming.borrow_and_update().expect("a probe"))
+    }
+
+    pub fn send(&self, probe: PipeProbe) -> io::Result<()> {
+        tell(&self.write, LaneControl::Probe(probe))
+    }
+}
+
+fn tell(write: &Write, control: LaneControl) -> io::Result<()> {
+    let message = rmp_serde::to_vec_named(&control).expect("a lane control encodes");
+    if write(super::own_frame(message).into()) { Ok(()) } else { Err(lost()) }
+}
+
 /// A single attempt. Dropping its feed detaches even a backpressured end.
 pub struct LanePort {
     data: mpsc::Receiver<Bytes>,
-    control: mpsc::Receiver<Bytes>,
+    control: mpsc::Receiver<Control>,
+    probes: watch::Receiver<Option<PipeProbe>>,
     room: Arc<AtomicUsize>,
     notice: watch::Receiver<Notice>,
-    write: Box<dyn Fn(Bytes) -> bool + Send + Sync>,
+    write: Write,
 }
 
 impl LanePort {
@@ -179,8 +221,9 @@ impl LanePort {
         let (control, controls) = mpsc::channel(2 * MAX + 1);
         let (notice, state) = watch::channel(Notice::Opening);
         let room = Arc::new(AtomicUsize::new(usize::from(first)));
-        let feed = LaneFeed { data, control, room: room.clone(), notice };
-        let port = Self { data: reading, control: controls, room, notice: state, write: Box::new(write) };
+        let (probes, probing) = watch::channel(None);
+        let feed = LaneFeed { data, control, probes, room: room.clone(), notice };
+        let port = Self { data: reading, control: controls, probes: probing, room, notice: state, write: Arc::new(write) };
         (feed, port)
     }
 
@@ -200,8 +243,11 @@ impl LanePort {
     }
 
     pub fn tell(&self, control: LaneControl) -> io::Result<()> {
-        let message = rmp_serde::to_vec_named(&control).expect("a lane control encodes");
-        self.write(super::own_frame(message).into())
+        tell(&self.write, control)
+    }
+
+    pub fn probes(&self) -> LaneProbes {
+        LaneProbes { incoming: self.probes.clone(), write: self.write.clone() }
     }
 
     pub fn hello(&self) -> impl Future<Output = io::Result<LaneControl>> + Send + 'static {
@@ -331,15 +377,14 @@ impl PipeSend {
         let writable = !self.ended && self.cursor < self.through && charged < size;
         tokio::select! {
             message = port.control.recv() => {
-                let bytes = message.ok_or_else(lost)?;
-                match self.session.read(&bytes).map_err(invalid)? {
-                    Read::Ack => {
+                match message.ok_or_else(lost)? {
+                    Control::Ack(bytes) if matches!(self.session.read(&bytes).map_err(invalid)?, Read::Ack) => {
                         if self.ended { self.room.resize(1, self.session.unconfirmed()); }
                         if self.session.confirmed() > self.cursor {
                             return Err(invalid("pipe acknowledgment ahead of this connection"));
                         }
                     }
-                    Read::Own(message) => match rmp_serde::from_slice(message).map_err(invalid)? {
+                    Control::Message(message) => match message {
                         LaneControl::Grant { through } => {
                             let confirmed = self.session.confirmed();
                             if through < self.through || through - confirmed > MAX as u64 {

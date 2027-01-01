@@ -593,8 +593,8 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn pipe(&self, from: String, pipe: String, at: u64, channel: jush_runner_direct::PipeIn) {
-        self.pipes.arrived(from, pipe, at, channel, &self.control);
+    fn pipe(&self, from: String, pipe: String, at: u64, generation: u64, channel: jush_runner_direct::PipeIn) {
+        self.pipes.arrived(from, pipe, at, generation, channel, &self.control);
     }
 }
 

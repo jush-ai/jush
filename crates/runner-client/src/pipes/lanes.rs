@@ -7,7 +7,9 @@
 //!                     | new port                | new port
 //!                     +------ original slot ----+
 
+use std::cell::RefCell;
 use std::io;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use jush_runner_protocol::wire::{
@@ -25,6 +27,60 @@ use crate::DeviceSession;
 pub(super) struct Ends {
     source: Option<Registration>,
     sink: Option<Registration>,
+    probes: Rc<RefCell<Bridge>>,
+}
+
+/// A connection-local shortcut for probes only. Both handles belong to
+/// this pipe. A new attach fences the old handle immediately, and becomes
+/// usable only after the new end has reconciled its position.
+#[derive(Default)]
+struct Bridge {
+    source: Endpoint,
+    sink: Endpoint,
+}
+
+#[derive(Default)]
+struct Endpoint {
+    attempt: u64,
+    port: Option<wire::LaneProbes>,
+}
+
+struct Route {
+    bridge: Rc<RefCell<Bridge>>,
+    source: bool,
+    attempt: u64,
+}
+
+impl Route {
+    fn update(&self, port: Option<wire::LaneProbes>) {
+        let mut bridge = self.bridge.borrow_mut();
+        let side = if self.source { &mut bridge.source } else { &mut bridge.sink };
+        if side.attempt == self.attempt { side.port = port; }
+    }
+
+    async fn relay(&self, mut port: wire::LaneProbes) -> io::Result<()> {
+        self.update(Some(port.clone()));
+        loop {
+            let mut probe = port.next().await?;
+            let bridge = self.bridge.borrow();
+            let (Some(source), Some(sink)) = (&bridge.source.port, &bridge.sink.port) else { continue };
+            if probe.source != bridge.source.attempt { continue; }
+            if self.source {
+                if probe.observation.is_some() || probe.sink != 0 || self.attempt != probe.source { continue; }
+                probe.sink = bridge.sink.attempt;
+                // Failure belongs to the other lane, not the one asking.
+                let _ = sink.send(probe);
+            } else if probe.observation.is_some() && probe.sink == bridge.sink.attempt && self.attempt == probe.sink {
+                let _ = source.send(probe);
+            }
+        }
+    }
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        self.update(None);
+    }
 }
 
 struct Registration {
@@ -37,6 +93,7 @@ struct Registration {
 }
 
 struct Connection {
+    route: Route,
     role: LaneRole,
     first: bool,
     disconnected: futures_util::future::LocalBoxFuture<'static, ()>,
@@ -70,12 +127,21 @@ impl Pipes {
         if attach.attempt <= end.last { return Err(PipeRefusal::AlreadyConnected); }
         if end.last == 0 { end.recovery.lost(); }
         end.last = attach.attempt;
+        let route = Route {
+            bridge: slot.lanes.probes.clone(), source: attach.role == LaneRole::Source, attempt: attach.attempt,
+        };
+        {
+            let mut bridge = route.bridge.borrow_mut();
+            let side = if route.source { &mut bridge.source } else { &mut bridge.sink };
+            *side = Endpoint { attempt: attach.attempt, port: None };
+        }
         let Some(disconnected) = end.control.connection() else {
             // The two sockets can observe a loss in either order. Detach
             // without granting credit until the original hello succeeds.
             return Ok(());
         };
         end.connections.send(Connection {
+            route,
             disconnected: Box::pin(disconnected),
             role: attach.role,
             first: attach.attempt == 1,
@@ -300,7 +366,7 @@ impl Owner {
         attempts: &mut u64,
     ) -> io::Error {
         let mut next = incoming.recv().await;
-        while let Some(Connection { role, first, mut port, disconnected }) = next {
+        while let Some(Connection { role, first, mut port, disconnected, route }) = next {
             *attempts += 1;
             // Only this task touches the handoff. Drop a superseded wait
             // before reading the new position. A completed handoff and its
@@ -315,7 +381,7 @@ impl Owner {
                 }
                 () = disconnected => ("control", Err(lost())),
                 error = detached => ("connection", Err(error)),
-                result = self.connected(core, caller, recovery, role, first, &mut port) => ("lane", result),
+                result = self.connected(core, caller, recovery, role, first, &mut port, route) => ("lane", result),
             };
             drop(port);
             if let Err(error) = result && error.kind() != io::ErrorKind::ConnectionAborted { return error; }
@@ -333,6 +399,7 @@ impl Owner {
         role: LaneRole,
         first: bool,
         port: &mut LanePort,
+        route: Route,
     ) -> io::Result<()> {
         let (received, through) = match (&mut *self, role) {
             (Self::Incoming(read), LaneRole::Source) => read.window.attach(port, first)?,
@@ -344,6 +411,7 @@ impl Owner {
         };
         port.tell(LaneControl::Attached { received, through })?;
         let hello = port.hello();
+        let probes = port.probes();
         let confirm = async {
             if hello.await? != LaneControl::Ready || !recovery.joined() {
                 return Err(broken("the pipe did not rejoin"));
@@ -369,7 +437,10 @@ impl Owner {
                 result = &mut transfer => return result,
             }
         }
-        transfer.await
+        tokio::select! {
+            result = transfer => result,
+            result = route.relay(probes) => result,
+        }
     }
 }
 

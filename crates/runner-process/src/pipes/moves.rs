@@ -13,25 +13,28 @@
 //!   G..         ------------------------------------------->   G..
 //! ```
 //!
-//! The source keeps what it sent on the channel until the sink says it took it,
-//! which the sink does once its reader did, so the source holds about the
-//! channel's window at the most. A pipe that ends on the channel waits for the sink to take
-//! everything, moves back to the relay at its last byte, and ends there, so the
-//! relay always carries the end.
+//! The source keeps encoded bytes until the sink's reader takes them. A
+//! direct total or a fresh observation through both lanes (`super::watchdog`)
+//! can release them. The source drops the old channel before replay; the
+//! sink discards any overlap before decoding. The end always goes by relay.
 //!
 //! The pairs are the runner's ([`PipePairs`]): this crate knows no peer, only
 //! channels that carry bytes.
 
 use std::collections::VecDeque;
 use std::io;
+use std::time::Duration;
 
 use bytes::Bytes;
 use jush_runner_protocol::pairs::PairRoute;
-use jush_runner_protocol::wire::{PipeBuffers, PipeFrame, PipePath};
+use jush_runner_protocol::wire::{PipeBuffers, PipeFrame, PipePath, PipeReading};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt as _;
 use tokio::sync::watch;
+use tokio::time::Instant;
+
+use super::watchdog;
 
 /// The runner's pairs with the other runners of the user, as pipes use them
 /// (`crates/runner-direct/src/pairs.rs`).
@@ -45,7 +48,7 @@ pub trait PipePairs: Send + Sync + 'static {
     /// `at` on, whose sink this runner is, once it arrives; none once this
     /// runner's pairs ended. A channel from an earlier move, which its source
     /// left, is not it.
-    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>>;
+    fn accept(&self, device: String, pipe: String, at: u64, generation: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>>;
 }
 
 /// The pairs of the runner's connection to the backend now, none between
@@ -62,7 +65,7 @@ pub trait PairPlace: Send + Sync {
     /// Opens a channel for pipe `pipe`'s bytes from `at` on, on the peer
     /// [`PairPlace::ready`] found; none when it could not, which puts the
     /// pipe back on the relay.
-    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>>;
+    fn open(&self, pipe: String, at: u64, generation: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>>;
     /// The pipe's channel went: it is on the relay.
     fn relayed(&self);
 }
@@ -70,6 +73,10 @@ pub trait PairPlace: Send + Sync {
 /// A channel of a pair's peer that carries a pipe's bytes, at the pipe's source.
 /// Dropped before [`SourceChannel::end`], it tells the sink that it failed.
 pub trait SourceChannel: Send + Sync {
+    /// Time without byte progress before checking this peer.
+    fn stall_after(&self) -> Duration;
+    /// Whether the peer answered a datagram during the shared round.
+    fn probe(&self, span: Duration) -> BoxFuture<'static, bool>;
     /// Sends `bytes` as the channel's window lets it; false once it went.
     fn send(&self, bytes: Bytes) -> BoxFuture<'_, bool>;
     /// Says that the source sent everything; false once it went.
@@ -142,10 +149,7 @@ impl Unconfirmed {
         self.kept.push_back(bytes);
     }
 
-    /// The sink took the first `taken` of the channel's bytes: those go.
-    fn confirm(&mut self, taken: u64, sent: u64) -> bool {
-        let Some(confirmed) = self.base.checked_add(taken) else { return false };
-        if taken > sent || confirmed < self.from { return false; }
+    fn release(&mut self, confirmed: u64) {
         while let Some(front) = self.kept.front_mut() {
             let end = self.from + front.len() as u64;
             if end <= confirmed {
@@ -160,7 +164,6 @@ impl Unconfirmed {
                 break;
             }
         }
-        true
     }
 
     /// Where the pipe moves back to the relay, and the bytes it sends there
@@ -176,121 +179,179 @@ impl Unconfirmed {
 /// there goes again on the relay, so it is kept to little.
 const BEFORE_TAKEN: u64 = 256 * 1024;
 
-/// A pipe's source on its direct channel.
+/// A pipe's source on its direct channel. A blocked QUIC write borrows
+/// only the channel. Its confirmations and watchdog must keep running.
 pub(crate) struct DirectSource {
-    pub(crate) channel: Box<dyn SourceChannel>,
-    taken: watch::Receiver<u64>,
-    /// The bytes it sent on the channel.
-    sent: u64,
-    unconfirmed: Unconfirmed,
+    channel: Box<dyn SourceChannel>,
+    pending: Pending,
     room: PipeBuffers,
 }
 
-/// Why a source left its channel.
+struct Pending {
+    taken: watch::Receiver<u64>,
+    /// Totals on the direct stream must be monotonic in their own right.
+    /// A fresh relay observation can be ahead of a delayed direct total.
+    last_taken: u64,
+    sent: u64,
+    bytes: Unconfirmed,
+    monitored: Option<(CurrentPairs, watchdog::Watchdog)>,
+}
+
 pub(crate) struct LeftChannel {
-    /// The pipe's byte it moves back to the relay at.
     pub(crate) at: u64,
-    /// What it sends there again, from `at` on.
     pub(crate) again: VecDeque<Bytes>,
+    /// A producer item that never entered the direct window is new data,
+    /// not part of its replay.
+    pub(crate) unsent: Option<Bytes>,
+    pub(crate) cause: Option<&'static str>,
     pub(crate) invalid: bool,
 }
 
-impl DirectSource {
-    /// The source's bytes from `at` on go over `channel`.
-    pub(crate) fn new(channel: Box<dyn SourceChannel>, at: u64, room: PipeBuffers) -> Self {
-        let taken = channel.taken();
-        Self {
-            channel,
-            taken,
-            sent: 0,
-            unconfirmed: Unconfirmed::new(at),
-            room,
+#[derive(Clone, Copy)]
+enum Stop {
+    Invalid,
+    Control,
+    Left(&'static str),
+}
+
+impl Pending {
+    fn confirm(&mut self, total: u64) -> Result<(), Stop> {
+        if total > self.sent { return Err(Stop::Invalid); }
+        let at = self.bytes.base.checked_add(total).ok_or(Stop::Invalid)?;
+        if at <= self.bytes.from { return Ok(()); }
+        self.bytes.release(at);
+        if let Some((_, watchdog)) = &mut self.monitored { watchdog.progress(); }
+        Ok(())
+    }
+
+    fn direct(&mut self) -> Result<(), Stop> {
+        let total = *self.taken.borrow_and_update();
+        if total < self.last_taken { return Err(Stop::Invalid); }
+        self.last_taken = total;
+        self.confirm(total)
+    }
+
+    fn fenced(&self) -> bool {
+        self.monitored.as_ref().is_some_and(|(pairs, _)| pairs.has_changed().unwrap_or(true))
+    }
+
+    async fn progress(&mut self, channel: &dyn SourceChannel, blocked: bool) -> Result<(), Stop> {
+        let offered = self.bytes.base + self.sent;
+        let check = async {
+            let Some((pairs, watchdog)) = &mut self.monitored else { return std::future::pending().await };
+            tokio::select! {
+                biased;
+                _ = pairs.changed() => Err(Stop::Control),
+                decision = watchdog.wait(channel, self.bytes.from, offered, blocked) => Ok(decision),
+            }
+        };
+        let decision = tokio::select! {
+            biased;
+            changed = self.taken.changed() => {
+                if self.fenced() { return Err(Stop::Control); }
+                changed.map_err(|_| Stop::Left("channel_closed"))?;
+                return self.direct();
+            }
+            () = channel.gone() => return Err(Stop::Left("channel_closed")),
+            decision = check => decision?,
+        };
+        if decision.at < self.bytes.from { return Ok(()); }
+        self.confirm(decision.at - self.bytes.base)?;
+        match decision.leave {
+            Some(cause) => Err(Stop::Left(cause)),
+            None => Ok(()),
         }
     }
 
-    /// Sends `bytes` on the channel, past the first [`BEFORE_TAKEN`] only once
-    /// the sink took some; the channel's end when it went.
-    pub(crate) async fn send(&mut self, bytes: Bytes) -> Result<(), LeftChannel> {
+    /// Never restart a partially completed write after a new total. Only
+    /// leaving the channel can cancel it, with all its bytes still covered.
+    async fn write(&mut self, channel: &dyn SourceChannel, mut write: BoxFuture<'_, bool>) -> Result<(), Stop> {
+        loop {
+            if self.fenced() { return Err(Stop::Control); }
+            tokio::select! {
+                biased;
+                sent = &mut write => return sent.then_some(()).ok_or(Stop::Left("channel_closed")),
+                result = self.progress(channel, true) => result?,
+            }
+        }
+    }
+}
+
+impl DirectSource {
+    pub(super) fn new(
+        channel: Box<dyn SourceChannel>, at: u64, room: PipeBuffers, generation: u64,
+        pairs: CurrentPairs, probes: Option<watchdog::Relay>,
+    ) -> Self {
+        let pending = Pending {
+            taken: channel.taken(), last_taken: 0, sent: 0, bytes: Unconfirmed::new(at),
+            monitored: probes.map(|relay| (pairs, watchdog::Watchdog::new(generation, relay))),
+        };
+        Self { channel, pending, room }
+    }
+
+    pub(super) async fn send(&mut self, bytes: Bytes) -> Result<(), LeftChannel> {
         // Keep one charge per retained block. The first cumulative report
         // removes the smaller speculative limit. A full window waits for
         // progress instead of relying on the transport's send buffer.
         loop {
-            let held = self.unconfirmed.kept.len();
-            let capacity = self.room.resize(held + 1, held);
-            let before_first = self.unconfirmed.from == self.unconfirmed.base;
-            if (!before_first || self.sent.saturating_add(bytes.len() as u64) <= BEFORE_TAKEN)
+            let held = self.pending.bytes.kept.len();
+            // The transport may still hold an acknowledged slice. Ask for
+            // room beyond all live allocations, not just the replay suffix.
+            let capacity = self.room.resize(self.room.charged() + 1, held);
+            let before_first = self.pending.bytes.from == self.pending.bytes.base;
+            if (!before_first || self.pending.sent.saturating_add(bytes.len() as u64) <= BEFORE_TAKEN)
                 && self.room.charged() < capacity
             {
                 break;
             }
             if held == 0 {
-                // An old transport still holds a slice. Don't block the
-                // relay on a loan that isn't available.
-                let mut left = self.leave();
-                left.again.push_back(bytes);
+                let mut left = self.leave(Some(Stop::Left("window_full")));
+                left.unsent = Some(bytes);
                 return Err(left);
             }
             if let Err(mut left) = self.taken().await {
-                left.again.push_back(bytes);
+                left.unsent = Some(bytes);
                 return Err(left);
             }
         }
         let bytes = self.room.charge(bytes);
-        self.unconfirmed.keep(bytes.clone());
-        self.sent += bytes.len() as u64;
-        let sent = tokio::select! {
-            sent = self.channel.send(bytes) => sent,
-            () = self.channel.gone() => false,
-        };
-        if sent { Ok(()) } else { Err(self.leave()) }
+        self.pending.bytes.keep(bytes.clone());
+        self.pending.sent += bytes.len() as u64;
+        let result = self.pending.write(&*self.channel, self.channel.send(bytes)).await;
+        result.map_err(|stop| self.leave(Some(stop)))
     }
 
-    /// Resolves when the sink took more, or with the channel's end when it
-    /// went.
-    pub(crate) async fn taken(&mut self) -> Result<(), LeftChannel> {
-        let changed = tokio::select! {
-            biased;
-            changed = self.taken.changed() => changed.is_ok(),
-            () = self.channel.gone() => false,
-        };
-        if changed {
-            let taken = *self.taken.borrow_and_update();
-            if self.unconfirmed.confirm(taken, self.sent) { Ok(()) } else {
-                let mut left = self.leave();
-                left.invalid = true;
-                Err(left)
-            }
-        } else {
-            Err(self.leave())
-        }
+    pub(super) async fn taken(&mut self) -> Result<(), LeftChannel> {
+        let result = self.pending.progress(&*self.channel, false).await;
+        result.map_err(|stop| self.leave(Some(stop)))
     }
 
-    /// Ends the channel once the source sent everything, and waits until the
-    /// sink took it all: then the pipe moves back to the relay at its last
-    /// byte, with nothing to send again.
-    pub(crate) async fn finish(mut self) -> LeftChannel {
-        let ended = tokio::select! {
-            ended = self.channel.end() => ended,
-            () = self.channel.gone() => false,
-        };
-        if !ended {
-            return self.leave();
+    pub(super) async fn finish(mut self) -> LeftChannel {
+        if let Err(stop) = self.pending.write(&*self.channel, self.channel.end()).await {
+            return self.leave(Some(stop));
         }
-        while !self.unconfirmed.kept.is_empty() {
-            if let Err(left) = self.taken().await {
-                return left;
-            }
+        while !self.pending.bytes.kept.is_empty() {
+            if let Err(left) = self.taken().await { return left; }
         }
-        self.leave()
+        self.leave(None)
     }
 
-    /// Leaves the channel at the last byte the sink took.
-    fn leave(&mut self) -> LeftChannel {
-        let taken = *self.taken.borrow_and_update();
-        let invalid = !self.unconfirmed.confirm(taken, self.sent);
-        let unconfirmed = std::mem::replace(&mut self.unconfirmed, Unconfirmed::new(0));
+    pub(super) fn disconnected(mut self) -> LeftChannel {
+        self.leave(Some(Stop::Control))
+    }
+
+    fn leave(&mut self, stop: Option<Stop>) -> LeftChannel {
+        let invalid = matches!(stop, Some(Stop::Invalid)) || (!matches!(stop, Some(Stop::Control))
+            && !self.pending.fenced() && self.pending.direct().is_err());
+        let cause = match stop {
+            Some(Stop::Invalid) => Some("invalid_total"),
+            Some(Stop::Control) => Some("control"),
+            Some(Stop::Left(reason)) => Some(reason),
+            None => None,
+        };
+        let unconfirmed = std::mem::replace(&mut self.pending.bytes, Unconfirmed::new(0));
         let (at, again) = unconfirmed.take();
-        LeftChannel { at, again, invalid }
+        LeftChannel { at, again, unsent: None, cause, invalid }
     }
 }
 
@@ -311,7 +372,7 @@ pub(crate) fn follow(
     pipe: String,
     relay: BoxStream<'static, io::Result<Relayed>>,
     pairs: CurrentPairs,
-    numbered: bool,
+    position: Option<watchdog::Position>,
 ) -> BoxStream<'static, io::Result<Bytes>> {
     struct Sink {
         pipe: String,
@@ -323,7 +384,7 @@ pub(crate) fn follow(
         /// The pipe's bytes the sink holds.
         at: u64,
         generation: u64,
-        numbered: bool,
+        position: Option<watchdog::Position>,
         over: bool,
     }
 
@@ -336,6 +397,11 @@ pub(crate) fn follow(
                 Accepted(Option<Box<dyn SinkChannel>>),
                 Carried(Option<Carried>),
             }
+            let requested = Instant::now();
+            let mut returned: Option<(Instant, u64)> = None;
+            if matches!(self.following, Following::Direct(_)) && let Some(position) = &self.position {
+                position.update(self.at, PipeReading::Reading);
+            }
             loop {
                 if self.over {
                     return None;
@@ -343,13 +409,16 @@ pub(crate) fn follow(
                 let heard = match &mut self.following {
                     Following::Relay { .. } | Following::Left => Heard::Relay(self.relay.next().await),
                     Following::Awaiting(accepting) => tokio::select! {
-                        channel = accepting => Heard::Accepted(channel),
+                        biased;
+                        _ = self.pairs.changed(), if self.position.is_some() => Heard::Accepted(None),
                         item = self.relay.next() => Heard::Relay(item),
+                        channel = accepting => Heard::Accepted(channel),
                     },
                     Following::Direct(channel) => tokio::select! {
                         biased;
-                        carried = channel.receive() => Heard::Carried(carried),
+                        _ = self.pairs.changed(), if self.position.is_some() => Heard::Carried(None),
                         item = self.relay.next() => Heard::Relay(item),
+                        carried = channel.receive() => Heard::Carried(carried),
                     },
                 };
                 match heard {
@@ -358,7 +427,7 @@ pub(crate) fn follow(
                             let item = match item {
                                 Some(Ok(item)) => item,
                                 Some(Err(error)) => return self.fail(error),
-                                None if self.numbered || *skip != 0 => {
+                                None if self.position.is_some() || *skip != 0 => {
                                     return self.fail(invalid("the pipe closed without its complete end".into()));
                                 }
                                 None => {
@@ -379,6 +448,15 @@ pub(crate) fn follow(
                                     let Some(at) = self.at.checked_add(bytes.len() as u64) else {
                                         return self.fail(invalid("pipe position overflow".into()));
                                     };
+                                    if let Some((switched, overlap)) = returned {
+                                        tracing::info!(
+                                            event = "pipe.relay_resumed", pipe = %self.pipe, generation = self.generation,
+                                            at = self.at, overlap_bytes = overlap,
+                                            read_wait_ms = requested.elapsed().as_millis() as u64,
+                                            first_new_byte_ms = switched.elapsed().as_millis() as u64,
+                                            "a pipe read the first new relay byte after a direct move"
+                                        );
+                                    }
                                     self.at = at;
                                     return Some(Ok(bytes));
                                 }
@@ -391,6 +469,7 @@ pub(crate) fn follow(
                                 }
                                 Relayed::Moved { to, at, generation, source } => {
                                     if *skip != 0 { return self.fail(invalid("unfinished pipe replay".into())); }
+                                    returned = None;
                                     if let Err(error) = self.moved(to, at, generation, source) {
                                         return self.fail(error);
                                     }
@@ -398,12 +477,13 @@ pub(crate) fn follow(
                             }
                         } else if let Some(error) = self.on_relay(item) {
                             return self.fail(error);
+                        } else if self.position.is_some() && let Following::Relay { skip } = self.following {
+                            returned = Some((Instant::now(), skip));
                         }
                     }
-                    Heard::Accepted(None) => {
-                        // The pairs ended: the source's channel went with
-                        // them, and the relay says where the bytes go on.
+                    Heard::Accepted(None) | Heard::Carried(Some(Carried::End) | None) => {
                         self.following = Following::Left;
+                        if let Some(position) = &self.position { position.update(self.at, PipeReading::Lost); }
                     }
                     Heard::Accepted(Some(channel)) => {
                         if channel.at() != self.at {
@@ -423,9 +503,9 @@ pub(crate) fn follow(
                             return self.fail(invalid("pipe position overflow".into()));
                         };
                         self.at = at;
+                        if let Some(position) = &self.position { position.update(at, PipeReading::Paused); }
                         return Some(Ok(bytes));
                     }
-                    Heard::Carried(Some(Carried::End) | None) => self.following = Following::Left,
                 }
             }
         }
@@ -442,7 +522,7 @@ pub(crate) fn follow(
         }
 
         fn moved(&mut self, to: PipePath, at: u64, generation: u64, source: String) -> io::Result<()> {
-            if self.numbered {
+            if self.position.is_some() {
                 let valid = match to {
                     PipePath::Direct => matches!(self.following, Following::Relay { skip: 0 })
                         && self.generation.checked_add(1) == Some(generation),
@@ -459,6 +539,7 @@ pub(crate) fn follow(
                             self.at
                         )));
                     }
+                    if let Some(position) = &self.position { position.relayed(); }
                     self.following = Following::Relay { skip: self.at - at };
                 }
                 PipePath::Direct => {
@@ -468,12 +549,16 @@ pub(crate) fn follow(
                             self.at
                         )));
                     }
-                    let pairs = self.pairs.borrow().clone();
+                    let pairs = self.pairs.borrow_and_update().clone();
+                    if let Some(position) = &self.position { position.moved(generation, at, &self.pairs); }
                     self.following = match pairs {
-                        Some(pairs) => Following::Awaiting(pairs.accept(source, self.pipe.clone(), at)),
+                        Some(pairs) => Following::Awaiting(pairs.accept(source, self.pipe.clone(), at, generation)),
                         // No pairs, no channel: the source finds its
                         // channel gone and moves back.
-                        None => Following::Left,
+                        None => {
+                            if let Some(position) = &self.position { position.update(at, PipeReading::Lost); }
+                            Following::Left
+                        }
                     };
                 }
             }
@@ -493,7 +578,7 @@ pub(crate) fn follow(
         following: Following::Relay { skip: 0 },
         at: 0,
         generation: 0,
-        numbered,
+        position,
         over: false,
     };
     futures_util::stream::unfold(sink, |mut sink| async move {

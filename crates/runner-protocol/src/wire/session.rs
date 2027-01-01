@@ -56,6 +56,10 @@ const OWN: u8 = 0;
 const NUMBERED: u8 = 1;
 const ACK: u8 = 2;
 
+pub(super) fn own(frame: &[u8]) -> Option<&[u8]> {
+    frame.strip_prefix(&[OWN])
+}
+
 pub(super) fn numbered(frame: &[u8]) -> bool {
     frame.first() == Some(&NUMBERED)
 }

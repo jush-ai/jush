@@ -8,25 +8,27 @@
 //!   other runner ([`RunnerDial`]).
 //! - An offer of the other runner's, which the connection's owner answers,
 //!   becomes the pair's peer ([`Pairing::answers`], [`Pairing::adopt`]).
-//! - A pipe channel the other runner opens waits here for the pipe's reader,
-//!   for as long as a peer takes to connect, and closes when none takes it.
+//! - A pipe channel waits here for the reader to reach its move, not just
+//!   for its lane to take it. Only an unclaimed channel times out.
 //! - A peer this runner measures probes the relay through the backend
 //!   (`pair_ping`), whose answers come back here by the peer's id
 //!   (`pair_pong`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use jush_runner_direct::measure::{self, ProbedPath};
 use jush_runner_direct::{Dial, Direct, PairChannel, PairPeer, Pairs, PathGuard, PeerLink, PipeIn, PipeOut};
-use jush_runner_process::pipes::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
+use jush_runner_process::pipes::{Carried, PairPlace, PipePairs, PipeRegistry, SinkChannel, SourceChannel};
 use jush_runner_protocol::direct::{CONNECT_TIMEOUT, DialRefusal};
 use jush_runner_protocol::pairs::{PairHeader, PairReason, PairRoute};
 use jush_runner_protocol::wire::{self, Inbound, Outbound};
 use futures_util::future::BoxFuture;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
 /// What the backend answers to a request of the runner's, by its id.
 #[derive(Clone, Default)]
@@ -132,8 +134,11 @@ impl Backend {
 }
 
 /// The pipe channels the other runners opened, waiting for their readers.
-#[derive(Clone, Default)]
-pub struct InboundPipes(Arc<Mutex<Meetings>>);
+#[derive(Clone)]
+pub struct InboundPipes {
+    meetings: Arc<Mutex<Meetings>>,
+    registry: Arc<PipeRegistry>,
+}
 
 #[derive(Default)]
 struct Meetings {
@@ -143,73 +148,102 @@ struct Meetings {
     next: u64,
 }
 
-/// Where a pipe's channel and its reader meet.
+/// The generation orders two moves even when both start at the same byte.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Start {
+    generation: u64,
+    at: u64,
+}
+
 enum Meeting {
-    /// The reader waits for the channel from the pipe's byte `at` on.
-    Reader { at: u64, reader: oneshot::Sender<RunnerSink> },
-    /// The channel waits, under its number.
-    Channel(RunnerSink, u64),
+    Reader(Start, oneshot::Sender<RunnerSink>),
+    Channel(RunnerSink, u64, AbortOnDropHandle<()>),
+}
+
+/// Leaving a move before its channel arrives must release the wait even
+/// when no later channel or move comes along to replace it.
+struct Waiting {
+    inbound: InboundPipes,
+    key: (String, String),
+    accepted: oneshot::Receiver<RunnerSink>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.accepted.close();
+        let mut meetings = self.inbound.meetings.lock().expect("the inbound pipes are whole");
+        if matches!(meetings.waiting.get(&self.key), Some(Meeting::Reader(_, sender)) if sender.is_closed()) {
+            meetings.waiting.remove(&self.key);
+        }
+    }
 }
 
 impl InboundPipes {
-    /// The channel the runner of `from` opened for pipe `pipe` from byte
-    /// `at`: its reader takes it, or it waits for one for as long as a peer
-    /// takes to connect, and then closes.
-    pub fn arrived(&self, from: String, pipe: String, at: u64, channel: PipeIn, runtime: &tokio::runtime::Handle) {
-        let channel = RunnerSink { channel, at };
-        let key = (from, pipe);
-        let mut meetings = self.0.lock().expect("the inbound pipes are whole");
-        let channel = match meetings.waiting.remove(&key) {
-            Some(Meeting::Reader { at: wanted, reader }) if wanted == at => match reader.send(channel) {
-                Ok(()) => return,
-                Err(channel) => channel,
-            },
-            // A channel from before the reader's move, which its source
-            // left, closes as it is dropped.
-            Some(Meeting::Reader { at: wanted, reader }) if at < wanted => {
-                meetings.waiting.insert(key, Meeting::Reader { at: wanted, reader });
-                return;
-            }
-            // A later channel for one pipe replaces what waited, which its
-            // source or its reader left.
-            Some(_) | None => channel,
-        };
-        meetings.next += 1;
-        let number = meetings.next;
-        meetings.waiting.insert(key.clone(), Meeting::Channel(channel, number));
-        let inbound = self.clone();
-        runtime.spawn(async move {
-            tokio::time::sleep(CONNECT_TIMEOUT).await;
-            let mut meetings = inbound.0.lock().expect("the inbound pipes are whole");
-            if matches!(meetings.waiting.get(&key), Some(Meeting::Channel(_, waiting)) if *waiting == number) {
-                // Its channel closes as it is dropped.
-                meetings.waiting.remove(&key);
-            }
-        });
+    pub(crate) fn new(registry: Arc<PipeRegistry>) -> Self {
+        Self { meetings: Arc::default(), registry }
     }
 
-    /// The channel the runner of `from` opens for pipe `pipe`'s bytes from
-    /// `at` on, once it arrives.
-    fn accept(&self, from: String, pipe: String, at: u64) -> oneshot::Receiver<RunnerSink> {
+    pub fn arrived(
+        &self, from: String, pipe: String, at: u64, generation: u64, channel: PipeIn, runtime: &tokio::runtime::Handle,
+    ) {
+        let start = Start { generation, at };
+        let channel = RunnerSink { channel, start };
+        let key = (from, pipe);
+        let mut meetings = self.meetings.lock().expect("the inbound pipes are whole");
+        match meetings.waiting.get(&key) {
+            Some(Meeting::Reader(wanted, _)) if *wanted > start => return,
+            Some(Meeting::Channel(old, ..)) if old.start > start || (generation != 0 && old.start == start) => return,
+            Some(Meeting::Reader(wanted, _)) if *wanted == start => {
+                let Some(Meeting::Reader(_, reader)) = meetings.waiting.remove(&key) else { unreachable!() };
+                let _ = reader.send(channel);
+                return;
+            }
+            _ => {}
+        }
+        meetings.next += 1;
+        let number = meetings.next;
+        let waiting = Arc::downgrade(&self.meetings);
+        let registry = self.registry.clone();
+        let expiring = key.clone();
+        let expiry = runtime.spawn(async move {
+            if generation != 0 && let Some(settled) = registry.sink_settled(&expiring.1) {
+                settled.await;
+            } else {
+                // A header can also beat the original job start. Keep the
+                // usual grace for an unclaimed channel, then check again.
+                tokio::time::sleep(CONNECT_TIMEOUT).await;
+                if generation != 0 && let Some(settled) = registry.sink_settled(&expiring.1) {
+                    settled.await;
+                }
+            }
+            let Some(waiting) = waiting.upgrade() else { return };
+            let mut meetings = waiting.lock().expect("the inbound pipes are whole");
+            if matches!(meetings.waiting.get(&expiring), Some(Meeting::Channel(_, id, _)) if *id == number) {
+                meetings.waiting.remove(&expiring);
+            }
+        });
+        meetings.waiting.insert(key, Meeting::Channel(channel, number, AbortOnDropHandle::new(expiry)));
+    }
+
+    fn accept(&self, from: String, pipe: String, start: Start) -> Waiting {
         let (reader, accepted) = oneshot::channel();
         let key = (from, pipe);
-        let mut meetings = self.0.lock().expect("the inbound pipes are whole");
+        let mut meetings = self.meetings.lock().expect("the inbound pipes are whole");
         match meetings.waiting.remove(&key) {
-            Some(Meeting::Channel(channel, _)) if channel.at == at => {
-                // The reader waits on `accepted`, which it holds.
+            Some(Meeting::Channel(channel, ..)) if channel.start == start => {
                 let _ = reader.send(channel);
             }
-            // A channel from an earlier move closes as it is dropped.
-            Some(_) | None => {
-                meetings.waiting.insert(key, Meeting::Reader { at, reader });
+            Some(Meeting::Channel(channel, number, expiry)) if channel.start > start => {
+                meetings.waiting.insert(key.clone(), Meeting::Channel(channel, number, expiry));
             }
+            _ => { meetings.waiting.insert(key.clone(), Meeting::Reader(start, reader)); }
         }
-        accepted
+        Waiting { inbound: self.clone(), key, accepted }
     }
 
     /// Drops every waiting channel and reader: the connection ended.
     fn clear(&self) {
-        self.0.lock().expect("the inbound pipes are whole").waiting.clear();
+        self.meetings.lock().expect("the inbound pipes are whole").waiting.clear();
     }
 }
 
@@ -320,10 +354,10 @@ impl PipePairs for Pairing {
         })
     }
 
-    fn accept(&self, device: String, pipe: String, at: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>> {
-        let accepted = self.inbound.accept(device, pipe, at);
+    fn accept(&self, device: String, pipe: String, at: u64, generation: u64) -> BoxFuture<'static, Option<Box<dyn SinkChannel>>> {
+        let mut waiting = self.inbound.accept(device, pipe, Start { generation, at });
         Box::pin(async move {
-            accepted
+            (&mut waiting.accepted)
                 .await
                 .ok()
                 .map(|channel| Box::new(channel) as Box<dyn SinkChannel>)
@@ -337,31 +371,57 @@ struct RunnerPlace(Arc<Place>);
 struct Place {
     pairs: Arc<Pairs<RunnerDial>>,
     guard: PathGuard,
-    /// The peer the pipe's next channel opens on, once it had room.
-    peer: Mutex<Option<RunnerPeer>>,
+    peer: Mutex<Option<ChannelPeer>>,
+}
+
+enum ChannelPeer {
+    Ready(RunnerPeer),
+    /// Even after releasing the channel reservation, this pipe must not
+    /// retry the same stalled peer. Other pipes keep their own choices.
+    Used(PeerLink),
 }
 
 impl PairPlace for RunnerPlace {
     fn ready(&self) -> BoxFuture<'static, bool> {
         let place = self.0.clone();
         Box::pin(async move {
+            let previous = place.peer.lock().expect("the place is whole").take();
+            if let Some(ChannelPeer::Used(link)) = previous { link.ended().await; }
             let Some(peer) = place.pairs.direct(&place.guard).await else {
                 return false;
             };
-            *place.peer.lock().expect("the place is whole") = Some(peer);
+            *place.peer.lock().expect("the place is whole") = Some(ChannelPeer::Ready(peer));
             true
         })
     }
 
-    fn open(&self, pipe: String, at: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>> {
+    fn open(&self, pipe: String, at: u64, generation: u64) -> BoxFuture<'_, Option<Box<dyn SourceChannel>>> {
         Box::pin(async move {
-            let peer = self.0.peer.lock().expect("the place is whole").take();
-            let opening = async { peer?.open(PairHeader::Pipe { pipe, at }).await };
-            // A peer that stopped answering holds the pipe's bytes no longer
-            // than a peer takes to connect.
-            match tokio::time::timeout(CONNECT_TIMEOUT, opening).await {
-                Ok(Some(channel)) => Some(Box::new(RunnerSource(channel.source())) as Box<dyn SourceChannel>),
-                _ => {
+            let Some(ChannelPeer::Ready(peer)) = self.0.peer.lock().expect("the place is whole").take() else {
+                return None;
+            };
+            let link = peer.link;
+            let header = PairHeader::Pipe { pipe, at, generation };
+            let channel = if generation == 0 {
+                tokio::time::timeout(CONNECT_TIMEOUT, link.open(&header)).await.ok().flatten()
+            } else {
+                *self.0.peer.lock().expect("the place is whole") = Some(ChannelPeer::Used(link.clone()));
+                // No move has gone out. A stalled open can leave this pipe
+                // on the relay even if the peer still answers datagrams.
+                let quiet = link.stall_after();
+                tokio::select! {
+                    biased;
+                    opened = link.open(&header) => opened,
+                    _ = link.ended() => None,
+                    () = async {
+                        tokio::time::sleep(quiet).await;
+                        link.probe_stall(quiet * 2).await;
+                    } => None,
+                }
+            };
+            match channel {
+                Some(channel) => Some(Box::new(RunnerSource(channel.source(), link)) as Box<dyn SourceChannel>),
+                None => {
                     self.0.guard.relayed();
                     None
                 }
@@ -375,9 +435,18 @@ impl PairPlace for RunnerPlace {
 }
 
 /// A pair's channel that carries a pipe whose source this runner is.
-struct RunnerSource(PipeOut);
+struct RunnerSource(PipeOut, PeerLink);
 
 impl SourceChannel for RunnerSource {
+    fn stall_after(&self) -> Duration {
+        self.1.stall_after()
+    }
+
+    fn probe(&self, span: Duration) -> BoxFuture<'static, bool> {
+        let link = self.1.clone();
+        Box::pin(async move { link.probe_stall(span).await })
+    }
+
     fn send(&self, bytes: Bytes) -> BoxFuture<'_, bool> {
         Box::pin(self.0.send(bytes))
     }
@@ -399,12 +468,12 @@ impl SourceChannel for RunnerSource {
 /// runner is.
 struct RunnerSink {
     channel: PipeIn,
-    at: u64,
+    start: Start,
 }
 
 impl SinkChannel for RunnerSink {
     fn at(&self) -> u64 {
-        self.at
+        self.start.at
     }
 
     fn receive(&mut self) -> BoxFuture<'_, Option<Carried>> {

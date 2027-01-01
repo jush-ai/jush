@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use futures_util::Stream;
@@ -13,14 +13,14 @@ use jush_runner_protocol::wire::{
     self, Attach, LaneControl, LanePort, LaneRole, PipeBuffers, PipeEnd, PipeFrame, PipeReceive,
     PipeRef, PipeReport, PipeSend, PipeSink, Recovery,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use super::{PipeClient, Sending, Uplink, cancelled, moves::Relayed};
+use super::{PipeClient, Sending, Uplink, cancelled, moves::Relayed, watchdog};
 use crate::job_shell::{INPUT_WINDOW, OUTPUT_WINDOW};
 
 #[derive(Default)]
-pub(super) struct Registry(Mutex<Option<Control>>);
+pub struct PipeRegistry(Mutex<Option<Control>>);
 
 struct Control {
     number: u64,
@@ -32,6 +32,7 @@ struct Control {
 }
 
 struct Registration {
+    checking: Arc<Notify>,
     buffers: Option<PipeBuffers>,
     settled: watch::Sender<Option<PipeEnd>>,
     /// The original target job, even before it has a shell or a lane.
@@ -54,13 +55,30 @@ impl Control {
 }
 
 struct Work {
+    checking: Arc<Notify>,
     pipe: String,
     session: u64,
     control: Recovery,
     settled: watch::Receiver<Option<PipeEnd>>,
 }
 
+/// Inbound direct channels may arrive before the sink reads their move.
+/// A slow reader still owns the move. Share its original registration, not
+/// the client (which itself owns the pairs holding those channels).
+impl PipeRegistry {
+    pub fn sink_settled(&self, id: &str) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let current = self.0.lock().expect("pipe registry");
+        let sink = current.as_ref()?.ends.get(&(id.to_owned(), false))?;
+        let mut settled = sink.settled.subscribe();
+        Some(async move { let _ = settled.wait_for(Option::is_some).await; })
+    }
+}
+
 impl PipeClient {
+    pub fn registry(&self) -> Arc<PipeRegistry> {
+        self.registry.clone()
+    }
+
     pub fn session_online(&self, number: u64, replies: wire::SessionSender) {
         let mut current = self.registry.0.lock().expect("pipe registry");
         if let Some(control) = &mut *current {
@@ -82,7 +100,7 @@ impl PipeClient {
         let Some(control) = current.as_mut() else { return };
         control.recovery.lost();
         if control.ends.is_empty() || control.expiry.is_some() { return; }
-        let registry = std::sync::Arc::downgrade(&self.registry);
+        let registry = Arc::downgrade(&self.registry);
         let recovery = control.recovery.clone();
         control.expiry = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
             recovery.expired().await;
@@ -101,6 +119,7 @@ impl PipeClient {
     ) -> io::Result<()> {
         let mut current = self.registry.0.lock().expect("pipe registry");
         let mut pending = Vec::new();
+        let checking = Arc::new(Notify::new());
         for (reference, source) in [(source, true), (sink, false)] {
             let Some(reference) = reference else { continue };
             let Some(number) = reference.lane else { continue };
@@ -120,6 +139,7 @@ impl PipeClient {
                 (false, _) => 0,
             };
             let registration = Registration {
+                checking: checking.clone(),
                 buffers: Some(PipeBuffers::admit(2 + codec + local)?),
                 settled: watch::Sender::new(None),
                 job: job.cloned(),
@@ -177,6 +197,7 @@ impl PipeClient {
             control.replies.push(wire::encode(&opening).map_err(io::Error::other)?);
         }
         Ok((Work {
+            checking: end.checking.clone(),
             pipe: reference.id.clone(), session: control.number,
             control: control.recovery.clone(), settled: end.settled.subscribe(),
         }, room))
@@ -189,11 +210,13 @@ impl PipeClient {
         let (work, room) = self.take(pipe, true)?;
         let (sender, receiver) = mpsc::channel(1);
         let (sinks, mut sink) = watch::channel(None);
+        let (current, probes) = watch::channel(None);
         let sending = Sending {
+            probes: Some(watchdog::Relay { current: probes, checking: work.checking.clone() }),
             socket: Uplink::Session(sender), pipe: pipe.id.clone(), pairs: self.pairs(),
             sink: &mut sink, path, carried: Default::default(), generation: 0,
         }.run(body);
-        let mut end = End::Source { window: PipeSend::new(room), receiver, sinks };
+        let mut end = End::Source { window: PipeSend::new(room), receiver, sinks, current };
         let result = {
             let carrying = work.run(self, &mut end);
             tokio::pin!(carrying);
@@ -223,9 +246,10 @@ impl PipeClient {
 
     pub(super) async fn read_lane(
         &self, pipe: &PipeRef, sender: &mpsc::Sender<io::Result<Relayed>>, cancel: &CancellationToken,
+        position: watchdog::Position,
     ) -> io::Result<()> {
         let (work, room) = self.take(pipe, false)?;
-        let mut end = End::Sink { window: PipeReceive::new(room), sender };
+        let mut end = End::Sink { window: PipeReceive::new(room), sender, position, checking: work.checking.clone() };
         tokio::select! {
             () = cancel.cancelled() => Err(cancelled()),
             () = sender.closed() => Ok(()),
@@ -243,10 +267,13 @@ enum End<'a> {
         window: PipeSend,
         receiver: mpsc::Receiver<PipeFrame>,
         sinks: watch::Sender<Option<PipeSink>>,
+        current: watch::Sender<Option<watchdog::Lane>>,
     },
     Sink {
         window: PipeReceive,
         sender: &'a mpsc::Sender<io::Result<Relayed>>,
+        position: watchdog::Position,
+        checking: Arc<Notify>,
     },
 }
 
@@ -277,7 +304,7 @@ impl Work {
                     tokio::select! {
                         biased;
                         error = detached => Err(error),
-                        result = end.connected(&mut port, role, attempt == 1, &recovery) => result,
+                        result = end.connected(&mut port, role, attempt, &recovery) => result,
                     }
                 };
                 let result = tokio::select! {
@@ -309,7 +336,8 @@ impl Work {
 }
 
 impl End<'_> {
-    async fn connected(&mut self, port: &mut LanePort, role: LaneRole, first: bool, recovery: &Recovery) -> io::Result<()> {
+    async fn connected(&mut self, port: &mut LanePort, role: LaneRole, attempt: u64, recovery: &Recovery) -> io::Result<()> {
+        let first = attempt == 1;
         let answer = if first && let Self::Source { receiver, window, .. } = self {
             tokio::select! {
                 biased;
@@ -334,22 +362,32 @@ impl End<'_> {
         port.tell(LaneControl::Ready)?;
         if !recovery.joined() { return Err(io::Error::other("the pipe rejoined too late")); }
         match self {
-            Self::Source { window, receiver, sinks } => {
+            Self::Source { window, receiver, sinks, current } => {
+                let _attached = watchdog::Attached::new(current, attempt, port.probes());
                 while !window.confirmed_end() {
                     let next = async { receiver.recv().await.ok_or_else(|| io::Error::other("the pipe source ended without EOF")) };
                     window.advance(port, next, Some(sinks)).await?;
                 }
                 Ok(())
             }
-            Self::Sink { window, sender } => loop {
-                // A slow final write may still be pending. Keep the end's
-                // position available if the final acknowledgment is lost.
-                if window.ended() { return std::future::pending().await; }
-                let reserve = async { sender.reserve().await.map_err(|_| cancelled()) };
-                let (frame, permit) = window.next(port, reserve).await?;
-                permit.send(Relayed::from_frame(frame));
-                window.handled(port)?;
-            },
+            Self::Sink { window, sender, position, checking } => {
+                let probes = port.probes();
+                let read = async {
+                    loop {
+                        // A slow final write may still be pending. Keep the end's
+                        // position available if the final acknowledgment is lost.
+                        if window.ended() { return std::future::pending().await; }
+                        let reserve = async { sender.reserve().await.map_err(|_| cancelled()) };
+                        let (frame, permit) = window.next(port, reserve).await?;
+                        permit.send(Relayed::from_frame(frame));
+                        window.handled(port)?;
+                    }
+                };
+                tokio::select! {
+                    result = read => result,
+                    result = position.answer(probes, attempt, checking) => result,
+                }
+            }
         }
     }
 }

@@ -56,9 +56,11 @@ impl PipeClient {
         let (sender, receiver) = mpsc::channel(1);
         let client = self.clone();
         let reference = pipe.clone();
+        let position = pipe.lane.map(|_| super::watchdog::Position::default());
+        let status = position.clone();
         tokio::spawn(async move {
-            if reference.lane.is_some() {
-                if let Err(error) = client.read_lane(&reference, &sender, &cancel).await {
+            if let Some(status) = status {
+                if let Err(error) = client.read_lane(&reference, &sender, &cancel, status).await {
                     let _ = sender.send(Err(error)).await;
                 }
             } else {
@@ -69,7 +71,7 @@ impl PipeClient {
             receiver.recv().await.map(|item| (item, receiver))
         })
         .boxed();
-        Ok(self.follow(pipe, relayed))
+        Ok(self.follow(pipe, relayed, position))
     }
 
     async fn resume(

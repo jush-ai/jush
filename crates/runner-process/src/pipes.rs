@@ -20,8 +20,10 @@ mod moves;
 mod resumed;
 mod session;
 mod uploads;
+mod watchdog;
 
 pub use moves::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
+pub use session::PipeRegistry;
 pub use uploads::{CheckedSource, UPLOADS_AT_ONCE, UploadBody, UploadTurn, causes};
 
 use bytes::Bytes;
@@ -73,7 +75,7 @@ pub struct PipeClient {
     uploads: Arc<uploads::Uploads>,
     /// The pipe connection, whose lanes carry the stream pipes (`lanes`).
     lanes: Arc<lanes::Lanes>,
-    registry: Arc<session::Registry>,
+    registry: Arc<PipeRegistry>,
 }
 
 impl PipeClient {
@@ -179,15 +181,16 @@ impl PipeClient {
             }
         })
         .boxed();
-        Ok(self.follow(pipe, relayed))
+        Ok(self.follow(pipe, relayed, None))
     }
 
     fn follow(
         &self,
         pipe: &wire::PipeRef,
         relayed: BoxStream<'static, io::Result<moves::Relayed>>,
+        position: Option<watchdog::Position>,
     ) -> BoxStream<'static, io::Result<Bytes>> {
-        let bytes = moves::follow(pipe.id.clone(), relayed, self.pairs(), pipe.lane.is_some());
+        let bytes = moves::follow(pipe.id.clone(), relayed, self.pairs(), position);
         if pipe.zstd_blocks { blocks::decode(bytes) } else { bytes }
     }
 
@@ -279,6 +282,7 @@ impl PipeClient {
         let (sinks, mut sink) = watch::channel(None::<wire::PipeSink>);
         let sending = Sending {
             socket: Uplink::Stream(sender),
+            probes: None,
             generation: 0,
             pipe: pipe.id.clone(),
             pairs: self.pairs(),
@@ -409,10 +413,44 @@ enum Uplink {
     Session(mpsc::Sender<wire::PipeFrame>),
 }
 
+/// Reserve a move before opening its channel. Otherwise a full relay
+/// handoff leaves a complete header on the old peer but no numbered move
+/// when control reconnects. The next channel could reuse that generation.
+enum Move<'a> {
+    Stream(&'a mut lanes::LaneSender),
+    Session(mpsc::Permit<'a, wire::PipeFrame>),
+}
+
+impl Uplink {
+    async fn reserve_move(&mut self) -> io::Result<Move<'_>> {
+        match self {
+            Self::Stream(socket) => Ok(Move::Stream(socket)),
+            Self::Session(queue) => Ok(Move::Session(queue.reserve().await.map_err(|_| cancelled())?)),
+        }
+    }
+}
+
+impl Move<'_> {
+    async fn announce(
+        self, to: PipePath, at: u64, generation: u64, path: Option<&watch::Sender<PipePath>>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Stream(socket) => {
+                let message = serde_json::to_string(&wire::PipeMove { to, at, generation }).expect("a move serializes");
+                socket.text(message).await?;
+            }
+            Self::Session(permit) => permit.send(wire::PipeFrame::Moved { to, at, generation, source: String::new() }),
+        }
+        if let Some(path) = path { path.send_replace(to); }
+        Ok(())
+    }
+}
+
 /// A stream pipe's source as it sends: on its lane, or on the direct channel
 /// of its pair with its sink's runner (`moves`).
 struct Sending<'a> {
     socket: Uplink,
+    probes: Option<watchdog::Relay>,
     generation: u64,
     pipe: String,
     pairs: moves::CurrentPairs,
@@ -547,12 +585,15 @@ impl Sending<'_> {
                         Way::Relay => self.binary(bytes).await?,
                         Way::Direct(source) => {
                             let length = bytes.len() as u64;
-                            if let Err(left) = source.send(bytes).await {
-                                self.relay(left, place.as_deref()).await?;
-                                way = Way::Relay;
-                                direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
-                            } else {
+                            let result = source.send(bytes).await;
+                            if !matches!(&result, Err(left) if left.unsent.is_some()) {
                                 self.carried.direct += length;
+                            }
+                            if let Err(left) = result {
+                                // Drop the channel before replaying any of its bytes.
+                                way = Way::Relay;
+                                self.relay(left, place.as_deref()).await?;
+                                direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
                             }
                         }
                     }
@@ -565,9 +606,13 @@ impl Sending<'_> {
                     }
                 }
                 Heard::Pairs => {
-                    // The runner's connection to the backend changed: the
-                    // pipe takes its place among the new one's pairs. A
-                    // channel of the old one carries on until it goes.
+                    // A replacement control connection cannot vouch for an
+                    // old direct channel. Reconcile it through the relay.
+                    if self.probes.is_some() && matches!(way, Way::Direct(_))
+                        && let Way::Direct(source) = std::mem::replace(&mut way, Way::Relay)
+                    {
+                        self.relay(source.disconnected(), place.as_deref()).await?;
+                    }
                     readying = None;
                     placing = None;
                     place = None;
@@ -593,16 +638,32 @@ impl Sending<'_> {
                         direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
                         continue;
                     };
-                    // No byte goes out while the channel opens, so it starts
-                    // where the relay's bytes stop.
-                    let opened = match &place {
-                        Some(place) => place.open(self.pipe.clone(), sent).await,
-                        None => None,
+                    // Open and announce the same generation at the exact byte
+                    // where the relay stops. Control loss before the move is
+                    // visible simply leaves the stream on the relay.
+                    let numbered = self.probes.is_some();
+                    let generation = if numbered {
+                        self.generation.checked_add(1).ok_or_else(|| broken("pipe generation overflow"))?
+                    } else { 0 };
+                    let mut fence = self.pairs.clone();
+                    let opening = async {
+                        let Some(place) = &place else { return Ok(None) };
+                        let slot = self.socket.reserve_move().await?;
+                        let Some(channel) = place.open(self.pipe.clone(), sent, generation).await else { return Ok(None) };
+                        slot.announce(PipePath::Direct, sent, generation, self.path.as_ref()).await?;
+                        Ok::<_, io::Error>(Some(channel))
+                    };
+                    let opened = tokio::select! {
+                        biased;
+                        _ = fence.changed(), if numbered => continue,
+                        opened = opening => opened?,
                     };
                     match opened {
                         Some(channel) => {
-                            self.moved(PipePath::Direct, sent).await?;
-                            way = Way::Direct(moves::DirectSource::new(channel, sent, room));
+                            self.generation = generation;
+                            way = Way::Direct(moves::DirectSource::new(
+                                channel, sent, room, generation, fence, self.probes.clone(),
+                            ));
                         }
                         // The pipe stays on the relay, and waits for another.
                         None => direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE,
@@ -610,8 +671,8 @@ impl Sending<'_> {
                 }
                 Heard::Taken(Ok(())) => {}
                 Heard::Taken(Err(left)) => {
-                    self.relay(left, place.as_deref()).await?;
                     way = Way::Relay;
+                    self.relay(left, place.as_deref()).await?;
                     direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
                 }
             }
@@ -642,25 +703,6 @@ impl Sending<'_> {
         Ok(())
     }
 
-    async fn moved(&mut self, to: PipePath, at: u64) -> io::Result<()> {
-        if to == PipePath::Direct {
-            self.generation = self.generation.checked_add(1).ok_or_else(|| broken("pipe generation overflow"))?;
-        }
-        let generation = self.generation;
-        match &mut self.socket {
-            Uplink::Stream(socket) => {
-                let message = serde_json::to_string(&wire::PipeMove { to, at, generation }).expect("a move serializes");
-                socket.text(message).await?;
-            }
-            Uplink::Session(queue) => queue.send(wire::PipeFrame::Moved { to, at, generation, source: String::new() })
-                .await.map_err(|_| cancelled())?,
-        }
-        if let Some(path) = &self.path {
-            path.send_replace(to);
-        }
-        Ok(())
-    }
-
     /// Moves back to the relay where the source left its channel, and sends
     /// there again what the sink did not take.
     async fn relay(&mut self, left: moves::LeftChannel, place: Option<&dyn PairPlace>) -> io::Result<()> {
@@ -668,12 +710,20 @@ impl Sending<'_> {
             place.relayed();
         }
         if left.invalid { return Err(broken("the direct pipe confirmed an invalid position")); }
-        self.moved(PipePath::Relay, left.at).await?;
+        if let Some(cause) = left.cause {
+            tracing::info!(
+                event = "pipe.direct_left", pipe = %self.pipe, generation = self.generation, cause,
+                at = left.at, replay_bytes = left.again.iter().map(Bytes::len).sum::<usize>(),
+                "a pipe returned to the relay"
+            );
+        }
+        self.socket.reserve_move().await?.announce(PipePath::Relay, left.at, self.generation, self.path.as_ref()).await?;
         for bytes in left.again {
             let length = bytes.len() as u64;
             self.binary(bytes).await?;
             self.carried.resent += length;
         }
+        if let Some(bytes) = left.unsent { self.binary(bytes).await?; }
         Ok(())
     }
 }

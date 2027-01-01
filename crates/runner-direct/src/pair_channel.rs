@@ -9,11 +9,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use garde::Validate as _;
 use jush_runner_protocol::direct::MESSAGE_BYTES;
 use jush_runner_protocol::pairs::PairHeader;
-use noq::{ReadError, RecvStream, SendStream, VarInt, WriteError};
+use noq::{RecvStream, SendStream, VarInt, WriteError};
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
@@ -172,6 +173,7 @@ impl PairChannel {
         PipeIn {
             receiving,
             took,
+            buffer: BytesMut::new(),
             _counted: counted,
         }
     }
@@ -213,6 +215,7 @@ impl PipeOut {
 pub struct PipeIn {
     receiving: RecvStream,
     took: watch::Sender<u64>,
+    buffer: BytesMut,
     _counted: Counted,
 }
 
@@ -221,16 +224,15 @@ pub struct PipeIn {
 #[error("the direct channel closed")]
 pub struct ChannelGone;
 
-impl From<ReadError> for ChannelGone {
-    fn from(_: ReadError) -> Self {
-        Self
-    }
-}
-
 impl PipeIn {
     /// The source's next bytes, none after its last.
     pub async fn receive(&mut self) -> Result<Option<Bytes>, ChannelGone> {
-        Ok(self.receiving.read_chunk(MESSAGE_BYTES).await?)
+        // A QUIC segment can be one packet. Hand off everything already
+        // contiguous, up to one pipe read, without waiting for another
+        // packet or registering a relay wait and a total for each one.
+        if self.buffer.capacity() == 0 { self.buffer.reserve(MESSAGE_BYTES); }
+        let count = self.receiving.read_buf(&mut self.buffer).await.map_err(|_| ChannelGone)?;
+        Ok((count != 0).then(|| self.buffer.split().freeze()))
     }
 
     /// The sink took `bytes` more, which its source then never sends again.

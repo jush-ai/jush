@@ -133,9 +133,9 @@ pub use messages::{
 pub use jush_shared_types::{DeviceLogLine, LogLevel, LogLine, LogOrigin, ReadAt, is_event_name};
 pub use pipe_connection::{
     PIPE_CONNECTION_ROUTE, PIPE_LANE_CREDIT, Attach, LaneControl, LaneRole, PipeLaneRefusal, PipeLaneTarget,
-    PipeReport, SinkResult,
+    PipeObservation, PipeProbe, PipeReading, PipeReport, SinkResult,
 };
-pub use pipe_session::{LaneFeed, LanePort, PipeBuffers, PipeReceive, PipeSend};
+pub use pipe_session::{LaneFeed, LanePort, LaneProbes, PipeBuffers, PipeReceive, PipeSend};
 pub use pipe_frames::{
     CALL_OUTPUT_ROUTE, PIPE_DATA_BYTES, PIPE_IDLE, PIPE_SESSION_MESSAGE_BYTES, UPLOAD_CHUNK_BYTES, UPLOAD_COMPLETE,
     UPLOAD_OFFSET, UPLOAD_RECEIPT, PipeEnd, PipeFrame, PipeMove, PipePath, PipeSink, moved_frame, PipeFrameDecoder,
@@ -155,7 +155,7 @@ use serde::de::DeserializeOwned;
 
 /// The wire's version, which a runner's hello names. A hello of another
 /// version is refused, whatever release headers the socket opened with.
-pub const VERSION: u32 = 83;
+pub const VERSION: u32 = 84;
 /// The pipe client's ping wait also bounds a write that can't be flushed.
 pub const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Like an artifact download, a detached transfer keeps its place for a

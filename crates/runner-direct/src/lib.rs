@@ -113,6 +113,7 @@ mod operation;
 mod page_peer;
 mod pair_channel;
 mod pairs;
+mod probes;
 mod runner_peer;
 mod sockets;
 
@@ -137,7 +138,8 @@ pub use operation::{
 pub use pairs::{Dial, Opened, PairPeer, Pairs, Path, PathGuard};
 
 use page_peer::PagePeer;
-use runner_peer::{ProbeAnswers, RunnerPeer};
+use probes::ProbeAnswers;
+use runner_peer::RunnerPeer;
 use sockets::OfferError;
 
 /// The runner's hold on its peers. Dropping it ends the driver, and with it
@@ -266,7 +268,7 @@ impl PeerLink {
     /// come back with, from now on.
     pub fn probes(&self) -> (DirectProbes, mpsc::UnboundedReceiver<u32>) {
         let (answers, answered) = mpsc::unbounded_channel();
-        *self.answers.lock().expect("the answers are whole") = Some(answers);
+        self.answers.measure(answers);
         let probes = DirectProbes {
             connection: self.connection.clone(),
         };

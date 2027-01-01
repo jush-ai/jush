@@ -166,7 +166,7 @@ pub trait Operations: Send + Sync + 'static {
     /// this runner is, carrying its bytes from `at` on
     /// (`crates/runner-process/src/pipes/moves.rs`). A channel no reader of
     /// the pipe takes closes.
-    fn pipe(&self, from: String, pipe: String, at: u64, channel: crate::PipeIn);
+    fn pipe(&self, from: String, pipe: String, at: u64, generation: u64, channel: crate::PipeIn);
 }
 
 /// What the other side sends on a channel after its header.

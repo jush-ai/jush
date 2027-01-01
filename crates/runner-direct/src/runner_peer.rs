@@ -35,7 +35,7 @@ mod wire;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -60,7 +60,7 @@ use crate::gathering::{self, Asking, Gathering};
 use crate::operation::Operations;
 use crate::pair_channel::PairChannel;
 use crate::sockets::{self, OfferError, is_public};
-use crate::{PeerStatus, Remote};
+use crate::{PeerStatus, ProbeAnswers, Remote};
 
 /// The most of one channel's bytes on their way or not yet read. It bounds
 /// what a pipe's source keeps to send again, and carries 30 MB/s over 270 ms.
@@ -74,9 +74,6 @@ const PEER_WINDOW: u64 = 16 * 1024 * 1024;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// How long a closing peer has to tell the other side.
 const CLOSING: Duration = Duration::from_millis(500);
-
-/// Where the answers to this side's probes go, while a measurement listens.
-pub(crate) type ProbeAnswers = Arc<Mutex<Option<mpsc::UnboundedSender<u32>>>>;
 
 /// What a served peer hears from the other side and tells the runner.
 pub(crate) struct Signals {
@@ -456,12 +453,7 @@ async fn probes(connection: Connection, answers: ProbeAnswers) {
                 // One that cannot go now is lost, as an unanswered one is.
                 let _ = connection.send_datagram(probe(PROBE_ANSWER, u32::from_be_bytes(id)));
             }
-            PROBE_ANSWER => {
-                if let Some(answers) = &*answers.lock().expect("the answers are whole") {
-                    // A measurement that ended meanwhile takes no more.
-                    let _ = answers.send(u32::from_be_bytes(id));
-                }
-            }
+            PROBE_ANSWER => answers.heard(u32::from_be_bytes(id)),
             _ => {}
         }
     }
@@ -514,7 +506,9 @@ impl Carrying {
             PairHeader::Forward { forward } => {
                 crate::forward::serve(self.operations, self.device, forward, channel).await;
             }
-            PairHeader::Pipe { pipe, at } => self.operations.pipe(self.device, pipe, at, channel.sink()),
+            PairHeader::Pipe { pipe, at, generation } => {
+                self.operations.pipe(self.device, pipe, at, generation, channel.sink());
+            }
             PairHeader::Measured { slower } => {
                 self.verdict.send_replace(Some(slower));
                 channel.heard();

@@ -263,7 +263,7 @@ pub async fn serve(
         transport.cancellation().child_token(),
     );
     let (listed, forwards) = crate::forward::forward_list();
-    let inbound = crate::pairs::InboundPipes::default();
+    let inbound = crate::pairs::InboundPipes::new(registered.pipes.registry());
     let controls = Controls::default();
     let operations = DeviceOperations {
         link: kept.link.clone(),

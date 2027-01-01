@@ -30,6 +30,9 @@ use serde::{Deserialize, Serialize};
 pub const PROBE: u8 = 0;
 pub const PROBE_ANSWER: u8 = 1;
 
+/// Don't suspect a direct stream on a brief scheduling pause, even on a LAN.
+pub const PIPE_STALL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A runner's end of a peer with another runner, which the backend passes on
 /// with the offer or the answer: what the other needs to find it, and to know
 /// it by.
@@ -115,6 +118,10 @@ pub enum PairHeader {
         pipe: String,
         #[garde(skip)]
         at: u64,
+        /// Zero on an unnumbered stream. A resumed pipe can move twice
+        /// at the same byte, but never twice with the same generation.
+        #[garde(skip)]
+        generation: u64,
     },
     /// The verdict of the runner that measured the pair's peer, the one
     /// whose device id sorts first: the other runner uses the peer only

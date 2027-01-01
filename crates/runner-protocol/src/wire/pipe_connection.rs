@@ -67,6 +67,38 @@ pub enum LaneControl {
     Ready,
     Grant { through: u64 },
     Sink(super::PipeSink),
+    Probe(PipeProbe),
+}
+
+/// A question travels from source to sink with no observation. The relay
+/// stamps the destination attempt, never a position. The sink sends back
+/// the same question with its own encoded byte count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipeProbe {
+    pub generation: u64,
+    pub round: u64,
+    /// Only the sink knows how much of this offer it already holds.
+    pub offered: u64,
+    pub last: bool,
+    pub source: u64,
+    pub sink: u64,
+    pub observation: Option<PipeObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipeObservation {
+    pub at: u64,
+    pub reading: PipeReading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeReading {
+    Reading,
+    Paused,
+    Lost,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
