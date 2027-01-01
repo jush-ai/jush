@@ -9,7 +9,7 @@ use std::time::Duration;
 use chromiumoxide::{
     Page,
     cdp::{
-        browser_protocol::dom::{BackendNodeId, ResolveNodeParams},
+        browser_protocol::dom::{BackendNodeId, ResolveNodeParams, ScrollIntoViewIfNeededParams},
         js_protocol::runtime::{
             CallArgument, CallFunctionOnParams, RemoteObjectId, RemoteObjectSubtype,
             RemoteObjectType,
@@ -90,6 +90,8 @@ pub(crate) const GEOMETRY: &[&str] = &["geometry"];
 pub(crate) struct ElementState {
     #[serde(rename = "fillKind")]
     pub fill_kind: FillKind,
+    #[serde(default, rename = "scrollText")]
+    scroll_text: bool,
     pub attached: bool,
     pub visible: bool,
     pub enabled: bool,
@@ -306,7 +308,7 @@ pub(crate) async fn prepared_state(
     // those documents; otherwise input can race the parent's compositor update.
     if scrolls {
         for element in frames.iter().rev().chain(std::iter::once(target)) {
-            operation
+            let state = operation
                 .run(call::<ElementState>(
                     &element.page,
                     element,
@@ -314,6 +316,14 @@ pub(crate) async fn prepared_state(
                     vec![json!([]), scroll.argument()],
                 ))
                 .await?;
+            if state.scroll_text {
+                // Scrolling a container into view doesn't reveal text
+                // inside it. Chrome can scroll the text node itself.
+                let reveal = ScrollIntoViewIfNeededParams::builder()
+                    .backend_node_id(element.backend_node_id)
+                    .build();
+                operation.run(async { element.page.execute(reveal).await?; Ok(()) }).await?;
+            }
         }
     }
     if scrolls && !frames.is_empty() && conditions.contains(&"geometry") {
