@@ -1071,12 +1071,14 @@ impl Link {
     /// Stops liveness while a checkpoint copies the machine.
     pub fn pause_liveness(&self) {
         self.0.liveness.set(Liveness::Paused);
+        self.0.pipes.pause_lanes(&self.0.device, true);
     }
 
     /// Starts liveness again, counting the silence from now.
     pub fn resume_liveness(&self) {
         self.heard();
         self.0.liveness.set(Liveness::Watching);
+        self.0.pipes.pause_lanes(&self.0.device, false);
     }
 
     /// Notes that something arrived from the runner, as a message, a ping or
@@ -1519,6 +1521,7 @@ impl Link {
             pipes: self.0.pipes.clone(),
             jobs: self.0.device_jobs.clone(),
             session: self.0.session.clone(),
+            replaced: self.0.session.replaced(),
         }
     }
 
@@ -1972,6 +1975,7 @@ impl Link {
                 );
                 self.0.device_jobs.context_ended(&job_id);
             }
+            Outbound::JobStatus { job_id, status } => self.0.device_jobs.status(&job_id, status),
             Outbound::JobExit {
                 job_id,
                 exit_code,
@@ -2052,21 +2056,11 @@ impl Link {
                     call.stop(Stop::Cancelled);
                 }
             }
-            Outbound::PipeDone { pipe_id, ok, error } => {
-                // A forwarded pipe's sink confirms the end after decoding.
-                // Any sink may stop early, and either end can report failure.
-                if ok {
-                    self.0.pipes.drain_from_device(&pipe_id, &self.0.device);
-                } else {
-                    let reason = error.unwrap_or_else(|| "device transfer failed".into());
-                    if self
-                        .0
-                        .pipes
-                        .fail_from_device(&pipe_id, &self.0.device, &reason)
-                    {
-                        tracing::info!(event = "pipe.failed", device_id = %self.0.device, pipe = %pipe_id, %reason, "a pipe failed on the device");
-                    }
-                }
+            Outbound::PipeOpening { pipe_id, source } => {
+                self.0.pipes.opening(&pipe_id, &self.0.device, self.0.session.number(), source);
+            }
+            Outbound::PipeDone { pipe_id, report } => {
+                self.0.pipes.report(&pipe_id, &self.0.device, self.0.session.number(), report);
             }
             Outbound::PipeQueued { pipe_id } => {
                 self.0.pipes.queued_from_device(&pipe_id, &self.0.device);

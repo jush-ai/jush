@@ -442,7 +442,7 @@ fn refused(refusal: PipeRefusal) -> Response {
     refusal_of(refusal).into_response()
 }
 
-fn refusal_of(refusal: PipeRefusal) -> (StatusCode, String) {
+pub(super) fn refusal_of(refusal: PipeRefusal) -> (StatusCode, String) {
     let status = match refusal {
         PipeRefusal::NotFound => StatusCode::NOT_FOUND,
         PipeRefusal::AlreadyConnected => StatusCode::CONFLICT,

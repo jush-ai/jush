@@ -66,12 +66,12 @@ use bytes::Bytes;
 #[cfg(unix)]
 use jush_runner_process::process::{JOB_ID_ENV, Stray};
 use jush_runner_process::{
-    job_shell::ShellJob,
+    job_shell::{ReportStatus, ShellJob},
     process::{OutputChunk, ProcessExit, ProcessInput},
 };
 #[cfg(unix)]
 use tokio_util::task::AbortOnDropHandle;
-use jush_runner_protocol::wire::{OutputStream, Signal};
+use jush_runner_protocol::wire::{KeptEnd, OutputStream, Signal};
 use futures_util::future::BoxFuture;
 use std::{
     collections::BTreeMap,
@@ -169,6 +169,7 @@ impl Job {
         cwd: PathBuf,
         env: BTreeMap<String, String>,
         relayed_input: bool,
+        report_status: Option<ReportStatus>,
         scope: Scope,
         shell: &ShellRuntime,
     ) -> io::Result<Self> {
@@ -282,6 +283,33 @@ impl Job {
                 };
                 format!("{what} had not ended 1 s after KILL and was left to end at its next check")
             });
+            let (code, execution_error) = match outcome {
+                Some(Ok(Ok(Ok(result)))) => (Some(i32::from(result.code)), None),
+                Some(Ok(Ok(Err(failure)))) => (None, Some(failure.to_string())),
+                Some(Ok(Err(_))) => (None, Some("shell worker panicked".to_owned())),
+                Some(Err(failure)) => (None, Some(failure.to_string())),
+                None => (None, None),
+            };
+            let stopped_by = || {
+                if owner_cancel.is_cancelled() {
+                    Some(Signal::Kill)
+                } else {
+                    owner_scope.stop.signal().and(*owner_signal.lock().expect("the stop signal is intact"))
+                }
+            };
+            // A stop while draining the pipes cannot change how the script
+            // already ended. A stopped script reports the signal, not the
+            // interrupted shell's own exit code.
+            let reported = report_status.map(|report| {
+                let signal = stopped_by();
+                if signal.is_some() || code.is_some() {
+                    report(KeptEnd {
+                        exit_code: if signal.is_none() { code } else { None },
+                        signal: signal.map(|signal| signal.to_string()),
+                    });
+                }
+                signal
+            });
             input_cancel.cancel();
             let written = match writer {
                 Some(writer) => writer.await,
@@ -345,34 +373,8 @@ impl Job {
             {
                 error = Some(failure.to_string());
             }
-            let code = match outcome {
-                Some(Ok(Ok(Ok(result)))) => Some(i32::from(result.code)),
-                Some(Ok(Ok(Err(failure)))) => {
-                    error = Some(failure.to_string());
-                    None
-                }
-                Some(Ok(Err(_))) => {
-                    error = Some("shell worker panicked".into());
-                    None
-                }
-                Some(Err(failure)) => {
-                    error = Some(failure.to_string());
-                    None
-                }
-                None => None,
-            };
-            // A stopped job reports the signal that ended it, `KILL` once it
-            // was killed, and no exit code: bash's own is the interruption's
-            //. What a killed job
-            // left running goes to the device log beside it.
-            let stopped_by = if owner_cancel.is_cancelled() {
-                Some(Signal::Kill)
-            } else {
-                owner_scope
-                    .stop
-                    .signal()
-                    .and(*owner_signal.lock().expect("the stop signal is intact"))
-            };
+            let error = execution_error.or(error);
+            let stopped_by = reported.unwrap_or_else(stopped_by);
             if let Some(signal) = stopped_by {
                 ProcessExit {
                     code: None,

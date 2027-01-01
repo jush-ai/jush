@@ -18,6 +18,7 @@ mod blocks;
 mod lanes;
 mod moves;
 mod resumed;
+mod session;
 mod uploads;
 
 pub use moves::{Carried, PairPlace, PipePairs, SinkChannel, SourceChannel};
@@ -44,7 +45,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// answer has 20 seconds by default. A link that stalls without closing
 /// fails its requests within 35 seconds, inside [`RECONNECT_FOR`].
 const PING_EVERY: Duration = Duration::from_secs(15);
-const PING_ANSWER: Duration = Duration::from_secs(20);
+const PING_ANSWER: Duration = wire::PIPE_WRITE_TIMEOUT;
 
 /// The most of a pipe's answer the runner reads: a confirmation, or the words
 /// of a refusal, which a server that answers without end could otherwise grow
@@ -72,6 +73,7 @@ pub struct PipeClient {
     uploads: Arc<uploads::Uploads>,
     /// The pipe connection, whose lanes carry the stream pipes (`lanes`).
     lanes: Arc<lanes::Lanes>,
+    registry: Arc<session::Registry>,
 }
 
 impl PipeClient {
@@ -121,6 +123,7 @@ impl PipeClient {
             pairs: Arc::new(watch::Sender::new(None)),
             uploads: Arc::default(),
             lanes,
+            registry: Arc::default(),
         })
     }
 
@@ -152,6 +155,7 @@ impl PipeClient {
         pipe: &wire::PipeRef,
         cancel: CancellationToken,
     ) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
+        if pipe.lane.is_some() { return self.resumed(pipe, cancel).await; }
         let path = pipe.url.as_str();
         // Out of open files, the connection waits for one (`crates/command-sdk/src/descriptors.rs`).
         let response = tokio::select! {
@@ -183,7 +187,7 @@ impl PipeClient {
         pipe: &wire::PipeRef,
         relayed: BoxStream<'static, io::Result<moves::Relayed>>,
     ) -> BoxStream<'static, io::Result<Bytes>> {
-        let bytes = moves::follow(pipe.id.clone(), relayed, self.pairs());
+        let bytes = moves::follow(pipe.id.clone(), relayed, self.pairs(), pipe.lane.is_some());
         if pipe.zstd_blocks { blocks::decode(bytes) } else { bytes }
     }
 
@@ -261,19 +265,21 @@ impl PipeClient {
     where
         S: Stream<Item = io::Result<Bytes>> + Send + 'static,
     {
+        let body = if pipe.zstd_blocks {
+            blocks::encode(pipe.id.clone(), body.boxed()).left_stream()
+        } else {
+            body.right_stream()
+        };
+        if pipe.lane.is_some() { return self.send_lane(pipe, body, cancel, path).await; }
         let target = wire::PipeLaneTarget::StreamPipe { pipe: pipe.id.clone() };
         let (sender, mut receiver) = tokio::select! {
             _ = cancel.cancelled() => return Err(cancelled()),
             opened = self.lanes.open(&target) => opened?,
         };
         let (sinks, mut sink) = watch::channel(None::<wire::PipeSink>);
-        let body = if pipe.zstd_blocks {
-            blocks::encode(pipe.id.clone(), body.boxed()).left_stream()
-        } else {
-            body.right_stream()
-        };
         let sending = Sending {
-            socket: sender,
+            socket: Uplink::Stream(sender),
+            generation: 0,
             pipe: pipe.id.clone(),
             pairs: self.pairs(),
             sink: &mut sink,
@@ -398,10 +404,16 @@ impl PipeClient {
     }
 }
 
+enum Uplink {
+    Stream(lanes::LaneSender),
+    Session(mpsc::Sender<wire::PipeFrame>),
+}
+
 /// A stream pipe's source as it sends: on its lane, or on the direct channel
 /// of its pair with its sink's runner (`moves`).
 struct Sending<'a> {
-    socket: lanes::LaneSender,
+    socket: Uplink,
+    generation: u64,
     pipe: String,
     pairs: moves::CurrentPairs,
     /// The pipe's sink and how the two may talk, once the backend names it.
@@ -524,11 +536,13 @@ impl Sending<'_> {
                 Heard::Chunk(Some(Err(error))) => {
                     // The pipe fails either way; a close that does not go
                     // out fails it as a lost connection.
-                    let _closed = self.socket.close(u16::from(CloseCode::Error), &error.to_string());
+                    if let Uplink::Stream(socket) = &mut self.socket {
+                        let _closed = socket.close(u16::from(CloseCode::Error), &error.to_string());
+                    }
                     return Err(error);
                 }
                 Heard::Chunk(Some(Ok(bytes))) => {
-                    sent += bytes.len() as u64;
+                    sent = sent.checked_add(bytes.len() as u64).ok_or_else(|| broken("pipe position overflow"))?;
                     match &mut way {
                         Way::Relay => self.binary(bytes).await?,
                         Way::Direct(source) => {
@@ -574,6 +588,11 @@ impl Sending<'_> {
                 }
                 Heard::Ready(true) => {
                     readying = None;
+                    let Ok(room) = wire::PipeBuffers::admit(0) else {
+                        if let Some(place) = &place { place.relayed(); }
+                        direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE;
+                        continue;
+                    };
                     // No byte goes out while the channel opens, so it starts
                     // where the relay's bytes stop.
                     let opened = match &place {
@@ -583,7 +602,7 @@ impl Sending<'_> {
                     match opened {
                         Some(channel) => {
                             self.moved(PipePath::Direct, sent).await?;
-                            way = Way::Direct(moves::DirectSource::new(channel, sent));
+                            way = Way::Direct(moves::DirectSource::new(channel, sent, room));
                         }
                         // The pipe stays on the relay, and waits for another.
                         None => direct_after = tokio::time::Instant::now() + RECONNECT_PAUSE,
@@ -603,21 +622,39 @@ impl Sending<'_> {
             let left = source.finish().await;
             self.relay(left, place.as_deref()).await?;
         }
-        self.socket.close(u16::from(CloseCode::Normal), "")
+        match &mut self.socket {
+            Uplink::Stream(socket) => socket.close(u16::from(CloseCode::Normal), ""),
+            Uplink::Session(queue) => queue.send(wire::PipeFrame::End { result: Ok(()), at: Some(sent) })
+                .await.map_err(|_| cancelled()),
+        }
     }
 
     async fn binary(&mut self, bytes: Bytes) -> io::Result<()> {
         for start in (0..bytes.len()).step_by(wire::STREAM_PIPE_MESSAGE_BYTES) {
             let end = (start + wire::STREAM_PIPE_MESSAGE_BYTES).min(bytes.len());
-            self.socket.binary(bytes.slice(start..end)).await?;
+            let part = bytes.slice(start..end);
+            match &mut self.socket {
+                Uplink::Stream(socket) => socket.binary(part).await?,
+                Uplink::Session(queue) => queue.send(wire::PipeFrame::Data(part)).await.map_err(|_| cancelled())?,
+            }
             self.carried.relay += (end - start) as u64;
         }
         Ok(())
     }
 
     async fn moved(&mut self, to: PipePath, at: u64) -> io::Result<()> {
-        let message = serde_json::to_string(&wire::PipeMove { to, at }).expect("a move serializes");
-        self.socket.text(message).await?;
+        if to == PipePath::Direct {
+            self.generation = self.generation.checked_add(1).ok_or_else(|| broken("pipe generation overflow"))?;
+        }
+        let generation = self.generation;
+        match &mut self.socket {
+            Uplink::Stream(socket) => {
+                let message = serde_json::to_string(&wire::PipeMove { to, at, generation }).expect("a move serializes");
+                socket.text(message).await?;
+            }
+            Uplink::Session(queue) => queue.send(wire::PipeFrame::Moved { to, at, generation, source: String::new() })
+                .await.map_err(|_| cancelled())?,
+        }
         if let Some(path) = &self.path {
             path.send_replace(to);
         }
@@ -630,6 +667,7 @@ impl Sending<'_> {
         if let Some(place) = place {
             place.relayed();
         }
+        if left.invalid { return Err(broken("the direct pipe confirmed an invalid position")); }
         self.moved(PipePath::Relay, left.at).await?;
         for bytes in left.again {
             let length = bytes.len() as u64;
@@ -653,14 +691,14 @@ impl Reading {
         loop {
             match self.frames.next_frame().map_err(io::Error::other)? {
                 Some(wire::PipeFrame::Data(bytes)) => return Ok(Some(moves::Relayed::Bytes(bytes))),
-                Some(wire::PipeFrame::Moved { to, at, source }) => {
-                    return Ok(Some(moves::Relayed::Moved { to, at, source }));
+                Some(wire::PipeFrame::Moved { to, at, generation, source }) => {
+                    return Ok(Some(moves::Relayed::Moved { to, at, generation, source }));
                 }
                 Some(wire::PipeFrame::Idle) => continue,
-                Some(wire::PipeFrame::End(Ok(()))) => return Ok(None),
+                Some(wire::PipeFrame::End { result: Ok(()), .. }) => return Ok(None),
                 // The cause, in the words the backend gave it, stands alone
                 // (`crates/device-interface/src/rpc.rs`).
-                Some(wire::PipeFrame::End(Err(cause))) => return Err(io::Error::other(cause)),
+                Some(wire::PipeFrame::End { result: Err(cause), .. }) => return Err(io::Error::other(cause)),
                 None => {}
             }
             let chunk = tokio::select! {
@@ -884,8 +922,7 @@ pub fn report_queued(output: &impl Reports, id: &str) {
 pub fn report_pipe(output: &impl Reports, id: String, result: io::Result<()>) {
     match wire::encode(&wire::Outbound::PipeDone {
         pipe_id: id,
-        ok: result.is_ok(),
-        error: result.err().map(|error| causes(&error)),
+        report: wire::PipeReport::Stream(result.map_err(|error| causes(&error))),
     }) {
         // A connection that ended takes nothing more.
         Ok(message) => { output.report(message); }

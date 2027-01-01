@@ -75,13 +75,11 @@
 //! (`crates/runner-process/src/pipes/moves.rs`). Its relay legs stay for as
 //! long as it lasts and carry its start, its end, its failure and its moves:
 //!
-//! - The backend tells the source its sink's device in a [`PipeSink`] text
-//!   message on the source's lane.
-//! - The source says each move in a [`PipeMove`] text message, after the last
-//!   byte it sent the old way.
-//! - The sink reads each move as a [`PipeFrame::Moved`] frame, which names the
-//!   source's device from the backend's record of the pipe, in order with the
-//!   data frames.
+//! - The backend names the sink and route in a [`PipeSink`]. Forwarded
+//!   calls use a connection-local control, other streams a text message.
+//! - A forwarded source numbers [`PipeFrame::Moved`] alongside its data
+//!   and end. The relay fills in the source from its own registration.
+//!   A connection-local stream uses a [`PipeMove`] text message instead.
 //!
 //! A move counts bytes from the pipe's first: the bytes from `at` on come the
 //! new way. A move back to the relay may name a byte the sink holds already,
@@ -145,10 +143,10 @@ pub enum PipeFrame {
     /// Nothing to send yet.
     Idle,
     /// The pipe's end.
-    End(PipeEnd),
+    End { result: PipeEnd, at: Option<u64> },
     /// The pipe's bytes from `at` on come over `to`; `source` is the device
     /// of the pipe's source, whose direct channel a move there names.
-    Moved { to: PipePath, at: u64, source: String },
+    Moved { to: PipePath, at: u64, generation: u64, source: String },
 }
 
 /// The way a pipe between two devices carries its bytes.
@@ -166,6 +164,7 @@ pub enum PipePath {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PipeMove {
+    pub generation: u64,
     pub to: PipePath,
     pub at: u64,
 }
@@ -184,6 +183,7 @@ pub struct PipeSink {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MovedRecord {
+    generation: u64,
     to: PipePath,
     at: u64,
     source: String,
@@ -193,6 +193,8 @@ struct MovedRecord {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EndRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<u64>,
     ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cause: Option<String>,
@@ -229,12 +231,18 @@ pub fn idle_frame() -> Bytes {
 
 /// The end frame for `end`.
 pub fn end_frame(end: &PipeEnd) -> Bytes {
+    end_at(end, None)
+}
+
+fn end_at(end: &PipeEnd, at: Option<u64>) -> Bytes {
     let record = match end {
         Ok(()) => EndRecord {
+            at,
             ok: true,
             cause: None,
         },
         Err(cause) => EndRecord {
+            at,
             ok: false,
             cause: Some(cause.clone()),
         },
@@ -249,7 +257,12 @@ pub fn end_frame(end: &PipeEnd) -> Bytes {
 
 /// The moved frame of a move to `to` at byte `at` of `source`'s pipe.
 pub fn moved_frame(to: PipePath, at: u64, source: &str) -> Bytes {
+    move_at(to, at, 0, source)
+}
+
+fn move_at(to: PipePath, at: u64, generation: u64, source: &str) -> Bytes {
     let record = MovedRecord {
+        generation,
         to,
         at,
         source: source.to_owned(),
@@ -262,10 +275,38 @@ pub fn moved_frame(to: PipePath, at: u64, source: &str) -> Bytes {
     frame.freeze()
 }
 
+impl PipeFrame {
+    pub(super) fn encode(self, head: &[u8]) -> Option<Bytes> {
+        // Data and both headers share the one charged replay allocation.
+        let body = match self {
+            Self::Data(bytes) => {
+                if bytes.is_empty() || bytes.len() > PIPE_DATA_BYTES { return None; }
+                let mut frame = BytesMut::with_capacity(head.len() + HEAD_BYTES + bytes.len());
+                frame.put_slice(head);
+                encode_data(&bytes, &mut frame);
+                return Some(frame.freeze());
+            }
+            Self::Moved { to, at, generation, source } => move_at(to, at, generation, &source),
+            Self::End { result, at } => end_at(&result, at),
+            Self::Idle => return None,
+        };
+        if head.len() + body.len() > PIPE_SESSION_MESSAGE_BYTES { return None; }
+        let mut frame = BytesMut::with_capacity(head.len() + body.len());
+        frame.put_slice(head);
+        frame.put_slice(&body);
+        Some(frame.freeze())
+    }
+}
+
+/// Count only the body of an already encoded data message. A replayed
+/// move or end carries no bytes of the user's stream.
+pub(super) fn data_bytes(message: &[u8]) -> u64 {
+    if message.first() == Some(&DATA) { (message.len() - HEAD_BYTES) as u64 } else { 0 }
+}
+
 /// The frame a message of a pipe's session carries: one whole frame.
-pub fn decode_message(message: &[u8]) -> Result<PipeFrame, PipeFrameError> {
-    let mut decoder = PipeFrameDecoder::new();
-    decoder.extend(message);
+pub fn decode_message(message: Bytes) -> Result<PipeFrame, PipeFrameError> {
+    let mut decoder = PipeFrameDecoder { buffer: message.into() };
     match decoder.next_frame()? {
         Some(frame) if !decoder.is_partial() => Ok(frame),
         _ => Err(PipeFrameError::InvalidEnd(
@@ -322,18 +363,21 @@ impl PipeFrameDecoder {
             return Ok(Some(PipeFrame::Data(body)));
         }
         if kind == MOVED {
-            let MovedRecord { to, at, source } = rmp_serde::from_slice(&body)
+            let MovedRecord { to, at, generation, source } = rmp_serde::from_slice(&body)
                 .map_err(|error| PipeFrameError::InvalidMoved(error.to_string()))?;
-            return Ok(Some(PipeFrame::Moved { to, at, source }));
+            return Ok(Some(PipeFrame::Moved { to, at, generation, source }));
         }
         let record: EndRecord = rmp_serde::from_slice(&body)
             .map_err(|error| PipeFrameError::InvalidEnd(error.to_string()))?;
+        let at = record.at;
         let end = match record {
             EndRecord {
+                at: _,
                 ok: true,
                 cause: None,
             } => Ok(()),
             EndRecord {
+                at: _,
                 ok: false,
                 cause: Some(cause),
             } => Err(cause),
@@ -346,7 +390,7 @@ impl PipeFrameDecoder {
                 return Err(PipeFrameError::InvalidEnd(reason.into()));
             }
         };
-        Ok(Some(PipeFrame::End(end)))
+        Ok(Some(PipeFrame::End { result: end, at }))
     }
 
     /// Whether part of a frame is still waiting for its bytes.

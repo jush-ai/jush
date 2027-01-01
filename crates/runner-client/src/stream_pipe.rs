@@ -65,7 +65,7 @@ where
                 return Some((Ok(SourceMessage::Bytes(bytes)), Some(reader)));
             }
             Some(FromSource::Text(text)) => match serde_json::from_str::<PipeMove>(&text) {
-                Ok(PipeMove { to, at }) => {
+                Ok(PipeMove { to, at, .. }) => {
                     return Some((Ok(SourceMessage::Moved { to, at }), Some(reader)));
                 }
                 Err(error) => SourceBreak::Said(format!("a stream pipe's text message is no move: {error}")),

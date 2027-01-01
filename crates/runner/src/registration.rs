@@ -12,6 +12,8 @@
 //! # Reconnecting
 //!
 //! - A lost connection is retried after 250 ms, doubling up to 10 s.
+//!   While a transfer still has time to resume, a ten-second gap could
+//!   waste the end of its minute, so use the transfer retry interval.
 //! - A connection that went online starts that over when it ends, so a device
 //!   that was online for hours reconnects at once after a drop rather than
 //!   after the wait an earlier outage grew to.
@@ -535,7 +537,8 @@ async fn reconnect(registered: &Registered, kept: &mut Kept) -> io::Result<Endin
                 event = kept.next() => kept.handle(event, None, registered).await,
             }
         }
-        delay = (delay * 2).min(Duration::from_secs(10));
+        let limit = if kept.has_transfers(registered) { wire::RECONNECT_PAUSE } else { Duration::from_secs(10) };
+        delay = (delay * 2).min(limit);
     }
 }
 

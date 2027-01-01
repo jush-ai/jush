@@ -129,7 +129,9 @@ pub(crate) struct JobEntry {
 /// A hello lacks the changes and media that follow it. Prefer the full
 /// exit, but never turn a reported status back into a loss of the job.
 enum PendingEnd {
-    Listed(wire::KeptEnd, wire::OutputLengths),
+    /// A process report carries no final lengths. The next hello can add
+    /// them after the job has flushed its output.
+    Reported(wire::KeptEnd, Option<wire::OutputLengths>),
     /// The exit arrived while a read of earlier output was in flight.
     Received(JobEnd),
 }
@@ -138,9 +140,9 @@ impl PendingEnd {
     fn into_end(self) -> JobEnd {
         match self {
             Self::Received(end) => end,
-            Self::Listed(status, output) => JobEnd {
+            Self::Reported(status, output) => JobEnd {
                 status: process_end(status.exit_code, status.signal, None),
-                output: Some(output),
+                output,
                 files: Vec::new(),
                 path_changes: Vec::new(),
                 files_truncated: true,
@@ -512,6 +514,15 @@ impl DeviceJobs {
         });
     }
 
+    /// Preserve a known process result if we lose the runner. This does not
+    /// finish the job, drop its admission or interrupt its output.
+    pub(crate) fn status(&self, id: &str, status: wire::KeptEnd) {
+        if status.exit_code.is_some() == status.signal.is_some() { return; }
+        self.receiving(id, |job| {
+            job.pending_end.get_or_insert(PendingEnd::Reported(status, None));
+        });
+    }
+
     /// The job `id` ended with `end`: its consumer learns the end, after
     /// the output a read of its kept output in progress delivers. False
     /// when the device does not know it.
@@ -647,8 +658,8 @@ impl DeviceJobs {
                 }
                 continue;
             }
-            if let Some(end) = &kept.ended && job.pending_end.is_none() {
-                job.pending_end = Some(PendingEnd::Listed(end.clone(), kept.output));
+            if let Some(end) = &kept.ended && !job.has_exit() {
+                job.pending_end = Some(PendingEnd::Reported(end.clone(), Some(kept.output)));
                 job.lease = None;
             }
             if job.attached.is_none() {
@@ -877,7 +888,7 @@ impl JobEntry {
 
     /// Output can still be catching up after a definitive exit.
     fn has_exit(&self) -> bool {
-        self.shared.is_ended() || self.pending_end.is_some()
+        self.shared.is_ended() || matches!(self.pending_end, Some(PendingEnd::Received(_) | PendingEnd::Reported(_, Some(_))))
     }
 
     fn receiving(&self) -> bool {

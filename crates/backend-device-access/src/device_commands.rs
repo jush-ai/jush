@@ -1173,38 +1173,54 @@ async fn shell(
         args: ShellArgs { device, script },
         invocation,
     } = call;
-    // Without a script argument stdin is the script, as `ssh host bash -s`
-    // takes it, and the job gets no stdin of its own (`crates/command-declarations/src/lib.rs`). It is not the declaration's stdin field: that one,
-    // given as its positional, would leave stdin unread, where a script
-    // argument streams it to the far program.
-    let script = match script {
-        Some(script) => script,
-        None => script_from_stdin(&port).await?,
-    };
+    // The first read can outlive a connection too. Register the caller
+    // before it and race the preparation (including auto-attach's gate)
+    // with a transition that waits for that registration to go away.
     let conversation = conversation_of(&invocation)?;
-    let wanted = resolve_device(&*shard, &conversation, &device).await?;
-    // A device only a subagent works on is not the conversation's own, and
-    // is attached as any other.
-    let reached = |devices: &[ReachableDevice]| {
-        devices
-            .iter()
-            .position(|each| each.device == wanted.device && each.role != DeviceRole::Agent)
+    let caller = DeviceId::try_from(invocation.device.clone()).map_err(|error| RpcError::Failed(error.to_string()))?;
+    let slot = shard.conversations().slot(&conversation);
+    let from = slot.transfers.open().map_err(|error| RpcError::Failed(error.to_string()))?;
+    from.bind(&caller).map_err(|_| RpcError::Failed("the calling device is being detached".into()))?;
+    let prepare = async {
+        // A script argument leaves stdin for the far process. Otherwise
+        // this reader consumes the script itself, before dispatch.
+        let script = match script {
+            Some(script) => script,
+            None => script_from_stdin(&port).await?,
+        };
+        let wanted = resolve_device(&*shard, &conversation, &device).await?;
+        // A device only a subagent works on is not the conversation's own, and
+        // is attached as any other.
+        let reached = |devices: &[ReachableDevice]| {
+            devices
+                .iter()
+                .position(|each| each.device == wanted.device && each.role != DeviceRole::Agent)
+        };
+        let mut devices = reachable(&*shard, &conversation).await?;
+        if reached(&devices).is_none() {
+            attach_device(&*shard, &conversation, &wanted.device, &wanted.name).await?;
+            devices = reachable(&*shard, &conversation).await?;
+        }
+        let Some(target) = reached(&devices).map(|at| devices.swap_remove(at)) else {
+            return Err(RpcError::Failed(format!(
+                "{}: not reachable from this conversation (see `jush device list`)",
+                wanted.name
+            )));
+        };
+        Ok((script, target))
     };
-    let mut devices = reachable(&*shard, &conversation).await?;
-    if reached(&devices).is_none() {
-        attach_device(&*shard, &conversation, &wanted.device, &wanted.name).await?;
-        devices = reachable(&*shard, &conversation).await?;
-    }
-    let Some(target) = reached(&devices).map(|at| &devices[at]) else {
-        return Err(RpcError::Failed(format!(
-            "{}: not reachable from this conversation (see `jush device list`)",
-            wanted.name
-        )));
+    let (script, target) = tokio::select! {
+        biased;
+        () = port.cancelled() => return Ok(130),
+        () = from.ended.cancelled() => return Err(RpcError::Failed("the calling device changed".into())),
+        prepared = prepare => prepared?,
     };
     run_on_device(
         &*shard,
         &conversation,
-        target,
+        &target,
+        &caller,
+        &from,
         script,
         &invocation,
         &port,
@@ -1241,6 +1257,8 @@ async fn run_on_device(
     shard: &dyn DeviceShard,
     conversation: &ConversationId,
     target: &ReachableDevice,
+    caller: &DeviceId,
+    from: &crate::transfer::OpenTransfer,
     script: String,
     invocation: &RpcInvocation,
     port: &RpcPort,
@@ -1269,12 +1287,21 @@ async fn run_on_device(
         None => None,
     };
     let device = target.device.as_str();
-    if let Some(stdin) = &stdin {
-        stdin.sink_to(device, &target.name).map_err(|error| error.to_string())?;
+    let slot = shard.conversations().slot(conversation);
+    let to = slot.transfers.open().map_err(|error| error.to_string())?;
+    to.bind(&target.device).map_err(|_| "the target device is being detached")?;
+    let ready = async {
+        stdout.caller_ready().await?;
+        if let Some(input) = &stdin { input.caller_ready().await?; }
+        Ok::<_, String>(())
+    };
+    tokio::select! {
+        biased;
+        () = port.cancelled() => return Ok(130),
+        () = from.ended.cancelled() => return Err("the calling device changed".into()),
+        () = to.ended.cancelled() => return Err("the target device changed".into()),
+        result = ready => result?,
     }
-    stdout
-        .source_from(device, &target.name)
-        .map_err(|error| error.to_string())?;
     // Between two devices whose runners may talk directly, the bytes move to
     // their direct channel once it is up.
     if invocation.device != device {
@@ -1288,16 +1315,25 @@ async fn run_on_device(
         }
     }
     let withdrawal = Rc::new(Withdrawal::default());
-    // The admission's waits end with the call.
-    let cancel = CancellationToken::new();
-    shard.tasks().spawn_local({
-        let port = port.clone();
+    // A transition can end either binding while admission waits for its
+    // gate. Keep the stop signal through the job, not just the wait.
+    let cancel = port.cancellation().child_token();
+    let _stop = tokio_util::task::AbortOnDropHandle::new(shard.tasks().spawn_local({
+        let caller = from.ended.clone();
+        let target = to.ended.clone();
         let cancel = cancel.clone();
+        let output = stdout.failed();
+        let input = stdin.as_ref().map(Pipe::failed);
         async move {
-            port.cancelled().await;
+            tokio::select! {
+                () = caller.cancelled() => {}
+                () = target.cancelled() => {}
+                _ = output => {}
+                _ = async { match input { Some(input) => input.await, None => std::future::pending().await } } => {}
+            }
             cancel.cancel();
         }
-    });
+    }));
     let ran = shard
         .with_device(conversation, Some(&target.device), &cancel, async |admitted| {
             if port.is_cancelled() {
@@ -1336,6 +1372,14 @@ async fn run_on_device(
                     agent_number.to_string(),
                 );
             }
+            if cancel.is_cancelled() || from.ended.is_cancelled() || to.ended.is_cancelled() {
+                return Err("the device shell was stopped before it started".into());
+            }
+            let session = shard.devices().session(&target.device);
+            let caller_gone = shard.devices().session(caller).interrupted();
+            let target_gone = session.interrupted();
+            if let Some(input) = &stdin { input.sink_to(device, &target.name).map_err(|error| error.to_string())?; }
+            stdout.source_from(device, &target.name).map_err(|error| error.to_string())?;
             let start = JobStart {
                 invoking_job: Some(invocation.job_id.clone()),
                 id: jush_runner_client::RemoteDevice::job_id(),
@@ -1348,8 +1392,8 @@ async fn run_on_device(
                 viewable: None,
                 caller: invocation.caller.clone(),
                 commands,
-                stdin: stdin.as_ref().map(Pipe::wire_ref),
-                stdout: Some(stdout.wire_ref()),
+                stdin: stdin.as_ref().map(|input| input.bind_sink(&session)).transpose()?,
+                stdout: Some(stdout.bind_source(&session)?),
                 // The far job stops as the call that started it does.
                 stop: cancel.clone(),
             };
@@ -1358,39 +1402,9 @@ async fn run_on_device(
                 .start_job(start)
                 .await
                 .map_err(|error| error.message)?;
-            let ending = async {
-                tokio::select! {
-                    end = job.end() => end,
-                    () = port.cancelled() => {
-                        stop(&job, &stdout, stdin.as_ref(), "command aborted", "the device's runner went away while the command ran").await
-                    }
-                    // Nobody reads what it writes any more, so it does not
-                    // run on unseen; a caller that comes back reads why.
-                    () = gone(shard, &invocation.device) => {
-                        tracing::info!(
-                            event = "device_shell.caller_lost",
-                            device_id = %target.device,
-                            caller = invocation.device.as_str(),
-                            "a device shell's far job stopped: its calling device went away"
-                        );
-                        let reason = format!("the script on {} was stopped: this device was away too long", target.name);
-                        stop(&job, &stdout, stdin.as_ref(), &reason, &reason).await
-                    }
-                    // A far device that goes silent, with no connection
-                    // that breaks, ends the call too.
-                    () = gone(shard, target.device.as_str()) => {
-                        let reason = format!("{} went away while the script ran", target.name);
-                        stop(&job, &stdout, stdin.as_ref(), &reason, &reason).await
-                    }
-                    reason = withdrawal.asked() => {
-                        stdout.fail(&reason);
-                        if let Some(stdin) = &stdin {
-                            stdin.fail(&reason);
-                        }
-                        job.stop_unless_away(&reason).await
-                    }
-                }
-            };
+            let ending = settle(
+                &job, &stdout, stdin.as_ref(), &cancel, &withdrawal, caller_gone, target_gone,
+            );
             // The far job's view carries the first bytes of its standard
             // error; its standard output is the pipe. A message without bytes
             // says only that the stream grows.
@@ -1406,7 +1420,7 @@ async fn run_on_device(
             // The end and the output are read, stopped or not: the runner
             // may remove the job's directory.
             job.release().await;
-            Ok(Some(end))
+            end.map(Some)
         })
         .await
         .map_err(|error| error.to_string())
@@ -1452,32 +1466,68 @@ async fn run_on_device(
     }
 }
 
-/// Resolves once `device` is away and did not come back within the wait its
-/// runner gets after a dropped connection, so a blip of the network ends
-/// nothing; never for a device that is no id. A connection that is closing
-/// ends first, so its close is not read as the device gone before its wait
-/// began.
-async fn gone(shard: &dyn DeviceShard, device: &str) {
-    let Ok(device) = DeviceId::try_from(device.to_owned()) else {
-        return std::future::pending().await;
+/// A process can exit before its stdout reaches the caller, and `head`
+/// can abandon stdin while it runs. Neither condition ends the other wait.
+async fn settle(
+    job: &RemoteJob,
+    stdout: &Pipe,
+    stdin: Option<&Pipe>,
+    cancel: &CancellationToken,
+    withdrawal: &Withdrawal,
+    caller_gone: impl Future<Output = ()>,
+    target_gone: impl Future<Output = ()>,
+) -> Result<JobEnd, String> {
+    let receipt = async {
+        let input = async {
+            if let Some(input) = stdin {
+                input.done().await.map_err(|error| format!("input stopped: {}", error.reason()))?;
+            }
+            Ok::<_, String>(())
+        };
+        let output = async { stdout.done().await.map_err(|error| format!("output stopped: {}", error.reason())) };
+        tokio::try_join!(input, output).map(|_| ())
     };
-    loop {
-        shard.devices().until_away(&device).await;
-        shard.devices().settled(&device).await;
-        if !shard.devices().reached(&device).await {
-            return;
+    tokio::pin!(receipt, caller_gone, target_gone);
+    let mut delivered = false;
+    let mut result = None;
+    let reason = loop {
+        tokio::select! {
+            biased;
+            end = job.end(), if result.is_none() => {
+                match &end.status {
+                    ProcessEnd::NotStarted(_) => {
+                        if let Some(input) = stdin { input.not_started(); }
+                        stdout.not_started();
+                        return Ok(end);
+                    }
+                    ProcessEnd::Lost(reason) => break reason.clone(),
+                    _ => result = Some(end),
+                }
+            }
+            receipt = &mut receipt, if !delivered => match receipt {
+                Ok(()) => delivered = true,
+                Err(reason) => break reason,
+            },
+            reason = withdrawal.asked() => break reason,
+            () = cancel.cancelled() => break "the command was stopped".into(),
+            () = &mut caller_gone => break "the calling device did not reconnect".into(),
+            () = &mut target_gone => break "the target device did not reconnect".into(),
         }
-    }
+        if delivered && let Some(end) = result.take() { return Ok(end); }
+    };
+    stdout.fail(&reason);
+    if let Some(input) = stdin { input.fail(&reason); }
+    let end = match result {
+        Some(end) => end,
+        None => job.stop_unless_away(&reason).await,
+    };
+    Err(match end.status {
+        ProcessEnd::Exited(code) => format!("The script exited with status {code}, but {reason}"),
+        ProcessEnd::Signalled(signal) => format!("The script ended with signal {signal}, but {reason}"),
+        ProcessEnd::NotStarted(_) => format!("The script did not start: {reason}"),
+        ProcessEnd::Lost(ref cause) if cause == jush_runner_client::NEVER_RECEIVED => {
+            "The script did not start: the device never received it".into()
+        }
+        ProcessEnd::Lost(_) => format!("The script may have run: {reason}"),
+    })
 }
-
-/// Stops the far job as a stop does (`RemoteJob::stop`), except that a runner
-/// that is away ends it as lost with `lost`: the call has to end, and its
-/// caller reads why. Its pipes fail with `reason`.
-async fn stop(job: &RemoteJob, stdout: &Pipe, stdin: Option<&Pipe>, reason: &str, lost: &str) -> JobEnd {
-    stdout.fail(reason);
-    if let Some(stdin) = stdin {
-        stdin.fail(reason);
-    }
-    job.stop_unless_away(lost).await
-}
-

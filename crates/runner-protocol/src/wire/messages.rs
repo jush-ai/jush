@@ -356,6 +356,11 @@ pub enum Inbound {
     RpcResumable {
         call_id: String,
     },
+    /// A session-bound pipe settled, even if its lane is detached.
+    PipeSettled {
+        pipe_id: String,
+        outcome: super::PipeEnd,
+    },
     /// The call's pipe ends, sent before anything else for the call.
     RpcPipes {
         call_id: String,
@@ -1095,6 +1100,7 @@ impl Inbound {
             | Self::JobRelease { .. }
             | Self::Manifest { .. }
             | Self::RpcResumable { .. }
+            | Self::PipeSettled { .. }
             | Self::RpcPipes { .. }
             | Self::RpcOutput { .. }
             | Self::RpcMedium { .. }
@@ -1425,6 +1431,9 @@ pub enum Outbound {
     /// left running holds the context, else when the last of that has ended.
     /// Only a job started with declared commands has a context.
     JobContextEnded { job_id: String },
+    /// A piped job's process ended. Output and the full JobExit can still
+    /// be waiting on the reader, even across a reconnect.
+    JobStatus { job_id: String, status: KeptEnd },
     /// A job's end, its status given as `spawn_exit` gives a process's.
     JobExit {
         job_id: String,
@@ -1540,18 +1549,13 @@ pub enum Outbound {
     RpcCancel {
         call_id: String,
     },
-    /// This runner's end of a pipe closed. A forwarded pipe succeeds only
-    /// when its sink reports `ok` after decoding or stops reading on purpose,
-    /// as a job that closed its standard input does. Either end can fail it.
+    /// The target finished preparing its job and is opening this end.
+    /// The first lane may never reach the relay.
+    PipeOpening { pipe_id: String, source: bool },
+    /// The sink reports delivery independently of the job and source.
     PipeDone {
         pipe_id: String,
-        ok: bool,
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            with = "unwrap_or_skip"
-        )]
-        error: Option<String>,
+        report: super::PipeReport,
     },
     /// This runner's upload into a pipe waits in its queue
     /// (`crates/runner-process/src/pipes/uploads.rs`): the pipe waits for its
@@ -1915,6 +1919,10 @@ pub struct PipeRef {
     /// replay count encoded bytes, not the bytes the programs read.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub zstd_blocks: bool,
+    /// This end's device session on the shared pipe connection. Plain
+    /// script input also resumes, without block compression.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "unwrap_or_skip")]
+    pub lane: Option<u64>,
 }
 
 /// What authorizes an artifact: a job and the manifest it runs with, a user
@@ -2993,11 +3001,13 @@ impl Outbound {
             | Self::JobRunningHint { .. }
             | Self::JobOutliving { .. }
             | Self::JobContextEnded { .. }
+            | Self::JobStatus { .. }
             | Self::JobExit { .. }
             | Self::JobMedium { .. }
             | Self::RpcCall { .. }
             | Self::RpcCancel { .. }
             | Self::FileStatus { .. }
+            | Self::PipeOpening { .. }
             | Self::PipeDone { .. }
             | Self::PipeQueued { .. }
             | Self::Worktrees { .. } => Carriage::Outlasting,

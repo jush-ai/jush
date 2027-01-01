@@ -69,6 +69,8 @@ pub(super) struct Start {
     pub env: BTreeMap<String, String>,
     pub relayed_input: bool,
     #[serde(default)]
+    pub piped_output: bool,
+    #[serde(default)]
     pub commands: Option<Commands>,
     #[serde(default)]
     pub edits: Option<Edits>,
@@ -117,6 +119,8 @@ pub(super) enum FromShell {
     Outliving { tasks: Vec<String> },
     /// The job's last output was sent before this.
     OutputEnd,
+    /// The process result, independent of output and job cleanup.
+    Status { status: jush_runner_protocol::wire::KeptEnd },
     Exit {
         code: Option<i32>,
         signal: Option<String>,

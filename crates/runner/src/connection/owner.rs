@@ -496,6 +496,9 @@ impl Owner<'_> {
     /// the exits of those that ended.
     async fn online(&mut self) -> io::Result<()> {
         // The device token is known by now, a just paired runner's too.
+        if let Some(number) = self.kept.link.number() {
+            self.registered.pipes.session_online(number, self.kept.link.backlog().sender());
+        }
         self.registered.pipes.connect_lanes();
         let announcements = self.kept.connected(self.live.clone(), self.output.clone());
         for announcement in announcements {
@@ -569,6 +572,11 @@ impl Owner<'_> {
 
     /// Routes one message; `Some` ends the connection.
     async fn route(&mut self, message: Inbound) -> io::Result<Option<End>> {
+        if let Inbound::RpcPipes { stdin, stdout, .. } = &message
+            && let Err(error) = self.registered.pipes.admit_pipes(stdin.as_ref(), Some(stdout), None)
+        {
+            self.registered.pipes.report_end(stdout, wire::PipeReport::Sink(wire::SinkResult::Failed(error.to_string())));
+        }
         if self.kept.relay.route(&message) {
             return Ok(None);
         }
@@ -977,6 +985,7 @@ impl Owner<'_> {
             Inbound::Sync { id } => self.volumes.sync(id)?,
             Inbound::ElevationRequest { id } => self.elevation_request(id)?,
             Inbound::FileCancel { id } => self.kept.files(self.registered).cancel(&id),
+            Inbound::PipeSettled { pipe_id, outcome } => self.registered.pipes.settled(&pipe_id, outcome),
             Inbound::FilePublish { id, attempt } => self.kept.files(self.registered).publish(&id, attempt),
             Inbound::FileCheck { id, attempt } => self.kept.files(self.registered).check(id, attempt)?,
             message if message.transfer_id().is_some() => {
@@ -1294,6 +1303,7 @@ impl Owner<'_> {
     /// streams stop; the jobs and the residents run on (`crates/runner/src/connection/kept.rs`).
     async fn close(&mut self) {
         self.live.closed.cancel();
+        self.registered.pipes.session_offline();
         self.kept.disconnected();
         self.kept.jobs.end_spawns();
         // Without the backend the runner can no longer hear that a page

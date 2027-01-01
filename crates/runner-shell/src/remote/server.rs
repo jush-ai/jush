@@ -12,7 +12,7 @@ use bytes::Bytes;
 use jush_command_protocol::EditContext;
 use jush_command_sdk::edits::Recorder;
 use jush_runner_process::{
-    job_shell::{JobCommands, JobShell, JobStart, ShellJob},
+    job_shell::{JobCommands, JobShell, JobStart, OUTPUT_WINDOW, ReportStatus, ShellJob},
     process::{OutputChunk, ProcessExit, ProcessInput},
 };
 use jush_shared_local_socket::{Listener, Stream};
@@ -107,6 +107,7 @@ enum Event {
     Closed(u64),
     InputTaken,
     InputClosed,
+    Status(jush_runner_protocol::wire::KeptEnd),
 }
 
 /// The runner connected now.
@@ -122,6 +123,15 @@ struct Held {
     stream: jush_runner_protocol::wire::OutputStream,
     offset: u64,
     bytes: Bytes,
+}
+
+/// The prefix of `held` in the runner's output channel, and the markers
+/// that must follow chunks not sent yet. Status and cancellation never
+/// wait behind more chunks than the runner has space to read.
+#[derive(Default)]
+struct OutputWindow {
+    sent: usize,
+    after: VecDeque<(usize, FromShell)>,
 }
 
 struct Server {
@@ -148,6 +158,7 @@ struct Server {
     produced: [u64; 2],
     kept: [u64; 2],
     held: VecDeque<Held>,
+    window: Option<OutputWindow>,
     held_bytes: usize,
     drains: FuturesUnordered<BoxFuture<'static, u64>>,
     /// Another job's signals to this process's tasks, each the request it
@@ -186,6 +197,7 @@ impl Server {
             produced: [0; 2],
             kept: [0; 2],
             held: VecDeque::new(),
+            window: None,
             held_bytes: 0,
             drains: FuturesUnordered::new(),
             task_signals: FuturesUnordered::new(),
@@ -320,19 +332,13 @@ impl Server {
         if !self.started {
             return;
         }
-        let frames: Vec<Bytes> = self
-            .held
-            .iter()
-            .map(|held| wire::output(held.stream, held.offset, &held.bytes))
-            .collect();
-        for frame in frames {
-            self.frame(frame);
-        }
+        if self.window.is_some() { self.window = Some(OutputWindow::default()); }
+        self.send_held(0);
         if !self.tasks.is_empty() {
             self.send(&FromShell::Outliving { tasks: self.tasks.clone() });
         }
         if self.output_ended {
-            self.send(&FromShell::OutputEnd);
+            self.after_output(FromShell::OutputEnd);
         }
         if let Some(exit) = self.exit.clone() {
             self.send_exit(&exit);
@@ -373,6 +379,7 @@ impl Server {
                     signal,
                 });
             }
+            Event::Status(status) => self.send(&FromShell::Status { status }),
             Event::InputTaken => self.send(&FromShell::InputTaken),
             Event::InputClosed => self.send(&FromShell::InputClosed),
             // A message of a connection a newer one replaced.
@@ -419,7 +426,7 @@ impl Server {
                     }));
                 }
                 // A job whose output has ended holds nothing more.
-                None => self.send(&FromShell::Drained { id }),
+                None => self.after_output(FromShell::Drained { id }),
             },
             ToShell::Signal { signal } => {
                 if let Some(job) = &self.job
@@ -436,9 +443,16 @@ impl Server {
             ToShell::Kept { stdout, stderr } => {
                 self.kept = [self.kept[0].max(stdout), self.kept[1].max(stderr)];
                 let kept = self.kept;
+                let before = self.held.len();
                 self.held
                     .retain(|held| held.offset + held.bytes.len() as u64 > kept[wire::index(held.stream)]);
                 self.held_bytes = self.held.iter().map(|held| held.bytes.len()).sum();
+                if let Some(window) = &mut self.window {
+                    let removed = before - self.held.len();
+                    window.sent = window.sent.saturating_sub(removed);
+                    for (at, _) in &mut window.after { *at = at.saturating_sub(removed); }
+                    self.send_held(0);
+                }
             }
             ToShell::ExitKept => self.exit_kept = true,
             ToShell::End => {
@@ -478,6 +492,7 @@ impl Server {
     async fn start(&mut self, start: Start) -> io::Result<()> {
         let Start {
             job_id: _,
+            piped_output,
             script,
             cwd,
             env,
@@ -511,10 +526,16 @@ impl Server {
                 endpoint: commands.endpoint,
             }),
         });
+        let report_status = piped_output.then(|| {
+            self.window = Some(OutputWindow::default());
+            let events = self.events.clone();
+            Box::new(move |status| { let _ = events.send(Event::Status(status)); }) as ReportStatus
+        });
         let (released, release_signal) = oneshot::channel();
         let mut job = self
             .shell
             .start(JobStart {
+                report_status,
                 script,
                 cwd,
                 env,
@@ -553,12 +574,39 @@ impl Server {
         let offset = self.produced[index];
         self.produced[index] += chunk.bytes.len() as u64;
         self.held_bytes += chunk.bytes.len();
-        self.frame(wire::output(chunk.stream, offset, &chunk.bytes));
         self.held.push_back(Held {
             stream: chunk.stream,
             offset,
             bytes: chunk.bytes,
         });
+        self.send_held(self.held.len() - 1);
+    }
+
+    fn send_held(&mut self, from: usize) {
+        if self.connection.is_none() { return; }
+        let (start, end) = match &self.window {
+            Some(window) => (window.sent, self.held.len().min(OUTPUT_WINDOW)),
+            None => (from, self.held.len()),
+        };
+        for i in start..end {
+            let held = &self.held[i];
+            self.frame(wire::output(held.stream, held.offset, &held.bytes));
+            if let Some(window) = &mut self.window { window.sent = i + 1; }
+            while let Some(window) = &mut self.window
+                && window.after.front().is_some_and(|(at, _)| *at == window.sent)
+            {
+                let (_, message) = window.after.pop_front().expect("a pending output marker");
+                self.send(&message);
+            }
+        }
+    }
+
+    fn after_output(&mut self, message: FromShell) {
+        if let Some(window) = &mut self.window && window.sent < self.held.len() {
+            window.after.push_back((self.held.len(), message));
+        } else {
+            self.send(&message);
+        }
     }
 
     /// The job's stdout pipe held what is in its output channel now, which
@@ -567,21 +615,21 @@ impl Server {
         while let Some(chunk) = self.output.as_mut().and_then(|output| output.try_recv().ok()) {
             self.hold(chunk);
         }
-        self.send(&FromShell::Drained { id });
+        self.after_output(FromShell::Drained { id });
     }
 
     /// Everything the job ran has finished: its exit follows.
     fn output_ended(&mut self) {
         self.output = None;
         self.output_ended = true;
-        self.send(&FromShell::OutputEnd);
+        self.after_output(FromShell::OutputEnd);
         if let Some(mut job) = self.job.take() {
             self.exiting = Some(tokio::spawn(async move { job.wait().await }));
         }
     }
 
-    fn send_exit(&self, exit: &ProcessExit) {
-        self.send(&FromShell::Exit {
+    fn send_exit(&mut self, exit: &ProcessExit) {
+        self.after_output(FromShell::Exit {
             code: exit.code,
             signal: exit.signal.clone(),
             error: exit.error.clone(),

@@ -47,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use jush_runner_command_packages::ResidentHandle;
 use jush_runner_process::{
     job_shell::{JobCommands, JobShell, JobStart, ShellJob},
-    pipes::{PipeClient, report_pipe},
+    pipes::PipeClient,
     process::{ChildProcess, JOB_ID_ENV, OutputChunk, ProcessExit, ProcessInput, SpawnOptions},
 };
 use jush_runner_protocol::wire::{self, OutputStream, Signal};
@@ -98,10 +98,6 @@ struct ContextRecord {
 
 /// The file of a job's [`StartRecord`] in its directory.
 pub const START_RECORD: &str = "start.json";
-
-/// How long to keep an abandoned input response after its reader exits,
-/// in case the backend never answers the early close.
-const INPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The runner's jobs and raw processes. The registration owns the table,
 /// registers each task before its setup runs so that its input and signals
@@ -286,13 +282,14 @@ impl JobTable {
         if self.entries.contains_key(&key) {
             return Err(io::Error::other("duplicate live task id"));
         }
-        if let WorkId::Job(job) = &key {
-            self.started.insert(job.clone());
+        let cancel = CancellationToken::new();
+        if let TaskCommand::Shell { stdin, stdout, .. } = &spec.command {
+            self.config.pipes.admit_pipes(stdout.as_ref(), stdin.as_ref(), Some(&cancel))?;
+            self.started.insert(spec.id.clone());
         }
         let (input, receiver) = mpsc::unbounded_channel();
         let (signals, signal_receiver) = mpsc::unbounded_channel();
         let (follow, following) = watch::channel(false);
-        let cancel = CancellationToken::new();
         self.entries.insert(
             key.clone(),
             Entry {
@@ -425,11 +422,11 @@ impl JobTable {
         running.outlived_by(child.outliving());
         let outliving = Some(child.outliving());
         let life = Life::reattached(&id, record.conversation, self.config.leaving.clone());
+        let cancel = CancellationToken::new();
         self.started.insert(id.clone());
         let (input, receiver) = mpsc::unbounded_channel();
         let (signals, signal_receiver) = mpsc::unbounded_channel();
         let (follow, following) = watch::channel(false);
-        let cancel = CancellationToken::new();
         self.entries.insert(
             key.clone(),
             Entry {
@@ -738,6 +735,7 @@ impl JobConfig {
                         );
                         // A job killed while it waits for its manifest never starts.
                         let (context, declared) = tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => {
                                 return Err(io::Error::other("the job was cancelled before it started"));
                             }
@@ -764,9 +762,14 @@ impl JobConfig {
                 // record says (`JobTable::reattach`).
                 let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
                 tokio::fs::write(path.join(START_RECORD), bytes).await?;
+                if cancel.is_cancelled() {
+                    return Err(io::Error::other("the job was cancelled before it started"));
+                }
                 let child = self
                     .shell
                     .start(JobStart {
+                        report_status: stdout.as_ref().filter(|pipe| pipe.lane.is_some())
+                            .map(|pipe| self.pipes.job_status(pipe, id.clone())).transpose()?,
                         script,
                         cwd: spec.cwd,
                         env,
@@ -832,105 +835,53 @@ impl JobConfig {
         let io_cancel = cancel.child_token();
         let _io_guard = io_cancel.clone().drop_guard();
         let process_cancel = io_cancel.child_token();
-        let response_cancel = io_cancel.child_token();
-        let pipe_tasks = TaskTracker::new();
+        let inputs = TaskTracker::new();
         if let Some(reference) = stdin {
             let pipes = self.pipes.clone();
             let input = child.input.clone();
-            let output = self.output.clone();
-            // The job stops reading when it ends.
             let stopped = process_cancel.clone();
-            // The response can outlive the reader until the backend hears
-            // that the reader stopped.
-            let reading = response_cancel.clone();
-            pipe_tasks.spawn(async move {
-                // The read, which the job may stop before the backend
-                // answers it, and its body once answered.
-                let mut getting = std::pin::pin!(pipes.get(&reference, reading));
-                let mut body = None;
-                // Whether the job stopped reading before the input's end.
-                let fed = async {
-                    let answered = tokio::select! {
-                        biased;
-                        _ = stopped.cancelled() => return Ok(true),
-                        answered = &mut getting => answered?,
-                    };
-                    let body = body.insert(answered);
-                    loop {
-                        let bytes = tokio::select! {
-                            biased;
-                            _ = stopped.cancelled() => return Ok(true),
-                            bytes = body.next() => bytes,
-                        };
-                        let Some(bytes) = bytes else {
-                            return Ok(false);
-                        };
-                        let bytes = bytes?;
-                        tokio::select! {
-                            biased;
-                            _ = stopped.cancelled() => return Ok(true),
-                            // A program that closed its standard input
-                            // stopped reading it, as `head -1` does.
-                            sent = input.send(ProcessInput::Bytes(bytes)) => if sent.is_err() {
-                                return Ok(true);
-                            },
+            inputs.spawn(async move {
+                use wire::SinkResult::{Delivered, Failed, ReaderClosed};
+                let feed = async {
+                    let mut body = pipes.resumed(&reference, stopped.clone()).await?;
+                    while let Some(bytes) = body.next().await {
+                        if input.send(ProcessInput::Bytes(bytes?)).await.is_err() {
+                            return Ok::<_, io::Error>(ReaderClosed);
                         }
                     }
-                }
-                .await;
-                match fed {
-                    // The job stopped reading before the input's end: its
-                    // end of the pipe stopped early, which is no failure,
-                    // as a local writer whose reader has gone stops writing
-                    // without a message. The report drains the pipe while
-                    // this end still holds its read, also one the backend
-                    // has not answered yet, so the backend never takes the
-                    // read's end for a cut response; the backend then ends
-                    // the read, and what still arrives goes nowhere.
-                    Ok(true) => {
-                        report_pipe(&output, reference.id.clone(), Ok(()));
-                        // The pipe is over by the report; how its read ends
-                        // tells nothing more.
-                        let body = match body {
-                            Some(body) => Ok(body),
-                            None => getting.await,
-                        };
-                        if let Ok(mut body) = body {
-                            while let Some(Ok(_)) = body.next().await {}
+                    // Only the numbered end, checked after the decoder,
+                    // can close the program's stdin normally.
+                    Ok(if input.send(ProcessInput::End).await.is_ok() { Delivered } else { ReaderClosed })
+                };
+                let result = tokio::select! {
+                    biased;
+                    () = stopped.cancelled() => ReaderClosed,
+                    () = input.closed() => ReaderClosed,
+                    result = feed => match result {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            stopped.cancel();
+                            Failed(error.to_string())
                         }
-                    }
-                    Ok(false) => {
-                        tokio::select! {
-                            _ = stopped.cancelled() => {}
-                            _sent = input.send(ProcessInput::End) => {}
-                        }
-                        report_pipe(&output, reference.id.clone(), Ok(()));
-                    }
-                    Err(error) => {
-                        // Stop the program instead of sending EOF. Leave its
-                        // stdout open: dropping the upload would race this
-                        // report and hide the reason the input failed.
-                        report_pipe(&output, reference.id.clone(), Err(error));
-                        stopped.cancel();
-                    }
-                }
+                    },
+                };
+                pipes.report_end(&reference, wire::PipeReport::Sink(result));
             });
         }
         let stdout_pipe = stdout.map(|reference| {
-            // A job's stdout is bulk: the job waits for the pipe's upload rather
-            // than the runner holding it without end.
-            let (sender, mut receiver) = mpsc::channel::<Bytes>(4);
+            let (sender, mut receiver) = mpsc::channel::<Bytes>(1);
             let pipes = self.pipes.clone();
-            let output = self.output.clone();
-            let cancel = io_cancel.clone();
-            pipe_tasks.spawn(async move {
+            // The job's exit closes the producer, not its output. A slow
+            // reader can still take the last window long after JobExit.
+            let cancel = cancel.child_token();
+            let process = process_cancel.clone();
+            tokio::spawn(async move {
                 let stream = futures_util::stream::poll_fn(move |cx| {
                     receiver.poll_recv(cx).map(|bytes| bytes.map(Ok))
                 });
-                // A stream pipe: what the job prints must reach the backend
-                // as it prints it, however long it runs (`crates/runner/src/main.rs`).
                 let result = pipes.stream(&reference, stream, &cancel).await;
-                report_pipe(&output, reference.id, result);
+                if result.is_err() { process.cancel(); }
+                pipes.report_end(&reference, wire::PipeReport::Source(result.map_err(|error| error.to_string())));
             });
             sender
         });
@@ -1088,14 +1039,10 @@ impl JobConfig {
         drop(execution);
         drop(stdout_pipe);
         process_cancel.cancel();
-        // The caller can still be reading stdout long after the producer
-        // exits. Its call owns that transfer, not the input cleanup timer.
-        // Canceling the job still stops both through `io_cancel`.
-        pipe_tasks.close();
-        if tokio::time::timeout(INPUT_GRACE, pipe_tasks.wait()).await.is_err() {
-            response_cancel.cancel();
-            pipe_tasks.wait().await;
-        }
+        // The stopped reader queues its receipt without waiting for a
+        // socket. The original job directory keeps the independent result.
+        inputs.close();
+        inputs.wait().await;
         let error = failure.or(exit.error);
         // `signal` names only the signal that ended the process. A failure of
         // the runner's own that left no status is the work's spawn error;

@@ -54,6 +54,7 @@ pub(crate) struct CallEnv {
     pub(crate) pipes: Pipes,
     pub(crate) jobs: DeviceJobs,
     pub(crate) session: DeviceSession,
+    pub(crate) replaced: CancellationToken,
 }
 
 impl CallEnv {
@@ -75,6 +76,9 @@ impl CallEnv {
 
     /// Queues `message` for the runner, behind the call messages before it.
     fn send(&self, message: &Inbound) -> Result<(), jush_device_interface::DeviceError> {
+        // A previous handler may finish after the replacement hello. The
+        // shard checks the epoch and enqueues in the same turn.
+        if self.replaced.is_cancelled() { return Ok(()); }
         self.session.send(message)
     }
 }
@@ -423,10 +427,17 @@ async fn run(
     if let Some(cause) = entry.cause() {
         return Err(cause.text().into());
     }
+    let forwarded = matches!(streams, CallStreams::Forwarded { .. });
+    let (input, output) = if forwarded {
+        let input = stdin.as_ref().map(|pipe| pipe.bind_source(&link.session)).transpose()?;
+        (input, stdout.bind_sink(&link.session)?)
+    } else {
+        (stdin.as_ref().map(Pipe::wire_ref), stdout.call_output_ref())
+    };
     let pipes = Inbound::RpcPipes {
         call_id: call.call_id.clone(),
-        stdin: stdin.as_ref().map(Pipe::wire_ref),
-        stdout: stdout.call_output_ref(),
+        stdin: input,
+        stdout: output,
     };
     link.send(&pipes).map_err(|error| error.to_string())?;
     let invocation = RpcInvocation {
@@ -459,6 +470,7 @@ async fn run(
         call_id: call.call_id.clone(),
         entry: entry.clone(),
         stdout: RefCell::new(Stdout::Held(stdout.clone())),
+        forwarded,
         stdout_turn: SerialGate::new(),
         stdin: RefCell::new(stdin.clone().map(Stdin::Unread)),
         stdin_turn: SerialGate::new(),
@@ -475,7 +487,7 @@ async fn run(
         cancel.cancel();
     }
     *entry.handler.borrow_mut() = Some(cancel.clone());
-    let handler = link.policy().dispatch(origin, invocation, RpcPort::new(port.clone(), cancel));
+    let handler = link.policy().dispatch(origin, invocation, RpcPort::new(port.clone(), cancel.clone()));
     // A relayed pipe that fails stops the call; the handler is awaited to
     // its end all the same, since it may be committing, until the
     // connection's end gives up on it after its grace (`link::END_GRACE`).
@@ -496,12 +508,22 @@ async fn run(
         }
     };
     tokio::pin!(handler, broken);
-    let mut watching = true;
+    // The device shell waits for both receipts itself and knows the
+    // process result. Don't replace that answer with a bare pipe failure.
+    let mut watching = !forwarded;
+    let mut watch_job = forwarded;
     let result = loop {
         tokio::select! {
             // A job reports its input before its exit. If both are ready,
             // the exit must not hide a failure in the last block.
             biased;
+            // The caller may be offline and unable to send RpcCancel.
+            // Release both ends even while the handler reads a script or
+            // waits to dispatch it. Still let a running handler finish.
+            () = cancel.cancelled(), if watch_job => {
+                watch_job = false;
+                entry.stop(Stop::Cancelled);
+            }
             failure = &mut broken, if watching => {
                 watching = false;
                 if entry.resumable.get() && port.untouched() {
@@ -524,6 +546,10 @@ async fn run(
     let drained = tokio::select! {
         biased;
         () = entry.stopped.cancelled() => Err(entry.cause().map_or_else(String::new, |cause| cause.text().into())),
+        () = cancel.cancelled(), if forwarded => {
+            entry.stop(Stop::Cancelled);
+            Err(Stop::Cancelled.text().into())
+        }
         drained = stdout.done() => drained.map_err(|failure| failure.reason().to_owned()),
     };
     let code = result.map_err(|error| match error {
@@ -539,6 +565,7 @@ struct RelayPort {
     call_id: String,
     entry: Rc<CallEntry>,
     stdout: RefCell<Stdout>,
+    forwarded: bool,
     /// Writes to standard output take turns.
     stdout_turn: SerialGate,
     stdin: RefCell<Option<Stdin>>,
@@ -713,6 +740,6 @@ impl RelayPort {
     /// Whether the call could start over: its output has not begun and it
     /// has no input.
     fn untouched(&self) -> bool {
-        matches!(*self.stdout.borrow(), Stdout::Held(_)) && self.stdin.borrow().is_none()
+        !self.forwarded && matches!(*self.stdout.borrow(), Stdout::Held(_)) && self.stdin.borrow().is_none()
     }
 }

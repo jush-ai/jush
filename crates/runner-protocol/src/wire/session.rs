@@ -43,7 +43,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use tokio::time::Instant;
 
 /// How long an end that received messages and wrote none waits before it
@@ -55,6 +55,10 @@ pub const NUMBERED_HEAD_BYTES: usize = 17;
 const OWN: u8 = 0;
 const NUMBERED: u8 = 1;
 const ACK: u8 = 2;
+
+pub(super) fn numbered(frame: &[u8]) -> bool {
+    frame.first() == Some(&NUMBERED)
+}
 
 /// How a message travels the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,13 +176,20 @@ impl Session {
         frame
     }
 
+    fn header(&mut self, seq: u64) -> [u8; NUMBERED_HEAD_BYTES] {
+        let mut head = [0; NUMBERED_HEAD_BYTES];
+        let mut into = &mut head[..];
+        into.put_u8(NUMBERED);
+        into.put_u64(seq);
+        into.put_u64(self.received);
+        self.owed_since = None;
+        head
+    }
+
     fn frame(&mut self, seq: u64, message: &[u8]) -> Vec<u8> {
         let mut frame = Vec::with_capacity(NUMBERED_HEAD_BYTES + message.len());
-        frame.push(NUMBERED);
-        frame.extend_from_slice(&seq.to_be_bytes());
-        frame.extend_from_slice(&self.received.to_be_bytes());
+        frame.extend_from_slice(&self.header(seq));
         frame.extend_from_slice(message);
-        self.owed_since = None;
         frame
     }
 
@@ -208,6 +219,24 @@ impl Session {
         let seq = self.confirmed + self.cursor as u64;
         self.cursor += 1;
         Some(self.frame(seq, if again { &message } else { &[] }))
+    }
+
+    /// A pipe writes numbered messages in only one direction, so a replay
+    /// never needs to change a piggybacked acknowledgment. Keep the stamped
+    /// allocation itself and share it with the connection's piece scheduler.
+    pub(super) fn stamp_pipe(&mut self, message: super::PipeFrame, room: &super::PipeBuffers) -> Option<Bytes> {
+        let frame = room.charge(message.encode(&self.header(self.sent()))?);
+        self.kept.push_back((frame.clone(), true));
+        Some(frame)
+    }
+
+    pub(super) fn confirmed(&self) -> u64 {
+        self.confirmed
+    }
+
+    pub(super) fn pipe_replay(&self, sequence: u64) -> Option<Bytes> {
+        let index = usize::try_from(sequence.checked_sub(self.confirmed)?).ok()?;
+        self.kept.get(index).map(|(frame, _)| frame.clone())
     }
 
     fn release(&mut self, confirmed: u64) -> Result<(), SessionError> {

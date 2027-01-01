@@ -33,6 +33,8 @@
 //!
 //! The crate knows no page, runner or pipe.
 
+use std::collections::{HashMap, VecDeque};
+
 use bytes::{BufMut as _, Bytes, BytesMut};
 
 /// A frame's kind: JSON of the connection's own message.
@@ -208,11 +210,21 @@ impl Assembly {
     /// Takes a data piece with `flags`: the message it ends, if any, of at
     /// most `max` bytes.
     pub fn take(&mut self, flags: u8, piece: Bytes, max: usize) -> Result<Option<Message>, AssemblyError> {
+        self.assemble(flags, piece, max, 0)
+    }
+
+    /// A lane with space already reserved for a maximum message. Allocate
+    /// it once for a split message, not twice as the last piece arrives.
+    pub fn take_reserved(&mut self, flags: u8, piece: Bytes, max: usize) -> Result<Option<Message>, AssemblyError> {
+        self.assemble(flags, piece, max, max)
+    }
+
+    fn assemble(&mut self, flags: u8, piece: Bytes, max: usize, initial: usize) -> Result<Option<Message>, AssemblyError> {
         let more = flags & MORE_FLAG != 0;
         let (binary, whole) = match self.pieces.take() {
             None if !more => (flags & BINARY_FLAG != 0, piece),
             pieces => {
-                let (binary, mut whole) = pieces.unwrap_or_else(|| (flags & BINARY_FLAG != 0, BytesMut::new()));
+                let (binary, mut whole) = pieces.unwrap_or_else(|| (flags & BINARY_FLAG != 0, BytesMut::with_capacity(initial)));
                 if whole.len() + piece.len() > max {
                     return Err(AssemblyError::TooBig);
                 }
@@ -238,5 +250,48 @@ impl Assembly {
     /// Drops the pieces of a message still coming.
     pub fn clear(&mut self) {
         self.pieces = None;
+    }
+}
+
+/// A busy lane yields to its neighbors after one piece, not a whole
+/// window. Opens keep their connection-wide order. Within a lane even a
+/// close must wait behind the data it ends.
+#[derive(Default)]
+pub struct Schedule {
+    first: VecDeque<Frame>,
+    ready: VecDeque<u32>,
+    lanes: HashMap<u32, VecDeque<Frame>>,
+}
+
+impl Schedule {
+    pub fn push(&mut self, frame: Frame) {
+        let lane = match frame {
+            Frame::Connection(_) | Frame::Open { .. } => {
+                self.first.push_back(frame);
+                return;
+            }
+            Frame::Opened { lane } | Frame::Refused { lane, .. } | Frame::Credit { lane, .. }
+            | Frame::Data { lane, .. } | Frame::Close { lane, .. } => lane,
+        };
+        let queue = self.lanes.entry(lane).or_default();
+        if queue.is_empty() {
+            self.ready.push_back(lane);
+        }
+        queue.push_back(frame);
+    }
+
+    pub fn pop(&mut self) -> Option<Frame> {
+        if let Some(frame) = self.first.pop_front() {
+            return Some(frame);
+        }
+        let lane = self.ready.pop_front()?;
+        let queue = self.lanes.get_mut(&lane).expect("a ready lane");
+        let piece = queue.pop_front();
+        if queue.is_empty() {
+            self.lanes.remove(&lane);
+        } else {
+            self.ready.push_back(lane);
+        }
+        piece
     }
 }

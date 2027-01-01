@@ -89,30 +89,29 @@ enum Part {
 
 struct CallTransport<'a> {
     id: &'a str,
-    output: &'a wire::Backlog,
+    output: &'a wire::SessionSender,
     stop: &'a CancellationToken,
 }
 
 /// Ends a call that did not complete: the backend is told to cancel it.
-struct Pending<'a> {
+struct Pending {
     id: String,
-    backlog: &'a wire::Backlog,
+    sender: wire::SessionSender,
     ended: CancellationToken,
     completed: bool,
 }
 
-impl Drop for Pending<'_> {
+impl Drop for Pending {
     fn drop(&mut self) {
         self.ended.cancel();
         if self.completed {
             return;
         }
-        // A cancellation of a call the backend does not know any more, as one
-        // of an ended session, is ignored there.
+        // Never enqueue an old cancellation for the replacement session.
         match wire::encode(&wire::Outbound::RpcCancel {
             call_id: self.id.clone(),
         }) {
-            Ok(message) => self.backlog.push(message),
+            Ok(message) => { self.sender.push(message); }
             Err(error) => {
                 tracing::warn!(event = "reply.encode_failed", what = "rpc_cancel", %error, "a call's cancellation was not encoded");
             }
@@ -203,7 +202,7 @@ pub async fn invoke(
     }
     let mut pending = Pending {
         id: id.clone(),
-        backlog: &backlog,
+        sender: backlog.sender(),
         ended: stop.clone(),
         completed: false,
     };
@@ -228,15 +227,11 @@ pub async fn invoke(
         // What the job changed of the device's projects goes first, so the
         // backend knows a worktree the command names (`Backlog::report`).
         backlog.report();
-        backlog.push(message(resumed)?);
-        let transport = CallTransport {
-            id: &id,
-            output: &backlog,
-            stop: &stop,
-        };
+        if !pending.sender.push(message(resumed)?) { return Err(ResidentError::Cancelled); }
         let mut input = Some(input);
         let delivered = AtomicBool::new(false);
         loop {
+            let transport = CallTransport { id: &id, output: &pending.sender, stop: &stop };
             let part = exchange(pipes, &request, &mut receiver, &mut input, output, &transport, &delivered).await?;
             match part {
                 Part::Exit(code) => return Ok(code),
@@ -246,7 +241,8 @@ pub async fn invoke(
                 }
                 Part::Resume(reason) => {
                     tracing::info!(event = "rpc_call.resumed", call = %id, cause = %reason, "a call is sent again to the backend's new session");
-                    backlog.push(message(true)?);
+                    pending.sender = backlog.sender();
+                    if !pending.sender.push(message(true)?) { return Err(ResidentError::Cancelled); }
                 }
             }
         }
@@ -392,7 +388,7 @@ async fn exchange(
 /// a failure to write the output ends it here.
 async fn download(
     pipes: &PipeClient,
-    connection: &wire::Backlog,
+    connection: &wire::SessionSender,
     stop: &CancellationToken,
     output: &mut CommandOutput<'_>,
     reference: &PipeRef,
@@ -415,7 +411,15 @@ async fn download(
         Ok::<_, io::Error>(())
     }
     .await;
-    report(connection, reference, &result)?;
+    if reference.lane.is_some() {
+        let receipt = match &result {
+            Ok(()) => wire::SinkResult::Delivered,
+            Err(error) => wire::SinkResult::Failed(jush_runner_process::pipes::causes(error)),
+        };
+        pipes.report_end(reference, wire::PipeReport::Sink(receipt));
+    } else {
+        report(connection, reference, &result)?;
+    }
     match unwritten {
         Some(error) => Err(ResidentError::failed(io::Error::other(error))),
         None => Ok(()),
@@ -470,20 +474,23 @@ async fn send_input(
         // the report, which fails a pipe still open and with it the call,
         // whose exit carries the cause; a pipe already over, as the input of
         // a call that ended is, stays as it ended.
-        report(connection, &reference, &result)?;
+        if reference.lane.is_some() {
+            pipes.report_end(&reference, wire::PipeReport::Source(result.map_err(|error| error.to_string())));
+        } else {
+            report(connection, &reference, &result)?;
+        }
     }
     Ok(())
 }
 
 fn report(
-    output: &wire::Backlog,
+    output: &wire::SessionSender,
     reference: &PipeRef,
     result: &io::Result<()>,
 ) -> Result<(), ResidentError> {
     let message = wire::encode(&wire::Outbound::PipeDone {
         pipe_id: reference.id.clone(),
-        ok: result.is_ok(),
-        error: result.as_ref().err().map(|error| jush_runner_process::pipes::causes(error)),
+        report: wire::PipeReport::Stream(result.as_ref().map(|_| ()).map_err(|error| jush_runner_process::pipes::causes(error))),
     })
     .map_err(ResidentError::failed)?;
     output.push(message);

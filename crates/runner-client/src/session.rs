@@ -74,6 +74,7 @@ struct Inner {
     calls: RefCell<HashMap<String, Rc<CallEntry>>>,
     files: FileRequests,
     replaced: RefCell<CancellationToken>,
+    pipe_grant: RefCell<CancellationToken>,
     recovery: RefCell<wire::Recovery>,
     /// The messages of calls, which wait for a connection to write them.
     backlog: wire::Backlog,
@@ -97,6 +98,7 @@ impl DeviceSession {
             calls: RefCell::default(),
             files: FileRequests::default(),
             replaced: RefCell::default(),
+            pipe_grant: RefCell::default(),
             recovery: RefCell::default(),
             backlog: wire::Backlog::default(),
             sinks: Arc::new(Mutex::new(HashMap::new())),
@@ -163,6 +165,7 @@ impl DeviceSession {
     /// `reason`, stop, and a resumable one comes back when `returns`.
     fn restart(&self, reason: Option<&str>, returns: bool) {
         self.0.replaced.take().cancel();
+        self.0.pipe_grant.take().cancel();
         self.0.recovery.take();
         self.0.numbers.borrow_mut().restart();
         self.0.files.end(reason.unwrap_or("device session replaced"), None);
@@ -186,6 +189,7 @@ impl DeviceSession {
     /// Leaves each call registered until its handler or grace-abort path
     /// removes it and sends the terminal `RpcExit` to the runner.
     pub fn stop_all_calls(&self, reason: &str) {
+        self.0.pipe_grant.take().cancel();
         self.0.files.end(reason, Some(self));
         for call in self.calls() {
             tracing::info!(
@@ -207,6 +211,7 @@ impl DeviceSession {
     /// ([`Self::add_call`]): this waits only for calls told to stop.
     pub async fn drain(&self, reason: &str) {
         *self.0.drained.borrow_mut() = Some(reason.to_owned());
+        self.0.pipe_grant.take().cancel();
         self.0.files.end(reason, Some(self));
         self.stop_calls(reason, true);
         self.0.tasks.close();
@@ -292,6 +297,14 @@ impl DeviceSession {
     /// session after waiting for a gate or a deduplicated copy.
     pub fn replaced(&self) -> CancellationToken {
         self.0.replaced.borrow().child_token()
+    }
+
+    pub(crate) fn sender(&self) -> wire::SessionSender {
+        self.0.backlog.sender()
+    }
+
+    pub(crate) fn pipe_grant(&self) -> (String, CancellationToken, wire::Recovery) {
+        (self.0.device.clone(), self.0.pipe_grant.borrow().child_token(), self.0.recovery.borrow().clone())
     }
 
     pub(crate) fn detached(&self) {

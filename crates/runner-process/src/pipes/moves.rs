@@ -27,7 +27,7 @@ use std::io;
 
 use bytes::Bytes;
 use jush_runner_protocol::pairs::PairRoute;
-use jush_runner_protocol::wire::PipePath;
+use jush_runner_protocol::wire::{PipeBuffers, PipeFrame, PipePath};
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt as _;
@@ -104,7 +104,20 @@ pub enum Relayed {
     Bytes(Bytes),
     /// The bytes from `at` on come over `to`; `source` is the source's
     /// device, as the backend names it.
-    Moved { to: PipePath, at: u64, source: String },
+    Moved { to: PipePath, at: u64, generation: u64, source: String },
+    End(u64),
+}
+
+impl Relayed {
+    pub(super) fn from_frame(frame: PipeFrame) -> io::Result<Self> {
+        match frame {
+            PipeFrame::Data(bytes) => Ok(Self::Bytes(bytes)),
+            PipeFrame::Moved { to, at, generation, source } => Ok(Self::Moved { to, at, generation, source }),
+            PipeFrame::End { result: Err(reason), .. } => Err(io::Error::other(reason)),
+            PipeFrame::End { result: Ok(()), at: Some(at) } => Ok(Self::End(at)),
+            _ => Err(invalid("missing pipe end position".into())),
+        }
+    }
 }
 
 /// The bytes the source keeps on the channel until the sink took them.
@@ -130,8 +143,9 @@ impl Unconfirmed {
     }
 
     /// The sink took the first `taken` of the channel's bytes: those go.
-    fn confirm(&mut self, taken: u64) {
-        let confirmed = self.base + taken;
+    fn confirm(&mut self, taken: u64, sent: u64) -> bool {
+        let Some(confirmed) = self.base.checked_add(taken) else { return false };
+        if taken > sent || confirmed < self.from { return false; }
         while let Some(front) = self.kept.front_mut() {
             let end = self.from + front.len() as u64;
             if end <= confirmed {
@@ -146,6 +160,7 @@ impl Unconfirmed {
                 break;
             }
         }
+        true
     }
 
     /// Where the pipe moves back to the relay, and the bytes it sends there
@@ -168,6 +183,7 @@ pub(crate) struct DirectSource {
     /// The bytes it sent on the channel.
     sent: u64,
     unconfirmed: Unconfirmed,
+    room: PipeBuffers,
 }
 
 /// Why a source left its channel.
@@ -176,37 +192,54 @@ pub(crate) struct LeftChannel {
     pub(crate) at: u64,
     /// What it sends there again, from `at` on.
     pub(crate) again: VecDeque<Bytes>,
+    pub(crate) invalid: bool,
 }
 
 impl DirectSource {
     /// The source's bytes from `at` on go over `channel`.
-    pub(crate) fn new(channel: Box<dyn SourceChannel>, at: u64) -> Self {
+    pub(crate) fn new(channel: Box<dyn SourceChannel>, at: u64, room: PipeBuffers) -> Self {
         let taken = channel.taken();
         Self {
             channel,
             taken,
             sent: 0,
             unconfirmed: Unconfirmed::new(at),
+            room,
         }
     }
 
     /// Sends `bytes` on the channel, past the first [`BEFORE_TAKEN`] only once
     /// the sink took some; the channel's end when it went.
     pub(crate) async fn send(&mut self, bytes: Bytes) -> Result<(), LeftChannel> {
-        self.unconfirmed.keep(bytes.clone());
-        let held = self.sent >= BEFORE_TAKEN;
-        self.sent += bytes.len() as u64;
-        // A receiver of its own, since what it sees `taken` has still to
-        // confirm.
-        let mut taken = self.taken.clone();
-        let sending = async {
-            if held && taken.wait_for(|taken| *taken > 0).await.is_err() {
-                return false;
+        // Keep one charge per retained block. The first cumulative report
+        // removes the smaller speculative limit. A full window waits for
+        // progress instead of relying on the transport's send buffer.
+        loop {
+            let held = self.unconfirmed.kept.len();
+            let capacity = self.room.resize(held + 1, held);
+            let before_first = self.unconfirmed.from == self.unconfirmed.base;
+            if (!before_first || self.sent.saturating_add(bytes.len() as u64) <= BEFORE_TAKEN)
+                && self.room.charged() < capacity
+            {
+                break;
             }
-            self.channel.send(bytes).await
-        };
+            if held == 0 {
+                // An old transport still holds a slice. Don't block the
+                // relay on a loan that isn't available.
+                let mut left = self.leave();
+                left.again.push_back(bytes);
+                return Err(left);
+            }
+            if let Err(mut left) = self.taken().await {
+                left.again.push_back(bytes);
+                return Err(left);
+            }
+        }
+        let bytes = self.room.charge(bytes);
+        self.unconfirmed.keep(bytes.clone());
+        self.sent += bytes.len() as u64;
         let sent = tokio::select! {
-            sent = sending => sent,
+            sent = self.channel.send(bytes) => sent,
             () = self.channel.gone() => false,
         };
         if sent { Ok(()) } else { Err(self.leave()) }
@@ -222,8 +255,11 @@ impl DirectSource {
         };
         if changed {
             let taken = *self.taken.borrow_and_update();
-            self.unconfirmed.confirm(taken);
-            Ok(())
+            if self.unconfirmed.confirm(taken, self.sent) { Ok(()) } else {
+                let mut left = self.leave();
+                left.invalid = true;
+                Err(left)
+            }
         } else {
             Err(self.leave())
         }
@@ -251,10 +287,10 @@ impl DirectSource {
     /// Leaves the channel at the last byte the sink took.
     fn leave(&mut self) -> LeftChannel {
         let taken = *self.taken.borrow_and_update();
-        self.unconfirmed.confirm(taken);
+        let invalid = !self.unconfirmed.confirm(taken, self.sent);
         let unconfirmed = std::mem::replace(&mut self.unconfirmed, Unconfirmed::new(0));
         let (at, again) = unconfirmed.take();
-        LeftChannel { at, again }
+        LeftChannel { at, again, invalid }
     }
 }
 
@@ -275,6 +311,7 @@ pub(crate) fn follow(
     pipe: String,
     relay: BoxStream<'static, io::Result<Relayed>>,
     pairs: CurrentPairs,
+    numbered: bool,
 ) -> BoxStream<'static, io::Result<Bytes>> {
     struct Sink {
         pipe: String,
@@ -285,6 +322,8 @@ pub(crate) fn follow(
         following: Following,
         /// The pipe's bytes the sink holds.
         at: u64,
+        generation: u64,
+        numbered: bool,
         over: bool,
     }
 
@@ -319,6 +358,9 @@ pub(crate) fn follow(
                             let item = match item {
                                 Some(Ok(item)) => item,
                                 Some(Err(error)) => return self.fail(error),
+                                None if self.numbered || *skip != 0 => {
+                                    return self.fail(invalid("the pipe closed without its complete end".into()));
+                                }
                                 None => {
                                     self.over = true;
                                     return None;
@@ -334,11 +376,22 @@ pub(crate) fn follow(
                                     if bytes.is_empty() {
                                         continue;
                                     }
-                                    self.at += bytes.len() as u64;
+                                    let Some(at) = self.at.checked_add(bytes.len() as u64) else {
+                                        return self.fail(invalid("pipe position overflow".into()));
+                                    };
+                                    self.at = at;
                                     return Some(Ok(bytes));
                                 }
-                                Relayed::Moved { to, at, source } => {
-                                    if let Err(error) = self.moved(to, at, source) {
+                                Relayed::End(at) => {
+                                    if *skip != 0 || at != self.at {
+                                        return self.fail(invalid("the pipe ended at the wrong position".into()));
+                                    }
+                                    self.over = true;
+                                    return None;
+                                }
+                                Relayed::Moved { to, at, generation, source } => {
+                                    if *skip != 0 { return self.fail(invalid("unfinished pipe replay".into())); }
+                                    if let Err(error) = self.moved(to, at, generation, source) {
                                         return self.fail(error);
                                     }
                                 }
@@ -366,7 +419,10 @@ pub(crate) fn follow(
                         if let Following::Direct(channel) = &self.following {
                             channel.took(bytes.len());
                         }
-                        self.at += bytes.len() as u64;
+                        let Some(at) = self.at.checked_add(bytes.len() as u64) else {
+                            return self.fail(invalid("pipe position overflow".into()));
+                        };
+                        self.at = at;
                         return Some(Ok(bytes));
                     }
                     Heard::Carried(Some(Carried::End) | None) => self.following = Following::Left,
@@ -377,14 +433,24 @@ pub(crate) fn follow(
         /// What the relay says while the bytes go direct: only a move back.
         fn on_relay(&mut self, item: Option<io::Result<Relayed>>) -> Option<io::Error> {
             match item {
-                Some(Ok(Relayed::Moved { to, at, source })) => self.moved(to, at, source).err(),
+                Some(Ok(Relayed::Moved { to, at, generation, source })) => self.moved(to, at, generation, source).err(),
+                Some(Ok(Relayed::End(_))) => Some(invalid("the pipe ended on the direct path".into())),
                 Some(Ok(Relayed::Bytes(_))) => Some(invalid("the relay carried bytes while they went direct".into())),
                 Some(Err(error)) => Some(error),
                 None => Some(invalid("the pipe ended while its bytes went direct".into())),
             }
         }
 
-        fn moved(&mut self, to: PipePath, at: u64, source: String) -> io::Result<()> {
+        fn moved(&mut self, to: PipePath, at: u64, generation: u64, source: String) -> io::Result<()> {
+            if self.numbered {
+                let valid = match to {
+                    PipePath::Direct => matches!(self.following, Following::Relay { skip: 0 })
+                        && self.generation.checked_add(1) == Some(generation),
+                    PipePath::Relay => !matches!(self.following, Following::Relay { .. }) && self.generation == generation,
+                };
+                if !valid { return Err(invalid("stale pipe move".into())); }
+                self.generation = generation;
+            }
             match to {
                 PipePath::Relay => {
                     if at > self.at {
@@ -426,6 +492,8 @@ pub(crate) fn follow(
         pairs,
         following: Following::Relay { skip: 0 },
         at: 0,
+        generation: 0,
+        numbered,
         over: false,
     };
     futures_util::stream::unfold(sink, |mut sink| async move {

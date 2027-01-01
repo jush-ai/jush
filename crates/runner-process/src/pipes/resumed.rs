@@ -1,12 +1,9 @@
-//! A pipe the runner reads that resumes after its connection is lost: a
-//! call's standard output
-//! (`crates/runner-protocol/src/wire/pipe_frames.rs`).
+//! Call output has one surviving reader across connections. Forwarded
+//! calls use a lane (`session`); ordinary calls keep their own WebSocket.
+//! Both use `Session::read_pipe` and hand messages to the same one-item
+//! queue, before path joining and block decoding.
 //!
-//! The pipe is a WebSocket of its own whose messages are the frames of a
-//! session (`crates/runner-protocol/src/wire/session.rs`). A connection opens
-//! with the count of messages the runner delivered, and the backend writes the
-//! pipe again from there, so a connection that fails ends nothing: the runner
-//! opens another until the pipe ends or the call stops.
+//! On a dedicated output socket:
 //!
 //! - A network that fails a connection is tried again every second, as long as
 //!   the call lives; the call's own end, or the link's session's, stops it.
@@ -20,7 +17,7 @@
 //!   pipe's unconfirmed bytes for a connection that was lost instead.
 
 use bytes::Bytes;
-use jush_runner_protocol::wire::{self, PipeFrame, Read};
+use jush_runner_protocol::wire::{self, PipeFrame};
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use std::io;
 use tokio::sync::mpsc;
@@ -58,9 +55,15 @@ impl PipeClient {
         self.url(&pipe.url)?;
         let (sender, receiver) = mpsc::channel(1);
         let client = self.clone();
-        let path = pipe.url.clone();
+        let reference = pipe.clone();
         tokio::spawn(async move {
-            client.resume(&path, &sender, &cancel).await;
+            if reference.lane.is_some() {
+                if let Err(error) = client.read_lane(&reference, &sender, &cancel).await {
+                    let _ = sender.send(Err(error)).await;
+                }
+            } else {
+                client.resume(&reference.url, &sender, &cancel).await;
+            }
         });
         let relayed = futures_util::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|item| (item, receiver))
@@ -174,19 +177,13 @@ impl PipeClient {
             .await
             .map_err(lost)?;
         loop {
-            let due = session.ack_due();
             let message = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
                     close(&mut socket).await;
                     return Err(Attempt::Refused(cancelled()));
                 }
-                () = async {
-                    match due {
-                        Some(due) => tokio::time::sleep_until(due).await,
-                        None => std::future::pending().await,
-                    }
-                } => {
+                () = session.ack_timer() => {
                     if let Some(ack) = session.ack_frame() {
                         socket.send(Message::Binary(ack.into())).await.map_err(lost)?;
                     }
@@ -213,39 +210,17 @@ impl PipeClient {
             };
             match message {
                 Message::Binary(bytes) => {
-                    let read = session
-                        .read(&bytes)
-                        .map_err(|error| Attempt::Refused(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-                    let payload = match read {
-                        // The backend's own opening: nothing the runner wrote
-                        // is waiting for it.
-                        Read::Own(_) | Read::Duplicate | Read::Ack => continue,
-                        // Nothing in it, and counted in its turn.
-                        Read::Skipped => {
-                            session.handled();
-                            continue;
-                        }
-                        Read::Message(payload) => payload,
-                    };
-                    let frame = wire::decode_message(payload)
-                        .map_err(|error| Attempt::Refused(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+                    let Some(frame) = session.read_pipe(bytes).map_err(Attempt::Refused)? else { continue };
                     match frame {
-                        PipeFrame::Data(bytes) => {
-                            if sender.send(Ok(Relayed::Bytes(bytes))).await.is_err() {
-                                close(&mut socket).await;
-                                return Ok(Ended::Dropped);
-                            }
-                            session.handled();
-                        }
-                        PipeFrame::Moved { to, at, source } => {
-                            if sender.send(Ok(Relayed::Moved { to, at, source })).await.is_err() {
+                        frame @ (PipeFrame::Data(_) | PipeFrame::Moved { .. }) => {
+                            if sender.send(Relayed::from_frame(frame)).await.is_err() {
                                 close(&mut socket).await;
                                 return Ok(Ended::Dropped);
                             }
                             session.handled();
                         }
                         PipeFrame::Idle => session.handled(),
-                        PipeFrame::End(end) => {
+                        PipeFrame::End { result: end, .. } => {
                             if let Err(cause) = end {
                                 let _gone = sender.send(Err(io::Error::other(cause))).await;
                             }

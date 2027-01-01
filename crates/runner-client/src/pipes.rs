@@ -10,12 +10,10 @@
 //! ends are `Send`, so the edge that serves a device's request copies the
 //! bytes.
 //!
-//! The pipes of an rpc call outlive the connection their device is on: a call
-//! goes on across a drop, and its standard output, which the runner reads over a
-//! WebSocket of its own, resumes where the runner got to ([`SinkSession`]).
-//! Such a pipe has no arrival window, since its call bounds it, and the loss of
-//! the device's connection fails it only as the loss of its own: the input the
-//! runner was sending is cut with its connection.
+//! Calls own their streams across connections. Ordinary call output uses a
+//! WebSocket of its own ([`SinkSession`]); a forwarded shell binds each end
+//! to its original device session on the shared connection (`lanes`). Losing
+//! that transport doesn't drop a producer, a consumer, or its handoff.
 //!
 //! An end may be named after the pipe is minted: an rpc call's pipes are minted
 //! before its handler decides whether it reads and writes them or hands them to
@@ -66,6 +64,8 @@ use tokio_util::{
 
 use crate::CallStreams;
 
+mod lanes;
+
 /// How long a pipe waits for its ends.
 pub const ARRIVAL: Duration = Duration::from_secs(120);
 
@@ -91,6 +91,7 @@ struct Inner {
 pub(crate) type Sinks = Arc<Mutex<HashMap<Arc<str>, Arc<SinkSession>>>>;
 
 struct Slot {
+    lanes: lanes::Ends,
     source: End,
     sink: End,
     /// What the user calls each device end, which a failure of that end
@@ -121,7 +122,7 @@ struct Slot {
 enum Piece {
     Bytes(Bytes),
     /// The source's bytes from `at` on go over `to`; `source` is its device.
-    Moved { to: PipePath, at: u64, source: Arc<str> },
+    Moved { to: PipePath, at: u64, generation: u64, source: Arc<str> },
 }
 
 /// What a device's source sends besides its end.
@@ -142,7 +143,7 @@ enum End {
 }
 
 /// A call bounds its own pipes. Its output resumes on a new connection;
-/// its input doesn't. Both ends get the format fixed here before either
+/// forwarded input does too. Both ends get the format fixed here before either
 /// runner writes, even when the handler names the second runner later.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -160,6 +161,10 @@ impl Kind {
         }
     }
 
+    fn lanes(self) -> bool {
+        matches!(self, Self::CallInput(CallStreams::Forwarded { .. }) | Self::CallOutput(CallStreams::Forwarded { .. }))
+    }
+
     fn forwarded(self) -> bool {
         matches!(self,
             Self::CallInput(CallStreams::Forwarded { stdin: true })
@@ -171,6 +176,12 @@ impl Kind {
 /// What the ends of one pipe share.
 struct Core {
     kind: Kind,
+    /// The original source closed at this encoded byte. The sink can
+    /// acknowledge delivery only after the relay handed on the end.
+    end: OnceLock<u64>,
+    offered: OnceLock<()>,
+    caller_ready: CancellationToken,
+    no_job: CancellationToken,
     state: watch::Sender<Outcome>,
     /// Closes the HTTP connection a device's sink reads the pipe on, once
     /// the device claimed it.
@@ -232,6 +243,10 @@ impl Core {
     fn new(kind: Kind) -> Arc<Self> {
         Arc::new(Self {
             kind,
+            end: OnceLock::new(),
+            offered: OnceLock::new(),
+            caller_ready: CancellationToken::new(),
+            no_job: CancellationToken::new(),
             state: watch::Sender::new(Outcome::Open),
             sink_connection: OnceLock::new(),
         })
@@ -360,6 +375,7 @@ impl Pipes {
         self.0.slots.borrow_mut().insert(
             id.clone(),
             Slot {
+                lanes: lanes::Ends::default(),
                 source: end(source),
                 sink: end(sink),
                 source_name: None,
@@ -427,7 +443,7 @@ impl Pipes {
     pub fn claim_source(&self, id: &str, device: &str) -> Result<DeviceSource, PipeRefusal> {
         let mut slots = self.0.slots.borrow_mut();
         let slot = slots.get_mut(id).ok_or(PipeRefusal::NotFound)?;
-        if slot.source != End::Device(device.into()) || !slot.core.is_open() || matches!(slot.core.kind, Kind::File(_)) {
+        if slot.core.kind.lanes() || slot.source != End::Device(device.into()) || !slot.core.is_open() || matches!(slot.core.kind, Kind::File(_)) {
             return Err(PipeRefusal::NotFound);
         }
         let sender = slot.sender.take().ok_or(PipeRefusal::AlreadyConnected)?;
@@ -450,7 +466,7 @@ impl Pipes {
     pub fn claim_chunk(&self, id: &str, device: &str, offset: u64) -> Result<DeviceChunk, ChunkRefusal> {
         let mut slots = self.0.slots.borrow_mut();
         let slot = slots.get_mut(id).ok_or(ChunkRefusal::NotFound)?;
-        if slot.source != End::Device(device.into()) || !slot.core.is_open() {
+        if slot.core.kind.lanes() || slot.source != End::Device(device.into()) || !slot.core.is_open() {
             return Err(ChunkRefusal::NotFound);
         }
         let hold = slot.upload.clone();
@@ -493,7 +509,7 @@ impl Pipes {
                 let (_, offset) = receipts.get(id).filter(|(source, _)| source == device).ok_or(PipeRefusal::NotFound)?;
                 return Ok(UploadPosition { offset: *offset, receipt: None, complete: Some(true) });
             };
-            if slot.source != End::Device(device.into()) {
+            if slot.core.kind.lanes() || slot.source != End::Device(device.into()) {
                 return Err(PipeRefusal::NotFound);
             }
             let released = match &slot.upload.lock().source {
@@ -552,7 +568,7 @@ impl Pipes {
     pub fn claim_sink(&self, id: &str, device: &str) -> Result<DeviceSink, PipeRefusal> {
         let mut slots = self.0.slots.borrow_mut();
         let slot = slots.get_mut(id).ok_or(PipeRefusal::NotFound)?;
-        if slot.sink != End::Device(device.into()) || !slot.core.is_open() {
+        if slot.core.kind.lanes() || slot.sink != End::Device(device.into()) || !slot.core.is_open() {
             return Err(PipeRefusal::NotFound);
         }
         let receiver = slot.receiver.take().ok_or(PipeRefusal::AlreadyConnected)?;
@@ -589,7 +605,7 @@ impl Pipes {
             return false;
         };
         let party = End::Device(device.into());
-        (slot.source == party || slot.sink == party) && slot.core.fail(reason)
+        !slot.core.kind.lanes() && (slot.source == party || slot.sink == party) && slot.core.fail(reason)
     }
 
     /// Only the sink can confirm that it decoded a forwarded pipe or that
@@ -598,7 +614,7 @@ impl Pipes {
     pub fn drain_from_device(&self, id: &str, device: &str) {
         let slots = self.0.slots.borrow();
         if let Some(slot) = slots.get(id)
-            && slot.sink == End::Device(device.into())
+            && !slot.core.kind.lanes() && slot.sink == End::Device(device.into())
         {
             slot.core.drain();
         }
@@ -606,6 +622,7 @@ impl Pipes {
 
     /// Only connection-local pipes end with the socket.
     pub fn device_gone(&self, device: &str) {
+        self.pause_lanes(device, false);
         let party = End::Device(device.into());
         let reason = format!("device {device} disconnected");
         for slot in self.0.slots.borrow().values() {
@@ -629,7 +646,7 @@ impl Pipes {
             .get_mut(id)
             .filter(|slot| matches!(slot.core.kind, Kind::CallOutput(_)))
             .ok_or(PipeRefusal::NotFound)?;
-        if slot.sink != End::Device(device.into()) || !slot.core.is_open() {
+        if slot.core.kind.lanes() || slot.sink != End::Device(device.into()) || !slot.core.is_open() {
             return Err(PipeRefusal::NotFound);
         }
         let receiver = slot.receiver.take().ok_or(PipeRefusal::AlreadyConnected)?;
@@ -800,6 +817,7 @@ impl Pipe {
             url: format!("{route}/{}", self.id),
             shown: false,
             zstd_blocks: self.core.kind.forwarded(),
+            lane: None,
         }
     }
 
@@ -1189,7 +1207,7 @@ impl SinkState {
             }
         };
         match next {
-            Some(Ok(Piece::Moved { to, at, source })) => vec![wire::moved_frame(to, at, &source)],
+            Some(Ok(Piece::Moved { to, at, source, .. })) => vec![wire::moved_frame(to, at, &source)],
             Some(Ok(Piece::Bytes(bytes))) => bytes
                 .chunks(wire::PIPE_DATA_BYTES)
                 .map(|part| {
@@ -1413,6 +1431,7 @@ impl DeviceSource {
                         return core.done().await;
                     }
                     let moved = Piece::Moved {
+                        generation: 0,
                         to,
                         at,
                         source: device.clone(),
@@ -1489,7 +1508,7 @@ impl DeviceSink {
                     wire::encode_data(&bytes, &mut frames);
                     (frames.freeze(), Some(reader))
                 }
-                Some(Ok(Piece::Moved { to, at, source })) => (wire::moved_frame(to, at, &source), Some(reader)),
+                Some(Ok(Piece::Moved { to, at, source, .. })) => (wire::moved_frame(to, at, &source), Some(reader)),
                 Some(Err(failure)) => (wire::end_frame(&Err(failure.reason().to_owned())), None),
                 None => (wire::end_frame(&Ok(())), None),
             })

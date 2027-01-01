@@ -1,16 +1,10 @@
 //! The pipe connection: one more WebSocket a runner holds to the backend,
 //! `WS /api/runner/pipes`, beside its link, whose lanes carry the stream
-//! pipes the runner writes (`crates/runner-process/src/pipes/lanes.rs`).
-//!
-//! Its frames are `crates/shared-lanes/src/lib.rs`'s. An open names a
-//! [`PipeLaneTarget`] and a refusal is a [`PipeLaneRefusal`]; the connection
-//! has no message of its own, and WebSocket pings keep it through an edge
-//! that ends a silent connection. A lane carries what the pipe's own
-//! WebSocket would (`pipe_frames`): the pipe's bytes in binary messages of
-//! at most [`STREAM_PIPE_MESSAGE_BYTES`](super::STREAM_PIPE_MESSAGE_BYTES),
-//! the backend's [`PipeSink`](super::PipeSink) and the runner's
-//! [`PipeMove`](super::PipeMove) in text messages, and the pipe's end in a
-//! close with the code and reason the WebSocket's close frame would carry.
+//! runners write or read. Ordinary lanes have additive credit and close with
+//! their connection. A resumable lane attaches to one end of an existing pipe.
+//! Its binary messages are session frames: numbered data, moves and the end,
+//! acknowledgments, and connection-local controls. A connection frame echoes
+//! the runner's challenge, even through a proxy that answers WebSocket pings.
 //!
 //! The link carries no pipe's bytes: it keeps each message until the backend
 //! confirms it, which would make a second copy of a stream, and its control
@@ -35,6 +29,7 @@ pub const PIPE_LANE_CREDIT: u16 = 16;
 pub enum PipeLaneTarget {
     /// The stream pipe `pipe` this runner writes, its source.
     StreamPipe { pipe: String },
+    Resume(Attach),
 }
 
 /// Why the backend refused a lane's open: the status and the words of the
@@ -44,4 +39,49 @@ pub enum PipeLaneTarget {
 pub struct PipeLaneRefusal {
     pub status: u16,
     pub message: String,
+}
+
+/// A replacement transport, not permission to create a pipe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Attach {
+    pub pipe: String,
+    pub session: u64,
+    pub attempt: u64,
+    pub role: LaneRole,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "end", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaneRole {
+    Source,
+    Sink { received: u64, through: u64 },
+}
+
+/// `through` is an exclusive sequence limit, never an increment. The
+/// receiver can acknowledge ownership without having room for another item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LaneControl {
+    Attached { received: u64, through: u64 },
+    Ready,
+    Grant { through: u64 },
+    Sink(super::PipeSink),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeReport {
+    /// A pipe with no session or role-specific receipt.
+    Stream(super::PipeEnd),
+    Source(super::PipeEnd),
+    Sink(SinkResult),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkResult {
+    Delivered,
+    ReaderClosed,
+    Failed(String),
 }

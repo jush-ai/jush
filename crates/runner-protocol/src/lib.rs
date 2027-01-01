@@ -11,8 +11,8 @@
 //!   conversation's numbers.
 //! - `package_message` and `package_lost` carry a package's word to its plugin
 //!   without reading it, so the wire holds no conversation browser policy.
-//! - The bytes of the wire are pinned at both ends by a golden corpus with one
-//!   message of every kind.
+//! - The runner and backend must agree on the wire version before either
+//!   accepts a session or any of its pipe ends.
 //!
 //! The crate holds no network IO, device implementation, shell environment, job
 //! table, credentials, claim policy, device registry or conversation state.

@@ -1,26 +1,10 @@
-//! `WS /api/runner/pipes`: a runner's pipe connection, whose lanes carry the
-//! stream pipes it writes (`crates/runner-protocol/src/wire/pipe_connection.rs`).
-//!
-//! The upgrade checks the device token as every pipe route does. The
-//! connection then runs in a reader, this task, and a writer:
-//!
-//! ```text
-//!  runner --> reader --- each lane's messages ---> its pipe's relay
-//!              |  each open claims its pipe in a task of its own
-//!              v
-//!  runner <-- writer <-- opened, refused, credit; each relay's sink and close
-//! ```
-//!
-//! - A lane opens once its pipe's source end is claimed, as the pipe's own
-//!   route claimed it, and is refused with the status and words that route
-//!   answered. What the runner sends meanwhile waits, within the lane's
-//!   credit, and its relay takes it first.
-//! - Each relay takes the lane's messages as its pipe takes them, and the
-//!   reader grants the runner one more message for each it took.
-//! - A message past a lane's credit, or larger than a stream pipe's, closes
-//!   that lane's pipe as failed; a frame that breaks the format ends the
-//!   connection. The connection's end ends every lane's pipe.
+//! `WS /api/runner/pipes`. Each lane carries either a connection-local
+//! stream or a replaceable transport for an end held by the user shard.
+//! The socket authenticates the runner, the shard authorizes each attach.
+//! Neither a slow lane nor its authorization blocks the shared reader.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 
 use axum::body::Bytes;
@@ -33,8 +17,8 @@ use axum_extra::headers::Authorization;
 use axum_extra::headers::authorization::Bearer;
 use jush_backend_database::devices::DeviceRecord;
 use jush_runner_client::{DeviceSource, FromSource, ToSource, relay_stream_pipe};
-use jush_runner_protocol::wire::{PIPE_LANE_CREDIT, PipeLaneRefusal, PipeLaneTarget, STREAM_PIPE_MESSAGE_BYTES};
-use jush_shared_lanes::{Assembly, AssemblyError, Frame, LANE_PIECE_BYTES, Message as LaneMessage, pieces};
+use jush_runner_protocol::wire::{self, PIPE_LANE_CREDIT, PipeLaneRefusal, PipeLaneTarget, STREAM_PIPE_MESSAGE_BYTES};
+use jush_shared_lanes::{Assembly, AssemblyError, Frame, LANE_PIECE_BYTES, Message as LaneMessage, Schedule, pieces};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -78,6 +62,7 @@ struct Lane {
 }
 
 enum Phase {
+    Session { feed: Arc<wire::LaneFeed>, task: AbortHandle },
     /// Its pipe is being claimed; what the runner sent meanwhile waits.
     Opening { task: AbortHandle, waiting: Vec<FromSource> },
     Open { to_relay: mpsc::UnboundedSender<FromSource> },
@@ -85,6 +70,7 @@ enum Phase {
 
 /// What a lane's relay tells the reader.
 enum Told {
+    Refused(u32, StatusCode, String),
     /// It took one of the runner's messages.
     Took(u32),
     /// Its pipe ended.
@@ -97,7 +83,7 @@ struct Connection {
     lanes: HashMap<u32, Lane>,
     /// The number of the last lane the runner opened.
     last_lane: u32,
-    to_writer: mpsc::UnboundedSender<Bytes>,
+    to_writer: mpsc::UnboundedSender<Frame>,
     claimed: mpsc::UnboundedSender<(u32, Result<DeviceSource, (StatusCode, String)>)>,
     told: mpsc::UnboundedSender<Told>,
     opened: u64,
@@ -106,10 +92,22 @@ struct Connection {
 
 async fn serve(socket: WebSocket, state: AppState, device: DeviceRecord) {
     let (mut sink, mut stream) = socket.split();
-    let (to_writer, mut writes) = mpsc::unbounded_channel::<Bytes>();
+    let (to_writer, mut writes) = mpsc::unbounded_channel::<Frame>();
     let mut writer = tokio::spawn(async move {
-        while let Some(frame) = writes.recv().await {
-            if sink.send(Message::Binary(frame)).await.is_err() {
+        let mut schedule = Schedule::default();
+        loop {
+            for _ in 0..writes.len() {
+                if let Ok(frame) = writes.try_recv() { schedule.push(frame); }
+            }
+            let frame = match schedule.pop() {
+                Some(frame) => frame,
+                None => match writes.recv().await {
+                    Some(frame) => frame,
+                    None => return,
+                },
+            };
+            let writing = sink.send(Message::Binary(frame.encode()));
+            if !matches!(tokio::time::timeout(wire::PIPE_WRITE_TIMEOUT, writing).await, Ok(Ok(()))) {
                 return;
             }
         }
@@ -147,10 +145,9 @@ async fn serve(socket: WebSocket, state: AppState, device: DeviceRecord) {
         }
     };
     let open = connection.lanes.len();
-    // Each relay hears its lane end, which fails its pipe; a claim still
-    // made stops.
+    // Dropping a session feed detaches only this attempt.
     for lane in connection.lanes.into_values() {
-        if let Phase::Opening { task, .. } = lane.phase {
+        if let Phase::Opening { task, .. } | Phase::Session { task, .. } = lane.phase {
             task.abort();
         }
     }
@@ -180,7 +177,12 @@ impl Connection {
                 if open.closed {
                     return Ok(());
                 }
-                let message = match open.assembling.take(flags, piece, STREAM_PIPE_MESSAGE_BYTES) {
+                let assembled = if matches!(open.phase, Phase::Session { .. }) {
+                    open.assembling.take_reserved(flags, piece, wire::PIPE_SESSION_MESSAGE_BYTES)
+                } else {
+                    open.assembling.take(flags, piece, STREAM_PIPE_MESSAGE_BYTES)
+                };
+                let message = match assembled {
                     Ok(Some(message)) => message,
                     Ok(None) => return Ok(()),
                     Err(AssemblyError::TooBig) => {
@@ -192,6 +194,18 @@ impl Connection {
                         return Ok(());
                     }
                 };
+                if let Phase::Session { feed, .. } = &open.phase {
+                    match message {
+                        LaneMessage::Binary(bytes) => {
+                            if let Err(error) = feed.push(bytes) {
+                                open.closed = true;
+                                feed.fail(error);
+                            }
+                        }
+                        LaneMessage::Text(_) => self.break_lane(lane, close_code::INVALID, "text on a resumable lane"),
+                    }
+                    return Ok(());
+                }
                 if open.held >= PIPE_LANE_CREDIT {
                     self.break_lane(lane, close_code::POLICY, "credit_exceeded");
                     return Ok(());
@@ -205,6 +219,12 @@ impl Connection {
                 Ok(())
             }
             Frame::Close { lane, code, reason } => {
+                if matches!(self.lanes.get(&lane).map(|open| &open.phase), Some(Phase::Session { .. })) {
+                    if let Some(Lane { phase: Phase::Session { task, .. }, .. }) = self.lanes.remove(&lane) {
+                        task.abort();
+                    }
+                    return Ok(());
+                }
                 match self.lanes.get_mut(&lane) {
                     Some(open) if !open.closed => {
                         open.closed = true;
@@ -216,6 +236,10 @@ impl Connection {
                 }
                 Ok(())
             }
+            Frame::Connection(nonce) if nonce.len() <= 20 && nonce.iter().all(u8::is_ascii_digit) => {
+                self.write(Frame::Connection(nonce));
+                Ok(())
+            }
             Frame::Connection(_) | Frame::Opened { .. } | Frame::Refused { .. } | Frame::Credit { .. } => {
                 Err("unknown message kind")
             }
@@ -224,7 +248,7 @@ impl Connection {
 
     fn write(&self, frame: Frame) {
         // A writer that ended ends the connection, which its task's end says.
-        let _ = self.to_writer.send(frame.encode());
+        let _ = self.to_writer.send(frame);
     }
 
     /// Claims the pipe `target` names for lane `lane`, in a task of its own.
@@ -235,6 +259,10 @@ impl Connection {
         self.last_lane = lane;
         let pipe = match serde_json::from_slice::<PipeLaneTarget>(target) {
             Ok(PipeLaneTarget::StreamPipe { pipe }) => pipe,
+            Ok(PipeLaneTarget::Resume(attach)) => {
+                self.resume(lane, attach);
+                return Ok(());
+            }
             Err(error) => {
                 self.refuse(lane, StatusCode::BAD_REQUEST, format!("The lane's target: {error}"));
                 return Ok(());
@@ -265,6 +293,44 @@ impl Connection {
             },
         );
         Ok(())
+    }
+
+    fn resume(&mut self, lane: u32, attach: wire::Attach) {
+        let state = self.state.clone();
+        let device = self.device.clone();
+        let owner = device.user.clone();
+        let writes = self.to_writer.clone();
+        let opened = AtomicBool::new(false);
+        let first = attach.attempt == 1 && attach.role == wire::LaneRole::Source;
+        let (feed, port) = wire::LanePort::pair(first, move |message| {
+            if !opened.swap(true, Ordering::Relaxed) && writes.send(Frame::Opened { lane }).is_err() {
+                return false;
+            }
+            pieces(lane, true, message).all(|piece| writes.send(piece).is_ok())
+        });
+        let feed = Arc::new(feed);
+        let closing = feed.clone();
+        let told = self.told.clone();
+        let task = tokio::spawn(async move {
+            let claimed = state.shards.of(&owner).call_while_closing(move |shard, _| async move {
+                shard.pipes().attach(device.id.as_str(), attach, port)
+            }).await;
+            let (status, reason) = match claimed {
+                Ok(Ok(())) => {
+                    closing.closed().await;
+                    let _ = told.send(Told::Ended(lane));
+                    return;
+                }
+                Ok(Err(refusal)) => super::runners::refusal_of(refusal),
+                Err(_) => (StatusCode::SERVICE_UNAVAILABLE, String::new()),
+            };
+            let _ = told.send(Told::Refused(lane, status, reason));
+        }.in_current_span());
+        self.lanes.insert(lane, Lane {
+            phase: Phase::Session { feed, task: task.abort_handle() },
+            assembling: Assembly::default(), held: 0, closed: false,
+        });
+        self.opened += 1;
     }
 
     fn refuse(&mut self, lane: u32, status: StatusCode, message: String) {
@@ -326,11 +392,11 @@ impl Connection {
                     let frame = match said {
                         ToSource::Text(text) => {
                             return pieces(lane, false, Bytes::from(text))
-                                .all(|piece| to_writer.send(piece.encode()).is_ok());
+                                .all(|piece| to_writer.send(piece).is_ok());
                         }
                         ToSource::Close { code, reason } => Frame::Close { lane, code, reason },
                     };
-                    to_writer.send(frame.encode()).is_ok()
+                    to_writer.send(frame).is_ok()
                 };
                 relay_stream_pipe(source, Box::pin(from_runner), to_runner).await;
                 let _ = told.send(Told::Ended(lane));
@@ -346,6 +412,11 @@ impl Connection {
             return;
         };
         match &mut open.phase {
+            Phase::Session { feed, .. } => {
+                if let FromSource::Close { reason, .. } = message {
+                    feed.fail(std::io::Error::new(std::io::ErrorKind::InvalidData, reason));
+                }
+            }
             Phase::Opening { waiting, .. } => waiting.push(message),
             // A relay that ended takes nothing more.
             Phase::Open { to_relay } => {
@@ -380,8 +451,13 @@ impl Connection {
                     }
                 }
             }
+            Told::Refused(lane, status, reason) => {
+                if self.lanes.remove(&lane).is_some() { self.refuse(lane, status, reason); }
+            }
             Told::Ended(lane) => {
-                self.lanes.remove(&lane);
+                if let Some(Lane { phase: Phase::Session { .. }, .. }) = self.lanes.remove(&lane) {
+                    self.write(Frame::Close { lane, code: close_code::NORMAL, reason: String::new() });
+                }
             }
         }
     }

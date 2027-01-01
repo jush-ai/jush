@@ -30,8 +30,19 @@ pub struct JobCommands {
     pub handler: Arc<dyn Handler<Metadata = LocalInvocation>>,
 }
 
+/// The local shell's original bounded handoffs. A piped job reserves them
+/// along with its network buffers. The output reader must always have room
+/// for every outstanding chunk so it can reach the next status message.
+pub const OUTPUT_WINDOW: usize = 16;
+pub const INPUT_WINDOW: usize = 4;
+
+/// For a piped job, report the actual process status even while a slow
+/// reader blocks the final output. This doesn't replace `ShellJob::wait`.
+pub type ReportStatus = Box<dyn FnOnce(jush_runner_protocol::wire::KeptEnd) + Send + Sync>;
+
 /// What a job starts with.
 pub struct JobStart {
+    pub report_status: Option<ReportStatus>,
     pub script: String,
     /// Where the job starts; a directory that does not exist fails the job
     /// before its script runs (`crates/runner-shell/src/lib.rs`).

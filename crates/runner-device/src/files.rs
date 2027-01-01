@@ -96,6 +96,10 @@ impl FileTransfers {
         Self { session, output, pipes, transfers: TaskTracker::new(), operations: Operations::default(), cancel }
     }
 
+    pub fn active(&self) -> bool {
+        !self.transfers.is_empty()
+    }
+
     pub fn disconnected(&self) {
         self.operations.lost();
     }

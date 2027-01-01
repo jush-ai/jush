@@ -156,6 +156,7 @@ impl JobShell for ShellRuntime {
                 job.cwd,
                 job.env,
                 job.relayed_input,
+                job.report_status,
                 scope,
                 self,
             )

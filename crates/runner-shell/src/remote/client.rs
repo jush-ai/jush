@@ -17,7 +17,7 @@ use std::{
 use bytes::Bytes;
 use jush_runner_process::{
     command_client::ENDPOINT_ENV,
-    job_shell::{JobShell, JobStart, ShellJob},
+    job_shell::{INPUT_WINDOW, OUTPUT_WINDOW, JobShell, JobStart, ReportStatus, ShellJob},
     lines,
     process::{JOB_ID_ENV, OutputChunk, ProcessExit, ProcessInput},
 };
@@ -36,10 +36,6 @@ use super::wire::{self, Commands, Edits, Frame, FromShell, Start, ToShell};
 /// How long a shell process may take to say where it listens: one that does
 /// not within it is taken to have failed to start.
 const LISTEN_PATIENCE: Duration = Duration::from_secs(30);
-
-/// The chunks of input on their way to a job's shell, which the job has not
-/// taken: input is paced by what the job reads, as a pipe paces it.
-const INPUT_WINDOW: usize = 4;
 
 /// Starts each job in a shell process of its own, running `program`, the
 /// runner's own executable, and takes over the jobs a runner before it left.
@@ -348,6 +344,7 @@ impl Session {
 impl RemoteJob {
     async fn start(program: &Path, job: JobStart, shared: Shared) -> io::Result<Self> {
         let JobStart {
+            report_status,
             script,
             cwd,
             env,
@@ -400,6 +397,7 @@ impl RemoteJob {
             ToShell::Hello { contract: wire::CONTRACT },
             ToShell::Start(Box::new(Start {
                 job_id: job_id.clone(),
+                piped_output: report_status.is_some(),
                 script,
                 cwd,
                 env,
@@ -408,7 +406,14 @@ impl RemoteJob {
                 edits,
             })),
         ] {
-            writer.write_all(&wire::control(&message)?).await?;
+            let frame = wire::control(&message)?;
+            // While the shell is starting or connecting, its pipe grant can
+            // expire. A partial frame cannot authorize a late start.
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(io::Error::other(crate::scope::Cancelled)),
+                written = writer.write_all(&frame) => written?,
+            }
         }
         // The shell says hello, then whether the job started.
         loop {
@@ -428,7 +433,7 @@ impl RemoteJob {
                 None => return Err(io::Error::other("the job's shell ended before its job started")),
             }
         }
-        let job = Self::session(reader, writer, lease, [0; 2], job_id, shared);
+        let job = Self::session(reader, writer, lease, [0; 2], job_id, shared, report_status);
         // A cancelled job is cancelled in its shell, while it is connected.
         let session = job.session.clone();
         tokio::spawn(async move {
@@ -508,7 +513,7 @@ impl RemoteJob {
         if ended && !job_ended {
             return Ok(None);
         }
-        Ok(Some(Self::session(reader, writer, lease, kept, record.job, shared)))
+        Ok(Some(Self::session(reader, writer, lease, kept, record.job, shared, None)))
     }
 
     /// The job over a connection whose shell holds each stream from its
@@ -520,6 +525,7 @@ impl RemoteJob {
         kept: [u64; 2],
         job: String,
         shared: Shared,
+        mut report_status: Option<ReportStatus>,
     ) -> Self {
         let Shared {
             records,
@@ -548,7 +554,7 @@ impl RemoteJob {
             peers: peers.clone(),
         });
         peers.join(&session);
-        let (output_sender, output) = mpsc::channel(16);
+        let (output_sender, output) = mpsc::channel(OUTPUT_WINDOW);
         let (outliving_sender, outliving) = watch::channel(Vec::new());
         let (exit_sender, exit) = watch::channel(None);
         let credit = Arc::new(Semaphore::new(INPUT_WINDOW));
@@ -624,6 +630,9 @@ impl RemoteJob {
                                     outliving_sender.send_replace(tasks);
                                 }
                                 FromShell::OutputEnd => output_sender = None,
+                                FromShell::Status { status } => {
+                                    if let Some(report) = report_status.take() { report(status); }
+                                }
                                 FromShell::Exit { code, signal, error } => {
                                     session.ended.store(true, Ordering::SeqCst);
                                     exit_sender.send_replace(Some(ProcessExit { code, signal, error }));

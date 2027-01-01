@@ -1,33 +1,19 @@
-//! The runner's end of its pipe connection
-//! (`crates/runner-protocol/src/wire/pipe_connection.rs`): one WebSocket to
-//! the backend whose lanes carry the stream pipes this runner writes, so a
-//! pipe opens with one frame instead of a connection of its own, which
-//! through a proxy and a TLS edge costs two or three round trips.
-//!
-//! The connection opens as the runner's link comes online, or when a pipe
-//! needs it first, and again after it ends. A pipe's first messages follow
-//! its open at once, within the lane's credit; the backend answers a refused
-//! open with the words a refused pipe request has. The connection's end
-//! fails every pipe it carries, as a pipe's own connection lost would.
-//!
-//! ```text
-//!  pipe --> LaneSender --- open, data, close ---> writer --> backend
-//!  pipe <-- LaneReceiver <-- sink, close, refusal --- reader <-- backend
-//!                     credit, from the reader, paces each LaneSender
-//! ```
+//! The runner's pipe connection. A WebSocket carries many independent
+//! lanes. Ordinary stream writers end with the socket. A session end keeps
+//! its handoff and window outside this module and replaces only its lane.
+//! Neither a blocked consumer nor a missing acknowledgment stops the reader.
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use jush_runner_protocol::{
     values::DeviceToken,
-    wire::{self, PIPE_CONNECTION_ROUTE, PIPE_LANE_CREDIT, PipeLaneRefusal, PipeLaneTarget, STREAM_PIPE_MESSAGE_BYTES},
+    wire::{self, PIPE_CONNECTION_ROUTE, PIPE_LANE_CREDIT, PipeLaneRefusal, PipeLaneTarget},
 };
-use jush_shared_lanes::{Assembly, Frame, LANE_PIECE_BYTES, Message as LaneMessage, pieces};
+use jush_shared_lanes::{Assembly, Frame, LANE_PIECE_BYTES, Message as LaneMessage, Schedule, pieces};
 use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_tungstenite::tungstenite::{
@@ -56,17 +42,37 @@ pub(crate) struct Lanes {
 }
 
 struct Connection {
-    writes: mpsc::UnboundedSender<Bytes>,
-    lanes: Mutex<HashMap<u32, LaneEnd>>,
-    /// The number of the next lane, from 1.
-    next: AtomicU32,
+    writes: mpsc::UnboundedSender<Frame>,
+    lanes: Mutex<Open>,
     ended: CancellationToken,
 }
 
-/// What the reader keeps of an open lane.
+#[derive(Default)]
+struct Open {
+    last: u32,
+    lanes: HashMap<u32, LaneEnd>,
+}
+
 struct LaneEnd {
-    heard: mpsc::UnboundedSender<io::Result<Heard>>,
-    credit: Arc<Semaphore>,
+    assembly: Assembly,
+    receiver: Receiver,
+}
+
+enum Receiver {
+    Stream {
+        heard: mpsc::UnboundedSender<io::Result<Heard>>,
+        credit: Arc<Semaphore>,
+    },
+    Session(wire::LaneFeed),
+}
+
+impl LaneEnd {
+    fn fail(self, error: io::Error) {
+        match self.receiver {
+            Receiver::Session(feed) => feed.fail(error),
+            Receiver::Stream { heard, .. } => { let _ = heard.send(Err(error)); }
+        }
+    }
 }
 
 /// What a pipe hears from the backend on its lane.
@@ -102,24 +108,9 @@ impl Lanes {
     /// follow at once.
     pub(crate) async fn open(&self, target: &PipeLaneTarget) -> io::Result<(LaneSender, LaneReceiver)> {
         let connection = self.connection().await?;
-        let lane = connection.next.fetch_add(1, Ordering::Relaxed);
         let (heard, hearing) = mpsc::unbounded_channel();
         let credit = Arc::new(Semaphore::new(usize::from(PIPE_LANE_CREDIT)));
-        connection.lanes.lock().expect("the lanes are whole").insert(
-            lane,
-            LaneEnd {
-                heard,
-                credit: credit.clone(),
-            },
-        );
-        // The reader cancels `ended` before it lets go of the lanes, so a lane
-        // that came after hears it here.
-        if connection.ended.is_cancelled() {
-            connection.lanes.lock().expect("the lanes are whole").remove(&lane);
-            return Err(lost());
-        }
-        let target = Bytes::from(serde_json::to_vec(target).expect("a lane's target serializes"));
-        connection.write(Frame::Open { lane, target })?;
+        let lane = connection.open(|_| Ok((target.clone(), Receiver::Stream { heard, credit: credit.clone() })))?;
         let sender = LaneSender {
             lane,
             connection,
@@ -127,6 +118,24 @@ impl Lanes {
             closed: false,
         };
         Ok((sender, LaneReceiver(hearing)))
+    }
+
+    pub(super) async fn attach(
+        &self,
+        target: impl FnOnce(&wire::LanePort) -> io::Result<wire::Attach>,
+    ) -> io::Result<(Lease, wire::LanePort)> {
+        let connection = self.connection().await?;
+        let mut opened = None;
+        let lane = connection.open(|lane| {
+            let writes = connection.writes.clone();
+            let (feed, port) = wire::LanePort::pair(false, move |message| {
+                pieces(lane, true, message).all(|frame| writes.send(frame).is_ok())
+            });
+            let attach = target(&port)?;
+            opened = Some(port);
+            Ok((PipeLaneTarget::Resume(attach), Receiver::Session(feed)))
+        })?;
+        Ok((Lease { connection, lane }, opened.expect("the lane opened")))
     }
 
     /// Opens the connection in the background unless it is open, so the
@@ -181,7 +190,6 @@ impl Lanes {
         let connection = Arc::new(Connection {
             writes,
             lanes: Mutex::default(),
-            next: AtomicU32::new(1),
             ended: CancellationToken::new(),
         });
         tokio::spawn(write(sink, writing, connection.ended.clone()));
@@ -192,50 +200,98 @@ impl Lanes {
 }
 
 impl Connection {
-    fn write(&self, frame: Frame) -> io::Result<()> {
-        self.writes.send(frame.encode()).map_err(|_| lost())
+    /// Assign the number and queue its open under one lock, so concurrent
+    /// callers cannot put lane 2 on the wire before lane 1.
+    fn open(&self, make: impl FnOnce(u32) -> io::Result<(PipeLaneTarget, Receiver)>) -> io::Result<u32> {
+        let mut open = self.lanes.lock().expect("the lanes are whole");
+        if self.ended.is_cancelled() { return Err(lost()); }
+        let Some(lane) = open.last.checked_add(1) else {
+            self.ended.cancel();
+            return Err(lost());
+        };
+        let (target, receiver) = make(lane)?;
+        let target = Bytes::from(serde_json::to_vec(&target).expect("a lane's target serializes"));
+        self.write(Frame::Open { lane, target })?;
+        open.last = lane;
+        open.lanes.insert(lane, LaneEnd { assembly: Assembly::default(), receiver });
+        Ok(lane)
     }
 
-    /// The lane `lane`, which the backend ends.
+    fn write(&self, frame: Frame) -> io::Result<()> {
+        self.writes.send(frame).map_err(|_| lost())
+    }
+
     fn take(&self, lane: u32) -> Option<LaneEnd> {
-        self.lanes.lock().expect("the lanes are whole").remove(&lane)
+        self.lanes.lock().expect("the lanes are whole").lanes.remove(&lane)
     }
 }
 
-/// Writes the lanes' frames, and a ping after [`wire::PIPE_IDLE`] without
-/// one, which keeps the connection through an edge that ends a silent one.
-async fn write<S>(mut sink: S, mut writing: mpsc::UnboundedReceiver<Bytes>, ended: CancellationToken)
+pub(super) struct Lease {
+    connection: Arc<Connection>,
+    lane: u32,
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.connection.take(self.lane).is_some() {
+            let _ = self.connection.write(Frame::Close { lane: self.lane, code: 1000, reason: String::new() });
+        }
+    }
+}
+
+async fn write<S>(mut sink: S, mut writing: mpsc::UnboundedReceiver<Frame>, ended: CancellationToken)
 where
     S: futures_util::Sink<Message, Error = tungstenite::Error> + Unpin,
 {
-    let mut wrote_at = tokio::time::Instant::now();
+    let mut schedule = Schedule::default();
     loop {
-        let message = tokio::select! {
-            () = ended.cancelled() => break,
-            frame = writing.recv() => match frame {
-                Some(frame) => Message::Binary(frame),
-                None => break,
-            },
-            () = tokio::time::sleep_until(wrote_at + wire::PIPE_IDLE) => Message::Ping(Bytes::new()),
-        };
-        if sink.send(message).await.is_err() {
-            break;
+        for _ in 0..writing.len() {
+            if let Ok(frame) = writing.try_recv() { schedule.push(frame); }
         }
-        wrote_at = tokio::time::Instant::now();
+        let message = match schedule.pop() {
+            Some(frame) => Message::Binary(frame.encode()),
+            None => tokio::select! {
+                () = ended.cancelled() => break,
+                frame = writing.recv() => match frame {
+                    Some(frame) => Message::Binary(frame.encode()),
+                    None => break,
+                },
+                () = tokio::time::sleep(wire::PIPE_IDLE) => Message::Ping(Bytes::new()),
+            },
+        };
+        tokio::select! {
+            () = ended.cancelled() => break,
+            result = tokio::time::timeout(super::PING_ANSWER, sink.send(message)) => {
+                if !matches!(result, Ok(Ok(()))) { break; }
+            }
+        }
     }
     ended.cancel();
 }
 
-/// Reads the backend's frames until the connection ends, then fails every
-/// lane still open.
 async fn read<S>(mut stream: S, connection: Arc<Connection>)
 where
     S: futures_util::Stream<Item = Result<Message, tungstenite::Error>> + Unpin,
 {
-    let mut assembling: HashMap<u32, Assembly> = HashMap::new();
+    let mut challenge = 0u64;
+    let mut waiting = None;
+    let mut due = tokio::time::Instant::now() + super::PING_EVERY;
     loop {
         let message = tokio::select! {
             () = connection.ended.cancelled() => break,
+            () = tokio::time::sleep_until(due) => {
+                if waiting.is_some() { break; }
+                if connection.lanes.lock().expect("the lanes are whole").lanes.is_empty() {
+                    due = tokio::time::Instant::now() + super::PING_EVERY;
+                    continue;
+                }
+                challenge += 1;
+                let nonce = Bytes::from(challenge.to_string());
+                if connection.write(Frame::Connection(nonce.clone())).is_err() { break; }
+                waiting = Some(nonce);
+                due = tokio::time::Instant::now() + super::PING_ANSWER;
+                continue;
+            }
             message = stream.next() => message,
         };
         let frame = match message {
@@ -244,7 +300,13 @@ where
             _ => break,
         };
         match frame {
-            Ok(Frame::Opened { .. } | Frame::Connection(_)) => {}
+            Ok(Frame::Opened { .. }) => {}
+            Ok(Frame::Connection(echo)) => {
+                if waiting.as_ref() == Some(&echo) {
+                    waiting = None;
+                    due = tokio::time::Instant::now() + super::PING_EVERY;
+                }
+            }
             Ok(Frame::Refused { lane, refusal }) => {
                 let refusal = serde_json::from_slice::<PipeLaneRefusal>(&refusal).unwrap_or_else(|error| PipeLaneRefusal {
                     status: 502,
@@ -252,48 +314,53 @@ where
                 });
                 if let Some(end) = connection.take(lane) {
                     let status = reqwest::StatusCode::from_u16(refusal.status).unwrap_or(reqwest::StatusCode::BAD_GATEWAY);
-                    let _ = end.heard.send(Err(refused(status, refusal.message.as_bytes())));
+                    end.fail(refused(status, refusal.message.as_bytes()));
                 }
             }
             Ok(Frame::Data { lane, flags, piece }) => {
-                let message = assembling
-                    .entry(lane)
-                    .or_default()
-                    .take(flags, piece, STREAM_PIPE_MESSAGE_BYTES);
-                match message {
-                    Ok(Some(LaneMessage::Text(text))) => {
-                        let lanes = connection.lanes.lock().expect("the lanes are whole");
-                        if let Some(end) = lanes.get(&lane) {
-                            // A pipe that ended hears nothing more.
-                            let _ = end.heard.send(Ok(Heard::Text(text)));
+                let mut lanes = connection.lanes.lock().expect("the lanes are whole");
+                let Some(end) = lanes.lanes.get_mut(&lane) else { continue };
+                let message = match end.receiver {
+                    Receiver::Session(_) => end.assembly.take_reserved(flags, piece, wire::PIPE_SESSION_MESSAGE_BYTES),
+                    Receiver::Stream { .. } => end.assembly.take(flags, piece, wire::STREAM_PIPE_MESSAGE_BYTES),
+                };
+                match (&end.receiver, message) {
+                    (_, Ok(None)) => {}
+                    (Receiver::Stream { heard, .. }, Ok(Some(LaneMessage::Text(text)))) => {
+                        let _ = heard.send(Ok(Heard::Text(text)));
+                    }
+                    (Receiver::Session(feed), Ok(Some(LaneMessage::Binary(bytes)))) => {
+                        if let Err(error) = feed.push(bytes) { feed.fail(error); }
+                    }
+                    _ => {
+                        if let Some(end) = lanes.lanes.remove(&lane) {
+                            end.fail(io::Error::new(io::ErrorKind::InvalidData, "invalid pipe lane message"));
                         }
                     }
-                    // The backend sends a source no bytes.
-                    Ok(Some(LaneMessage::Binary(_)) | None) => {}
-                    Err(_) => break,
                 }
             }
             Ok(Frame::Close { lane, code, reason }) => {
-                assembling.remove(&lane);
                 if let Some(end) = connection.take(lane) {
-                    let _ = end.heard.send(Ok(Heard::Closed { code, reason }));
+                    match end.receiver {
+                        Receiver::Stream { heard, .. } => { let _ = heard.send(Ok(Heard::Closed { code, reason })); }
+                        Receiver::Session(feed) => {
+                            if code != 1000 { feed.fail(io::Error::other(reason)); }
+                        }
+                    }
                 }
             }
             Ok(Frame::Credit { lane, messages }) => {
                 let lanes = connection.lanes.lock().expect("the lanes are whole");
-                if let Some(end) = lanes.get(&lane) {
-                    end.credit.add_permits(usize::from(messages));
+                if let Some(LaneEnd { receiver: Receiver::Stream { credit, .. }, .. }) = lanes.lanes.get(&lane) {
+                    credit.add_permits(usize::from(messages));
                 }
             }
-            // The backend broke the format: the connection is of no use.
             Ok(Frame::Open { .. }) | Err(_) => break,
         }
     }
     connection.ended.cancel();
-    let lanes = std::mem::take(&mut *connection.lanes.lock().expect("the lanes are whole"));
-    for end in lanes.into_values() {
-        let _ = end.heard.send(Err(lost()));
-    }
+    let lanes = std::mem::take(&mut connection.lanes.lock().expect("the lanes are whole").lanes);
+    for end in lanes.into_values() { end.fail(lost()); }
 }
 
 /// What a pipe sends on its lane, as the lane's credit lets it.

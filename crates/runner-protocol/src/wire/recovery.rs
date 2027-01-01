@@ -14,6 +14,7 @@ pub struct Recovery(watch::Sender<State>);
 enum State {
     Attached,
     Detached(Instant),
+    Paused(Option<std::time::Duration>),
     Expired,
 }
 
@@ -24,12 +25,53 @@ impl Default for Recovery {
 }
 
 impl Recovery {
+    pub fn same(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+
+    pub fn online(&self) -> bool {
+        matches!(*self.0.borrow(), State::Attached | State::Paused(None))
+    }
+
+    pub async fn until_online(&self) {
+        let mut changes = self.0.subscribe();
+        let _ = changes.wait_for(|state| matches!(state, State::Attached | State::Paused(None))).await;
+    }
+
+    /// Subscribe *before* handing out a lane. Even a complete disconnect
+    /// and reconnect between polls invalidates the preceding transport.
+    pub fn connection(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let mut changes = self.0.subscribe();
+        if !matches!(*changes.borrow_and_update(), State::Attached | State::Paused(None)) {
+            return None;
+        }
+        Some(async move { let _ = changes.changed().await; })
+    }
+
+    /// A deliberate checkpoint can freeze a running machine. Exclude
+    /// just that interval, even if the lane was already disconnected.
+    pub fn pause(&self, paused: bool) {
+        self.0.send_if_modified(|state| {
+            let now = Instant::now();
+            *state = match (paused, *state) {
+                (true, State::Attached) => State::Paused(None),
+                (true, State::Detached(until)) if until > now => State::Paused(Some(until - now)),
+                (true, State::Detached(_)) => State::Expired,
+                (false, State::Paused(None)) => State::Attached,
+                (false, State::Paused(Some(remaining))) => State::Detached(now + remaining),
+                _ => return false,
+            };
+            true
+        });
+    }
+
     pub fn lost(&self) {
         self.0.send_if_modified(|state| {
-            if !matches!(state, State::Attached) {
-                return false;
-            }
-            *state = State::Detached(Instant::now() + super::RECONNECT_FOR);
+            *state = match *state {
+                State::Attached => State::Detached(Instant::now() + super::RECONNECT_FOR),
+                State::Paused(None) => State::Paused(Some(super::RECONNECT_FOR)),
+                _ => return false,
+            };
             true
         });
     }
@@ -37,11 +79,15 @@ impl Recovery {
     /// Never let a late hello win against an expiry whose task hasn't run.
     pub fn joined(&self) -> bool {
         self.0.send_if_modified(|state| {
-            let State::Detached(until) = *state else { return false };
-            *state = if until > Instant::now() { State::Attached } else { State::Expired };
+            *state = match *state {
+                State::Detached(until) if until > Instant::now() => State::Attached,
+                State::Detached(_) => State::Expired,
+                State::Paused(Some(_)) => State::Paused(None),
+                _ => return false,
+            };
             true
         });
-        matches!(*self.0.borrow(), State::Attached)
+        matches!(*self.0.borrow(), State::Attached | State::Paused(None))
     }
 
     pub async fn expired(&self) {
@@ -49,7 +95,7 @@ impl Recovery {
         loop {
             let state = *changes.borrow_and_update();
             match state {
-                State::Attached => { let _ = changes.changed().await; }
+                State::Attached | State::Paused(_) => { let _ = changes.changed().await; }
                 State::Detached(until) => tokio::select! {
                     _ = changes.changed() => {}
                     () = tokio::time::sleep_until(until) => {

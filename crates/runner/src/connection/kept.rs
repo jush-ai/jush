@@ -153,6 +153,10 @@ impl Kept {
         }
     }
 
+    pub fn has_transfers(&self, registered: &Registered) -> bool {
+        registered.pipes.has_session_pipes() || self.files.as_ref().is_some_and(FileTransfers::active)
+    }
+
     /// The jobs as a hello lists them.
     pub fn hello_jobs(&self) -> Vec<wire::KeptJob> {
         self.directories.kept(&self.jobs.running_jobs())
