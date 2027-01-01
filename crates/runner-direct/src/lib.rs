@@ -50,6 +50,11 @@
 //! A data channel listens on nothing until the backend introduces a page, needs
 //! no certificate and reaches a machine on the local network too.
 //!
+//! The files peer can lend its selected private socket address to a temporary
+//! HTTP listener (`local`). A large picture's checked bytes can travel there
+//! as ciphertext. Only the data channel grants a window and carries its key.
+//! Changing the ICE route or dropping the peer ends the listener and its grants.
+//!
 //! Each side learns its public address from a STUN server, which sees that the
 //! browser and the device asked and carries none of their traffic. This does
 //! not work where both networks map each connection to a new address (symmetric
@@ -108,6 +113,7 @@ mod ending;
 mod fine_timers;
 mod forward;
 mod gathering;
+mod local;
 pub mod measure;
 mod operation;
 mod page_peer;

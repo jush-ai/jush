@@ -31,7 +31,13 @@ use crate::{files::open_range, fs::check_cancelled};
 type DigestBytes = [u8; 32];
 const INDEX_BYTES: usize = UPLOAD_CHUNK_BYTES as usize;
 const MAX_BLOCKS: usize = INDEX_BYTES / size_of::<DigestBytes>();
-type Blocks = Arc<[DigestBytes]>;
+/// Remember the type from the pass that hashed the first block. A later
+/// window can't tell a picture from a movie by its bytes or file name.
+#[derive(Clone)]
+pub(crate) struct Blocks {
+    hashes: Arc<[DigestBytes]>,
+    image: bool,
+}
 
 #[derive(Default)]
 struct Index {
@@ -55,11 +61,11 @@ impl Index {
         if self.get(blob).is_some() {
             return;
         }
-        while self.blocks + blocks.len() > MAX_BLOCKS {
+        while self.blocks + blocks.hashes.len() > MAX_BLOCKS {
             let Some((_, gone)) = self.entries.pop_front() else { return };
-            self.blocks -= gone.len();
+            self.blocks -= gone.hashes.len();
         }
-        self.blocks += blocks.len();
+        self.blocks += blocks.hashes.len();
         self.entries.push_back((blob.clone(), blocks));
     }
 }
@@ -83,12 +89,16 @@ fn scan(
     let mut index = (size > UPLOAD_CHUNK_BYTES && size.div_ceil(BLOCK) <= MAX_BLOCKS as u64).then(Vec::new);
     let mut buffer = vec![0; size.min(BLOCK) as usize];
     let mut at = 0;
+    let mut image = false;
     while at < size {
         check_cancelled(cancel)?;
         let bytes = &mut buffer[..(size - at).min(BLOCK) as usize];
         file.read_exact(bytes)?;
         whole.update(&*bytes);
         let block = index.as_mut().map(|blocks| {
+            if at == 0 {
+                image = sniff_media_type(bytes).is_some_and(|kind| kind.starts_with("image/"));
+            }
             let hash = DigestBytes::from(Sha256::digest(&*bytes));
             blocks.push(hash);
             hash
@@ -105,7 +115,7 @@ fn scan(
     }
     let blob = BlobRef::try_from(format!("{:x}", whole.finalize())).map_err(io::Error::other)?;
     let blocks = index.map(|index| {
-        let blocks = Blocks::from(index);
+        let blocks = Blocks { hashes: index.into(), image };
         INDEX.lock().unwrap_or_else(PoisonError::into_inner).keep(&blob, blocks.clone());
         blocks
     });
@@ -210,7 +220,7 @@ impl CopyReader {
         for (i, bytes) in data.chunks_mut(BLOCK as usize).enumerate() {
             check_cancelled(&self.cancel)?;
             self.file.read_exact(bytes)?;
-            let expected = blocks.get((start / BLOCK) as usize + i).ok_or_else(unavailable)?;
+            let expected = blocks.hashes.get((start / BLOCK) as usize + i).ok_or_else(unavailable)?;
             if DigestBytes::from(Sha256::digest(&*bytes)) != *expected {
                 return Err(unavailable());
             }
@@ -285,7 +295,7 @@ impl AsRef<[u8]> for Delivery {
 
 /// Finish checking a window before the channel acknowledges it. A failed
 /// check can still fall back to storage without exposing a partial answer.
-pub async fn read(copy: BlobCopy, cancel: CancellationToken) -> io::Result<(BlobOpened, Bytes)> {
+pub async fn read(copy: BlobCopy, cancel: CancellationToken) -> io::Result<(BlobOpened, Bytes, bool)> {
     let permit = Arc::new(PERMITS.clone().acquire_owned().await.map_err(io::Error::other)?);
     let path = Path::new(&copy.path);
     let size = copy.size;
@@ -302,9 +312,12 @@ pub async fn read(copy: BlobCopy, cancel: CancellationToken) -> io::Result<(Blob
     }
     let file = file.into_std().await;
     let working = permit.clone();
-    let prepared = tokio::task::spawn_blocking(move || {
+    let (prepared, large_picture) = tokio::task::spawn_blocking(move || {
         let _working = working;
-        CopyReader::at(file, 0, size, &copy.blob, cancel)?.prepare(copy.read)
+        let reader = CopyReader::at(file, 0, size, &copy.blob, cancel)?;
+        let large_picture = matches!(copy.read, BlobRead::Original { .. })
+            && matches!(&reader.content, Content::Indexed(blocks) if blocks.image);
+        reader.prepare(copy.read).map(|prepared| (prepared, large_picture))
     }).await.map_err(io::Error::other)??;
     let preview = match prepared {
         Prepared::Ready(preview) => preview,
@@ -318,6 +331,6 @@ pub async fn read(copy: BlobCopy, cancel: CancellationToken) -> io::Result<(Blob
             recordings::generate(program, staged, preset, permit.clone()).await?.ok_or_else(unavailable)?
         }
     };
-    let opened = BlobOpened { length: preview.bytes.len() as u64, source_size: preview.source_size };
-    Ok((opened, Bytes::from_owner(Delivery { bytes: preview.bytes, _permit: permit })))
+    let opened = BlobOpened { length: preview.bytes.len() as u64, source_size: preview.source_size, delivery: None };
+    Ok((opened, Bytes::from_owner(Delivery { bytes: preview.bytes, _permit: permit }), large_picture))
 }

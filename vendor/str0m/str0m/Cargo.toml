@@ -188,5 +188,6 @@ maintainer = "jush-runner-direct"
 patches = [
     "RtcConfig takes the SCTP association's retransmission timeouts and a floor for its congestion window (set_sctp_rto, set_sctp_congestion_window_floor), passed to sctp-proto's TransportConfig, so a live view's peer runs without SCTP's congestion window (upstream through 0.26.0 sets only the message size)",
     "sctp-proto 0.11, the version the runner links, in place of 0.10: its Endpoint::connect takes the time, which init passes",
+    "Rtc::selected_pair reads ICE's current nomination without enabling periodic statistics or mistaking a connectivity check for a route (upstream through 0.26.0 exposes the addresses only in a later stats snapshot)",
     "The release's tests, examples, CI files, editor settings, logo, README template and the test certificate and its scripts are left out",
 ]

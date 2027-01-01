@@ -14,9 +14,14 @@ type PrepareFrame = (url: string, downloadName: string | null) => Promise<FileFr
 let prepareFrame: PrepareFrame | undefined
 let browserAddress = (url: string): string => url
 
-/** A host can give its worker the initiating page of a download or PDF. */
-export function configureFileFrames(prepare: PrepareFrame): void {
+/** A deliberate request for a picture's original pixels, not a preview,
+ * an automatic fallback or a retry. The host can mark that one fetch. */
+export let requestOriginal = (url: string, signal?: AbortSignal) => fetch(url, { signal })
+
+/** A host can identify the page that asked for a download, PDF or picture. */
+export function configureFileRequests(prepare: PrepareFrame, original: typeof requestOriginal): void {
   prepareFrame = prepare
+  requestOriginal = original
 }
 
 export async function pdfAddress(url: string): Promise<string> {

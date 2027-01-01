@@ -3,7 +3,17 @@
  * it can match once. With no acknowledgment, use the ordinary link. */
 import { TRANSFER_IDLE_MS } from '@jush-ai/protocol'
 import type { FileFrame } from '@jush-ai/web-ui/files/download'
-import { fileFrame, gitRoute, rawRoute } from '../direct/routes'
+import { blobRoute, fileFrame, gitRoute, PICTURE_ACTION, rawRoute } from '../direct/routes'
+
+/** Scope the gesture to this request. A simultaneous read of the same URL
+ * must not inherit it. Never set a header on a share or another origin. */
+export function requestOriginal(href: string, signal?: AbortSignal): Promise<Response> {
+  const url = new URL(href, location.href)
+  if (navigator.serviceWorker?.controller && window.top === window && url.origin === location.origin
+    && blobRoute(url.pathname) && !url.searchParams.has('thumb'))
+    return fetch(url, { signal, headers: { [PICTURE_ACTION]: '1' } })
+  return fetch(href, { signal })
+}
 
 // Leave time for a link click within the press on an older worker that
 // doesn't recognize the request. No peer or network round trip is needed.

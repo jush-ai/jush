@@ -393,6 +393,8 @@ pub fn module(header: &str) -> String {
         0,
     );
     writeln!(source, "export const DIRECT_PROBE_LABEL = {:?}", direct::PROBE_LABEL).expect("writing to a string");
+    writeln!(source, "export const BLOB_CHECK = {:?}", direct::BLOB_CHECK).expect("writing to a string");
+    writeln!(source, "export const BLOB_SEALED = {:?}", direct::BLOB_SEALED).expect("writing to a string");
 
     source.push('\n');
     push_doc(&mut source, Some("The path of the debug links under `/api`."), 0);

@@ -115,6 +115,7 @@ export async function openOn<T>(
   answer: z.ZodType<T>,
   ordered = true,
   signal?: AbortSignal,
+  protocol?: string,
 ): Promise<OperationChannel<T>> {
   if (!route.current())
     throw new DOMException('The device changed.', 'AbortError')
@@ -122,7 +123,7 @@ export async function openOn<T>(
   const stop = watch(route.current, () => binding.abort(), { flush: 'sync' })
   const ended = signal ? AbortSignal.any([signal, binding.signal]) : binding.signal
   try {
-    const channel = await peer.open(header, answer, ordered, ended)
+    const channel = await peer.open(header, answer, ordered, ended, protocol)
     if (ended.aborted) {
       channel.close()
       ended.throwIfAborted()
@@ -148,7 +149,9 @@ export interface DirectPeer {
    * says otherwise. Aborting `signal` while the channel opens closes it
    * and rejects with the signal's reason.
    */
-  open<T>(header: ChannelHeader, answer: z.ZodType<T>, ordered?: boolean, signal?: AbortSignal): Promise<OperationChannel<T>>
+  open<T>(header: ChannelHeader, answer: z.ZodType<T>, ordered?: boolean, signal?: AbortSignal, protocol?: string): Promise<OperationChannel<T>>
+  /** The live nomination, not the pair seen when the connection opened. */
+  readonly ice: RTCIceTransport | null
   /** What the attempt that made the peer saw. */
   readonly attempt: DirectAttempt
   /** Sends probe `id` on the probe channel, unordered and never retransmitted; one that cannot go now is lost. */
@@ -319,7 +322,8 @@ export async function connectPeer(options: PeerOptions): Promise<DirectPeer> {
       listener(id)
   })
   return {
-    open: (header, answer, ordered, signal) => channels.open(header, answer, ordered, signal),
+    open: (header, answer, ordered, signal, protocol) => channels.open(header, answer, ordered, signal, protocol),
+    get ice() { return connection.sctp?.transport.iceTransport ?? null },
     attempt,
     probe: (id) => {
       if (probes?.readyState === 'open')
@@ -365,7 +369,7 @@ export class PeerChannels {
   }
 
   /** Opens an operation's channel, as `openOperation`; the first `video` is the one the peer made. */
-  open<T>(header: ChannelHeader, answer: z.ZodType<T>, ordered?: boolean, signal?: AbortSignal): Promise<OperationChannel<T>> {
+  open<T>(header: ChannelHeader, answer: z.ZodType<T>, ordered?: boolean, signal?: AbortSignal, protocol?: string): Promise<OperationChannel<T>> {
     const video = this.video
     if (header.op === 'video' && video) {
       this.video = null
@@ -374,7 +378,7 @@ export class PeerChannels {
       // for `signal` to cancel; the view closes it as its own.
       return video.then((channel) => ({ ...channel, answer: async () => answer.parse(await channel.answer()) }))
     }
-    return openOperation(this.connection, header, answer, ordered, signal)
+    return openOperation(this.connection, header, answer, ordered, signal, protocol)
   }
 }
 
@@ -572,13 +576,14 @@ export async function openOperation<T>(
   answerSchema: z.ZodType<T>,
   ordered = true,
   signal?: AbortSignal,
+  protocol?: string,
 ): Promise<OperationChannel<T>> {
   try {
-    return await openChannel(connection, header, answerSchema, ordered, signal)
+    return await openChannel(connection, header, answerSchema, ordered, signal, protocol)
   } catch (error) {
     if (!(error instanceof ChannelNeverOpened))
       throw error
-    return openChannel(connection, header, answerSchema, ordered, signal)
+    return openChannel(connection, header, answerSchema, ordered, signal, protocol)
   }
 }
 
@@ -588,10 +593,11 @@ async function openChannel<T>(
   answerSchema: z.ZodType<T>,
   ordered: boolean,
   signal?: AbortSignal,
+  protocol?: string,
 ): Promise<OperationChannel<T>> {
   let channel: OperationDataChannel
   try {
-    channel = connection.createDataChannel(header.op, { ordered })
+    channel = connection.createDataChannel(header.op, { ordered, protocol })
   } catch (error) {
     throw new ChannelFailed(error instanceof Error ? error.message : String(error))
   }

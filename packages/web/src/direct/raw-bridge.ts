@@ -9,6 +9,7 @@ import { directRouteOn, type DirectRoute } from '.'
 import { blobRoute, gitRoute, rawRoute } from './routes'
 import { directBody } from './operations'
 import { blobWindow, copyPeers } from './blobs'
+import { PictureRead } from './local'
 import { ChannelFailed, failureReason, openOn, type DirectPeer, type OperationChannel } from './peer'
 import { contentHeaders, rangeAnswer, rangeBytes, rangeHeaders, rangeStatus, rawAnswer, rawFileHeaders, type RawRequest } from './raw'
 import type { RelayReason } from './traffic'
@@ -20,6 +21,7 @@ const requestSchema = z.object({
   ifNoneMatch: z.string().nullable(),
   transfer: z.literal(true),
   cachedWindows: z.boolean().optional(),
+  windows: z.object({ action: z.boolean(), end: z.int().positive().optional() }).optional(),
   head: z.boolean().optional(),
   device: z.string().optional(),
   resume: z.object({ device: z.string(), proof: readProofSchema }).optional(),
@@ -37,7 +39,7 @@ function numberOf(peer: DirectPeer): number {
 
 /** A one-shot offer, not repeated polling of the page by a slow reader.
  * The lease also reclaims the watch if the worker disappears. */
-function offer(url: URL, device: string | undefined, after: string | undefined, port: MessagePort): void {
+function offer(url: URL, device: string | undefined, after: string | null | undefined, port: MessagePort): void {
   const blob = blobRoute(url.pathname)
   const target = rawRoute(url.pathname)
   const ready = () => {
@@ -56,17 +58,19 @@ function offer(url: URL, device: string | undefined, after: string | undefined, 
     port.postMessage({ type: 'expired' })
     close()
   }, TRANSFER_IDLE_MS)
-  const publish = (value: string) => {
+  const publish = (value: string, changed: boolean) => {
     if (!value) {
       after = undefined
     } else if (value !== after) {
-      port.postMessage({ type: 'ready', peers: value })
+      port.postMessage({ type: 'ready', peers: value, changed })
       close()
     }
   }
-  const stop = watch(ready, publish)
+  const stop = watch(ready, (value) => publish(value, true))
   port.onmessage = close
-  publish(ready())
+  // A stalled read needs a change, not the current choice again.
+  if (after !== null)
+    publish(ready(), false)
 }
 
 /** Answers only the worker that controls this signed-in page. Older
@@ -105,22 +109,54 @@ async function serve(url: URL, request: RequestOfPage, port: MessagePort): Promi
     port.close()
   }
   if (blobRoute(url.pathname)) {
-    let why: RelayReason = 'no_copy'
-    try {
-      const answer = await blobWindow(url, request.range, signal, progress, (reason) => { why = reason })
-      if (!answer)
-        return network(why)
-      // Older workers treat a cache hit as the end of the response. They
-      // can consume partial hits as ordinary direct windows.
-      if (!request.cachedWindows && answer.bytes.length < Number(answer.headers['content-length']))
-        answer.cached = false
-      if (!signal.aborted)
-        port.postMessage({ type: 'window', ...answer }, [answer.bytes.buffer])
+    const windows = request.windows && new PictureRead(request.windows.action, request.windows.end)
+    let idle: ReturnType<typeof setTimeout> | undefined
+    signal.addEventListener('abort', () => {
+      clearTimeout(idle)
+      windows?.close()
       port.close()
-    } catch (error) {
-      network(failureReason(error))
+    }, { once: true })
+    const pull = async (range: string | null) => {
+      clearTimeout(idle)
+      idle = undefined
+      port.onmessage = () => reading.abort()
+      let why: RelayReason = 'no_copy'
+      try {
+        const answer = await blobWindow(url, range, signal, progress, (reason) => { why = reason }, windows)
+        if (signal.aborted)
+          return
+        if (!answer)
+          return port.postMessage({ type: 'network', reason: why })
+        // Older workers treat a cache hit as the end of the response. They
+        // can consume partial hits as ordinary direct windows.
+        if (!request.cachedWindows && answer.bytes.length < Number(answer.headers['content-length']))
+          answer.cached = false
+        const { next, ...part } = answer
+        port.postMessage({ type: 'window', ...part, more: !!next }, [answer.bytes.buffer])
+        if (!next)
+          return
+        // Only the gap between pulls is idle. A progressing window can
+        // take longer than the lease, and a worker can go away altogether.
+        idle = setTimeout(() => {
+          port.postMessage({ type: 'failed', reason: 'stalled' })
+          reading.abort()
+        }, TRANSFER_IDLE_MS)
+        port.onmessage = ({ data }) => {
+          if (data?.type === 'pull' && data.range === next)
+            return void pull(next)
+          if (data?.type !== 'cancel')
+            port.postMessage({ type: 'failed', reason: 'failed' })
+          reading.abort()
+        }
+      } catch (error) {
+        if (!signal.aborted)
+          port.postMessage({ type: 'network', reason: failureReason(error) })
+      } finally {
+        if (idle === undefined)
+          reading.abort()
+      }
     }
-    return
+    return pull(request.range)
   }
   const git = gitRoute(url.pathname)
   const target = git ? { conversation: git, device: null } : rawRoute(url.pathname)

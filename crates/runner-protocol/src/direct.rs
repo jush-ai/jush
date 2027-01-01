@@ -665,8 +665,31 @@ pub enum BlobRead {
     },
 }
 
-/// The byte count before the binary messages. A poster also names its
-/// source's dimensions after rotation, as the server's header does.
+/// The data channel's subprotocol opts into a local check or a sealed
+/// window. An older runner still understands the unmodified blob request.
+pub const BLOB_CHECK: &str = "jush.blob.check.v1";
+pub const BLOB_SEALED: &str = "jush.blob.v1";
+
+/// Only the authenticated channel carries these values. `binding` confirms
+/// the runner's ICE address and the browser's UDP port, not a URL to follow.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BlobDelivery {
+    /// The bytes still follow on this channel. The GET has an empty body.
+    Check { binding: String, ticket: String },
+    /// The GET carries one checked window and its GCM tag. Key and nonce
+    /// are standard Base64, fresh for this window.
+    Sealed { binding: String, ticket: String, key: String, nonce: String },
+}
+
+impl std::fmt::Debug for BlobDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Check { .. } => "Check", Self::Sealed { .. } => "Sealed" })
+    }
+}
+
+/// The plaintext byte count. A poster also names its source's dimensions
+/// after rotation, as the server's header does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -675,6 +698,8 @@ pub struct BlobOpened {
     pub length: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<BlobDelivery>,
 }
 
 /// The page's last message on a `write` or `control` channel: the bytes are complete.
@@ -804,6 +829,9 @@ pub enum ChannelErrorCode {
     /// No control has run. Ask the ordinary route, which can give the
     /// reason for refusal or serve a binding unavailable to this peer.
     ControlUnavailable,
+    /// A sealed window couldn't be prepared. Don't send ordinary bytes
+    /// until the consumer has actually asked for that range.
+    LocalUnavailable,
     StreamFailed,
     InvalidMessage,
     /// The answer is larger than one message on the channel carries; the

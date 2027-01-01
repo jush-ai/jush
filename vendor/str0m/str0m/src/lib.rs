@@ -1365,6 +1365,12 @@ impl Rtc {
         self.state = RtcState::Closed;
     }
 
+    /// The nominated transport and its actual local and remote sockets.
+    /// A connectivity check can use other addresses, even after nomination.
+    pub fn selected_pair(&self) -> Option<(net::Protocol, SocketAddr, SocketAddr)> {
+        self.send_addr.as_ref().map(|s| (s.proto, s.source, s.destination))
+    }
+
     /// Add a local ICE candidate. Local candidates are socket addresses the `Rtc` instance
     /// use for communicating with the peer.
     ///

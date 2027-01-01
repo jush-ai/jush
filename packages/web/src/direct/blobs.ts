@@ -19,6 +19,7 @@ import { ChannelFailed, failureReason, openOn, type DirectPeer } from './peer'
 import type { RelayReason } from './traffic'
 import { mediaHeaders, rangeAnswer, rangeBytes, rangeHeaders, rangeStatus } from './raw'
 import { blobRoute } from './routes'
+import { PictureRead } from './local'
 
 interface Candidate {
   source: AttachmentSourceDto
@@ -142,10 +143,34 @@ export function copyPeers(blob: string): Set<DirectPeer> {
   return new Set(snapshot ? Array.from(candidates(snapshot, null), ({ peer }) => peer) : [])
 }
 
-async function readCopy(snapshot: Snapshot, candidate: Candidate, read: BlobRead, signal: AbortSignal, progress?: () => void): Promise<Held> {
+/** Only a full cache hit can replace a worker pull. */
+function pictureWindow(session: object, blob: string, offset: number, length: number): Held | undefined {
+  const picture = lastPicture.get(session)
+  if (picture?.blob !== blob)
+    return
+  const start = offset - offset % UPLOAD_CHUNK_BYTES
+  const held = picture.windows.get(start)
+  if (held && offset - start + Math.min(length, UPLOAD_CHUNK_BYTES) <= held.bytes.length)
+    return held
+}
+
+async function readCopy(
+  snapshot: Snapshot, candidate: Candidate, read: BlobRead, signal: AbortSignal, progress: (() => void) | undefined,
+  picture: PictureRead | undefined, session: object, end: number,
+): Promise<Held> {
   const { source, route, peer } = candidate
   const { blob, size } = snapshot
   const copy = { path: source.path, blob, size, read }
+  if (read.kind === 'original' && size > UPLOAD_CHUNK_BYTES && snapshot.image) {
+    const local = picture ?? new PictureRead(false)
+    const bytes = await local.read({ peer, route, copy: { ...copy, read } }, signal, progress, end,
+      (next) => !!pictureWindow(session, blob, next.offset, next.length), !!picture)
+    signal.throwIfAborted()
+    if (!route.current() || route.device.current() !== peer)
+      throw new DOMException('The device changed.', 'AbortError')
+    if (bytes)
+      return { bytes }
+  }
   const channel = await openOn(peer, route, { op: 'blob', ...route.scope, copy }, blobOpenedSchema, true, signal)
   try {
     const opened = await channel.answer()
@@ -191,10 +216,12 @@ export interface BlobWindow {
   headers: Record<string, string>
   bytes: Uint8Array<ArrayBuffer>
   cached: boolean
+  next?: string
 }
 
 export async function blobWindow(
   url: URL, range: string | null, signal: AbortSignal, progress?: () => void, reason?: (why: RelayReason) => void,
+  windows?: PictureRead,
 ): Promise<BlobWindow | null> {
   const blob = blobRoute(url.pathname)
   const preset = presetOf(url)
@@ -216,10 +243,10 @@ export async function blobWindow(
     if (!part)
       return null
     offset = part.offset - part.offset % UPLOAD_CHUNK_BYTES
-    const held = picture.windows.get(offset)
-    if (held && part.offset - offset + Math.min(part.length, UPLOAD_CHUNK_BYTES) <= held.bytes.length)
-      value = held
+    value = pictureWindow(session, blob, part.offset, part.length)
   }
+  if (value)
+    windows?.close()
   const cached = !!value
   let retain = cached
   if (!value) {
@@ -235,12 +262,22 @@ export async function blobWindow(
     const read: BlobRead = preset ? { kind: 'preview', preset } : {
       kind: 'original', offset, length: whole ? size : Math.min(UPLOAD_CHUNK_BYTES, part!.length),
     }
+    // A stale first path needn't displace a window already prepared on
+    // another copy. Reorder only the live snapshot, never skip admission.
+    const preferred = windows?.preferred
+    if (preferred) {
+      const index = snapshot.paths.findIndex(({ device, path }) =>
+        device === preferred.route.deviceId && path === preferred.copy.path)
+      if (index > 0)
+        snapshot.paths.unshift(...snapshot.paths.splice(index, 1))
+    }
     for (const candidate of candidates(snapshot, preset, reason)) {
       signal.throwIfAborted()
       try {
-        value = await readCopy(snapshot, candidate, read, signal, progress)
+        value = await readCopy(snapshot, candidate, read, signal, progress, windows, session, part ? part.offset + part.length : size)
         break
       } catch (error) {
+        windows?.close()
         signal.throwIfAborted()
         reason?.(failureReason(error))
         if (error instanceof ChannelFailed)
@@ -280,5 +317,6 @@ export async function blobWindow(
   // Transferring the buffer detaches it. Keep the checked bytes on the page.
   const start = wanted.offset - offset
   const bytes = retain ? value.bytes.slice(start, start + wanted.length) : value.bytes
-  return { status: rangeStatus(part), headers, bytes, cached }
+  const next = windows?.nextRange(wanted.offset + bytes.length)
+  return { status: rangeStatus(part), headers, bytes, cached, next }
 }

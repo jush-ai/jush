@@ -268,6 +268,8 @@ pub async fn serve(
     let controls = Controls::default();
     let uploads = jush_runner_device::files::DirectUploads::default();
     let operations = DeviceOperations {
+        page_origin: registered.backend.origin().ok().filter(|url| url.scheme() == "https")
+            .map(|url| url.origin().ascii_serialization()),
         link: kept.link.clone(),
         controls: controls.clone(),
         uploads: uploads.clone(),

@@ -184,6 +184,7 @@ impl PagePeer {
         let mut served = Served {
             channels: HashMap::new(),
             probes: HashSet::new(),
+            local: crate::local::Local::default(),
             tasks: JoinSet::new(),
             operations,
             introduction,
@@ -364,6 +365,7 @@ struct Served {
     channels: HashMap<ChannelId, Channel>,
     /// The probe channels, which echo what they carry.
     probes: HashSet<ChannelId>,
+    local: crate::local::Local,
     /// Each channel's work, which aborts with the peer.
     tasks: JoinSet<()>,
     operations: Arc<dyn Operations>,
@@ -389,7 +391,9 @@ impl Served {
             if !rtc.is_alive() {
                 return Ok(None);
             }
-            match rtc.poll_output()? {
+            let output = rtc.poll_output()?;
+            self.local.follow(rtc);
+            match output {
                 RtcOutput::Timeout(timeout) => return Ok(Some(timeout)),
                 RtcOutput::Transmit(transmit) => {
                     let socket = sockets
@@ -445,7 +449,7 @@ impl Served {
                     let _ = probe.write(data.binary, &data.data);
                 }
             }
-            Event::ChannelData(data) => self.data(data),
+            Event::ChannelData(data) => self.data(rtc, data),
             // The other side closed it: its work ends.
             Event::ChannelClose(id) => {
                 self.channels.remove(&id);
@@ -459,7 +463,7 @@ impl Served {
     }
 
     /// One message of the other side's on a channel.
-    fn data(&mut self, data: ChannelData) {
+    fn data(&mut self, rtc: &mut Rtc, data: ChannelData) {
         let Some(channel) = self.channels.get_mut(&data.id) else {
             return;
         };
@@ -541,6 +545,17 @@ impl Served {
             _ => Kind::Request,
         };
         let credit = matches!(header, ChannelHeader::Read { credit: true, .. });
+        let local = if matches!(header, ChannelHeader::Blob { .. }) {
+            match self.local.offer(rtc, data.id, self.operations.page_origin()) {
+                Ok(offer) => offer,
+                Err(error) => {
+                    *channel = Channel::closing(refusal(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         self.tasks.spawn(operation::run(
             self.operations.clone(),
             self.introduction.clone(),
@@ -548,6 +563,7 @@ impl Served {
             inputs,
             outputs,
             video,
+            local,
             cancel,
         ));
         channel.run(kind, input, output, credit);

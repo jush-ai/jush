@@ -64,6 +64,7 @@ const STREAM_OUTPUT: usize = 4;
 /// its peers' channels carry out. `Send` and `Sync`: the peers run on a
 /// thread of their own.
 pub struct DeviceOperations {
+    pub page_origin: Option<String>,
     pub link: crate::connection::LinkState,
     pub home: String,
     pub watches: Watches,
@@ -210,6 +211,10 @@ impl DeviceOperations {
 }
 
 impl Operations for DeviceOperations {
+    fn page_origin(&self) -> Option<&str> {
+        self.page_origin.as_deref()
+    }
+
     fn at_place(&self, place: &str) -> Option<String> {
         crate::PLATFORM.paths().at_place(place)
     }
@@ -256,7 +261,7 @@ impl Operations for DeviceOperations {
         })
     }
 
-    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)> {
+    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes, bool)> {
         let cancel = self.closed.child_token();
         let guard = cancel.clone().drop_guard();
         // Keep digest checks and decoders off the thread driving the peers.

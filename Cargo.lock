@@ -6585,9 +6585,13 @@ name = "jush-runner-direct"
 version = "0.1.65"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "garde",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "if-addrs",
  "jush-live-view-protocol",
  "jush-runner-protocol",

@@ -272,6 +272,7 @@ function onWheel(event: WheelEvent): void {
   event.preventDefault()
   actualAt.value = null
   view.value = zoomAbout(shown, wheelScale(shown.scale, wheelPixels(event), event.ctrlKey), framePoint(event), size, now)
+  picture.zoom(event)
 }
 
 /** Ends the press under way early, as its release would. */
@@ -355,6 +356,7 @@ function onPress(event: PointerEvent): void {
       else {
         actualAt.value = isFitted(current, pixels, room.value) ? at : null
         view.value = toggledView(current, at, pixels, room.value)
+        picture.zoom(event)
       }
     },
   })
@@ -390,6 +392,7 @@ function onTouchMove(event: TouchEvent): void {
   // The picture grows about the fingers' midpoint and follows it as it moves.
   const zoomed = zoomAbout(shown, shown.scale * (next.distance / pinch.distance), next.at, size, now)
   view.value = pannedView(zoomed, next.at.x - pinch.at.x, next.at.y - pinch.at.y, size, now)
+  picture.zoom(event)
   pinch = next
 }
 

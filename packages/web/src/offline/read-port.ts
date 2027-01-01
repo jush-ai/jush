@@ -29,7 +29,7 @@ const head = z.object({
 const first = z.discriminatedUnion('type', [
   z.object({ type: z.literal('network'), reason: relayReason.optional(), device: z.string().optional() }),
   head.extend({ type: z.literal('answer'), body: z.boolean() }),
-  head.extend({ type: z.literal('window'), bytes: z.instanceof(Uint8Array), cached: z.boolean() }),
+  head.extend({ type: z.literal('window'), bytes: z.instanceof(Uint8Array), cached: z.boolean(), more: z.boolean().optional() }),
 ])
 
 export interface Answer {
@@ -80,6 +80,8 @@ class Port {
 
   private cancel = () => this.close('failed')
 
+  get closed(): boolean { return !!this.ended }
+
   close(reason: RelayReason = 'none'): void {
     if (this.ended)
       return
@@ -92,27 +94,43 @@ class Port {
     this.waiting = undefined
   }
 
-  next(pull = false, limit = DIRECT_CONNECT_MS): Promise<unknown> {
+  next(pull: boolean | string = false, limit = DIRECT_CONNECT_MS): Promise<unknown> {
     if (this.ended)
       return Promise.reject(this.ended)
     this.limit = limit
     this.reset(limit)
     this.waiting = Promise.withResolvers()
     if (pull)
-      this.port.postMessage({ type: 'pull' })
+      this.port.postMessage(typeof pull === 'string' ? { type: 'pull', range: pull } : { type: 'pull' })
     return this.waiting.promise
   }
 }
 
+/** A response can retain its page port across pulls. No address, ticket or
+ * key lives here. An older page never answers with `more`. */
+export interface Windows {
+  action: boolean
+  port?: Port
+}
+
 export async function pageRead(
   client: Sender, request: Request, range: string | null, signal: AbortSignal, resume?: Resume, device?: string,
+  windows?: Windows, end?: number,
 ): Promise<Answer | { reason: RelayReason; device?: string }> {
-  const port = new Port(signal, client, {
+  // The page can release its preparation while the consumer is paused.
+  // Ask it afresh on the next pull instead of losing the direct path.
+  const previous = windows?.port?.closed ? undefined : windows?.port
+  const port = previous ?? new Port(signal, client, {
     type: 'jush-direct-raw', transfer: true, cachedWindows: true, url: request.url, range, resume, device, head: request.method === 'HEAD',
     ifNoneMatch: resume ? null : request.headers.get('if-none-match'),
+    windows: windows && { action: windows.action, end },
   })
+  if (windows) {
+    windows.action = false
+    windows.port = undefined
+  }
   try {
-    const answer = first.parse(await port.next(false, resume ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS))
+    const answer = first.parse(await port.next(previous && range || false, resume ? TRANSFER_IDLE_MS : DIRECT_CONNECT_MS))
     signal.throwIfAborted()
     if (answer.type === 'network') {
       port.close()
@@ -120,9 +138,12 @@ export async function pageRead(
     }
     const { status, headers } = answer
     if (answer.type === 'window') {
-      port.close()
       if (!answer.bytes.length || !(answer.bytes.buffer instanceof ArrayBuffer))
         throw new ReadFailed('failed')
+      if (windows && answer.more)
+        windows.port = port
+      else
+        port.close()
       const window = new Uint8Array(answer.bytes.buffer, answer.bytes.byteOffset, answer.bytes.byteLength)
       return { response: new Response(null, { status, headers }), window, cached: answer.cached }
     }
@@ -172,7 +193,9 @@ export class Offer {
     return this.ready
   }
 
-  constructor(private client: Sender, private url: string, private device?: string, private peers?: string) {
+  /** `null` waits for a change from the current choice, even when the
+   * page didn't answer in time to identify it. */
+  constructor(private client: Sender, private url: string, private device?: string, private peers?: string | null) {
     this.listen()
   }
 
@@ -193,7 +216,12 @@ export class Offer {
         if (this.wake)
           this.listen()
       } else if (data?.type === 'ready') {
+        // An older page ignores `after: null` and offers the current
+        // choice immediately. Use its ID to wait for a different one.
+        const baseline = this.peers === null && !data.changed
         this.peers = data.peers
+        if (baseline)
+          return this.listen()
         this.ready = true
         this.wake?.()
       }

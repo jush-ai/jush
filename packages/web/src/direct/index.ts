@@ -15,6 +15,9 @@
  * - Relay Only is for one whose network or policy makes the attempts unwelcome;
  *   it makes no peer.
  *
+ * A private picture on the selected direct path can also use the browser's
+ * TCP transport (`local.ts`). The peer issues a grant for one checked window;
+ * only the page holds it. The worker owns the offset on every transport.
  * A raw read and a Files upload can change paths at a checked offset.
  * A stream or watch reopens when the choice changes. Other operations
  * choose as they start.
@@ -54,6 +57,7 @@ import { executionFor, sessionDevices } from '../targets/execution'
 import { DEVICE_PATHS, statusPath, type DevicePath, type PathStatus, type DeviceRoute, type DirectStatus } from '@jush-ai/web-ui/devices/direct'
 import { DeviceDirect, directState, type DirectState, type Permission } from './device'
 import { DeviceLive } from './live'
+import { watchLocalPermission } from './local'
 import { DeviceMeter, meterState, pageClock, type MeterState } from './meter'
 import { connectPeer } from './peer'
 import { DeviceSignaling, isBusy } from './signaling'
@@ -473,37 +477,28 @@ export function followDirect(): void {
   void followPermission()
 }
 
-/**
- * Follows the browser's local network permission where the Permissions API
- * reports it; a change is a reason to try again, and a blocked one keeps
- * every device on the relay.
- */
+/** A browser with separate permissions can refuse a local fetch while
+ * continuing to allow WebRTC. Only a legacy combined permission gates the
+ * peer. A newly allowed network is still a reason to try again. */
 async function followPermission(): Promise<void> {
-  const status = await localNetworkPermission()
-  if (!status)
-    return
-  const take = () => {
-    permission.value = status.state
-    for (const device of used.values())
-      device.direct.setPermission(status.state)
-  }
-  take()
-  status.addEventListener('change', take)
-}
-
-/** The local network permission's status, under the name the browser knows it by; none where it reports none. */
-async function localNetworkPermission(): Promise<PermissionStatus | null> {
   const permissions = defaultWindow?.navigator.permissions
   if (!permissions)
-    return null
-  for (const name of ['local-network-access', 'local-network']) {
-    try {
-      // The names are not in the DOM's list of permission names yet; the
-      // browsers that know them answer, the others refuse.
-      return await permissions.query({ name } as unknown as PermissionDescriptor)
-    } catch {
-      // This browser does not know the name.
+    return
+  if (await watchLocalPermission(permissions, () => {
+    for (const device of used.values())
+      device.direct.tryNow()
+  }))
+    return
+  try {
+    const status = await permissions.query({ name: 'local-network-access' } as unknown as PermissionDescriptor)
+    const take = () => {
+      permission.value = status.state
+      for (const device of used.values())
+        device.direct.setPermission(status.state)
     }
+    take()
+    status.addEventListener('change', take)
+  } catch {
+    // This browser doesn't expose a local network permission.
   }
-  return null
 }

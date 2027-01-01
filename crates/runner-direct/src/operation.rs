@@ -122,8 +122,10 @@ pub trait Operations: Send + Sync + 'static {
     fn at_place(&self, place: &str) -> Option<String>;
     /// A weak file version isn't sufficient to run a kept document's scripts.
     fn html_hash(&self, path: String) -> Answer<FileHash>;
-    /// A verified part of a snapshot or a preview made from it.
-    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)>;
+    /// The configured HTTPS origin of a paired page, never a channel's claim.
+    fn page_origin(&self) -> Option<&str>;
+    /// A verified window or preview, and whether it's part of a large original picture.
+    fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes, bool)>;
     fn upload(
         &self, peer: String, ticket: String,
         window: jush_runner_protocol::direct::UploadWindow, body: ByteStream,
@@ -250,13 +252,14 @@ pub(crate) async fn run(
     input: mpsc::UnboundedReceiver<Input>,
     output: mpsc::Sender<Output>,
     video: Option<VideoEnds>,
+    local: Option<crate::local::Offer>,
     cancel: CancellationToken,
 ) {
     let out = Out(output);
     tokio::select! {
         biased;
         () = cancel.cancelled() => {}
-        () = carry_out(operations, introduction, header, input, video, &out) => {}
+        () = carry_out(operations, introduction, header, input, video, local, &out) => {}
     }
 }
 
@@ -373,6 +376,7 @@ async fn carry_out(
     header: ChannelHeader,
     input: mpsc::UnboundedReceiver<Input>,
     video: Option<VideoEnds>,
+    local: Option<crate::local::Offer>,
     out: &Out,
 ) {
     // Only the four folder operations allow a request outside a
@@ -474,8 +478,23 @@ async fn carry_out(
             }
         }
         ChannelHeader::Blob { copy, .. } => match operations.blob(copy).await {
-            Ok((opened, bytes)) => {
-                if out.answer(&opened).await {
+            Ok((mut opened, bytes, large_picture)) => {
+                let sealed = matches!(local, Some(crate::local::Offer::Sealed(..)));
+                let grant = if large_picture && let Some(offer) = local {
+                    offer.grant(&mut opened, &bytes).await
+                } else {
+                    None
+                };
+                if sealed {
+                    drop(bytes);
+                    let Some(grant) = grant else {
+                        out.refuse(crate::local::unavailable()).await;
+                        return;
+                    };
+                    if out.answer(&opened).await {
+                        grant.deliver().await;
+                    }
+                } else if out.answer(&opened).await {
                     out.bytes(Box::pin(futures_util::stream::iter([Ok(bytes)]))).await;
                 }
             }

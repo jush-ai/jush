@@ -4,13 +4,13 @@
  * worker hands it, and tells the worker the build it runs, which the worker
  * then keeps for opening offline.
  */
-import { configureFileFrames } from '@jush-ai/web-ui/files/download'
+import { configureFileRequests } from '@jush-ai/web-ui/files/download'
 import { pageLog } from '@jush-ai/web-ui/infra/log'
 import { errorFields } from '@jush-ai/web-ui/infra/errors'
 import { answerRawRequests } from '../direct/raw-bridge'
 import { trafficSchema } from '../direct/traffic'
 import { flushTraffic, recordTraffic } from '../direct/totals'
-import { prepareFrame } from './file-frame'
+import { prepareFrame, requestOriginal } from './file-frame'
 import { WORKER_LOG } from './notifications'
 
 /** Where the built app and the development server serve the worker, so its scope is the whole origin. */
@@ -50,7 +50,7 @@ export function startServiceWorker(): void {
     }
   })
   answerRawRequests(container)
-  configureFileFrames(prepareFrame)
+  configureFileRequests(prepareFrame, requestOriginal)
   // Vite's development server serves sources, which name no build: nothing
   // is kept for opening offline there.
   const build = import.meta.env.JUSH_WEB_BUILD

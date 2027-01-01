@@ -4,9 +4,10 @@
  * a new window of a snapshot that no longer has a local copy. */
 import { errorBodySchema, RECONNECT_FOR_MS, RECONNECT_PAUSE_MS, TRANSFER_IDLE_MS, UPLOAD_CHUNK_BYTES } from '@jush-ai/protocol'
 import { delay } from '@jush-ai/utils'
-import { blobRoute, gitRoute } from '../direct/routes'
+import { blobRoute, gitRoute, PICTURE_ACTION } from '../direct/routes'
 import { Transfer, type Path, type RelayReason } from '../direct/traffic'
-import { Offer, pageRead, ReadFailed, type Answer, type Resume, type Sender } from './read-port'
+import { exactBytes, windowEnd, windowRange } from '../direct/window'
+import { Offer, pageRead, ReadFailed, type Answer, type Resume, type Sender, type Windows } from './read-port'
 import { Receipt, span, type Span } from './receipt'
 
 function discard(response: Response): void {
@@ -95,26 +96,8 @@ class Recovery {
 async function checkedWindow(response: Response, length: number, signal: AbortSignal, recovery?: Recovery): Promise<Uint8Array<ArrayBuffer>> {
   if (!response.body || length > UPLOAD_CHUNK_BYTES)
     throw new ReadFailed('failed')
-  const reader = response.body.getReader()
-  const bytes = new Uint8Array(length)
-  let used = 0
-  try {
-    for (;;) {
-      const chunk = await progress(reader.read().catch(lost), signal)
-      if (chunk.done) {
-        if (used !== length)
-          throw new ReadFailed('failed')
-        return bytes
-      }
-      if (!chunk.value.length || used + chunk.value.length > length)
-        throw new ReadFailed('failed')
-      bytes.set(chunk.value, used)
-      used += chunk.value.length
-      recovery?.received(used)
-    }
-  } finally {
-    void reader.cancel().catch(() => {})
-  }
+  return exactBytes(response.body, length, (reader) => progress(reader.read().catch(lost), signal),
+    (used) => recovery?.received(used))
 }
 
 function reason(error: unknown): RelayReason {
@@ -141,8 +124,15 @@ interface Read {
   client: Sender
   transfer: Transfer
   file: boolean
+  windows?: Windows
   cancel: AbortController
   signal: AbortSignal
+}
+
+function follow(read: Read, device?: string): Offer | undefined {
+  const { transfer, client, request, windows } = read
+  if (mayConnect(transfer.reason))
+    return new Offer(client, request.url, device, windows && transfer.reason === 'stalled' ? null : undefined)
 }
 
 /** Reopen only at `offset`. On a file the acknowledgment, the window
@@ -156,15 +146,12 @@ async function resumeAt(
   if (file && !receipt)
     throw new ReadFailed('unsupported')
   const end = part.offset + part.length
-  // A relay can hand off at any byte. End the first direct blob read
-  // on a cache boundary so every following window is reusable. File
-  // receipts instead cover a full window from the consumer's position.
-  const window = file ? UPLOAD_CHUNK_BYTES : UPLOAD_CHUNK_BYTES - offset % UPLOAD_CHUNK_BYTES
-  const through = file || direct ? Math.min(end, offset + window) : end
-  const range = `bytes=${offset}-${through - 1}`
+  // File receipts cover a full window from the consumer's position.
+  const through = file ? Math.min(end, offset + UPLOAD_CHUNK_BYTES) : direct ? windowEnd(offset, end) : end
+  const range = windowRange(offset, through)
   const proof = await resume
   signal.throwIfAborted()
-  const answer = direct ? await pageRead(client, request, range, signal, proof)
+  const answer = direct ? await pageRead(client, request, range, signal, proof, undefined, read.windows, end)
     : { response: await progress(network(request, signal, range, proof).catch(lost), signal) }
   if ('reason' in answer)
     throw new ReadFailed(answer.reason)
@@ -320,8 +307,7 @@ function stream(
     }
     // A move need not be the last. Subscribe once while on the relay,
     // rather than asking the page again on every window.
-    if (!offer && mayConnect(transfer.reason))
-      offer = new Offer(read.client, read.request.url, receipt?.device)
+    offer ??= follow(read, receipt?.device)
     for (;;) {
       try {
         return await resume(false)
@@ -374,6 +360,12 @@ function stream(
 export async function answerRead(
   request: Request, source: Promise<Sender | undefined>, nativeDownload = false,
 ): Promise<Response> {
+  const action = nativeDownload || request.headers.get(PICTURE_ACTION) === '1'
+  if (request.headers.has(PICTURE_ACTION)) {
+    const headers = new Headers(request.headers)
+    headers.delete(PICTURE_ACTION)
+    request = new Request(request, { headers })
+  }
   const client = await source.catch(() => undefined)
   const url = new URL(request.url)
   const git = gitRoute(url.pathname)
@@ -388,7 +380,8 @@ export async function answerRead(
   })
   const cancel = new AbortController()
   const signal = AbortSignal.any([request.signal, cancel.signal])
-  const read = { client, request, file, transfer, cancel, signal }
+  const windows = !file && !preview ? { action } : undefined
+  const read = { client, request, file, transfer, cancel, signal, windows }
   const range = request.headers.get('range')
   let offer: Offer | undefined
   try {
@@ -397,7 +390,7 @@ export async function answerRead(
     if (hit)
       return stream(read, { response: hit }, 'cache', preview ? null : span(hit, range, file))
     const direct = async (device?: string): Promise<Response | undefined> => {
-      const first = await pageRead(client, request, range, signal, undefined, device)
+      const first = await pageRead(client, request, range, signal, undefined, device, windows)
       signal.throwIfAborted()
       if ('reason' in first) {
         transfer.reason = first.reason
@@ -438,8 +431,8 @@ export async function answerRead(
     const first = await direct()
     if (first)
       return first
-    if (!git && !preview && mayConnect(transfer.reason))
-      offer = new Offer(client, request.url, waitingFor)
+    if (!git && !preview)
+      offer = follow(read, waitingFor)
     // A peer can become ready even before the relay sent its headers.
     // Nothing was delivered, so use a fresh direct read, not a receipt.
     const relay = new AbortController()
@@ -450,7 +443,8 @@ export async function answerRead(
     } catch (error) {
       signal.throwIfAborted()
       relay.abort()
-      if (offer) {
+      // A relay error isn't evidence that the stalled peer recovered.
+      if (offer && (!windows || transfer.reason !== 'stalled' || offer.offered)) {
         offer.close()
         transfer.reason = reason(error)
         const replacement = await direct(waitingFor)

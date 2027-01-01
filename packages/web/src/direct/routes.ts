@@ -1,5 +1,8 @@
 import { previewMediaType } from '@jush-ai/protocol'
 
+/** From a deliberate zoom or copy to the controlling worker, not the relay. */
+export const PICTURE_ACTION = 'X-Jush-Picture-Action'
+
 /** Only a private, content-addressed route. A share never asks a device. */
 export function blobRoute(pathname: string): string | null {
   return /^\/api\/blobs\/([0-9a-f]{64})$/.exec(pathname)?.[1] ?? null

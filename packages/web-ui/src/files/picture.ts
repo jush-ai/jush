@@ -4,6 +4,7 @@
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { PREVIEW_SIZES } from '@jush-ai/protocol'
 import { readPreview, usePreviewUrl, type ThumbnailSize } from '../agent/media-source'
+import { requestOriginal } from './download'
 import { mediaReloads } from './media-reload'
 import { previewSourceSize, type PictureTile, type PixelSize } from './thumbnail'
 
@@ -69,13 +70,24 @@ export function usePicture(
   watch(source, release, { flush: 'sync' })
   onScopeDispose(release)
 
+  // Only the watch flushed by this gesture can claim it. A resize or a
+  // later reload can reach the same detail level without a user action.
+  let zoomed: string | undefined
+  function zoom(event: Event): void {
+    if (event.isTrusted && detail() === 'original') {
+      zoomed = source()
+      void nextTick(() => { zoomed = undefined })
+    }
+  }
+
   async function load(original: string, url: string, preset: Detail, signal: AbortSignal): Promise<Decoded | undefined> {
     let response = preset === 'original' ? null : await readPreview(url, signal)
     const full = !response || response.headers.get('x-jush-original') === '1'
     if (!response) {
       if (mode === 'card')
         return
-      response = await fetch(original, { signal })
+      response = await (preset === 'original' && zoomed === original
+        ? requestOriginal(original, signal) : fetch(original, { signal }))
       if (!response.ok)
         throw new Error(`Picture failed: ${response.status}`)
     }
@@ -142,5 +154,5 @@ export function usePicture(
     })
   }, { immediate: true, flush: 'post' })
   const measured = computed(() => decoded.value === undefined ? null : visible.value?.pixels)
-  return { url, progressive, visible, measured, size: computed(() => decoded.value?.size) }
+  return { url, progressive, visible, measured, zoom, size: computed(() => decoded.value?.size) }
 }

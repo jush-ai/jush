@@ -14,12 +14,16 @@ bench = false
 [dependencies]
 jush-live-view-protocol = { path = "../live-view-protocol" }
 jush-runner-protocol = { path = "../runner-protocol" }
-# The digest of a pair's keys and the keys themselves, from the one provider
-# the workspace builds.
+# Peer keys and authenticated encryption use the same provider.
 aws-lc-rs = "1"
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 garde.workspace = true
+# The short-lived listener for a page's sealed windows.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 # The interfaces a runner offers its local network addresses on
 # (`crates/runner-direct/src/lib.rs`): up, broadcast and
 # point-to-point, on every platform a runner runs on.
