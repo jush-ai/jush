@@ -1,6 +1,6 @@
 import { reactive } from 'vue'
 import { shownError, type ShownError } from '../infra/errors'
-import { createId } from '@jush-ai/utils'
+import { createId, isAbortError } from '@jush-ai/utils'
 import { t } from './locales/text'
 import { joinPath, relativePath } from './paths'
 import { FileBrowserError, type FileBrowserSource } from './types'
@@ -77,6 +77,14 @@ export type UploadStep =
 
 export type UploadFileStep = Extract<UploadStep, { kind: 'file' }>
 
+/** The next safe action is not Retry. A missing confirmation in
+ * particular is no evidence that a file wasn't published. */
+export class UploadAttention extends Error {
+  constructor(readonly reason: 'unconfirmed' | 'reload' | 'unreadable') {
+    super(t(`uploads.${reason}`))
+  }
+}
+
 /** Why a step failed: its path as it reads inside the upload, `''` for the upload's own. */
 export interface UploadFailure extends ShownError {
   path: string
@@ -94,7 +102,7 @@ export type FileUploadState =
   | { phase: 'waiting' }
   | { phase: 'uploading'; sent: number; rate: number | null }
   | { phase: 'done' }
-  | { phase: 'failed'; failures: UploadFailure[] }
+  | { phase: 'failed' | 'attention'; failures: UploadFailure[] }
 
 /** How far back an upload's rate looks, and how much of that it needs before it says one. */
 const RATE_WINDOW_MS = 3000
@@ -115,7 +123,7 @@ export interface FileUpload {
 }
 
 /** What an upload asks of: its files written, its empty folders made, what it replaces deleted. */
-export type UploadSource = Pick<FileBrowserSource, 'upload' | 'createDirectory' | 'remove'>
+export type UploadSource = Pick<FileBrowserSource, 'upload' | 'checkUpload' | 'createDirectory' | 'remove'>
 
 export function uploadFiles(upload: FileUpload): UploadFileStep[] {
   return upload.steps.filter((step): step is UploadFileStep => step.kind === 'file')
@@ -133,7 +141,7 @@ export function uploadSize(upload: FileUpload): number {
 interface Run {
   controller: AbortController
   running: Map<UploadStep, number>
-  failed: Map<UploadStep, ShownError>
+  failed: Map<UploadStep, ShownError | UploadAttention>
   /** A step other than a file's failed: nothing more starts. */
   stopped: boolean
   pace: (sent: number) => number | null
@@ -150,7 +158,7 @@ interface Run {
  * - A file of a folder that fails is noted and the folder goes on. A folder
  *   that cannot be made, or what it replaces deleted, stops it.
  * - A finished upload stays listed until it is dismissed or cleared. A
- *   cancelled one goes at once.
+ *   cancellation that loses to publication keeps its actual outcome.
  *
  * What each answer changed, the source's write marks, so the views that show it
  * read it again (`keptSource`).
@@ -177,10 +185,15 @@ export class FileUploads {
     this.#pump()
   }
 
-  /** Stops an upload and drops it from the list; what it has done stays done. */
+  /** Stop scheduling now, but let a file being published answer. */
   cancel(id: string): void {
-    this.#runs.get(id)?.controller.abort()
-    this.#remove(id)
+    const run = this.#runs.get(id)
+    if (!run) {
+      this.#remove(id)
+      return
+    }
+    run.stopped = true
+    run.controller.abort()
   }
 
   /** Sends a failed upload again, after the ones waiting: the steps that did not get done. */
@@ -197,14 +210,14 @@ export class FileUploads {
   /** Drops a finished upload from the list. */
   dismiss(id: string): void {
     const item = this.items.find((entry) => entry.id === id)
-    if (item && (item.state.phase === 'done' || item.state.phase === 'failed'))
+    if (item && (item.state.phase !== 'waiting' && item.state.phase !== 'uploading'))
       this.#remove(id)
   }
 
   /** Drops every finished upload. */
   clearFinished(): void {
     for (const item of [...this.items]) {
-      if (item.state.phase === 'done' || item.state.phase === 'failed')
+      if (item.state.phase !== 'waiting' && item.state.phase !== 'uploading')
         this.#remove(item.id)
     }
   }
@@ -275,19 +288,15 @@ export class FileUploads {
       current.running.delete(step)
       report(upload, current)
     }, (error: unknown) => {
-      // A cancelled upload says nothing more; it has left the list.
-      if (signal.aborted)
+      if (signal.aborted && (error === signal.reason || isAbortError(error)))
         return
-      current.failed.set(step, failureOf(error))
+      current.failed.set(step, error instanceof UploadAttention ? error : failureOf(error))
       if (step.kind !== 'file')
         current.stopped = true
     }).finally(() => {
       current.running.delete(step)
       this.#active -= 1
-      if (!signal.aborted)
-        this.#settle(upload, current)
-      else if (current.running.size === 0)
-        this.#runs.delete(upload.id)
+      this.#settle(upload, current)
       this.#pump()
     })
   }
@@ -300,11 +309,23 @@ export class FileUploads {
     if (more)
       return
     this.#runs.delete(upload.id)
-    const failures = upload.steps.flatMap((step) => {
-      const failure = run.failed.get(step)
-      return failure === undefined ? [] : [{ path: relativePath(upload.path, step.path), ...failure }]
-    })
-    upload.state = failures.length === 0 ? { phase: 'done' } : { phase: 'failed', failures }
+    const failures: UploadFailure[] = []
+    const attention: UploadFailure[] = []
+    for (const [step, issue] of run.failed) {
+      const path = relativePath(upload.path, step.path)
+      if (issue instanceof UploadAttention) {
+        attention.push({ path, get message() { return t(`uploads.${issue.reason}`) }, requestId: null })
+      } else {
+        failures.push({ path, get message() { return issue.message }, requestId: issue.requestId })
+      }
+    }
+    if (attention.length) {
+      upload.state = { phase: 'attention', failures: [...attention, ...failures] }
+    } else if (!failures.length && run.controller.signal.aborted && upload.steps.some(step => !step.done)) {
+      this.#remove(upload.id)
+    } else {
+      upload.state = failures.length === 0 ? { phase: 'done' } : { phase: 'failed', failures }
+    }
   }
 
   async #take(step: UploadStep, signal: AbortSignal, progress: (sent: number) => void): Promise<void> {
@@ -312,6 +333,8 @@ export class FileUploads {
       case 'remove':
         if (!this.source.remove)
           throw new Error(t('uploads.cannotRemove'))
+        await this.source.checkUpload?.(signal)
+        signal.throwIfAborted()
         await this.source.remove(step.path, signal)
         return
       case 'directory':
@@ -384,8 +407,12 @@ function recentPace(start: number): (sent: number) => number | null {
 }
 
 function failureOf(error: unknown): ShownError {
-  if (error instanceof FileBrowserError && error.kind === 'exists')
-    return shownError(error, t('uploads.nameTaken'))
+  if (error instanceof FileBrowserError) {
+    if (error.kind === 'exists')
+      return shownError(error, t('uploads.nameTaken'))
+    if (error.kind === 'is-directory')
+      return shownError(error, t('uploads.folderTaken'))
+  }
   return shownError(error)
 }
 

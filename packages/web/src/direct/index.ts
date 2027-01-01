@@ -15,8 +15,9 @@
  * - Relay Only is for one whose network or policy makes the attempts unwelcome;
  *   it makes no peer.
  *
- * A raw read can change paths at a checked offset. A stream or watch
- * reopens when the choice changes. Other operations choose as they start.
+ * A raw read and a Files upload can change paths at a checked offset.
+ * A stream or watch reopens when the choice changes. Other operations
+ * choose as they start.
  *
  * - A channel that closed before it opened while its peer stays connected says
  *   nothing about the path and is tried once more.

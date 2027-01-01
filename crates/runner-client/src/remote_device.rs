@@ -477,6 +477,17 @@ impl RemoteDevice {
         Ok((drives, read_at))
     }
 
+    /// Starts one staged Files write. The operation keeps the gate, not
+    /// any individual window or the saved result.
+    pub async fn upload_file(
+        &self, upload: &crate::FileUpload, path: String, replace: bool, size: Option<u64>,
+        ticket: String, sign_in: &str, ended: &CancellationToken,
+    ) -> Result<(), DeviceError> {
+        let link = self.link()?;
+        let _lease = self.admit()?;
+        link.upload(upload, path, self.0.default_cwd.clone(), replace, size, ticket, sign_in, ended).await
+    }
+
     /// A pipe to the device's runner that this process fills.
     pub fn write_pipe(&self) -> Result<Pipe, DeviceError> {
         let link = self.link()?;

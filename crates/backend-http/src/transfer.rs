@@ -15,15 +15,13 @@ use std::io;
 use axum::body::Body;
 use axum::http::StatusCode;
 use bytes::Bytes;
-use jush_runner_client::PipeReader;
-use jush_device_interface::DeviceError;
+use jush_runner_client::{PipeReader, UploadPipe};
 use jush_web_api_protocol::error::ErrorCode;
 use futures_util::StreamExt as _;
 
 use super::error::ApiError;
-use super::listener::ConnectionWatch;
+use super::listener::{ConnectionControl, ConnectionWatch};
 use jush_backend_device_access::lease::Lease;
-use jush_backend_device_access::transfer::OpenUpload;
 
 pub(super) use jush_runner_protocol::direct::TRANSFER_IDLE;
 
@@ -70,88 +68,34 @@ pub(super) fn paced_body(reader: PipeReader, lease: Lease, watch: ConnectionWatc
     Body::from_stream(chunks)
 }
 
-/// How an upload's copy ended short of its write.
-#[derive(Debug)]
-pub(super) enum UploadEnd {
-    /// The file is in place.
-    Written,
-    /// The device took nothing for the limit: nothing moved on the connection,
-    /// which is closed.
-    DeviceStalled,
-    /// The device's write failed, such as for what the path holds.
-    WriteFailed(DeviceError),
-    Refused(ApiError),
-}
-
-/// Streams the body the user's browser sends into an open upload.
-///
-/// A chunk is read only once the device took the one before, so a slow device slows
-/// the upload, and time the device takes does not count against the user's
-/// browser. However the copy ends short of its end, the file stays as it was.
-pub(super) async fn copy_upload(body: Body, upload: OpenUpload) -> UploadEnd {
-    let OpenUpload {
-        mut writer,
-        written,
-        lease,
-    } = upload;
-    let ended = || {
-        UploadEnd::Refused(ApiError::new(
-            StatusCode::CONFLICT,
-            ErrorCode::ConversationBusy,
-            "The conversation changed under the upload",
-        ))
-    };
+/// Streams one attempt. A cut request drops its writer, never an end
+/// marker. The browser may still be waiting to send when the stage
+/// rejects a stale attempt, so race the receipt against reads too.
+pub(super) async fn copy_upload(body: Body, pipe: UploadPipe, connection: &ConnectionControl) -> Result<bool, ApiError> {
+    let UploadPipe { mut writer, mut received } = pipe;
     let mut chunks = body.into_data_stream();
     loop {
         let next = tokio::select! {
             biased;
-            () = lease.ended() => return ended(),
+            result = &mut received => return Ok(result.is_ok()),
             next = tokio::time::timeout(TRANSFER_IDLE, chunks.next()) => next,
         };
         let chunk = match next {
-            Err(_) => {
-                writer.fail("the upload stalled: nothing arrived for a minute");
-                return UploadEnd::Refused(ApiError::new(
-                    StatusCode::REQUEST_TIMEOUT,
-                    ErrorCode::TransferStalled,
-                    "The upload stalled",
-                ));
-            }
+            Err(_) => return Err(ApiError::new(StatusCode::REQUEST_TIMEOUT, ErrorCode::TransferStalled, "The upload stalled")),
             Ok(None) => break,
-            Ok(Some(Err(error))) => {
-                writer.fail("the upload was cut short");
-                return UploadEnd::Refused(ApiError::invalid_body(format!(
-                    "The upload was cut short: {error}"
-                )));
-            }
+            Ok(Some(Err(error))) => return Err(ApiError::invalid_body(format!("The upload was cut short: {error}"))),
             Ok(Some(Ok(chunk))) => chunk,
         };
-        let wrote = tokio::select! {
-            biased;
-            () = lease.ended() => return ended(),
-            wrote = tokio::time::timeout(TRANSFER_IDLE, writer.write(chunk)) => wrote,
-        };
-        match wrote {
+        match tokio::time::timeout(TRANSFER_IDLE, writer.write(chunk)).await {
             Err(_) => {
-                writer.fail("the device took nothing for too long");
-                return UploadEnd::DeviceStalled;
+                connection.close();
+                return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, ErrorCode::DeviceOperationFailed,
+                    "The device took nothing for too long"));
             }
-            // The write failed on the device; its outcome says why.
-            Ok(Err(_)) => break,
+            Ok(Err(_)) => return Ok(false),
             Ok(Ok(())) => {}
         }
     }
     writer.end();
-    let outcome = tokio::select! {
-        biased;
-        () = lease.ended() => return ended(),
-        outcome = written => outcome,
-    };
-    match outcome {
-        Ok(Ok(())) => UploadEnd::Written,
-        Ok(Err(error)) => UploadEnd::WriteFailed(error),
-        // The shard's owner ended without an outcome only when the transfer
-        // was ended.
-        Err(_) => ended(),
-    }
+    Ok(received.await.is_ok())
 }

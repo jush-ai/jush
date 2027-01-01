@@ -35,7 +35,7 @@ use jush_runner_direct::{
 };
 use jush_runner_device::{
     device::PageRequests,
-    files::{open_read, write_file},
+    files::{DirectUploads, open_read, write_file},
     fs,
     search::Search,
     subscriptions::{Report, Subscriptions},
@@ -43,7 +43,7 @@ use jush_runner_device::{
 };
 use jush_runner_jobs::commands::streams::{StreamOpener, StreamRefusal, StreamStart};
 use jush_runner_protocol::{
-    direct::{BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ControlReply, WindowControl},
+    direct::{BlobCopy, BlobOpened, ChannelError, ChannelErrorCode, ControlReply, UploadWindow, WindowControl, WindowReceipt},
     search::SearchQuery,
     files::{
         DirectoryEntry, Effect, FileWatchMessage, FileWatchRequest, FsFailure, GitFile, GitQuery, PageSubscriptions,
@@ -70,6 +70,7 @@ pub struct DeviceOperations {
     pub requests: PageRequests,
     pub streams: StreamOpener,
     pub controls: Controls,
+    pub uploads: DirectUploads,
     /// The connection's runtime, where a stream's invocation runs as the
     /// backend's do.
     pub control: Handle,
@@ -266,6 +267,15 @@ impl Operations for DeviceOperations {
         })
     }
 
+    fn upload(&self, peer: String, ticket: String, window: UploadWindow, body: ByteStream) -> Answer<WindowReceipt> {
+        let uploads = self.uploads.clone();
+        Box::pin(async move {
+            uploads.receive(&peer, &ticket, window, body).await.ok_or_else(|| {
+                ChannelError::new(ChannelErrorCode::DeviceOperationFailed, 409, "No active upload on this peer")
+            })
+        })
+    }
+
     fn write(&self, scope: Scope, path: String, replace: bool, body: ByteStream) -> Answer<()> {
         let cancel = self.closed.clone();
         Box::pin(async move {
@@ -278,19 +288,7 @@ impl Operations for DeviceOperations {
             let written = write_file(std::future::ready(Ok(body)), &target, exists, &cancel).await;
             match written {
                 Ok(_) => Ok(()),
-                Err(error) => Err(match fs::error_code(&error) {
-                    Some("EISDIR") => ChannelError::new(
-                        ChannelErrorCode::IsDirectory,
-                        409,
-                        "A directory is at this path",
-                    ),
-                    Some("EEXIST") => ChannelError::new(
-                        ChannelErrorCode::FileExists,
-                        409,
-                        "A file is already at this path",
-                    ),
-                    _ => failed(error),
-                }),
+                Err(error) => Err(ChannelError::write(fs::error_code(&error), error.to_string())),
             }
         })
     }

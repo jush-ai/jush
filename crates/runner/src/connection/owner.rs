@@ -192,6 +192,7 @@ struct Owner<'r> {
     device: DeviceServer,
     streams: ResidentStreams,
     controls: Controls,
+    uploads: jush_runner_device::files::DirectUploads,
     volumes: Volumes,
     /// What the artifact cache holds.
     cached: watch::Receiver<Vec<wire::DeviceArtifact>>,
@@ -265,9 +266,11 @@ pub async fn serve(
     let (listed, forwards) = crate::forward::forward_list();
     let inbound = crate::pairs::InboundPipes::new(registered.pipes.registry());
     let controls = Controls::default();
+    let uploads = jush_runner_device::files::DirectUploads::default();
     let operations = DeviceOperations {
         link: kept.link.clone(),
         controls: controls.clone(),
+        uploads: uploads.clone(),
         forwards,
         pipes: inbound.clone(),
         home: registered.runner.identity.home_dir.clone(),
@@ -310,6 +313,7 @@ pub async fn serve(
         device,
         streams,
         controls,
+        uploads,
         volumes: Volumes::new(
             registered.volumes.clone(),
             transport.control.clone(),
@@ -499,6 +503,7 @@ impl Owner<'_> {
         if let Some(number) = self.kept.link.number() {
             self.registered.pipes.session_online(number, self.kept.link.backlog().sender());
         }
+        self.uploads.bind(self.kept.files(self.registered));
         self.registered.pipes.connect_lanes();
         let announcements = self.kept.connected(self.live.clone(), self.output.clone());
         for announcement in announcements {
@@ -984,6 +989,7 @@ impl Owner<'_> {
             }
             Inbound::Sync { id } => self.volumes.sync(id)?,
             Inbound::ElevationRequest { id } => self.elevation_request(id)?,
+            Inbound::FileWindow { id, window, input } => self.kept.files(self.registered).window(&id, window, input),
             Inbound::FileCancel { id } => self.kept.files(self.registered).cancel(&id),
             Inbound::PipeSettled { pipe_id, outcome } => self.registered.pipes.settled(&pipe_id, outcome),
             Inbound::FilePublish { id, attempt } => self.kept.files(self.registered).publish(&id, attempt),

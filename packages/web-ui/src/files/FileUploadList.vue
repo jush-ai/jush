@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import RequestIdLine from '../ui/RequestIdLine.vue'
 import { computed } from 'vue'
-import { Check, CircleX, RotateCw, X } from '@lucide/vue'
+import { Check, CircleX, RotateCw, TriangleAlert, X } from '@lucide/vue'
 import Button from '../ui/Button.vue'
 import IconButton from '../ui/IconButton.vue'
 import ProgressBar from '../ui/ProgressBar.vue'
@@ -33,6 +33,7 @@ import { baseName } from '@jush-ai/utils'
  * - Waiting: its size.
  * - Completed: a check.
  * - Failed: a cross and why, or of a folder how many of its files failed.
+ * - Needs attention: a warning and the next safe action instead of Retry.
  *
  * A line that does not fit is cut, and its tooltip shows it whole. The name's
  * tooltip shows where the upload goes, and a folder's failures list in theirs.
@@ -52,7 +53,7 @@ function underWay(upload: FileUpload): boolean {
 const finished = computed(() => props.uploads.items.some((upload) => !underWay(upload)))
 
 /** Where each phase sorts: what still needs attention above what is done. */
-const PHASE_ORDER = { uploading: 0, waiting: 1, failed: 2, done: 3 } as const
+const PHASE_ORDER = { uploading: 0, waiting: 1, attention: 2, failed: 2, done: 3 } as const
 
 const ordered = computed(() =>
   [...props.uploads.items].sort((a, b) => PHASE_ORDER[a.state.phase] - PHASE_ORDER[b.state.phase]))
@@ -88,7 +89,7 @@ function facts(upload: FileUpload): string {
   if (state.phase === 'done')
     return folder ? `${t('uploads.completed')} · ${fileCount(upload, false)}` : t('uploads.completed')
   // One failure says itself; a folder's several say how many.
-  if (state.failures.length > 1)
+  if (state.phase === 'failed' && state.failures.length > 1)
     return t('uploads.failedOf', { failed: formatCount(state.failures.length), files: fileCount(upload, false) })
   const failure = state.failures[0]!
   return failure.path ? `${failure.path}: ${failure.message}` : failure.message
@@ -148,9 +149,10 @@ const FAILURES_LISTED = 8
             >
               <Check v-if="upload.state.phase === 'done'" :size="ICON_PX.in20" class="shrink-0 text-on-success" />
               <CircleX v-else-if="upload.state.phase === 'failed'" :size="ICON_PX.in20" class="shrink-0" />
+              <TriangleAlert v-else-if="upload.state.phase === 'attention'" :size="ICON_PX.in20" class="shrink-0 text-on-warning" />
               <!-- A folder's failures are more than its line: they list in its tooltip. -->
               <Tooltip
-                v-if="upload.state.phase === 'failed' && upload.state.failures.length > 1"
+                v-if="'failures' in upload.state && upload.state.failures.length > 1"
                 tag="span"
                 class="block min-w-0 truncate"
               >

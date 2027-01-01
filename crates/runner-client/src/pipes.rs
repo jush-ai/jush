@@ -149,6 +149,7 @@ enum End {
 enum Kind {
     Timed(Duration),
     File(wire::ReadTransfer),
+    Upload,
     CallInput(CallStreams),
     CallOutput(CallStreams),
 }
@@ -157,12 +158,12 @@ impl Kind {
     fn deadline(self) -> Option<Instant> {
         match self {
             Self::Timed(arrival) => Some(Instant::now() + arrival),
-            Self::File(_) | Self::CallInput(_) | Self::CallOutput(_) => None,
+            Self::File(_) | Self::Upload | Self::CallInput(_) | Self::CallOutput(_) => None,
         }
     }
 
     fn lanes(self) -> bool {
-        matches!(self, Self::CallInput(CallStreams::Forwarded { .. }) | Self::CallOutput(CallStreams::Forwarded { .. }))
+        matches!(self, Self::Upload | Self::CallInput(CallStreams::Forwarded { .. }) | Self::CallOutput(CallStreams::Forwarded { .. }))
     }
 
     fn forwarded(self) -> bool {
@@ -416,6 +417,10 @@ impl Pipes {
     /// A pipe `device`'s runner fills and this process reads.
     pub fn from_device(&self, device: &str) -> Pipe {
         self.mint(Some(device), None)
+    }
+
+    pub(crate) fn upload(&self, device: &str) -> Pipe {
+        self.mint_pipe(None, Some(device), Kind::Upload)
     }
 
     pub(crate) fn file(&self, device: &str, transfer: wire::ReadTransfer) -> Pipe {
@@ -1071,6 +1076,14 @@ impl PipeWriter {
     /// Writes a chunk once the sink has taken the one before.
     pub async fn write(&mut self, bytes: Bytes) -> Result<(), PipeFailure> {
         if bytes.is_empty() {
+            return Ok(());
+        }
+        // An HTTP chunk can exceed a lane frame. Retaining its slices in
+        // the replay window would also retain the whole allocation.
+        if self.core.kind.lanes() && bytes.len() > wire::PIPE_DATA_BYTES {
+            for chunk in bytes.chunks(wire::PIPE_DATA_BYTES) {
+                self.send(Piece::Bytes(Bytes::copy_from_slice(chunk))).await?;
+            }
             return Ok(());
         }
         self.send(Piece::Bytes(bytes)).await

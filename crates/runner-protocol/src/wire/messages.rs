@@ -529,6 +529,22 @@ pub enum Inbound {
         proof: Option<crate::direct::ReadProof>,
         output: PipeRef,
     },
+    /// One stage. The old single-body PUT has no windows or direct peers.
+    FsUpload {
+        id: String,
+        path: String,
+        cwd: String,
+        exists: WriteExists,
+        size: Option<u64>,
+        ticket: String,
+        peers: Vec<String>,
+    },
+    /// Attach only to the original session's writer, never create one.
+    FileWindow {
+        id: String,
+        window: Option<crate::direct::UploadWindow>,
+        input: PipeRef,
+    },
     /// Query an accepted file operation, never ask for another start.
     FileCheck { id: String, attempt: u64 },
     /// Only this connection can authorize publication of a prepared file.
@@ -1053,7 +1069,8 @@ impl Inbound {
     /// Which file operations the initiating owner kept under this session.
     pub fn transfer_id(&self) -> Option<&str> {
         match self {
-            Self::FsReadFile { id, transfer: Some(_), .. }
+            Self::FsUpload { id, .. }
+            | Self::FsReadFile { id, transfer: Some(_), .. }
             | Self::FsHashFile { id, transfer: true, .. }
             | Self::FsDownloadFile { id, transfer: true, .. } => Some(id),
             _ => None,
@@ -1095,6 +1112,7 @@ impl Inbound {
             | Self::Revoked { .. }
             | Self::Ping { .. } => Carriage::Connection,
             Self::FileCancel { .. }
+            | Self::FileWindow { .. }
             | Self::JobKill { .. }
             | Self::JobFollow { .. }
             | Self::JobRelease { .. }
@@ -1128,6 +1146,7 @@ impl Inbound {
             | Self::NumbersReserved { .. }
             | Self::FsReadFile { .. }
             | Self::FileCheck { .. }
+            | Self::FsUpload { .. }
             | Self::FilePublish { .. }
             | Self::FsHashFile { .. }
             | Self::FsWriteFile { .. }
@@ -1345,6 +1364,7 @@ pub enum Outbound {
         error: Option<String>,
     },
     FileStatus { id: String, attempt: u64, state: FileState },
+    UploadPosition { id: String, offset: u64 },
     FsOk(FsOk),
     /// A failed fs call; `code` is the errno-style code when there is one,
     /// and `readAt` the device's number as the runner received the call.
@@ -3007,6 +3027,7 @@ impl Outbound {
             | Self::RpcCall { .. }
             | Self::RpcCancel { .. }
             | Self::FileStatus { .. }
+            | Self::UploadPosition { .. }
             | Self::PipeOpening { .. }
             | Self::PipeDone { .. }
             | Self::PipeQueued { .. }

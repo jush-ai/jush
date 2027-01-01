@@ -235,7 +235,7 @@ impl Pipe {
         let caller = matches!((slot.core.kind, source), (Kind::CallInput(_), true) | (Kind::CallOutput(_), false));
         // RpcPipes asks the caller to open now. The target first prepares
         // the job, which can take arbitrarily long on a healthy connection.
-        if caller { recovery.lost(); }
+        if caller || matches!(slot.core.kind, Kind::Upload) { recovery.lost(); }
         let mut reference = self.wire_ref();
         reference.lane = Some(session.number());
         let core = self.core.clone();
@@ -243,7 +243,11 @@ impl Pipe {
         let reply = session.sender();
         self.pipes.0.tasks.spawn_local(async move {
             let start = Instant::now();
-            let direction = if matches!(core.kind, Kind::CallInput(_)) { "input" } else { "output" };
+            let direction = match core.kind {
+                Kind::CallInput(_) => "input",
+                Kind::Upload => "upload",
+                _ => "output",
+            };
             let mut attempts = 0u64;
             let reason = tokio::select! {
                 biased;

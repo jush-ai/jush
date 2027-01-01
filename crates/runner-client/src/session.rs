@@ -184,13 +184,19 @@ impl DeviceSession {
         self.restart(Some(reason), false);
     }
 
+    /// End only the transfers. A confirmed stop can arrive after the
+    /// socket went away, with no live link left to close.
+    pub fn stop_transfers(&self, reason: &str) {
+        self.0.pipe_grant.take().cancel();
+        self.0.files.end(reason, Some(self));
+    }
+
     /// Stops every in-flight RPC call with `reason` without ending the
     /// transport session, such as when a device transitions to restricted.
     /// Leaves each call registered until its handler or grace-abort path
     /// removes it and sends the terminal `RpcExit` to the runner.
     pub fn stop_all_calls(&self, reason: &str) {
-        self.0.pipe_grant.take().cancel();
-        self.0.files.end(reason, Some(self));
+        self.stop_transfers(reason);
         for call in self.calls() {
             tracing::info!(
                 event = "call.stopped",
@@ -211,8 +217,7 @@ impl DeviceSession {
     /// ([`Self::add_call`]): this waits only for calls told to stop.
     pub async fn drain(&self, reason: &str) {
         *self.0.drained.borrow_mut() = Some(reason.to_owned());
-        self.0.pipe_grant.take().cancel();
-        self.0.files.end(reason, Some(self));
+        self.stop_transfers(reason);
         self.stop_calls(reason, true);
         self.0.tasks.close();
         self.0.tasks.wait().await;

@@ -37,6 +37,7 @@ export interface LanguageWriting {
 
 const compactionMethods = 'Mail and ChatGPT offer to summarize, while Safari calls the record itself history. Use verbs for both choices: it is the agent that reads, not a link for the user to open.'
 const commandKind = 'Finder names the result of a conversion. Claude Code and VS Code call work that continues in a terminal background work. Name both destinations: neither command starts a new process.'
+const uploadConfirmation = 'Excel distinguishes an unconfirmed save from a failure. Name the destination folder as Finder does, not a network error or a suggestion to retry as for a failed ChatGPT upload.'
 const saveConfirmation = 'Excel distinguishes a lost confirmation from a failed save. Use Stop and Restart as elsewhere. Name the conversation because the reader may have switched to another one.'
 
 const SIMPLIFIED: LanguageWriting = {
@@ -178,6 +179,7 @@ const SIMPLIFIED: LanguageWriting = {
     ['Resume', '恢复', 'ChatGPT, one of its two words; 继续 stays for Continue'],
     ['Continue', '继续', 'Codex, ChatGPT, Apple'],
     ['Retry', '重试', 'Codex, ChatGPT, Apple'],
+    ['The file may have been saved. Check the destination folder.', '文件可能已保存。请检查目标文件夹。', uploadConfirmation],
     ['Queue / Queued', '队列 / 已排队', 'Apple; ChatGPT’s 排队'],
     ['Steer', '引导', 'ChatGPT'],
     ['Archive', '归档', 'ChatGPT, Apple; the everyday word over 存档'],
@@ -375,6 +377,7 @@ const TRADITIONAL: LanguageWriting = {
     ['Resume', '恢復', 'ChatGPT and Apple use 繼續 for both; Jush shows both together, so Resume (after a stop) is 恢復'],
     ['Continue', '繼續', 'Codex, ChatGPT, Apple'],
     ['Retry', '重試', 'Codex, ChatGPT. Apple’s 再試一次 is Try again'],
+    ['The file may have been saved. Check the destination folder.', '檔案可能已儲存。請檢查目的地檔案夾。', uploadConfirmation],
     ['Queue / Queued', '佇列 / 佇列中', 'ChatGPT, Apple'],
     ['Steer', '引導', 'ChatGPT'],
     ['Archive', '封存', 'ChatGPT, Apple'],
@@ -570,6 +573,7 @@ const JAPANESE: LanguageWriting = {
     ['Resume', '再開', 'ChatGPT, Apple'],
     ['Continue', '続ける', 'Codex, ChatGPT, Claude, Apple'],
     ['Retry', '再試行', 'Codex, ChatGPT, Apple'],
+    ['The file may have been saved. Check the destination folder.', 'ファイルが保存された可能性があります。保存先のフォルダを確認してください。', uploadConfirmation],
     ['Queue / Queued', 'キュー / 待機中', 'ChatGPT’s 待機中, Apple’s キュー'],
     ['Steer', '今すぐ反映', 'ChatGPT; replaces 割り込み, which reads as an interruption of the agent'],
     ['Archive', 'アーカイブ', 'ChatGPT, Apple'],
@@ -767,6 +771,7 @@ const KOREAN: LanguageWriting = {
     ['Resume', '재개', 'Apple, ChatGPT'],
     ['Continue', '계속', 'Codex, ChatGPT, Claude, Apple'],
     ['Retry', '다시 시도', 'Codex, ChatGPT'],
+    ['The file may have been saved. Check the destination folder.', '파일이 저장되었을 수 있습니다. 저장할 폴더를 확인하세요.', uploadConfirmation],
     ['Queue / Queued', '대기열 / 대기 중', 'ChatGPT, Apple'],
     ['Steer', '조정', 'ChatGPT'],
     ['Archive', '보관', 'ChatGPT, not Apple’s 아카이브'],
@@ -976,6 +981,7 @@ const GERMAN: LanguageWriting = {
     ['Resume', 'Fortsetzen', 'macOS'],
     ['Continue', 'Fortfahren', 'macOS'],
     ['Retry', 'Wiederholen', 'ChatGPT; Erneut versuchen where a sentence asks'],
+    ['The file may have been saved. Check the destination folder.', 'Die Datei wurde möglicherweise gespeichert. Prüfe den Zielordner.', uploadConfirmation],
     ['Queue / Queued', 'Einreihen / In Warteschlange', 'Codex’s queue; Einreihen for the button, as the verb'],
     ['Steer', 'Lenken', 'The plain verb of the English; Steuern reads as controlling a machine'],
     ['Archive', 'Archivieren', 'ChatGPT, macOS Mail'],
@@ -1184,6 +1190,7 @@ const SPANISH: LanguageWriting = {
     ['Resume', 'Reanudar', 'macOS'],
     ['Continue', 'Continuar', 'macOS, ChatGPT'],
     ['Retry', 'Reintentar', 'ChatGPT'],
+    ['The file may have been saved. Check the destination folder.', 'Es posible que el archivo se haya guardado. Revisa la carpeta de destino.', uploadConfirmation],
     ['Queue / Queued', 'Poner en cola / En cola', 'Codex’s queue'],
     ['Steer', 'Redirigir', 'Sending to the running turn changes where it goes'],
     ['Archive', 'Archivar', 'ChatGPT, Gmail'],
@@ -1392,6 +1399,7 @@ const FRENCH: LanguageWriting = {
     ['Resume', 'Reprendre', 'macOS'],
     ['Continue', 'Continuer', 'macOS, ChatGPT'],
     ['Retry', 'Réessayer', 'ChatGPT'],
+    ['The file may have been saved. Check the destination folder.', 'Le fichier a peut-être été enregistré. Vérifiez le dossier de destination.', uploadConfirmation],
     ['Queue / Queued', 'Ajouter à la file / En file d’attente', 'Codex’s queue; the button short, the state whole'],
     ['Steer', 'Orienter', 'Sending to the running turn changes where it goes'],
     ['Archive', 'Archiver', 'ChatGPT, Gmail'],
@@ -1600,6 +1608,7 @@ const PORTUGUESE: LanguageWriting = {
     ['Resume', 'Retomar', 'macOS'],
     ['Continue', 'Continuar', 'macOS, ChatGPT'],
     ['Retry', 'Tentar novamente', 'ChatGPT'],
+    ['The file may have been saved. Check the destination folder.', 'O arquivo pode ter sido salvo. Verifique a pasta de destino.', uploadConfirmation],
     ['Queue / Queued', 'Adicionar à fila / Na fila', 'Codex’s queue'],
     ['Steer', 'Direcionar', 'Sending to the running turn changes where it goes'],
     ['Archive', 'Arquivar', 'ChatGPT, Gmail'],

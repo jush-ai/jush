@@ -155,7 +155,7 @@ use serde::de::DeserializeOwned;
 
 /// The wire's version, which a runner's hello names. A hello of another
 /// version is refused, whatever release headers the socket opened with.
-pub const VERSION: u32 = 84;
+pub const VERSION: u32 = 85;
 /// The pipe client's ping wait also bounds a write that can't be flushed.
 pub const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Like an artifact download, a detached transfer keeps its place for a

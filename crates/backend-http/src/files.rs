@@ -7,7 +7,6 @@
 //! or an upload move here while the shard holds their admission.
 
 use axum::Json;
-use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::header::{CONTENT_LENGTH, ETAG, IF_NONE_MATCH, LAST_MODIFIED, RANGE};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
@@ -25,7 +24,7 @@ use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::files::{
     AbsolutePath, ChangesQuery, CommitQuery, CommittedFileQuery, CreateDirectory, CreatedDirectory, DeviceDrives, Directory, DirectoryLists, DirectoryQuery, ListedDirectories, ListedDirectory, LogQuery,
     FileQuery, FileText, RawFileQuery, RemoveQuery, RepositoriesRequest, SearchRequest, TreeFileQuery,
-    UploadQuery, WorkingTreeChanges,
+    WorkingTreeChanges,
 };
 use jush_web_api_protocol::ids::{ConversationId, DeviceId, UserId};
 use typed_path::Utf8TypedPath;
@@ -38,7 +37,7 @@ use super::error::{ApiError, READ_AT, read_at_value};
 use super::gate::{AuthUser, CurrentSession};
 use super::listener::Peer;
 use super::query::QueryParams;
-use super::transfer::{TRANSFER_IDLE, UploadEnd, copy_upload, paced_body};
+use super::transfer::{TRANSFER_IDLE, paced_body};
 use jush_backend_device_access::access::{ConversationDevice, DeviceAccessError, Refusal};
 use jush_backend_device_access::transfer::{
     Download, DownloadPath, DownloadRequest, OpenSearch, RangeAnswer, RangeResponse,
@@ -417,6 +416,21 @@ async fn raw_on(
 /// Register before checking again: a sign-out between the request gate and
 /// this watch must not leave an unobserved stream. The watch moves into the
 /// transfer, including when the browser stops pulling the response.
+pub(super) async fn signed_out(
+    state: &AppState, user: &UserId, token: &jush_backend_database::accounts::TokenHash,
+) -> Result<impl Future<Output = ()> + Send + use<>, ApiError> {
+    let services = state.services.clone();
+    let watch = services.sync.watch_session(user, token.clone());
+    let session = services.sessions.check(token).await?.ok_or_else(ApiError::unauthenticated)?;
+    let expiry = super::connection::session_expiry(services, token.clone(), session.expires_at);
+    Ok(async move {
+        tokio::select! {
+            () = watch.marked() => {}
+            _ = expiry => {}
+        }
+    })
+}
+
 pub(super) async fn open_download(
     state: &AppState,
     user: &UserId,
@@ -425,16 +439,7 @@ pub(super) async fn open_download(
     device: Option<DeviceId>,
     request: DownloadRequest,
 ) -> Result<Download, ApiError> {
-    let services = state.services.clone();
-    let watch = services.sync.watch_session(user, token.clone());
-    let session = services.sessions.check(token).await?.ok_or_else(ApiError::unauthenticated)?;
-    let expiry = super::connection::session_expiry(services, token.clone(), session.expires_at);
-    let signed_out = async move {
-        tokio::select! {
-            () = watch.marked() => {}
-            _ = expiry => {}
-        }
-    };
+    let signed_out = signed_out(state, user, token).await?;
     Ok(state.shards.of(user).call(move |shard, cancel| async move {
         shard.device_shard().open_download(&conversation, device.as_ref(), request, &cancel, signed_out).await
     }).await??)
@@ -554,58 +559,6 @@ pub(super) async fn search(
         (axum::http::header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
     ];
     Ok((headers, paced_body(body, lease, watch)).into_response())
-}
-
-/// An upload (§ device operations): the request's body streams into the file
-/// as the device writes it, and the file is in place whole or not at all.
-pub(super) async fn upload(
-    State(state): State<AppState>,
-    AuthUser(user): AuthUser,
-    ConnectInfo(peer): ConnectInfo<Peer>,
-    Path(id): Path<String>,
-    WriteOn(expected): WriteOn,
-    QueryParams(UploadQuery { path, replace }): QueryParams<UploadQuery>,
-    body: Body,
-) -> Result<StatusCode, ApiError> {
-    let conversation = conversation_id(&id)?;
-    let path = path.as_str().to_owned();
-    let open = state
-        .shards
-        .of(&user.id)
-        .call(move |shard, cancel| async move {
-            shard
-                .device_shard()
-                .open_upload(&conversation, &expected, path, replace.0, &cancel)
-                .await
-        })
-        .await??;
-    match copy_upload(body, open).await {
-        UploadEnd::Written => Ok(StatusCode::NO_CONTENT),
-        UploadEnd::DeviceStalled => {
-            // Nothing moved on the connection for the limit.
-            peer.control.close();
-            Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::DeviceOperationFailed,
-                "The device took nothing for too long",
-            ))
-        }
-        // What the path holds refuses the write as the device writes it.
-        UploadEnd::WriteFailed(error) => Err(match error.code() {
-            Some("EISDIR") => ApiError::new(
-                StatusCode::CONFLICT,
-                ErrorCode::IsDirectory,
-                "A directory is at this path",
-            ),
-            Some("EEXIST") => ApiError::new(
-                StatusCode::CONFLICT,
-                ErrorCode::FileExists,
-                "A file is already at this path",
-            ),
-            _ => ApiError::device_operation(error),
-        }),
-        UploadEnd::Refused(error) => Err(error),
-    }
 }
 
 /// The working tree's root a request names, or the conversation's execution

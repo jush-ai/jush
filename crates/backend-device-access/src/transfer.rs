@@ -8,7 +8,8 @@
 //! decides what a download answers from the file's metadata: its version, a
 //! conditional request, and the part a `Range` asks for.
 //!
-//! The edge holds the lease while bytes move and drops it when done, which
+//! Files uploads keep one registration across requests (`upload`). For a
+//! download the edge holds the lease while bytes move and drops it when done, which
 //! releases the admission in the shard. When the shard ends the transfer first,
 //! it releases the admission at once without waiting for the edge, which sees
 //! the lease end and stops. A download of `report.txt` from the Cloud:
@@ -28,13 +29,11 @@
 //! delivered or the user's browser ends it. Two rules keep a forgotten one from
 //! holding a Cloud awake or a conversation's file gate:
 //!
-//! - The edge, which alone sees the browser's pace, releases the access and
-//!   stops the runner's read or write when the browser accepted or sent no byte
-//!   for 60 seconds. It counts only time spent waiting for the browser, never
-//!   for the runner or a Cloud's wake. A download's response is left without an
-//!   end, so the user's browser sees it cut short, never complete, and a paused
-//!   player asks again for the range it still needs. An upload's file is left
-//!   as it was.
+//! - The edge cuts a download short after a minute waiting for the
+//!   browser, not counting a wait for the runner or a Cloud's wake. A
+//!   paused player can ask for the remaining range. An upload can change
+//!   channels, so its admission and stage expire on a lack of new staged
+//!   bytes or a missing finish, not on the loss of a particular request.
 //! - A transition ends the open transfers instead of waiting for them or being
 //!   refused by them.
 //!
@@ -46,15 +45,15 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 
-use jush_runner_client::{ConditionalRead, OpenedRead, PipeReader, PipeWriter};
-use jush_device_interface::{ByteRange, FileStat, Device as _, DeviceError, WhenExists, WriteOptions};
+use jush_runner_client::{ConditionalRead, OpenedRead, PipeReader};
+use jush_device_interface::{ByteRange, FileStat, Device as _};
 use jush_runner_protocol::direct::{ReadMark, ReadProof};
 use jush_runner_protocol::search::SearchQuery;
 use jush_runner_protocol::wire::ReadAt;
 use jush_web_api_protocol::ids::{ConversationId, DeviceId};
 use http::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::DeviceShard;
@@ -134,18 +133,6 @@ pub enum Download {
 /// last one, or until the user's browser leaves, which stops the search.
 pub struct OpenSearch {
     pub body: PipeReader,
-    pub lease: Lease,
-}
-
-/// An upload's write: the device takes the bytes the edge writes and puts the
-/// file in place once they end, whole or not at all.
-pub struct OpenUpload {
-    pub writer: PipeWriter,
-    /// The write's outcome, once the device put the file in place or failed:
-    /// `EISDIR` for a directory at the path, and `EEXIST` for a file there
-    /// the upload did not ask to replace, which the device answers before the
-    /// bytes move.
-    pub written: oneshot::Receiver<Result<(), DeviceError>>,
     pub lease: Lease,
 }
 
@@ -324,55 +311,6 @@ impl dyn DeviceShard + '_ {
         Ok(OpenSearch { body, lease })
     }
 
-    /// Admits an upload of one file to the conversation's primary device: a
-    /// directory at the path is never written over, and a file only when
-    /// `replace` asks. The write itself checks, so no request precedes it
-    /// (`crates/runner-device/src/lib.rs`), and it makes the directories above
-    /// the path that are missing.
-    pub async fn open_upload(
-        &self,
-        id: &ConversationId,
-        expected: &DeviceId,
-        path: String,
-        replace: bool,
-        cancel: &CancellationToken,
-    ) -> Result<OpenUpload, DeviceAccessError> {
-        let record = self.owned_conversation(id).await?;
-        let slot = self.conversations().slot(&record.id);
-        // As for a download: no await between the check and the
-        // registration.
-        let open = slot.transfers.open().map_err(|_| Refusal::Busy)?;
-        let waits = Waits::until_ended(cancel, &open.ended);
-        let admitted = self.admit_device(&record.id, None, waits).await?;
-        admitted.device.require_device(expected)?;
-        bind_to(&open, &admitted)?;
-        let device = admitted.device.device.clone();
-        let path = admitted.device.path(&path);
-        let pipe = device.write_pipe()?;
-        let writer = pipe.writer().expect("a pipe just made has its source free");
-        let (done, written) = oneshot::channel();
-        let input = pipe.clone();
-        let options = WriteOptions {
-            exists: if replace {
-                WhenExists::Replace
-            } else {
-                WhenExists::Refuse
-            },
-        };
-        let write = async move {
-            let outcome = device.write_from(&path, &input, options).await;
-            // An edge that went away reads no outcome.
-            let _ = done.send(outcome.map(|_| ()));
-        };
-        let stop = move || pipe.fail("the upload ended before its last byte");
-        let lease = self.lease_transfer(admitted, open, write, stop);
-        Ok(OpenUpload {
-            writer,
-            written,
-            lease,
-        })
-    }
-
     /// Hands the edge a lease on an admitted transfer.
     ///
     /// The shard's owner task keeps the admission and the transfer's
@@ -406,7 +344,7 @@ impl dyn DeviceShard + '_ {
 
 /// Binds `open` to the device `admitted` reaches, so a detach of it ends the
 /// transfer.
-fn bind_to(open: &OpenTransfer, admitted: &Admitted) -> Result<(), Refusal> {
+pub(crate) fn bind_to(open: &OpenTransfer, admitted: &Admitted) -> Result<(), Refusal> {
     let device = admitted
         .device
         .device

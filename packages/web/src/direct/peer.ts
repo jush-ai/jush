@@ -656,7 +656,7 @@ async function channelOn<T>(
     // queue is progress even before the runner can send its answer.
     let queued = channel.bufferedAmount
     const idle = () => {
-      if (header.op === 'write' && channel.bufferedAmount < queued) {
+      if ((header.op === 'write' || header.op === 'upload') && channel.bufferedAmount < queued) {
         queued = channel.bufferedAmount
         timer = setTimeout(idle, limit)
         return

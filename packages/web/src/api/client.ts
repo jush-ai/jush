@@ -165,24 +165,28 @@ export async function readSizedResponse<T>(
   schema: z.ZodType<T>,
 ): Promise<{ value: T; bytes: number }> {
   const requestId = response.headers.get(REQUEST_ID_HEADER)
+  // A connection can break before the body arrives whole. Let that
+  // failure through, distinct from a whole answer we couldn't read.
+  const raw = await response.arrayBuffer()
+  const text = new TextDecoder().decode(raw)
   let body: unknown
-  let bytes: number
   try {
-    const raw = await response.arrayBuffer()
-    bytes = raw.byteLength
-    body = JSON.parse(new TextDecoder().decode(raw))
+    body = JSON.parse(text)
   } catch (error) {
     if (error instanceof SyntaxError) {
       throw new UnreadableResponse('Invalid server response: not JSON', `${answerOf(requestId)} is not JSON`)
     }
-    // The body could not be read whole, as when the connection broke.
     throw error
   }
   const parsed = schema.safeParse(body)
   if (!parsed.success) {
+    // A caller accepting a conflict with data can still receive an
+    // ordinary API error of the same status, such as a busy conversation.
+    if (!response.ok)
+      throw apiError(response.status, text, response.headers, response.statusText)
     throw invalidResponse(parsed.error, requestId)
   }
-  return { value: parsed.data, bytes }
+  return { value: parsed.data, bytes: raw.byteLength }
 }
 
 /**
@@ -293,7 +297,9 @@ const NEVER = new AbortController().signal
 
 interface ApiRequestOptions extends RequestInit {
   /** For a request whose work is known to take longer than most, such as starting the conversation browser on a Cloud. */
-  timeoutMs?: number
+  timeoutMs?: number | null
+  /** A window conflict carries the same position as a successful answer. */
+  reportsConflict?: boolean
   /**
    * For an answer that streams for as long as its work runs, such as a
    * search's: the deadline holds until the answer starts, and its body is
@@ -363,9 +369,10 @@ export async function writeHeaders(device: string, signal?: AbortSignal): Promis
 
 /** One try of a request, with its own deadline. */
 async function send(path: string, options: Omit<ApiRequestOptions, 'waits' | 'onUnreachable'>): Promise<Response> {
-  const { timeoutMs, streams, ...request } = options
+  const { timeoutMs, streams, reportsConflict, ...request } = options
   const deadline = new AbortController()
-  const timer = setTimeout(
+  // A request that resets its own inactivity timer has no total deadline.
+  const timer = timeoutMs === null ? undefined : setTimeout(
     () => deadline.abort(new DOMException('The request timed out.', 'TimeoutError')),
     timeoutMs ?? REQUEST_TIMEOUT_MS,
   )
@@ -391,7 +398,7 @@ async function send(path: string, options: Omit<ApiRequestOptions, 'waits' | 'on
     await response.arrayBuffer()
     return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers })
   }
-  if (response.ok) {
+  if (response.ok || (reportsConflict && response.status === 409)) {
     return response
   }
 

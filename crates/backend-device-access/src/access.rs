@@ -95,6 +95,8 @@ use crate::transfer::{OpenTransfer, TransferSet, TransfersClosed};
 /// the ID as the conversation's record spells it. Recent demand outlives
 /// its lease: the device idle clocks can still need its end time.
 pub struct Conversations {
+    /// A settled upload outlives its file gate and even a cold slot.
+    pub(crate) uploads: crate::upload::Uploads,
     slots: RefCell<HashMap<ConversationId, Rc<ConversationSlot>>>,
     idle_window: Duration,
     /// The shard stops taking work before the sessions save for the last time.
@@ -395,6 +397,7 @@ impl Conversations {
     pub fn new(idle_window: Duration) -> Self {
         Self {
             slots: RefCell::default(),
+            uploads: crate::upload::Uploads::default(),
             idle_window,
             checkpoints_finished: CancellationToken::new(),
         }

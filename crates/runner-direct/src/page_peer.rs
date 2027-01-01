@@ -534,7 +534,7 @@ impl Served {
             _ => None,
         };
         let kind = match header {
-            ChannelHeader::Write { .. } => Kind::Write,
+            ChannelHeader::Write { .. } | ChannelHeader::Upload { .. } => Kind::Write,
             ChannelHeader::Control { .. } => Kind::Admitting,
             ChannelHeader::Stream { .. } => Kind::Stream,
             ChannelHeader::Watch { .. } => Kind::Watch,

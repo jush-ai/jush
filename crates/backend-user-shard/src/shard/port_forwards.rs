@@ -480,7 +480,7 @@ impl Shard {
             device: device.to_string(),
             route,
         };
-        let offer = answering.direct_offer(&peer, introduced, self.services().stun.clone());
+        let offer = answering.direct_offer(&peer, introduced, self.services().stun.clone(), None);
         match tokio::time::timeout(ANSWER_TIMEOUT, offer).await {
             Ok(Ok(DirectAnswer::Answer(PeerAnswer::Runner { end }))) => {
                 link.direct_dialed(id, Ok((end, self.services().stun.clone())));

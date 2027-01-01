@@ -51,6 +51,20 @@ impl PipeClient {
         pipe: &wire::PipeRef,
         cancel: CancellationToken,
     ) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
+        self.receive(pipe, cancel, None)
+    }
+
+    /// A file window has its own short-lived lane. A length hint guides
+    /// credit growth, never EOF or the writer's count of accepted bytes.
+    pub fn receive_window(
+        &self, pipe: &wire::PipeRef, cancel: CancellationToken, bytes: u64,
+    ) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
+        self.receive(pipe, cancel, Some(bytes))
+    }
+
+    fn receive(
+        &self, pipe: &wire::PipeRef, cancel: CancellationToken, batch: Option<u64>,
+    ) -> io::Result<BoxStream<'static, io::Result<Bytes>>> {
         // A path that is no pipe's fails here, not after a minute.
         self.url(&pipe.url)?;
         let (sender, receiver) = mpsc::channel(1);
@@ -60,7 +74,7 @@ impl PipeClient {
         let status = position.clone();
         tokio::spawn(async move {
             if let Some(status) = status {
-                if let Err(error) = client.read_lane(&reference, &sender, &cancel, status).await {
+                if let Err(error) = client.read_lane(&reference, &sender, &cancel, status, batch).await {
                     let _ = sender.send(Err(error)).await;
                 }
             } else {

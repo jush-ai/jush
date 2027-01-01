@@ -17,7 +17,7 @@ import FileIcon from '@jush-ai/web-ui/files/FileIcon.vue'
 import FileTree from '@jush-ai/web-ui/files/FileTree.vue'
 import FileView from '@jush-ai/web-ui/files/FileView.vue'
 import UploadConflictDialog from '@jush-ai/web-ui/files/UploadConflictDialog.vue'
-import { uploadsOf, type FileUploads, type UploadClash, type UploadItem, type UploadPlacement } from '@jush-ai/web-ui/files/file-uploads'
+import { UploadAttention, uploadsOf, type FileUploads, type UploadClash, type UploadItem, type UploadPlacement } from '@jush-ai/web-ui/files/file-uploads'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
 import { LINKS, SHOTS_DIR, TREE_ROOT, TREE_SELECTED, failingSource, limitedSearchSource, linksSource, offlineSource, rowsSource, screenshotsSource, searchSource, searchingSource, sizedFile, sizedFolder, stuckSource, uploadSource } from '../fixtures/file-trees'
 import { createMemoryFileSource, dir, file } from '@jush-ai/web-ui/files/memory-source'
@@ -361,9 +361,20 @@ function numbered(name: string, ext: string, count: number, size: number): [stri
  */
 function seededUploads(): { source: FileBrowserSource; uploads: FileUploads } {
   const source = uploadSource()
+  const write = source.upload!
+  const draft = sizedFile('draft.pdf', 12_800)
+  source.upload = async (path, file, options) => {
+    await write(path, file, options)
+    // The file landed but the confirmation never arrived.
+    if (file === draft)
+      throw new UploadAttention('unconfirmed')
+  }
   const uploads = uploadsOf(source)
   const add = (directory: string, item: UploadItem, placement: UploadPlacement = 'add') =>
     uploads.add(directory, [{ item, placement }])
+  add(TREE_ROOT, { kind: 'file', file: draft })
+  // The folder took the file's name after the page checked for clashes.
+  add(TREE_ROOT, { kind: 'file', file: sizedFile('tests', 435) })
   add(`${TREE_ROOT}/src`, { kind: 'file', file: sizedFile('logo.svg', 4_096) })
   add(TREE_ROOT, sizedFolder('assets', ['icons'], [['icons/add.svg', 1_024], ['icons/close.svg', 980], ['banner.png', 182_000]]))
   add(TREE_ROOT, { kind: 'file', file: sizedFile('notes.md', 2_310) })
@@ -752,7 +763,7 @@ onMounted(() => {
       </GallerySection>
       <GallerySection
         title="Upload and Download"
-        note="A right-click offers what the device can do there: a file downloads; a folder, or the empty space for the project itself, takes files uploaded into it. Names the folder already has wait on a question: Replace puts what came in place of what is there, Skip uploads the rest, closing uploads nothing; once a folder meets a folder, Merge adds its files to the one there, writing over files with the same names. The uploads list under the tree, fitting its rows until the divider above it sets its height, up to four writes on their way at once and the rest waiting, a folder as one row whose files go several at a time. Each row is its name and one line of facts, one on its way with a bar between them: how much has gone and how fast, and of a folder how many files; “Completed” once one has landed; why one failed, or of a folder how many of its files did. A line too long for the list is cut and its tooltip shows it whole; the name’s shows where it goes, and a folder’s failures list in theirs. Cancel stops one, and a folder keeps the files that landed; Retry sends what failed again; Clear drops the finished ones. A file that lands, and a folder its files make, show in the tree from the upload’s answer, without the folder being listed again; a folder writes its files, which make its folders, and makes only its empty folders itself. The first specimen is a project seeded with an upload in each state, src/auth refusing them; every control works, Reset seeds it again, and the drop buttons hand its tree what a drop from the desktop would. Files and folders dropped on its tree, or right-clicked in, upload at a pace slow enough to watch, as they do in the File view (Session, Frame)."
+        note="A right-click offers what the device can do there: a file downloads; a folder, or the empty space for the project itself, takes files uploaded into it. Names the folder already has wait on a question: Replace puts what came in place of what is there, Skip uploads the rest, closing uploads nothing; once a folder meets a folder, Merge adds its files to the one there, writing over files with the same names. The uploads list under the tree, fitting its rows until the divider above it sets its height, up to four writes on their way at once and the rest waiting, a folder as one row whose files go several at a time. Each row is its name and one line of facts, one on its way with a bar between them: how much has gone and how fast, and of a folder how many files; “Completed” once one has landed; why one failed, or of a folder how many of its files did. A line too long for the list is cut and its tooltip shows it whole; the name’s shows where it goes, and a folder’s failures list in theirs. Cancel stops one, and a folder keeps the files that landed; Retry sends what failed again; Clear drops the finished ones. When the folder may already hold the file, as with draft.pdf here, a warning asks you to check it instead of offering Retry. A file that lands, and a folder its files make, show in the tree from the upload’s answer, without the folder being listed again; a folder writes its files, which make its folders, and makes only its empty folders itself. The first specimen includes a folder that took the name tests while a file was on its way, and src/auth refuses uploads; every control works, Reset seeds it again, and the drop buttons hand its tree what a drop from the desktop would. Files and folders dropped on its tree, or right-clicked in, upload at a pace slow enough to watch, as they do in the File view (Session, Frame)."
       >
         <div class="flex flex-wrap items-start gap-6">
           <GallerySpecimen variant="uploads · every state, live">

@@ -412,6 +412,7 @@ pub struct PipeReceive {
     room: PipeBuffers,
     through: u64,
     target: usize,
+    batch: Option<usize>,
     since: u64,
     started: Instant,
     ended: bool,
@@ -420,9 +421,19 @@ pub struct PipeReceive {
 impl PipeReceive {
     pub fn new(room: PipeBuffers) -> Self {
         Self {
-            session: Session::new(), room, through: 0, target: INITIAL, since: 0,
+            session: Session::new(), room, through: 0, target: INITIAL, batch: None, since: 0,
             started: Instant::now(), ended: false,
         }
+    }
+
+    /// A short-lived pipe for one batch would spend most of each batch
+    /// doubling its credit. After the first prompt half-window, ask for
+    /// its useful size in full frames. This is a hint, not a reservation:
+    /// `resize` still limits every grant to the available fair share.
+    pub fn for_batch(mut self, bytes: u64) -> Self {
+        let frames = bytes.div_ceil(super::PIPE_DATA_BYTES as u64);
+        self.batch = Some(frames.clamp(INITIAL as u64, MAX as u64) as usize);
+        self
     }
 
     pub fn ended(&self) -> bool { self.ended }
@@ -508,9 +519,10 @@ impl PipeReceive {
             if self.ended { return Ok(()); }
             // Grow only for a consumer that drains a window promptly. A
             // slow one returns its loans instead of retaining an idle peak.
-            if received - self.since >= self.target as u64 {
+            let sample = if self.batch.is_some() { self.target / 2 } else { self.target };
+            if received - self.since >= sample as u64 {
                 self.target = if self.started.elapsed() <= std::time::Duration::from_secs(1) {
-                    (self.target * 2).min(MAX)
+                    self.batch.unwrap_or((self.target * 2).min(MAX))
                 } else {
                     INITIAL
                 };

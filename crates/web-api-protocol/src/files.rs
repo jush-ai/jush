@@ -1,6 +1,7 @@
 //! Files on a device: directory listings, file text, and a conversation's
 //! working tree.
 
+pub use jush_runner_protocol::direct::{UploadState, UploadWindow};
 pub use jush_runner_protocol::files::{
     AbsolutePath, ChangeSides, CommitName, DirectoryEntry, Drive, DriveKind, FileWatchMessage, FileWatchRequest,
     TreePath, WorkingTreeChanges,
@@ -285,6 +286,19 @@ pub struct RawFileQuery {
     pub version: Option<NonEmptyPath>,
     #[serde(default)]
     pub download: StrictBool,
+}
+
+/// Start one upload. Its ticket, primary device and sign-in accompany
+/// every request in headers rather than in the URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct StartUpload {
+    #[garde(length(chars, min = 1), custom(jush_command_protocol::without_nul))]
+    pub path: String,
+    #[garde(skip)]
+    pub replace: bool,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub size: u64,
 }
 
 /// `?path=&replace=` of an upload.

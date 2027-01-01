@@ -775,7 +775,7 @@ async fn check_open(
         }
         LaneTarget::FileWatch { conversation } => file_watch::open(state, &user.id, &conversation).await,
         LaneTarget::DeviceWatch { device } => file_watch::open_device(state, &user.id, &device).await,
-        LaneTarget::Signaling { device } => direct::open(state, &user.id, &device).await,
+        LaneTarget::Signaling { device } => direct::open(state, &user.id, session.id, &device).await,
         LaneTarget::UserStream {
             conversation,
             stream,

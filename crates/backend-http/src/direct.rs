@@ -29,6 +29,7 @@ use jush_runner_protocol::direct::{CONNECT_TIMEOUT, Introduced, Introduction, Of
 use jush_web_api_protocol::devices::{DeviceKind, DirectMessage, DirectPeer, DirectRequest, Unanswered};
 use jush_web_api_protocol::error::ErrorCode;
 use jush_web_api_protocol::ids::{DeviceId, UserId};
+use jush_web_api_protocol::sessions::SessionId;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt as _;
 use garde::Validate as _;
@@ -46,7 +47,7 @@ const ANSWER_TIMEOUT: Duration = CONNECT_TIMEOUT;
 /// The signaling of the caller's device `id`: a device that is not the
 /// caller's is refused 404, the Cloud 409 `not_a_paired_device`, and a paired
 /// device without a connected runner 409 `device_offline`.
-pub(super) async fn open(state: &AppState, user: &UserId, id: &str) -> Result<Opened, ApiError> {
+pub(super) async fn open(state: &AppState, user: &UserId, session: SessionId, id: &str) -> Result<Opened, ApiError> {
     let device = owned_device(state, user, id, None).await?;
     if device.kind == DeviceKind::Managed {
         return Err(ApiError::new(
@@ -70,6 +71,7 @@ pub(super) async fn open(state: &AppState, user: &UserId, id: &str) -> Result<Op
     let signaling = Signaling {
         state: state.clone(),
         user: user.clone(),
+        session,
         device: device.clone(),
         files: uuid::Uuid::new_v4().simple().to_string(),
         live: uuid::Uuid::new_v4().simple().to_string(),
@@ -85,6 +87,7 @@ pub(super) async fn open(state: &AppState, user: &UserId, id: &str) -> Result<Op
 struct Signaling {
     state: AppState,
     user: UserId,
+    session: SessionId,
     device: DeviceId,
     files: String,
     live: String,
@@ -336,6 +339,7 @@ impl Signaling {
         let device = self.device.clone();
         let peer = self.id(which).to_owned();
         let live = which == DirectPeer::Live;
+        let session = self.session.clone();
         let streams = self.state.services.user_streams.clone();
         let stun = self.state.services.stun.clone();
         let Reported {
@@ -367,7 +371,7 @@ impl Signaling {
                 };
                 let link = shard.devices().link(&device)?;
                 let introduced = Introduced::Page { sdp, page: introduction, live };
-                let offer = link.direct_offer(&peer, introduced, stun);
+                let offer = link.direct_offer(&peer, introduced, stun, Some(session.as_str()));
                 let answered = match tokio::time::timeout(ANSWER_TIMEOUT, offer).await {
                     Ok(Ok(answer)) => Ok(answer),
                     Ok(Err(_)) => return None,

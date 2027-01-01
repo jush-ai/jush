@@ -128,6 +128,10 @@
     "cannotRemove": "此裝置無法刪除檔案。",
     "cannotCreateFolder": "此裝置無法建立資料夾。",
     "cannotTake": "此裝置無法接收上傳。",
+    "unconfirmed": "檔案可能已儲存。請檢查目的地檔案夾。",
+    "reload": "請重新載入頁面後再上傳檔案。",
+    "unreadable": "無法讀取檔案。請重新選取檔案。",
+    "folderTaken": "已有同名檔案夾。",
     "nameTaken": "現在已有同名檔案。"
   },
   "conflict": {

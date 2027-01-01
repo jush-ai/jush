@@ -116,6 +116,15 @@ class IncrementalSha256 {
   }
 }
 
+/** The same buffer can be sent after hashing, without reading the file again. */
+export async function hashBytes(bytes: ArrayBuffer): Promise<string> {
+  if (globalThis.crypto?.subtle)
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)).toHex()
+  const hash = new IncrementalSha256()
+  hash.update(new Uint8Array(bytes))
+  return hash.hex()
+}
+
 /**
  * Computes the lowercase hexadecimal SHA-256 of `file`. Files up to one upload
  * chunk use native Web Crypto; larger files stream in 4 MiB slices so browser
@@ -131,9 +140,9 @@ export async function hashFileSha256(
     throw signal.reason
   }
   if (file.size <= UPLOAD_CHUNK_BYTES) {
-    const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+    const digest = await hashBytes(await file.arrayBuffer())
     options?.progress?.(1)
-    return new Uint8Array(digest).toHex()
+    return digest
   }
   const hasher = new IncrementalSha256()
   for (let offset = 0; offset < file.size; offset += HASH_SLICE_BYTES) {

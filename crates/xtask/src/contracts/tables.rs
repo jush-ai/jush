@@ -272,6 +272,11 @@ pub fn module(header: &str) -> String {
             u64::try_from(wire::RECONNECT_PAUSE.as_millis()).expect("a timeout fits"),
         ),
         (
+            "UPLOAD_WINDOW_BYTES",
+            "The size of one checked window in a Files upload.",
+            direct::UPLOAD_WINDOW_BYTES,
+        ),
+        (
             "READ_BLOCK_BYTES",
             "The size of a block in a file's checked read index.",
             direct::READ_BLOCK_BYTES,

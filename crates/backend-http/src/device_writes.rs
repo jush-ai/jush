@@ -35,7 +35,7 @@ impl DeviceWrites {
         ticket
     }
 
-    fn take(&self, session: &SessionId, ticket: Uuid, now: Timestamp) -> bool {
+    pub(super) fn take(&self, session: &SessionId, ticket: Uuid, now: Timestamp) -> bool {
         let mut all = self.0.lock().expect("the ticket table is intact");
         let Some(tickets) = all.get_mut(session) else { return false };
         let Some(at) = tickets.iter().position(|(id, _)| *id == ticket) else { return false };
@@ -58,6 +58,36 @@ pub(super) async fn issue(State(state): State<AppState>, session: CurrentSession
     Json(state.writes.issue(session.id, session.expires_at).simple().to_string())
 }
 
+/// A ticket identifies an upload across requests. Only the initial
+/// reservation (or a cancellation before it) spends it on the shard.
+pub(super) struct WriteTicket {
+    pub ticket: Uuid,
+    pub device: DeviceId,
+}
+
+pub(super) fn single<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn missing() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT, ErrorCode::DeviceOperationFailed,
+        "The device write has no unused ticket for this session",
+    )
+}
+
+impl FromRequestParts<AppState> for WriteTicket {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &AppState) -> Result<Self, ApiError> {
+        let ticket = single(&parts.headers, "x-jush-write").and_then(|id| Uuid::try_parse(id).ok());
+        let device = single(&parts.headers, "x-jush-device").and_then(|id| DeviceId::try_from(id).ok());
+        Ok(Self { ticket: ticket.ok_or_else(missing)?, device: device.ok_or_else(missing)? })
+    }
+}
+
 /// Spend before reading any body. A move during the round trip for a
 /// ticket must not send the write to a different primary device.
 pub(super) struct WriteOn(pub(super) DeviceId);
@@ -67,22 +97,8 @@ impl FromRequestParts<AppState> for WriteOn {
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
         let session = CurrentSession::from_request_parts(parts, state).await?;
-        let header = |name| {
-            let mut values = parts.headers.get_all(name).iter();
-            let value = values.next()?.to_str().ok()?;
-            values.next().is_none().then_some(value)
-        };
-        let ticket = header("x-jush-write").and_then(|id| Uuid::try_parse(id).ok());
-        let device = header("x-jush-device").and_then(|id| DeviceId::try_from(id).ok());
-        if let (Some(ticket), Some(device)) = (ticket, device)
-            && state.writes.take(&session.id, ticket, state.services.clock.now())
-        {
-            return Ok(Self(device));
-        }
-        Err(ApiError::new(
-            StatusCode::CONFLICT, ErrorCode::DeviceOperationFailed,
-            "The device write has no unused ticket for this session",
-        ))
+        let WriteTicket { ticket, device } = WriteTicket::from_request_parts(parts, state).await?;
+        state.writes.take(&session.id, ticket, state.services.clock.now()).then_some(Self(device)).ok_or_else(missing)
     }
 }
 

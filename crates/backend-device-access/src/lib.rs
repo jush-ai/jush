@@ -95,6 +95,7 @@ pub mod shells;
 pub mod stream;
 pub mod target;
 pub mod transfer;
+pub mod upload;
 pub mod transition;
 pub mod uploads;
 

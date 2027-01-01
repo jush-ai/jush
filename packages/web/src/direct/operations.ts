@@ -2,11 +2,12 @@
  * A conversation's operations over either path (`crates/runner-protocol/src/direct.rs`, `packages/web/src/direct/index.ts`): each starts on the
  * path the device's choice names at that moment. Only a read or a write
  * not yet committed to the channel can be retried after a lost answer.
- * A refusal the runner answers is the
- * operation's answer, as the relay's route would give it, unless it sends
+ * An upload can move a window on the same stage, not repeat the write.
+ * A refusal is the operation's answer unless it sends
  * the operation to the relay (`busy`, `too_large`).
  */
 import { watch } from 'vue'
+import { isAbortError } from '@jush-ai/utils'
 import type { Answered, Read } from '@jush-ai/web-ui/files/file-cache'
 import type { FileReads } from '@jush-ai/web-ui/files/kept-source'
 import type { FileBrowserEntry, FileSearchEvent, FileText, FileUploadOptions } from '@jush-ai/web-ui/files/types'
@@ -18,7 +19,8 @@ import type { OpenWatchLink, WatchLink } from '@jush-ai/web-ui/files/watch-chann
 import { reconnectNow } from '@jush-ai/web-ui/transport/liveness'
 import { watchReceiver, watchText } from '../conversation/file-watch'
 import { ApiError } from '../api/client'
-import { fileBrowserEntry, fileBrowserError } from '../api/files'
+import { fileBrowserEntry, fileBrowserError, type DeviceFileReads } from '../api/files'
+import type { UploadRoute } from '../api/file-upload'
 import { searchEvents, type FileSearch } from '../api/file-search'
 import { errorCodeSchema } from '@jush-ai/protocol'
 import {
@@ -29,6 +31,7 @@ import {
   readOpenedSchema,
   textOpenedSchema,
   videoOpenedSchema,
+  windowReceiptSchema,
   type ChannelHeader,
   type Opened,
   type WriteEnd,
@@ -256,7 +259,7 @@ export function directFolderReads(routeOf: RouteOf<FolderRoute>, relay: FileRead
  * `direct`. A preview's bytes keep the relay's URL, which the service
  * worker answers directly.
  */
-export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
+export function directFileReads(routeOf: RouteOf, relay: DeviceFileReads): FileReads {
   const either = fileOperation(routeOf)
   return {
     ...directFolderReads(routeOf, relay),
@@ -319,11 +322,7 @@ export function directFileReads(routeOf: RouteOf, relay: FileReads): FileReads {
     ...(relay.upload
       ? {
           upload: (path: string, file: File, options: FileUploadOptions) =>
-            either('upload',
-              (peer, route, sent) => writeFile(peer, route, path, file, options, sent),
-              () => relay.upload!(path, file, options),
-              () => file.size,
-            ),
+            uploadThrough(routeOf, relay.upload!, path, file, options),
         }
       : {}),
   }
@@ -380,46 +379,57 @@ async function* searchEitherPath(
   }
 }
 
-/**
- * Writes `file` to `path` on a `write` channel: its bytes, as the
- * channel's queue takes them, then `{ end: true }`; the runner answers once
- * the file is in place. Only an abort before the end message guarantees
- * that the file stays as it was.
- */
-async function writeFile(
-  peer: DirectPeer,
-  route: DirectRoute,
-  path: string,
-  file: File,
-  options: FileUploadOptions,
-  committed: () => void,
+/** The page starts only one write. A channel carries a checked suffix,
+ * never the path or an instruction to publish. On loss the same ticket
+ * and file stay with the caller while it queries the surviving stage. */
+async function uploadThrough(
+  routeOf: RouteOf, upload: NonNullable<DeviceFileReads['upload']>,
+  path: string, file: File, options: FileUploadOptions,
 ): Promise<void> {
-  options.signal.throwIfAborted()
-  const channel = await openOn(peer, route, { ...route.scope, op: 'write', path, replace: options.replace }, openedSchema, true, options.signal)
-  const abort = () => channel.close()
-  options.signal.addEventListener('abort', abort, { once: true })
-  try {
-    const reader = file.stream().getReader()
-    let sent = 0
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done)
-        break
-      await channel.sendBytes(value)
-      sent += value.length
-      options.progress(sent)
+  const route = routeOf()
+  const peer = route?.device.current()
+  const request = new OperationRequest('upload')
+  const via: UploadRoute = {
+    took(path, count) {
+      request.path = path
+      request.transfer.took(path, count)
+    },
+  }
+  if (route && peer) {
+    request.path = 'direct'
+    via.direct = async (ticket, window, bytes, signal) => {
+      try {
+        const channel = await openOn(peer, route, { op: 'upload', ticket, window }, windowReceiptSchema, true, signal)
+        try {
+          await channel.sendBytes(bytes)
+          const end: WriteEnd = { end: true }
+          await channel.sendText(JSON.stringify(end))
+          return await channel.answer()
+        } finally {
+          channel.close()
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        // A lost sync connection also retires this route. It doesn't
+        // cancel the ticket. The shard knows if the binding really ended.
+        if (!(error instanceof ChannelFailed || error instanceof ChannelRefused || isAbortError(error)))
+          throw error
+        if (error instanceof ChannelFailed && route.current())
+          route.device.failed(peer)
+        request.transfer.reason = isAbortError(error) ? 'unavailable' : failureReason(error)
+        request.path = 'relay'
+        return null
+      }
     }
-    const end: WriteEnd = { end: true }
-    await channel.sendText(JSON.stringify(end))
-    committed()
-    await channel.answer()
+  } else {
+    request.transfer.reason = route?.device.relayReason() ?? 'unavailable'
+  }
+  try {
+    await upload(path, file, options, via)
+    request.finish('complete')
   } catch (error) {
-    // An abort is the caller's, not a failure of the channel.
-    options.signal.throwIfAborted()
+    request.finish(failureOf(error))
     throw error
-  } finally {
-    options.signal.removeEventListener('abort', abort)
-    channel.close()
   }
 }
 

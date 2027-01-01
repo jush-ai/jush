@@ -54,13 +54,14 @@ export type FileBrowserLinkBreak = { kind: 'missing' } | { kind: 'unreadable'; r
  * `kind` picks the copy; `message` is shown as the detail.
  *
  * - `exists`: a file an upload was not to replace.
+ * - `is-directory`: a folder where a file was to go.
  * - `not-repository`: a history read of a folder outside any Git repository.
  * - `not-found`, `binary` and `too-large`: what the device answered of the path,
  *   respectively nothing there, a file that is not text, and one too large to
  *   read as text. The kept files keep each as an answer, never as a failure.
  */
 export interface FileBrowserFailure {
-  kind: 'not-found' | 'permission' | 'offline' | 'binary' | 'too-large' | 'exists' | 'not-repository' | 'other'
+  kind: 'not-found' | 'permission' | 'offline' | 'binary' | 'too-large' | 'exists' | 'is-directory' | 'not-repository' | 'other'
   message?: SentenceText
   /** The request that failed, which the view shows with the failure. */
   requestId?: string | null
@@ -196,13 +197,16 @@ export interface FileBrowserSource {
    * directories above it that are missing.
    *
    * - `progress` hears how many bytes have gone.
-   * - Aborting `signal` stops the upload and leaves `path` as it was.
+   * - Aborting `signal` asks to stop. Publication can win that race; in
+   *   that case the upload reports the result of publication.
    * - A `path` already taken rejects with a `FileBrowserError` of kind `exists`
    *   unless `replace`; a directory there is never replaced.
    *
    * Absent when the source cannot write; the tree then offers no Upload.
    */
   upload?(path: string, file: File, options: FileUploadOptions): Promise<void>
+  /** Before replacing a directory, check support without changing it. */
+  checkUpload?(signal: AbortSignal): Promise<void>
   /**
    * Deletes the file or the directory at `path`, a directory with everything
    * in it; nothing there is fine. Absent when the source cannot delete; an

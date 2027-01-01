@@ -327,6 +327,54 @@ pub enum HtmlRead {
     },
 }
 
+/// One browser buffer, reused for every attempt at this interval. The
+/// relay and direct channel both check its whole digest, even on a suffix.
+pub const UPLOAD_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Validate)]
+#[serde(deny_unknown_fields)]
+pub struct UploadWindow {
+    #[garde(range(min = 1, max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub attempt: u64,
+    #[garde(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub offset: u64,
+    #[garde(skip)]
+    pub digest: jush_shared_types::BlobRef,
+}
+
+/// The position after the stage owner finished any pending write. A
+/// conflict leaves it to the page to send the suffix in a newer attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WindowReceipt {
+    #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+    pub offset: u64,
+    pub conflict: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum UploadState {
+    Opening,
+    Receiving {
+        #[schemars(range(max = jush_shared_types::MAX_SAFE_INTEGER))]
+        offset: u64,
+    },
+    Ready,
+    Publishing,
+    Published,
+    Cancelled,
+    Failed { error: ChannelError },
+    /// There is no evidence that another write would be safe.
+    Unknown,
+}
+
+impl UploadState {
+    pub fn settled(&self) -> bool {
+        matches!(self, Self::Published | Self::Cancelled | Self::Failed { .. } | Self::Unknown)
+    }
+}
+
 /// The page's first message on a channel: the operation, and the
 /// conversation it acts for with the directory its work starts in, as the
 /// conversation's summary names them (`crates/runner-direct/src/lib.rs`).
@@ -410,6 +458,14 @@ pub enum ChannelHeader {
         cwd: String,
         #[garde(dive)]
         copy: BlobCopy,
+    },
+    /// Only the peer the backend admitted can supply this window. No
+    /// page channel can choose a destination or publish a staged upload.
+    Upload {
+        #[garde(length(equal = 32))]
+        ticket: String,
+        #[garde(dive)]
+        window: UploadWindow,
     },
     /// Writes the bytes that follow to `path`, then `{ end: true }`.
     Write {
@@ -681,6 +737,21 @@ impl ChannelError {
             message: message.into(),
             version: None,
             read_at: None,
+        }
+    }
+
+    /// Identical write failures on the direct channel and at the shard.
+    pub fn write(code: Option<&str>, message: String) -> Self {
+        use crate::files::FsFailure;
+        use ChannelErrorCode::*;
+        match code {
+            Some("EISDIR") => Self::new(IsDirectory, 409, "A directory is at this path"),
+            Some("EEXIST") => Self::new(FileExists, 409, "A file is already at this path"),
+            _ => match FsFailure::of(code) {
+                FsFailure::NotFound => Self::new(FsError, 404, message),
+                FsFailure::Forbidden => Self::new(FsError, 403, message),
+                FsFailure::Failed => Self::new(DeviceOperationFailed, 500, message),
+            },
         }
     }
 

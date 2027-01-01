@@ -128,6 +128,10 @@
     "cannotRemove": "Dieses Gerät kann keine Dateien löschen.",
     "cannotCreateFolder": "Dieses Gerät kann keine Ordner erstellen.",
     "cannotTake": "Dieses Gerät kann keine Uploads annehmen.",
+    "unconfirmed": "Die Datei wurde möglicherweise gespeichert. Prüfe den Zielordner.",
+    "reload": "Lade die Seite neu, um Dateien hochzuladen.",
+    "unreadable": "Die Datei kann nicht gelesen werden. Wähle sie erneut aus.",
+    "folderTaken": "Ein Ordner mit diesem Namen ist bereits vorhanden.",
     "nameTaken": "Eine Datei mit diesem Namen existiert jetzt."
   },
   "conflict": {

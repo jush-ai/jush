@@ -486,7 +486,7 @@ function memoryDevice(options: MemoryFileSourceOptions, watch?: SimulatedWatch):
       const name = baseName(path)
       const taken = parent.children[name]
       if (taken?.kind === 'directory')
-        throw new FileBrowserError('other', `${normalizePath(path)} is a folder.`)
+        throw new FileBrowserError('is-directory', `${normalizePath(path)} is a folder.`)
       if (taken && !replace)
         throw new FileBrowserError('exists', `${normalizePath(path)} already exists.`)
       let sent = 0

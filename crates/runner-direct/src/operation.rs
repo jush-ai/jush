@@ -124,6 +124,10 @@ pub trait Operations: Send + Sync + 'static {
     fn html_hash(&self, path: String) -> Answer<FileHash>;
     /// A verified part of a snapshot or a preview made from it.
     fn blob(&self, copy: BlobCopy) -> Answer<(BlobOpened, Bytes)>;
+    fn upload(
+        &self, peer: String, ticket: String,
+        window: jush_runner_protocol::direct::UploadWindow, body: ByteStream,
+    ) -> Answer<jush_runner_protocol::direct::WindowReceipt>;
     /// Writes `body` to `path`, in place whole once `body` ends cleanly, and
     /// not at all when it fails.
     fn write(&self, scope: Scope, path: String, replace: bool, body: ByteStream) -> Answer<()>;
@@ -477,6 +481,12 @@ async fn carry_out(
             }
             Err(error) => { out.refuse(error).await; }
         },
+        ChannelHeader::Upload { ticket, window } => {
+            match operations.upload(introduction.peer.clone(), ticket, window, write_body(input)).await {
+                Ok(receipt) => out.answer(&receipt).await,
+                Err(error) => out.refuse(error).await,
+            };
+        }
         ChannelHeader::Write { conversation, cwd, path, replace } => {
             let body = write_body(input);
             match operations.write(Scope { conversation, cwd }, path, replace, body).await {

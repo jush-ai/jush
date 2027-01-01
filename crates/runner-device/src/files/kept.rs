@@ -32,11 +32,12 @@ struct Entry {
     recovery: wire::Recovery,
     attempt: u64,
     phase: Phase,
+    upload: Option<super::upload::Address>,
 }
 
 enum Phase {
     Running,
-    Ready(oneshot::Sender<()>),
+    Ready { grant: oneshot::Sender<()>, until: Option<tokio::time::Instant> },
     Publishing,
 }
 
@@ -60,13 +61,25 @@ impl Operations {
         }
         let recovery = wire::Recovery::default();
         entries.insert(id.to_owned(), Entry {
-            cancel: cancel.clone(), recovery: recovery.clone(), attempt: 0, phase: Phase::Running,
+            cancel: cancel.clone(), recovery: recovery.clone(), attempt: 0, phase: Phase::Running, upload: None,
         });
         let expiry = tokio::spawn(async move {
             recovery.expired().await;
             cancel.cancel();
         });
         Ok(Registration { operations: self.clone(), id: id.to_owned(), _expiry: AbortOnDropHandle::new(expiry) })
+    }
+
+    pub fn upload(&self, id: &str) -> Option<super::upload::Address> {
+        self.0.lock().expect("the file table is intact").get(id)
+            .filter(|entry| !entry.cancel.is_cancelled()).and_then(|entry| entry.upload.clone())
+    }
+
+    pub fn direct(&self, peer: &str, ticket: &str) -> Option<super::upload::Address> {
+        self.0.lock().expect("the file table is intact").values()
+            .filter(|entry| !entry.cancel.is_cancelled() && entry.recovery.online())
+            .filter_map(|entry| entry.upload.as_ref())
+            .find(|address| address.permits(peer, ticket)).cloned()
     }
 
     pub fn lost(&self) {
@@ -85,10 +98,10 @@ impl Operations {
         let mut entries = self.0.lock().expect("the file table is intact");
         let state = match entries.get_mut(&id) {
             Some(entry) if attempt <= entry.attempt => return Ok(()),
-            Some(entry) if entry.recovery.joined() && !entry.cancel.is_cancelled() => {
+            Some(entry) if entry.recovery.joined() && (!entry.cancel.is_cancelled() || matches!(entry.phase, Phase::Publishing)) => {
                 entry.attempt = attempt;
                 match entry.phase {
-                    Phase::Ready(_) => FileState::Ready,
+                    Phase::Ready { .. } => FileState::Ready,
                     Phase::Running | Phase::Publishing => FileState::Running,
                 }
             }
@@ -103,8 +116,9 @@ impl Operations {
         let mut entries = self.0.lock().expect("the file table is intact");
         if let Some(entry) = entries.get_mut(id)
             && entry.attempt == attempt && !entry.cancel.is_cancelled()
-            && entry.recovery.joined() && matches!(entry.phase, Phase::Ready(_))
-            && let Phase::Ready(grant) = std::mem::replace(&mut entry.phase, Phase::Publishing)
+            && entry.recovery.joined()
+            && matches!(entry.phase, Phase::Ready { until, .. } if until.is_none_or(|at| tokio::time::Instant::now() < at))
+            && let Phase::Ready { grant, .. } = std::mem::replace(&mut entry.phase, Phase::Publishing)
         {
             let _ = grant.send(());
         }
@@ -112,14 +126,24 @@ impl Operations {
 }
 
 impl Registration {
-    pub async fn ready(&self, output: &Replies, cancel: &CancellationToken) -> io::Result<()> {
+    pub fn receive(&self, address: super::upload::Address) {
+        let mut entries = self.operations.0.lock().expect("the file table is intact");
+        entries.get_mut(&self.id).expect("the task owns its registration").upload = Some(address);
+    }
+
+    pub fn prepare(&self, output: &Replies, until: Option<tokio::time::Instant>) -> io::Result<oneshot::Receiver<()>> {
         let (grant, granted) = oneshot::channel();
         {
             let mut entries = self.operations.0.lock().expect("the file table is intact");
             let entry = entries.get_mut(&self.id).expect("the task owns its registration");
-            entry.phase = Phase::Ready(grant);
+            entry.phase = Phase::Ready { grant, until };
             status(output, self.id.clone(), entry.attempt, FileState::Ready)?;
         }
+        Ok(granted)
+    }
+
+    pub async fn ready(&self, output: &Replies, cancel: &CancellationToken) -> io::Result<()> {
+        let granted = self.prepare(output, None)?;
         tokio::select! {
             biased;
             result = granted => result.map_err(io::Error::other),

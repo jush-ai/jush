@@ -10,7 +10,7 @@ import { readImage } from '@jush-ai/web-ui/agent/message-editor/intake'
 import type { KeepPicture } from '@jush-ai/web-ui/agent/comments/pictures'
 import { coded, environmental } from '@jush-ai/web-ui/infra/errors'
 import { PAGE_HEADER, PAGE_ID } from '@jush-ai/web-ui/infra/log'
-import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, readResponse, unreachable, untilReached, writeHeaders } from './client'
+import { ApiError, apiError, apiRequest, apiUrl, invalidResponse, readResponse, unreachable, untilReached } from './client'
 import {
   type AttachmentDto,
   attachmentAnswerSchema,
@@ -24,21 +24,12 @@ function sentMediaType(file: File): string {
   return file.type || 'application/octet-stream'
 }
 
-/**
- * Only content-addressed attachments can repeat an ambiguous upload.
- * A second write to a device path could replace a newer file.
- */
-export async function uploadBytes(
+/** Only content-addressed attachments repeat a single-body upload. */
+async function uploadBytes(
   path: string,
   file: File,
-  options: {
-    mediaType?: string
-    signal: AbortSignal
-    progress: (sent: number) => void
-  } & ({ method: 'PUT'; device: string } | { method?: 'POST' }),
+  options: { mediaType?: string; signal: AbortSignal; progress: (sent: number) => void },
 ): Promise<unknown> {
-  if (options.method === 'PUT')
-    return sendBytes(path, file, options, await writeHeaders(options.device, options.signal))
   return untilReached(() => sendBytes(path, file, options), options.signal)
 }
 
@@ -51,12 +42,10 @@ function sendBytes(
   path: string,
   file: File,
   options: {
-    method?: 'POST' | 'PUT'
     mediaType?: string
     signal: AbortSignal
     progress: (sent: number) => void
   },
-  headers: Record<string, string> = {},
 ): Promise<unknown> {
   const { signal } = options
   return new Promise((resolve, reject) => {
@@ -86,11 +75,9 @@ function sendBytes(
       // A deadline, as a request's own timeout is: the backend did not answer in time.
       stall = setTimeout(() => stop(environmental(new DOMException('Upload stalled.', 'TimeoutError'))), TRANSFER_IDLE_MS)
     }
-    xhr.open(options.method ?? 'POST', apiUrl(path))
+    xhr.open('POST', apiUrl(path))
     xhr.withCredentials = true
     xhr.setRequestHeader(PAGE_HEADER, PAGE_ID)
-    for (const [name, value] of Object.entries(headers))
-      xhr.setRequestHeader(name, value)
     xhr.setRequestHeader('Content-Type', options.mediaType ?? sentMediaType(file))
     xhr.upload.onprogress = (event) => {
       moved()

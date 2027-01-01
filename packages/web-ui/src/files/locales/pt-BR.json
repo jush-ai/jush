@@ -128,6 +128,10 @@
     "cannotRemove": "Este dispositivo não pode excluir arquivos.",
     "cannotCreateFolder": "Este dispositivo não pode criar pastas.",
     "cannotTake": "Este dispositivo não pode receber envios.",
+    "unconfirmed": "O arquivo pode ter sido salvo. Verifique a pasta de destino.",
+    "reload": "Recarregue a página para enviar arquivos.",
+    "unreadable": "Não foi possível ler o arquivo. Selecione-o novamente.",
+    "folderTaken": "Já existe uma pasta com este nome.",
     "nameTaken": "Agora existe um arquivo com este nome."
   },
   "conflict": {

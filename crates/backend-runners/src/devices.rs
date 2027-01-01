@@ -878,10 +878,11 @@ impl Devices {
             .collect())
     }
 
-    /// Ends the device's connection, whose runner then reconnects, and
-    /// leaves the device offline at once: a returning one stops returning.
+    /// The backend is stopping or retiring the device. Unlike a lost
+    /// socket, this ends transfers even on an already disconnected link.
     pub fn disconnect(&self, device: &DeviceId, reason: &str) {
         let slot = self.slot(device);
+        slot.session.stop_transfers(reason);
         // A connection still closing ends as the backend's too.
         let connection = match &*slot.link.borrow() {
             DeviceLink::Online(link) => Some(link.clone()),

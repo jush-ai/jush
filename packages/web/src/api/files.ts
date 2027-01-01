@@ -28,7 +28,7 @@ import {
   type SearchRequest,
 } from './generated/web-api'
 import { searchEvents } from './file-search'
-import { uploadBytes } from './uploads'
+import { checkUpload, uploadFile, type UploadRoute } from './file-upload'
 import { t } from './locales/text'
 import type { Device } from '../state/types'
 import type { SentenceText } from '@jush-ai/web-ui/ui/ui-text'
@@ -75,6 +75,8 @@ export function readAtOf(headers: Headers): ReadAt | null {
 function failureKind(error: ApiError): FileBrowserFailure['kind'] {
   if (error.code === 'device_offline')
     return 'offline'
+  if (error.code === 'is_directory')
+    return 'is-directory'
   if (error.code === 'file_exists')
     return 'exists'
   if (error.code === 'not_repository')
@@ -126,6 +128,7 @@ function failureSentence(error: ApiError, kind: FileBrowserFailure['kind']): Sen
       return t('files.notFound')
     case 'permission':
       return t('files.permission')
+    case 'is-directory':
     case 'exists':
       return t('files.exists')
     case 'binary':
@@ -217,7 +220,7 @@ export interface FileRoutes {
   text?: string
   /** A file's bytes. */
   raw?: string
-  /** Takes a file's bytes with `PUT`. */
+  /** Opens, fills and publishes a staged file. */
   upload?: string
   /** Deletes a file or a directory with `DELETE`. */
   remove?: string
@@ -244,7 +247,7 @@ export function conversationFileRoutes(conversationId: string, deviceId: string)
     text: `${base}/file`,
     // A URL can outlive the tree that made it, for example in a download.
     raw: `${deviceFileBase(conversationId, deviceId)}/raw`,
-    upload: `${base}/raw`,
+    upload: `${base}/uploads`,
     remove: base,
     search: `${base}/search`,
     html: `${base}/html`,
@@ -368,11 +371,17 @@ function listTogether(endpoint: string, listOne: ListOne): ListOne {
   })
 }
 
-/** The reads and writes a file source makes through `endpoints`, each a request. */
+/** The path adapter supplies a direct channel for bytes only. Control
+ * requests, including publication, always use the original ticket. */
+export interface DeviceFileReads extends FileReads {
+  upload?(path: string, file: File, options: FileUploadOptions, route?: UploadRoute): Promise<void>
+}
+
+/** The reads and writes a file source makes through `endpoints`. */
 export function fileReads(
   endpoints: FileRoutes,
   device: Pick<Device, 'id' | 'platform' | 'home'> | null,
-): FileReads {
+): DeviceFileReads {
   const target = () => {
     if (!device)
       throw new FileBrowserError('offline', t('files.selectDevice'))
@@ -476,15 +485,9 @@ export function fileReads(
       : {}),
     ...(uploadEndpoint
       ? {
-          async upload(path: string, file: File, options: FileUploadOptions) {
-            const query = new URLSearchParams({ path, replace: String(options.replace) })
+          async upload(path: string, file: File, options: FileUploadOptions, route?: UploadRoute) {
             try {
-              await uploadBytes(`${uploadEndpoint}?${query}`, file, {
-                method: 'PUT',
-                device: target(),
-                signal: options.signal,
-                progress: options.progress,
-              })
+              await uploadFile(uploadEndpoint, target(), path, file, options, route)
             } catch (error) {
               browserError(error)
             }
@@ -540,7 +543,7 @@ export interface FileSourceOptions {
   /** Its views show sizes and times, as the folder dialogs do, which its listings then follow. */
   details?: boolean
   /** Stands other reads in for the requests, as a conversation's direct channel does. */
-  through?: (reads: FileReads) => FileReads
+  through?: (reads: DeviceFileReads) => FileReads
 }
 
 /**
@@ -565,6 +568,9 @@ export function fileSource(
     watch: device ? watch?.(files) ?? null : null,
     details,
   })
+  const endpoint = endpoints.upload
+  if (endpoint)
+    source.checkUpload = signal => checkUpload(endpoint, signal)
   sources.set(key, source)
   return source
 }

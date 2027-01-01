@@ -246,10 +246,12 @@ impl PipeClient {
 
     pub(super) async fn read_lane(
         &self, pipe: &PipeRef, sender: &mpsc::Sender<io::Result<Relayed>>, cancel: &CancellationToken,
-        position: watchdog::Position,
+        position: watchdog::Position, batch: Option<u64>,
     ) -> io::Result<()> {
         let (work, room) = self.take(pipe, false)?;
-        let mut end = End::Sink { window: PipeReceive::new(room), sender, position, checking: work.checking.clone() };
+        let mut window = PipeReceive::new(room);
+        if let Some(bytes) = batch { window = window.for_batch(bytes); }
+        let mut end = End::Sink { window, sender, position, checking: work.checking.clone() };
         tokio::select! {
             () = cancel.cancelled() => Err(cancelled()),
             () = sender.closed() => Ok(()),

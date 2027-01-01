@@ -128,6 +128,10 @@
     "cannotRemove": "Este dispositivo no puede eliminar archivos.",
     "cannotCreateFolder": "Este dispositivo no puede crear carpetas.",
     "cannotTake": "Este dispositivo no puede recibir cargas.",
+    "unconfirmed": "Es posible que el archivo se haya guardado. Revisa la carpeta de destino.",
+    "reload": "Vuelve a cargar la página para subir archivos.",
+    "unreadable": "No se puede leer el archivo. Vuelve a seleccionarlo.",
+    "folderTaken": "Ya existe una carpeta con este nombre.",
     "nameTaken": "Ya existe un archivo con este nombre."
   },
   "conflict": {

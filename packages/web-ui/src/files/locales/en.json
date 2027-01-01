@@ -128,6 +128,10 @@
     "cannotRemove": "This device can’t delete files.",
     "cannotCreateFolder": "This device can’t create folders.",
     "cannotTake": "This device can’t take uploads.",
+    "unconfirmed": "The file may have been saved. Check the destination folder.",
+    "reload": "Reload the page to upload files.",
+    "unreadable": "Can’t read the file. Choose it again.",
+    "folderTaken": "A folder with this name already exists.",
     "nameTaken": "A file with this name now exists."
   },
   "conflict": {

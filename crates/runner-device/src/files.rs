@@ -11,10 +11,9 @@
 //!   stream.
 //! - A write goes to a temporary file beside the destination (`.jush-partial-`,
 //!   from `jush_shared_artifacts`'s publication, as a file command's is) and is
-//!   renamed into place only when the pipe ends cleanly. A failed or cancelled
-//!   pipe leaves the destination as it was. A file left behind by a crash is
-//!   safe to delete, and a write still running when it goes fails instead of
-//!   replacing the file.
+//!   renamed only after a clean end and, for a registered write, a grant
+//!   from the shard. A Files upload can replace a channel, never the stage
+//!   or the grant (`upload`). A crash can leave a disposable partial file.
 //!
 //! # Reporting a pipe's end
 //!
@@ -29,13 +28,16 @@
 //!
 //! # Deadline
 //!
-//! A write's reply comes within 60 seconds of its last byte leaving the backend
+//! A one-shot write's reply comes within 60 seconds of its last byte leaving the backend
 //! (`reply_after_input` in `jush_runner_client`). A session file's last
 //! bytes once stayed queued where gVisor left them and the write waited all
 //! night; the deadline turns such a stall into one failed start and a retry.
 //! The pipe itself keeps no deadline.
 
 mod kept;
+mod upload;
+
+pub use upload::DirectUploads;
 
 use std::{
     io::{self, SeekFrom},

@@ -31,6 +31,7 @@
 mod files;
 
 pub(crate) use files::FileRequests;
+pub use files::{FileUpload, UploadPipe};
 
 use std::{
     cell::{Cell, RefCell},
@@ -262,6 +263,11 @@ pub struct ControlAdmission {
     pub ended: LocalBoxFuture<'static, ()>,
 }
 
+struct FilesPeer {
+    sign_in: String,
+    active: CancellationToken,
+}
+
 struct DirectControl {
     cancel: CancellationToken,
     grant: Option<Grant>,
@@ -460,8 +466,8 @@ struct State {
     /// The direct streams open on the device, by the id the runner gave
     /// each.
     direct_streams: HashMap<String, DirectStream>,
-    /// Only a page's current file peer can request a window control.
-    control_peers: HashMap<String, CancellationToken>,
+    /// Only a current Files peer of the right sign-in can supply bytes.
+    files_peers: HashMap<String, FilesPeer>,
     controls: HashMap<String, DirectControl>,
     /// Where what the runner says of each peer goes: to the page's
     /// signaling lane, by the peer's id.
@@ -1288,6 +1294,7 @@ impl Link {
         peer: &str,
         introduction: Introduced,
         stun: Vec<StunUrl>,
+        sign_in: Option<&str>,
     ) -> Result<DirectAnswer, DeviceError> {
         self.withdraw_controls(peer);
         let page = matches!(&introduction, Introduced::Page { page, live: false, .. } if page.peer == peer);
@@ -1301,10 +1308,12 @@ impl Link {
             .await?;
         match answer {
             Answer::Direct(answer) => {
-                if page && matches!(answer, DirectAnswer::Answer(_)) {
+                if page && matches!(answer, DirectAnswer::Answer(_)) && let Some(sign_in) = sign_in {
                     let mut state = self.0.state.borrow_mut();
                     if state.direct_peers.get(peer).is_some_and(|lane| !lane.is_closed()) {
-                        state.control_peers.insert(peer.to_owned(), self.0.closed.child_token());
+                        state.files_peers.insert(peer.to_owned(), FilesPeer {
+                            sign_in: sign_in.to_owned(), active: self.0.closed.child_token(),
+                        });
                     }
                 }
                 Ok(answer)
@@ -1652,7 +1661,7 @@ impl Link {
         ending.bytes = frame(&message).map(|frame| frame.encoded_len()).ok();
         let answer = if message.transfer_id().is_some() {
             ending.send_ms = Some(ending.began.elapsed().as_millis() as u64);
-            self.file_request(&message, expected, cancel).await
+            self.file_request(&message, expected, cancel, None).await
         } else {
             let answered = self.wait_for(id, expected).inspect_err(|error| ending.fail(error))?;
             self.send(&message).inspect_err(|error| ending.fail(error))?;
@@ -1838,6 +1847,7 @@ impl Link {
                 let answer = Answer::Direct(DirectAnswer::Refused(code, message));
                 self.answer(&id, Expected::DirectOffer, answer);
             }
+            Outbound::UploadPosition { id, offset } => self.0.session.files().position(&id, offset),
             Outbound::FileStatus { id, attempt, state } => {
                 self.0.session.files().status(self, id, attempt, state);
             }
@@ -2246,8 +2256,8 @@ impl Link {
     }
 
     fn withdraw_controls(&self, peer: &str) {
-        if let Some(live) = self.0.state.borrow_mut().control_peers.remove(peer) {
-            live.cancel();
+        if let Some(owner) = self.0.state.borrow_mut().files_peers.remove(peer) {
+            owner.active.cancel();
         }
     }
 
@@ -2260,7 +2270,7 @@ impl Link {
     fn direct_control(&self, stream_id: String, peer: String, control: WindowControl) {
         let (cancel, owner) = {
             let mut state = self.0.state.borrow_mut();
-            let Some(owner) = state.control_peers.get(&peer).cloned().filter(|_| {
+            let Some(owner) = state.files_peers.get(&peer).map(|peer| peer.active.clone()).filter(|_| {
                 state.direct_peers.get(&peer).is_some_and(|lane| !lane.is_closed())
             }) else {
                 drop(state);

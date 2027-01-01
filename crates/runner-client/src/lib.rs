@@ -49,7 +49,7 @@ pub use device_jobs::{CLOUD_RESTARTED, DeviceJobs, Hello, NEVER_RECEIVED, RUNNER
 pub use file_watch::{DeviceEvent, DeviceSubscriber};
 pub use link::{
     CallStreams, ControlAdmission, DirectAdmission, DirectAnswer, ForwardEvent, HttpHead, HttpRequest, PackageEvent, PeerEvent, JobEnd, JobMedium, JobOrigin, JobOutput, Link, LinkDriver, LinkEnd, LinkOptions,
-    DeviceLog, LinkPolicy, SocketEnd,
+    DeviceLog, FileUpload, UploadPipe, LinkPolicy, SocketEnd,
     END_GRACE, PING_INTERVAL, WeakLink,
 };
 pub use manifest::{ArtifactResolver, CommandCatalog, CommandSelection};

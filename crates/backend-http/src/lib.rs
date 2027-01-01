@@ -49,6 +49,7 @@ mod cost;
 mod debug;
 mod credentials;
 mod device_writes;
+mod file_uploads;
 mod devices;
 mod diagnostics;
 mod direct;
@@ -772,7 +773,16 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/conversations/{id}/fs/file", get(files::text))
         .route(
             "/conversations/{id}/fs/raw",
-            get(files::raw).put(files::upload),
+            get(files::raw).put(file_uploads::legacy),
+        )
+        .route(
+            "/conversations/{id}/fs/uploads",
+            post(file_uploads::start).get(file_uploads::status).head(file_uploads::available)
+                .patch(file_uploads::window).delete(file_uploads::cancel),
+        )
+        .route(
+            "/conversations/{id}/fs/uploads/finish",
+            post(file_uploads::finish),
         )
         .route(
             "/conversations/{id}/devices/{device}",

@@ -128,6 +128,10 @@
     "cannotRemove": "Cet appareil ne peut pas supprimer de fichiers.",
     "cannotCreateFolder": "Cet appareil ne peut pas créer de dossiers.",
     "cannotTake": "Cet appareil ne peut pas recevoir d’envois.",
+    "unconfirmed": "Le fichier a peut-être été enregistré. Vérifiez le dossier de destination.",
+    "reload": "Rechargez la page pour importer des fichiers.",
+    "unreadable": "Impossible de lire le fichier. Sélectionnez-le à nouveau.",
+    "folderTaken": "Un dossier portant ce nom existe déjà.",
     "nameTaken": "Un fichier portant ce nom existe désormais."
   },
   "conflict": {

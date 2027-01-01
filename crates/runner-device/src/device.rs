@@ -96,6 +96,7 @@ impl DeviceServer {
                 self.filesystem_capacity.clone(), self.listings.clone()),
             Inbound::FsReadFile { .. } => kept.read(message, &self.default_cwd),
             Inbound::FsDownloadFile { .. } => kept.download(message, &self.default_cwd),
+            Inbound::FsUpload { .. } => kept.upload(message),
             _ => Err(io::Error::other("not a file transfer")),
         }
     }
