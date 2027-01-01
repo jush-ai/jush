@@ -108,7 +108,7 @@ export async function pageRead(
   client: Sender, request: Request, range: string | null, signal: AbortSignal, resume?: Resume, device?: string,
 ): Promise<Answer | { reason: RelayReason; device?: string }> {
   const port = new Port(signal, client, {
-    type: 'jush-direct-raw', transfer: true, url: request.url, range, resume, device, head: request.method === 'HEAD',
+    type: 'jush-direct-raw', transfer: true, cachedWindows: true, url: request.url, range, resume, device, head: request.method === 'HEAD',
     ifNoneMatch: resume ? null : request.headers.get('if-none-match'),
   })
   try {

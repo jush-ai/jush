@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { defineConfig, type Plugin } from 'vite'
+import { PREVIEW_SIZES } from '../protocol/src/generated/tables'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
@@ -46,8 +47,34 @@ function widgetRoutes(): Plugin {
   }
 }
 
+/** Return real scaled pictures, including for old records with no size. */
+function picturePreviews(): Plugin {
+  return {
+    name: 'gallery-picture-previews',
+    configureServer(server) {
+      server.middlewares.use(async (request, response, next) => {
+        const url = new URL(request.url ?? '', 'http://localhost')
+        const file = /^\/fixtures\/preview\/([\w-]+\.png)$/.exec(url.pathname)?.[1]
+        const side = PREVIEW_SIZES.find(([name]) => name === url.searchParams.get('thumb'))?.[1]
+        if (!file || !side)
+          return next()
+        const source = Bun.file(resolve(import.meta.dirname, 'public/fixtures/preview', file))
+        if (!await source.exists())
+          return next()
+        const image = new Bun.Image(source)
+        const { width, height } = await image.metadata()
+        const scale = Math.min(1, side / Math.max(width, height))
+        const bytes = await image.resize(Math.round(width * scale), Math.round(height * scale)).webp().bytes()
+        response.setHeader('Content-Type', 'image/webp')
+        response.setHeader('X-Jush-Source-Size', `${width}x${height}`)
+        response.end(bytes)
+      })
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [vue(), tailwindcss(), widgetRoutes()],
+  plugins: [vue(), tailwindcss(), widgetRoutes(), picturePreviews()],
   resolve: {
     alias: {
       '@': resolve(import.meta.dirname, 'src'),

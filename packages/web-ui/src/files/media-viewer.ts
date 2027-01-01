@@ -7,7 +7,8 @@ import {
   type PageSize,
   type WindowRect,
 } from '../ui/floating-window'
-import type { PixelSize } from './thumbnail'
+import { proportions } from './picture'
+import { pictureTile, type PictureTile, type PixelSize } from './thumbnail'
 import type { FileContents } from './types'
 
 /** A Device file a medium shows, which the viewer shows at the version the page keeps of it and follows while it shows it. */
@@ -26,6 +27,7 @@ export type ShownMedium = {
   name: string
   /** Its pixel size, when its reference or its thumbnail knows it. */
   size?: PixelSize | null
+  tile?: PictureTile
   /** Its size in bytes, when its reference knows it; a device file's comes from the file. */
   bytes?: number | null
   /** The transcript row it stands in, which tells apart the same picture standing in two rows (`transcriptRowOf`). */
@@ -170,7 +172,12 @@ export interface ViewerPlace {
  * stand, read at each use so that it follows the transcript. The same
  * medium may stand in it more than once.
  */
-export type MediaSequence = () => readonly ShownMedium[]
+export interface MediaSequence {
+  items(): readonly ShownMedium[]
+  /** An arrow or a swipe has no click target. Only look up the tile on
+   * opening: the virtual list can take its row off the page at any time. */
+  tile?(src: string): PictureTile | undefined
+}
 
 /** Where the medium shown stands among its transcript's: its place from 1, and how many there are. */
 export interface ViewerPosition {
@@ -202,7 +209,7 @@ export interface MediaViewerState {
    * Shows `medium`, in place of the one shown, in the same window.
    * `among` gives the media of the transcript it stands in, which `step` goes through.
    */
-  show(medium: ShownMedium, among?: MediaSequence): void
+  show(medium: ShownMedium, among?: MediaSequence, trigger?: EventTarget | null): void
   /** Shows the medium before (-1) or after (1) the one shown in its transcript; nothing at the first and the last. */
   step(direction: -1 | 1): void
   close(): void
@@ -289,7 +296,7 @@ export function createMediaViewer(where: () => ViewerPlace, { reveal }: MediaVie
   /** Where the shown medium stands in its series, and the series; null for none. */
   const standing = computed(() => {
     const medium = shown.value
-    const media = sequence.value?.()
+    const media = sequence.value?.items()
     return medium && media ? { media, at: locate(media, medium, index.value) } : null
   })
   const position = computed<ViewerPosition | null>(() =>
@@ -300,13 +307,17 @@ export function createMediaViewer(where: () => ViewerPlace, { reveal }: MediaVie
   })
 
   /** Shows `medium` in the window, standing at `at` of the transcript's media, if it is known. */
-  function open(medium: ShownMedium, among: MediaSequence | null, at: number): void {
+  function open(medium: ShownMedium, among: MediaSequence | null, at: number, trigger?: EventTarget | null): void {
+    const tile = medium.kind === 'image' && medium.src
+      ? pictureTile(trigger ?? null, medium.src) ?? among?.tile?.(medium.src)
+      : undefined
     // The same medium again leaves the window as the user left it.
     if (!shown.value || mediumKey(shown.value) !== mediumKey(medium) || !geometry.value) {
-      const size = medium.size ?? null
+      // Don't move a window once the user can see and manipulate its tile.
+      const size = medium.size ?? (tile ? proportions(tile.pixels) : null)
       geometry.value = { rect: sized(size), awaitsSize: size === null }
     }
-    shown.value = medium
+    shown.value = tile ? { ...medium, tile } : medium
     sequence.value = among
     index.value = at
   }
@@ -317,8 +328,8 @@ export function createMediaViewer(where: () => ViewerPlace, { reveal }: MediaVie
     position,
     mediumPlace,
     inWindow,
-    show(medium, among) {
-      open(medium, among ?? null, among ? locate(among(), medium, -1) : -1)
+    show(medium, among, trigger) {
+      open(medium, among ?? null, among ? locate(among.items(), medium, -1) : -1, trigger)
       inWindow.value = reveal?.() ?? false
     },
     offer(series) {
@@ -329,7 +340,7 @@ export function createMediaViewer(where: () => ViewerPlace, { reveal }: MediaVie
     },
     restore(place) {
       for (const series of offered.value.toReversed()) {
-        const media = series()
+        const media = series.items()
         const at = locatePlace(media, place, -1)
         const medium = media[at]
         if (medium) {
@@ -346,7 +357,7 @@ export function createMediaViewer(where: () => ViewerPlace, { reveal }: MediaVie
       if (!place || !among)
         return
       const to = place.at - 1 + direction
-      const next = among()[to]
+      const next = among.items()[to]
       if (next)
         open(next, among, to)
     },

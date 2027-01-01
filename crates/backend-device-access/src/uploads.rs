@@ -18,7 +18,7 @@ use jush_agent_store::attachments::{
     MODEL_MEDIA_MAX_BYTES, Upload, UploadContent, is_model_media, unavailable, upload_blocks,
 };
 use jush_agent_store::media::HeldMedia;
-use jush_agent_store::pixels::{has_pixel_size, pixel_size};
+use jush_agent_store::pixels::{has_pixel_size, image_size, pixel_size};
 use jush_shared_types::{B64Bytes, UserContentBlock};
 use jush_web_api_protocol::ids::{AttachmentId, ConversationId};
 
@@ -78,9 +78,10 @@ impl dyn DeviceShard + '_ {
         } else {
             None
         };
-        let pixels = whole
-            .as_ref()
-            .and_then(|bytes| pixel_size(bytes.clone(), &record.media_type));
+        let pixels = match &whole {
+            Some(bytes) => pixel_size(bytes.clone(), &record.media_type),
+            None => image_size(&opening.bytes, &record.media_type),
+        };
         let numbered = Unnumbered {
             name: file_name.to_owned(),
             media_type: record.media_type.clone(),

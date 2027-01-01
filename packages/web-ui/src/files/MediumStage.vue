@@ -8,6 +8,7 @@ import ImagePreview from './ImagePreview.vue'
 import SwipeVideo from './SwipeVideo.vue'
 import { mediumKey, useMediumSource, type ShownMedium } from './media-viewer'
 import type { StepReach } from './swipe-step'
+import type { PixelSize } from './thumbnail'
 
 /**
  * One medium shown large, as the viewer's window and the Attachments window
@@ -41,6 +42,7 @@ const props = defineProps<{
   dismissible?: boolean
 }>()
 const emit = defineEmits<{
+  proportions: [size: PixelSize]
   size: [width: number, height: number]
   zoom: [scale: number]
   /** The size in bytes of what shows, null while it is not known. */
@@ -94,6 +96,13 @@ watch(waiting, (now, _, onCleanup) => {
   onCleanup(() => clearTimeout(timer))
 }, { immediate: true })
 
+// A preview without source dimensions can size a floating window, but
+// can't tell the title bar how many pixels the original has.
+function onProportions(size: PixelSize): void {
+  loaded.value = src.value
+  emit('proportions', size)
+}
+
 function onSize(width: number, height: number): void {
   loaded.value = src.value
   emit('size', width, height)
@@ -108,10 +117,14 @@ function onSize(width: number, height: number): void {
       :key="mediumKey(medium)"
       :src="src"
       :name="medium.name"
+      :size="medium.size"
+      :tile="medium.tile"
+      :preview="medium.file ? undefined : open ? 'show' : 'hold'"
       :flush="flush"
       :steps="steps"
       :from="from"
       :dismissible="dismissible"
+      @proportions="onProportions"
       @size="onSize"
       @zoom="emit('zoom', $event)"
       @failed="failed = true"

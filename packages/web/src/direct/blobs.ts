@@ -6,7 +6,7 @@
  */
 import { toRaw } from 'vue'
 import {
-  blobPreviewSchema, UPLOAD_CHUNK_BYTES, type AttachmentSourceDto, type BlobPreview, type ConversationAttachment,
+  blobPreviewSchema, MAX_SOURCE_BYTES, UPLOAD_CHUNK_BYTES, type AttachmentSourceDto, type BlobPreview, type ConversationAttachment,
 } from '@jush-ai/protocol'
 import { blobOpenedSchema, type BlobRead } from '../api/generated/web-api'
 import { useSession } from '../auth/session'
@@ -31,6 +31,7 @@ interface Snapshot {
   conversation: string
   blob: string
   size: number
+  image: boolean
   paths: AttachmentSourceDto[]
 }
 
@@ -44,6 +45,15 @@ interface Held {
  * The session object owns the cache, so a new account cannot inherit it. */
 const kept = new WeakMap<object, Map<string, Held>>()
 const CACHE_BYTES = 4 * UPLOAD_CHUNK_BYTES
+
+// A large picture would evict every tile. Keep just its aligned windows
+// separately, never arbitrary overlapping ranges or partial previews.
+interface Picture {
+  blob: string
+  size: number
+  windows: Map<number, Held>
+}
+const lastPicture = new WeakMap<object, Picture>()
 
 function remember(cache: Map<string, Held>, key: string, value: Held): void {
   if (value.bytes.length > UPLOAD_CHUNK_BYTES)
@@ -74,8 +84,10 @@ function locate(blob: string, owner: string): Snapshot | null {
   const paths: AttachmentSourceDto[] = []
   const seen = new Set<string>()
   let size = 0
+  let image = false
   const add = (description: ConversationAttachment) => {
     size = description.size
+    image ||= description.mediaType.startsWith('image/')
     const sources = [...(description.copies ?? [])]
     if (description.source)
       sources.push(description.source)
@@ -96,7 +108,7 @@ function locate(blob: string, owner: string): Snapshot | null {
         add(description)
     }
   }
-  return paths.length && size > 0 ? { owner, conversation: item.id, blob, size, paths } : null
+  return paths.length && size > 0 ? { owner, conversation: item.id, blob, size, image, paths } : null
 }
 
 function* candidates(snapshot: Snapshot, preview: BlobPreview | null, reason?: (why: RelayReason) => void): Generator<Candidate> {
@@ -189,14 +201,27 @@ export async function blobWindow(
   const user = useSession().user
   if (!blob || preset === undefined || !user || directOwner() !== user.id)
     return null
-  let cache = kept.get(toRaw(user))
+  const session = toRaw(user)
+  let cache = kept.get(session)
   if (!cache)
-    kept.set(toRaw(user), cache = new Map())
+    kept.set(session, cache = new Map())
   const key = `${blob}:${preset ?? ''}`
   let value = cache.get(key)
-  const cached = !!value
   let size = value?.bytes.length ?? 0
   let offset = 0
+  const picture = !preset && lastPicture.get(session)
+  if (picture && picture.blob === blob) {
+    size = picture.size
+    const part = rangeBytes(rangeAnswer(range, size))
+    if (!part)
+      return null
+    offset = part.offset - part.offset % UPLOAD_CHUNK_BYTES
+    const held = picture.windows.get(offset)
+    if (held && part.offset - offset + Math.min(part.length, UPLOAD_CHUNK_BYTES) <= held.bytes.length)
+      value = held
+  }
+  const cached = !!value
+  let retain = cached
   if (!value) {
     const snapshot = locate(blob, user.id)
     if (!snapshot)
@@ -224,11 +249,21 @@ export async function blobWindow(
     }
     if (!value || !current(snapshot))
       return null
-    if (preset)
+    if (preset) {
       size = value.bytes.length
+    } else if (!whole && snapshot.image && size <= MAX_SOURCE_BYTES && offset % UPLOAD_CHUNK_BYTES === 0
+      && value.bytes.length === Math.min(UPLOAD_CHUNK_BYTES, size - offset)) {
+      let last = lastPicture.get(session)
+      if (last?.blob !== blob)
+        lastPicture.set(session, last = { blob, size, windows: new Map() })
+      last.windows.set(offset, value)
+      retain = true
+    }
   }
-  if (size === value.bytes.length)
+  if (size === value.bytes.length) {
     remember(cache, key, value)
+    retain = true
+  }
   const waveform = preset === 'waveform'
   const part = rangeAnswer(waveform ? null : range, size)
   const wanted = rangeBytes(part)
@@ -242,8 +277,8 @@ export async function blobWindow(
   }
   if (preset && !waveform && value.sourceSize && /^\d+x\d+$/.test(value.sourceSize))
     headers['x-jush-source-size'] = value.sourceSize
-  // Transferring the buffer detaches it. Retain complete cached objects.
+  // Transferring the buffer detaches it. Keep the checked bytes on the page.
   const start = wanted.offset - offset
-  const bytes = size === value.bytes.length ? value.bytes.slice(start, start + wanted.length) : value.bytes
+  const bytes = retain ? value.bytes.slice(start, start + wanted.length) : value.bytes
   return { status: rangeStatus(part), headers, bytes, cached }
 }

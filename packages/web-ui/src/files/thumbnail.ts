@@ -1,10 +1,39 @@
 import { clamp } from '@jush-ai/utils'
+import { FULL_SRC_ATTRIBUTE } from '../agent/media-source'
 import { fitScale } from './image-zoom'
 
 /** A picture's size in pixels. */
 export interface PixelSize {
   width: number
   height: number
+}
+
+/** A still or poster's original dimensions after rotation, never its own. */
+export function previewSourceSize(response: Response): PixelSize | null {
+  const header = response.headers.get('x-jush-source-size')
+  if (!header || !/^\d+x\d+$/.test(header))
+    return null
+  const [width, height] = header.split('x').map(Number)
+  return width && height && Number.isSafeInteger(width) && Number.isSafeInteger(height) ? { width, height } : null
+}
+
+/** The tile that was already visible. Its pixels give proportions, not the
+ * original's resolution. Never carry a node from the transcript into a tab. */
+export interface PictureTile {
+  url: string
+  pixels: PixelSize
+}
+
+export function pictureTile(root: EventTarget | null, original: string | undefined): PictureTile | undefined {
+  if (!(root instanceof Element) || !original)
+    return undefined
+  const image = root instanceof HTMLImageElement
+    ? root
+    : root.querySelector<HTMLImageElement>(`img[${FULL_SRC_ATTRIBUTE}="${CSS.escape(original)}"]`)
+  if (!image || image.getAttribute(FULL_SRC_ATTRIBUTE) !== original)
+    return undefined
+  const pixels = loadedSize(image)
+  return pixels ? { url: image.currentSrc || image.src, pixels } : undefined
 }
 
 /** What a thumbnail shows: an image, or a video's first frame. */

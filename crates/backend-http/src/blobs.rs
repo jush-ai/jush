@@ -70,12 +70,15 @@ pub(super) async fn stream_blob_answer(
     // one the page does not show in place leaves the blob a download.
     let mut requested: Option<String> = None;
     let mut thumb_raw: Option<String> = None;
+    let mut preview_only = false;
     if let Some(query) = query {
         for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
             if key == "type" && requested.is_none() {
                 requested = Some(value.into_owned());
             } else if key == "thumb" && thumb_raw.is_none() {
                 thumb_raw = Some(value.into_owned());
+            } else if key == "preview" && value == "only" {
+                preview_only = true;
             }
         }
     }
@@ -120,10 +123,11 @@ pub(super) async fn stream_blob_answer(
                     None => (part.status(), headers).into_response(),
                 }));
             }
-            // A poster or a waveform must never stream the recording. Only
-            // images have the same consumer for the original and the preview.
-            PreviewOutcome::Fallback if is_image => {}
-            PreviewOutcome::Fallback => return Ok(Some(StatusCode::NO_CONTENT.into_response())),
+            // Cards play animations but never fall back to a large still.
+            // Older pages and tiles can still use the original as a preview.
+            PreviewOutcome::Animation if is_image => {}
+            PreviewOutcome::Fallback if is_image && !preview_only => {}
+            PreviewOutcome::Animation | PreviewOutcome::Fallback => return Ok(Some(StatusCode::NO_CONTENT.into_response())),
         }
     }
 
@@ -132,6 +136,10 @@ pub(super) async fn stream_blob_answer(
     };
     let part = RangeAnswer::of(range, size);
     let mut headers = content_headers(requested.as_deref(), false, None);
+    // An animated WebP has the same content type as a resized still.
+    if thumb.is_some() {
+        headers.insert("x-jush-original", HeaderValue::from_static("1"));
+    }
     headers.extend(part.headers());
     let Some(byte_range) = part.range() else {
         return Ok(Some((part.status(), headers).into_response()));

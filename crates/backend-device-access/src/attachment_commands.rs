@@ -61,7 +61,7 @@ use bytes::Bytes;
 use futures_util::TryStreamExt as _;
 use futures_util::stream::BoxStream;
 use jush_agent_store::attachments::{MODEL_MEDIA_MAX_BYTES, upload_media_type};
-use jush_agent_store::pixels::{has_pixel_size, pixel_size};
+use jush_agent_store::pixels::{has_pixel_size, image_size, pixel_size};
 use jush_backend_blobs::blobs::{BlobUpload, FetchError, UserBlobs};
 use jush_backend_database::conversation_attachments::{
     self, AttachmentNumber, AttachmentRow, AttachmentSource, StoredAttachment,
@@ -614,9 +614,7 @@ async fn store(
         .map_err(|error| CopyError::Unreadable(error.to_string()))?;
     let deduplicated = held.is_some();
     // Stream the file directly from the runner pipe into the object store so
-    // memory stays bounded regardless of file size; media-type sniffing reads
-    // only the opening, and pixel dimensions are read only for media within
-    // `MODEL_MEDIA_MAX_BYTES`.
+    // memory stays bounded regardless of file size.
     let (blob, opening, size) = match held {
         Some(opening) => (sha256, opening.bytes, opening.size),
         None => {
@@ -642,7 +640,9 @@ async fn store(
     if purpose == Purpose::Picture && !media_type.starts_with("image/") {
         return Err(CopyError::NotAnImage(media_type));
     }
-    let pixels = if has_pixel_size(&media_type) && size <= MODEL_MEDIA_MAX_BYTES {
+    let pixels = if let Some(found) = image_size(&opening, &media_type) {
+        Some(found)
+    } else if has_pixel_size(&media_type) && size <= MODEL_MEDIA_MAX_BYTES {
         blobs
             .get(&blob)
             .await

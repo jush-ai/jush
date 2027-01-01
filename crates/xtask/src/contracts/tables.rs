@@ -46,6 +46,8 @@ pub fn module(header: &str) -> String {
     }).collect::<Vec<_>>();
     let sizes = serde_json::to_string(&sizes).expect("the presets serialize");
     writeln!(source, "\nexport const PREVIEW_SIZES = {sizes} as const").expect("writing to a string");
+    let max_source = jush_shared_types::preview::MAX_SOURCE_BYTES;
+    writeln!(source, "export const MAX_SOURCE_BYTES = {max_source}").expect("writing to a string");
     writeln!(source, "export const WAVEFORM_BARS = {WAVEFORM_BARS}").expect("writing to a string");
 
     source.push('\n');

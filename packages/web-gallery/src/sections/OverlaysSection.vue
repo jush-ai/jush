@@ -143,6 +143,7 @@ const mediaViewer = useMediaViewer()
 const previewPictures = [
   { name: 'login.png', caption: 'Take a screenshot of the login page', variant: 'a screenshot, 480 × 300', kind: 'image', blob: galleryBlobs.screenshot },
   { name: 'timeline.png', caption: 'The timeline of the steps', variant: 'a wide screenshot, 1600 × 300', kind: 'image', blob: galleryBlobs.timeline },
+  { name: 'settings.png', caption: 'Review the settings', variant: 'no dimensions: open and zoom to see the original', kind: 'image', blob: galleryBlobs.unsizedScreenshot },
   { name: 'dashboard-full.png', caption: 'Capture the whole dashboard page, with every panel open and the long table scrolled to its end', variant: 'a tall page, scaled down, cut caption', kind: 'image', blob: galleryBlobs.fullPage },
   { name: 'favicon.png', caption: 'favicon.png', variant: 'an icon, never enlarged', kind: 'image', blob: galleryBlobs.icon },
   { name: 'checkout.webm', caption: 'Record the checkout flow', variant: 'a video’s first frame', kind: 'video', blob: galleryBlobs.recording },
@@ -154,13 +155,13 @@ function blobSize(blob: string): { width: number; height: number } | null {
   return size.width && size.height ? { width: size.width, height: size.height } : null
 }
 
-function showPreviewed(picture: (typeof previewPictures)[number]): void {
+function showPreviewed(picture: (typeof previewPictures)[number], event?: MouseEvent): void {
   mediaViewer.show({
     kind: picture.kind,
     src: galleryBlobUrl(picture.blob, picture.kind === 'video' ? 'video/webm' : 'image/png'),
     name: picture.name,
     size: blobSize(picture.blob),
-  })
+  }, undefined, event?.currentTarget)
 }
 
 function showPicture(picture: (typeof viewerPictures)[number]): void {
@@ -181,7 +182,7 @@ function shownPicture(picture: (typeof viewerPictures)[number]): ShownMedium {
 const transcriptViewerPictures = viewerPictures.slice(0, 3).map(shownPicture)
 
 function showTranscriptPictures(): void {
-  mediaViewer.show(transcriptViewerPictures[0]!, () => transcriptViewerPictures)
+  mediaViewer.show(transcriptViewerPictures[0]!, { items: () => transcriptViewerPictures })
 }
 const inlineDialogOpen = ref(true)
 // Layers: a dialog, the model menu opened from it, and that menu's submenu, all pinned open.
@@ -373,7 +374,7 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
                 class="block cursor-zoom-in overflow-hidden rounded outline outline-1 -outline-offset-1 outline-line"
                 :aria-label="`Open ${picture.name} large`"
                 v-bind="{ [KEEPS_WINDOWS]: '' }"
-                @click="showPreviewed(picture)"
+                @click="showPreviewed(picture, $event)"
               >
                 <video
                   v-if="picture.kind === 'video'"
@@ -385,7 +386,8 @@ function itemLabel(id: string, list: MenuChoice[] = items): TitleText {
                 />
                 <img
                   v-else
-                  :src="galleryBlobUrl(picture.blob, 'image/png')"
+                  :src="galleryBlobUrl(picture.blob, 'image/png', 'sm')"
+                  :data-full-src="galleryBlobUrl(picture.blob, 'image/png')"
                   :alt="picture.caption"
                   class="block h-5 w-9 object-cover object-top"
                 >

@@ -47,7 +47,8 @@ import { provideMessageFiles, useMessageFiles } from '../markdown/message-files'
 import type { MessageFiles } from '../markdown/types'
 import { useMediaAddress } from './media-source'
 import { transcriptPictures } from './transcript-pictures'
-import { useMediaViewer } from '../files/media-viewer'
+import { useMediaViewer, type MediaSequence } from '../files/media-viewer'
+import { pictureTile } from '../files/thumbnail'
 import { versionPlaces, type VersionChoice } from './versions'
 import type { HeldBlock } from '@jush-ai/conversation-client'
 import type { MessageListBlock, StepsNotSharedRow } from './pending-steers'
@@ -419,10 +420,14 @@ const pictures = computed(() => transcriptPictures(renderBlocks.value, {
   files: (blockId) => blockMessageFiles(conversationFiles.value, directories.value?.get(blockId) ?? props.cwd ?? null),
   address: mediaAddress,
 }))
+const sequence: MediaSequence = {
+  items: () => pictures.value,
+  tile: (src) => pictureTile(rowsRoot.value, src),
+}
 // The conversation's own transcript offers its pictures to the page's viewer,
 // in which a Media tab restored after a reload finds the one it showed.
 if ((props.node ?? null) === null)
-  onScopeDispose(useMediaViewer().offer(() => pictures.value))
+  onScopeDispose(useMediaViewer().offer(sequence))
 provideTranscript({
   get node() {
     return props.node ?? null
@@ -430,7 +435,7 @@ provideTranscript({
   liveStart: () => live.value ? props.blocks[0]?.id ?? null : null,
   requests: () => requests.value,
   directory: (blockId) => directories.value?.get(blockId) ?? props.cwd ?? null,
-  pictures: () => pictures.value,
+  pictures: sequence,
 })
 const transcriptIndexById = keptComputed(
   () =>

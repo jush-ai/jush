@@ -19,6 +19,7 @@ const requestSchema = z.object({
   range: z.string().nullable(),
   ifNoneMatch: z.string().nullable(),
   transfer: z.literal(true),
+  cachedWindows: z.boolean().optional(),
   head: z.boolean().optional(),
   device: z.string().optional(),
   resume: z.object({ device: z.string(), proof: readProofSchema }).optional(),
@@ -109,6 +110,10 @@ async function serve(url: URL, request: RequestOfPage, port: MessagePort): Promi
       const answer = await blobWindow(url, request.range, signal, progress, (reason) => { why = reason })
       if (!answer)
         return network(why)
+      // Older workers treat a cache hit as the end of the response. They
+      // can consume partial hits as ordinary direct windows.
+      if (!request.cachedWindows && answer.bytes.length < Number(answer.headers['content-length']))
+        answer.cached = false
       if (!signal.aborted)
         port.postMessage({ type: 'window', ...answer }, [answer.bytes.buffer])
       port.close()

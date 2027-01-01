@@ -9,6 +9,15 @@ use jush_shared_types::PixelSize;
 
 use crate::images;
 
+/// Reads just the opening already in hand. Metadata can push the header past
+/// it. In particular, never infer a video's size from a partial container.
+pub fn image_size(opening: &[u8], media_type: &str) -> Option<PixelSize> {
+    if !media_type.starts_with("image/") {
+        return None;
+    }
+    images::shown_size(opening, media_type)
+}
+
 /// The size of `bytes`, the whole of a medium of `media_type`: an image's as
 /// a web browser shows it, and a video's where its container's header gives
 /// it. None for any other medium, and for one whose header does not read.

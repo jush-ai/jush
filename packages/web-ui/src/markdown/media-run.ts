@@ -94,9 +94,8 @@ export function messagePicture(element: HTMLImageElement | HTMLVideoElement): Me
     element,
     kind: isVideo ? 'video' : 'image',
     src: fullSrc ?? element.getAttribute('src') ?? '',
-    // Never mistake a thumbnail's loaded dimensions for the original's when
-    // `data-full-src` points to the full image; `PicturePreview` measures the
-    // full image on load if declared dimensions are absent.
+    // A thumbnail gives proportions, not the original dimensions. A preview
+    // can supply the missing dimensions without loading the full image.
     size: renderedSize(element) ?? (isVideo ? posterSize(element) ?? loadedSize(element) : fullSrc ? null : loadedSize(element)),
     caption: (isVideo ? element.closest('a')?.getAttribute('data-attachment-video') : element.getAttribute('alt')) ?? '',
   }

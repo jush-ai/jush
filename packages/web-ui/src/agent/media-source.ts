@@ -9,8 +9,8 @@ import type { BlobPreview, DocumentSource, MediaSource as ContentMediaSource, To
 export type MediaSource = ContentMediaSource | DocumentSource | ToolMediaSource
 
 /**
- * The original behind an image thumbnail or a video poster. Opening,
- * copying, saving and comments always use this address.
+ * The original behind a thumbnail, a viewer's preview or a video poster.
+ * Copying, saving and comments always use this address.
  */
 export const FULL_SRC_ATTRIBUTE = 'data-full-src'
 

@@ -89,13 +89,13 @@ export function openMessageLink(
   const tile = target?.closest('a[data-attachment-image], a[data-attachment-video]')
   if (tile) {
     event.preventDefault()
-    viewer.show({ ...tileMedium(tile, files), row: transcriptRowOf(tile) }, among)
+    viewer.show({ ...tileMedium(tile, files), row: transcriptRowOf(tile) }, among, tile)
     return
   }
   if (target instanceof HTMLImageElement && !target.closest('a')) {
     event.preventDefault()
     const { kind, src, size, caption } = messagePicture(target)
-    viewer.show({ kind, name: caption || 'image', size, row: transcriptRowOf(target), src }, among)
+    viewer.show({ kind, name: caption || 'image', size, row: transcriptRowOf(target), src }, among, target)
     return
   }
   const commit = target?.closest('a[data-commit-link]')

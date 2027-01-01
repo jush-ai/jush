@@ -12,10 +12,9 @@ const CARD_PAD = 6
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { Placement } from '@floating-ui/vue'
-import { PREVIEW_SIZES } from '@jush-ai/protocol'
-import type { ThumbnailSize } from '../agent/media-source'
-import { loadedSize, type PixelSize } from '../files/thumbnail'
-import { usePictureSource } from '../files/video-poster'
+import { loadedSize, pictureTile, type PictureTile, type PixelSize } from '../files/thumbnail'
+import { pictureDetail, usePicture } from '../files/picture'
+import { useVideoPoster } from '../files/video-poster'
 import { usePhone } from './phone'
 import { previewBox, previewLimit, previewPlacement, usePreviewPage } from './picture-preview'
 import Tooltip from './Tooltip.vue'
@@ -39,9 +38,9 @@ defineOptions({ inheritAttrs: false })
  * - Under it one line: what the picture belongs to, cut at its end, then its
  *   pixel size.
  *
- * Its box comes from `size` and the screen's pixel ratio, known before the bytes
- * arrive, so it never grows as they load, and follows the window's resizing and
- * its move to another screen.
+ * Its box comes from `size` and the screen's pixel ratio. Without a declared
+ * size the card measures the preview before showing. It follows the window's
+ * resizing and its move to another screen.
  *
  * The card takes no pointer. Leaving the picture closes it at once, and a press
  * on the picture, which opens the viewer, and Escape close it. A touch shows none.
@@ -70,35 +69,41 @@ const picture = ref<HTMLImageElement | HTMLVideoElement | null>(null)
 const loaded = ref<PixelSize | null>(null)
 /** The card's copy has loaded: the checkerboard shows only under a picture, never in an empty box. */
 const ready = ref(false)
-const known = computed(() => props.size ?? loaded.value)
+const tile = ref<PictureTile>()
 const page = usePreviewPage()
-const box = computed(() => known.value ? previewBox(known.value, page.value.pixelRatio, page.value.size) : null)
 /** The picture's size on the side the card went, scaled down when neither side had room for `box`; null until placed. */
 const placed = ref<PixelSize | null>(null)
-const shown = computed(() => placed.value ?? box.value)
-// Wait for the space above or below the trigger. Starting with the entire
-// window would download two versions as the card opens.
-const preset = computed<ThumbnailSize | 'original' | null>(() => {
-  if (!props.size)
-    return props.kind === 'video' ? 'xxl' : 'original'
-  if (!placed.value)
-    return null
-  const pixels = Math.max(placed.value.width, placed.value.height) * page.value.pixelRatio
-  return PREVIEW_SIZES.find(([, side]) => side >= pixels)?.[0] ?? (props.kind === 'video' ? 'xxl' : 'original')
+const limit = computed(() => previewLimit(page.value.size))
+// A card without dimensions gets one preview for the available room. Its
+// answer (even a fallback tile) must not start another, smaller request.
+const preset = computed(() => {
+  if (!props.size && props.kind === 'video')
+    return 'xxl'
+  const room = props.size ? placed.value : limit.value
+  return room && pictureDetail(Math.max(room.width, room.height) * page.value.pixelRatio)
 })
+const still = usePicture(
+  () => props.kind === 'image' ? props.src : '', () => !!picture.value,
+  () => preset.value, () => tile.value, 'card', () => picture.value?.dispatchEvent(new Event('error')),
+)
+const known = computed(() => props.size ?? still.size.value ?? loaded.value)
+const box = computed(() => {
+  const size = known.value ?? still.measured.value
+  return size ? previewBox(size, page.value.pixelRatio, page.value.size) : null
+})
+const shown = computed(() => placed.value ?? box.value)
 // A message's trigger is its video tile. The card has its own, larger still.
-usePictureSource(() => props.trigger instanceof HTMLVideoElement ? props.trigger : null, () => props.src, () => 'md')
-usePictureSource(() => picture.value, () => props.src, () => preset.value, (size) => {
+useVideoPoster(() => props.trigger instanceof HTMLVideoElement ? props.trigger : null, () => props.src, () => 'md')
+useVideoPoster(() => picture.value instanceof HTMLVideoElement ? picture.value : null, () => props.src, () => preset.value, (size) => {
   loaded.value = size
   ready.value = true
 })
-/** The most a picture whose size is still unknown takes, so it never covers the page as it loads. */
-const limit = computed(() => previewLimit(page.value.size))
 const pictureStyle = computed(() => shown.value
   ? { width: `${shown.value.width}px`, height: `${shown.value.height}px` }
   : { maxWidth: `${limit.value.width}px`, maxHeight: `${limit.value.height}px` })
 watch(() => props.src, () => {
   loaded.value = null
+  tile.value = undefined
 })
 
 /**
@@ -114,6 +119,8 @@ function placeCard({ reference, floating, placement }: { reference: HTMLElement;
   const image = picture.value
   if (!image)
     return placement
+  if (!tile.value && props.kind === 'image')
+    tile.value = pictureTile(reference, props.src)
   const own = box.value ?? { width: image.offsetWidth, height: image.offsetHeight }
   const rect = reference.getBoundingClientRect()
   const next = previewPlacement(own, floating.offsetHeight - image.offsetHeight, {
@@ -137,7 +144,8 @@ const phone = usePhone()
 
 function onLoaded(event: Event): void {
   if (event.target instanceof HTMLImageElement || event.target instanceof HTMLVideoElement) {
-    loaded.value = loadedSize(event.target)
+    if (!still.progressive.value)
+      loaded.value = loadedSize(event.target)
     ready.value = true
   }
 }
@@ -154,6 +162,7 @@ function onLoaded(event: Event): void {
     :open-delay-ms="OPEN_DELAY_MS"
     :warm-ms="WARM_MS"
     :disabled="phone"
+    :measuring="!!picture && !size && !placed && still.progressive.value"
     :place-by="placeCard"
     @open="onOpen"
   >
@@ -173,6 +182,7 @@ function onLoaded(event: Event): void {
           <img
             v-if="kind === 'image'"
             ref="picture"
+            :src="!still.progressive.value || box ? still.url.value : undefined"
             alt=""
             class="block rounded-md object-contain"
             :class="ready ? 'checkerboard' : ''"

@@ -106,6 +106,8 @@ const props = withDefaults(defineProps<{
    * its own padding, size and text.
    */
   card?: boolean
+  /** Lay out the overlay without showing it until its content has a size. */
+  measuring?: boolean
   /**
    * How long after a tip with a warm window closed another one opens
    * without its delay; a tip with one also closes the one still showing.
@@ -699,7 +701,7 @@ onBeforeUnmount(() => {
                 ? [wide ? 'max-w-[min(42rem,calc(100vw-1rem))]' : 'max-w-[min(20rem,calc(100vw-1rem))]', 'px-3 py-2 text-xs leading-relaxed']
                 : 'max-w-[min(24rem,calc(100vw-1rem))] px-2.5 py-1.5 text-[12px] leading-4 wrap-break-word',
             ]"
-        :style="{ ...floatingStyles, '--elevation': elevation, zIndex: z() }"
+        :style="{ ...floatingStyles, '--elevation': elevation, zIndex: z(), visibility: measuring ? 'hidden' : undefined }"
         role="tooltip"
       >
         <slot v-if="hasOverlay" name="overlay" />

@@ -3,6 +3,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Bound each in-memory source, for both still generation and the page's
+/// cache of the last large picture. Larger originals can still stream.
+pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The derived objects a blob route serves for `thumb`: a WebP still or the
 /// duration and loudness of a recording. The set is finite so the cache of
 /// one file cannot grow with the number of different screens showing it.

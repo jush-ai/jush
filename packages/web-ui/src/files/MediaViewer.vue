@@ -158,6 +158,7 @@ function onSize(width: number, height: number): void {
       :steps="fullScreen ? reach : undefined"
       :from="arriving"
       :dismissible="fullScreen"
+      @proportions="viewer.measured($event)"
       @size="onSize"
       @zoom="zoom = $event"
       @step="onSwipe"

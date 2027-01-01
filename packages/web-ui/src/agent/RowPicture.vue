@@ -14,7 +14,7 @@ import { useMediaUrl } from './media-source'
 import type { ToolPicture } from './tool-media'
 import { rowPictureBox } from './row-pictures'
 import { mediaReloads } from '../files/media-reload'
-import { usePictureSource } from '../files/video-poster'
+import { useVideoPoster } from '../files/video-poster'
 
 /**
  * One image or video a tool returned, small in its row's line.
@@ -42,12 +42,10 @@ const element = ref<HTMLImageElement | HTMLVideoElement | null>(null)
 const declared = computed(() => declaredSize(props.picture.source))
 /** Its size once its bytes have loaded. */
 const loaded = ref<PixelSize | null>(null)
-usePictureSource(() => props.picture.kind === 'video' ? element.value : null, () => src.value, () => 'sm', (size) => {
+useVideoPoster(() => element.value instanceof HTMLVideoElement ? element.value : null, () => src.value, () => 'sm', (size) => {
   loaded.value = size
 })
-// When the inline `<img>` loaded a server thumbnail and no original size was
-// declared, let `PicturePreview` and the viewer read the full image's size
-// instead of reporting the thumbnail's pixels.
+// A thumbnail's size is not the original's. The preview can supply it.
 const known = computed(() => declared.value ?? (isThumbnail.value ? null : loaded.value))
 const box = computed(() => rowPictureBox(props.picture))
 watch([src, thumbSrc], () => {
@@ -69,7 +67,7 @@ function onLoaded(): void {
  */
 function openLarge(event: MouseEvent): void {
   const row = event.currentTarget instanceof Element ? transcriptRowOf(event.currentTarget) : undefined
-  viewer.show({ kind: props.picture.kind, src: src.value, name: props.picture.name, size: known.value, row, reference: props.picture.source }, transcript?.pictures)
+  viewer.show({ kind: props.picture.kind, src: src.value, name: props.picture.name, size: known.value, row, reference: props.picture.source }, transcript?.pictures, element.value)
 }
 
 onBeforeUnmount(() => {

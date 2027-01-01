@@ -928,7 +928,17 @@ impl UserBlobs {
                 return None;
             }
         };
-        let source_size = found.attributes.get(&SOURCE_SIZE).map(|value| value.as_ref().to_owned());
+        let mut source_size = found.attributes.get(&SOURCE_SIZE).map(|value| value.as_ref().to_owned());
+        // Old stills lack this attribute. Only the larger views need the
+        // original dimensions; don't add a second read to every tile.
+        if source_size.is_none() && matches!(size, BlobPreview::Lg | BlobPreview::Xl | BlobPreview::Xxl)
+            && let Ok(Some(opening)) = self.opening(blob).await
+        {
+            let kind = jush_agent_store::attachments::upload_media_type("", &opening.bytes);
+            if let Some(size) = jush_agent_store::pixels::image_size(&opening.bytes, &kind) {
+                source_size = Some(format!("{}x{}", size.width, size.height));
+            }
+        }
         match found.bytes().await {
             Ok(bytes) => Some(Preview { bytes, source_size }),
             Err(error) => {
@@ -977,13 +987,18 @@ impl UserBlobs {
             } else {
                 return Ok(PreviewOutcome::Missing);
             };
-            tokio::task::spawn_blocking(move || {
+            let picture = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                thumbnails::generate(&source, size).map(Preview::from)
+                thumbnails::generate(&source, size)
             }).await.unwrap_or_else(|error| {
                 tracing::warn!(event = "blobs.thumbnail_generate_panicked", %blob, %error, "could not make a still");
                 None
-            })
+            });
+            match picture {
+                Some(thumbnails::Picture::Still(preview)) => Some(preview),
+                Some(thumbnails::Picture::Animation) => return Ok(PreviewOutcome::Animation),
+                None => None,
+            }
         };
         let Some(preview) = preview else {
             return Ok(PreviewOutcome::Fallback);

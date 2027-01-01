@@ -2,8 +2,8 @@
 //!
 //! Each thumbnail fits inside a fixed preset's longest side (`BlobPreview`),
 //! preserving aspect ratio and never enlarging smaller images. Unsupported,
-//! non-raster, oversized, or undecodable inputs yield `None` so the caller
-//! falls back cleanly to streaming the original blob.
+//! non-raster, oversized, or undecodable inputs yield `None`, distinct from
+//! an animation that the browser should play.
 
 use std::io::Cursor;
 use std::os::raw::c_int;
@@ -18,10 +18,7 @@ use jush_shared_types::preview::BlobPreview;
 /// The maximum concurrent memory and temporary disk users on a server.
 pub const MAX_DECODERS: usize = 4;
 
-/// The largest source blob read into memory for thumbnail generation (64 MiB):
-/// larger blobs fall back to streaming so a multi-gigabyte file cannot exhaust
-/// server memory.
-pub const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+pub use jush_shared_types::preview::MAX_SOURCE_BYTES;
 
 /// The most memory decoding one source image may take (256 MiB): stops
 /// decompression bombs, matching `crates/agent-store/src/images.rs`.
@@ -31,8 +28,7 @@ const MAX_DECODE_BYTES: u64 = 256 * 1024 * 1024;
 /// captures by ~99%.
 const WEBP_QUALITY: f32 = 82.0;
 
-/// A first frame keeps the video's original size, since its tile and hover
-/// card may know only the scaled poster's size otherwise.
+/// A scaled preview alone cannot tell the viewer the original's dimensions.
 #[derive(Debug, Clone)]
 pub struct Preview {
     pub bytes: Bytes,
@@ -63,10 +59,16 @@ pub(crate) fn poster(frame: &[u8], size: BlobPreview) -> Option<Preview> {
     Some(Preview { bytes, source_size: Some(format!("{width}x{height}")) })
 }
 
+/// An animation belongs in the browser, not in the still cache.
+pub enum Picture {
+    Still(Preview),
+    Animation,
+}
+
 /// Decodes a raster image blob, applies EXIF orientation, resizes to `size`
 /// without upscaling, and encodes lossy WebP (preserving transparency when
 /// present). Returns `None` for non-raster, unsupported, or undecodable bytes.
-pub fn generate(source: &[u8], size: BlobPreview) -> Option<Bytes> {
+pub fn generate(source: &[u8], size: BlobPreview) -> Option<Picture> {
     let format = image::guess_format(source).ok()?;
     if !matches!(
         format,
@@ -84,14 +86,14 @@ pub fn generate(source: &[u8], size: BlobPreview) -> Option<Bytes> {
         ImageFormat::Png if card => {
             let decoder = image::codecs::png::PngDecoder::with_limits(Cursor::new(source), limits.clone()).ok()?;
             if decoder.is_apng().ok()? {
-                return None;
+                return Some(Picture::Animation);
             }
             Box::new(decoder)
         }
         ImageFormat::WebP if card => {
             let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(source)).ok()?;
             if decoder.has_animation() {
-                return None;
+                return Some(Picture::Animation);
             }
             Box::new(decoder)
         }
@@ -128,18 +130,17 @@ pub fn generate(source: &[u8], size: BlobPreview) -> Option<Bytes> {
     }
     let (target_width, target_height) = target_dimensions(width, height, size.max_side()?);
 
-    if image.color().has_alpha() {
+    let still = |bytes| Picture::Still(Preview { bytes, source_size: Some(format!("{width}x{height}")) });
+    let rgb = if image.color().has_alpha() {
         let rgba = image.into_rgba8();
-        let has_transparency = rgba.pixels().any(|pixel| pixel.0[3] < 255);
-        if has_transparency {
-            return resize_and_encode_rgba(rgba.as_raw(), width, height, target_width, target_height);
+        if rgba.pixels().any(|pixel| pixel.0[3] < 255) {
+            return resize_and_encode_rgba(rgba.as_raw(), width, height, target_width, target_height).map(still);
         }
-        let rgb = DynamicImage::ImageRgba8(rgba).into_rgb8();
-        return resize_and_encode_rgb(rgb.as_raw(), width, height, target_width, target_height);
-    }
-
-    let rgb = image.into_rgb8();
-    resize_and_encode_rgb(rgb.as_raw(), width, height, target_width, target_height)
+        DynamicImage::ImageRgba8(rgba).into_rgb8()
+    } else {
+        image.into_rgb8()
+    };
+    resize_and_encode_rgb(rgb.as_raw(), width, height, target_width, target_height).map(still)
 }
 
 /// Computes target dimensions fitting inside `max_side` on the longest side,

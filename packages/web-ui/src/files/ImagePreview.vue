@@ -3,6 +3,7 @@ import { LONG_PRESS_MS } from '../ui/context-menu'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useDevicePixelRatio, useElementSize } from '@vueuse/core'
 import { dropSource } from './preview'
+import { pictureDetail, proportions, usePicture, type Detail } from './picture'
 import { startPointerDrag } from '../ui/pointer-drag'
 import {
   fittedView,
@@ -19,7 +20,7 @@ import {
 } from './image-zoom'
 import { startsSwipe, swipeAxis, type StepReach, type SwipeAxis } from './swipe-step'
 import { useSwipeLayer } from './swipe-layer'
-import type { PixelSize } from './thumbnail'
+import type { PictureTile, PixelSize } from './thumbnail'
 
 /**
  * A picture as an image viewer shows it, in the media viewer's window and in the
@@ -70,6 +71,10 @@ import type { PixelSize } from './thumbnail'
 const props = defineProps<{
   src: string
   name: string
+  /** Only the media viewer requests previews. Keep its last image while closing. */
+  preview?: 'show' | 'hold'
+  tile?: PictureTile
+  size?: PixelSize | null
   /** Edge to edge, with no margin around the picture, as a window that is sized to it shows it. */
   flush?: boolean
   /** The neighbours a swipe can step to; none when the picture is not swiped. */
@@ -80,6 +85,7 @@ const props = defineProps<{
   dismissible?: boolean
 }>()
 const emit = defineEmits<{
+  proportions: [size: PixelSize]
   size: [width: number, height: number]
   /** The picture's scale of its actual size, 1.5 for 150%. */
   zoom: [scale: number]
@@ -97,13 +103,39 @@ const room = computed<PixelSize | null>(() => frameWidth.value > 0 && frameHeigh
   ? { width: frameWidth.value, height: frameHeight.value }
   : null)
 const { pixelRatio } = useDevicePixelRatio()
-/** The picture's pixel size, once it loaded. */
-const pixels = shallowRef<PixelSize | null>(null)
+const view = shallowRef<ImageView | null>(null)
+// A click asks for the source pixels even when the fitted scale is 100%.
+// For an unsized picture keep the anchor until we can place those pixels.
+const actualAt = shallowRef<FramePoint | null>(null)
+/** A picture loaded natively, without a preview route. */
+const nativeSize = shallowRef<PixelSize | null>(null)
+const detail = computed<Detail | null>(() => {
+  const now = room.value
+  if (!now)
+    return null
+  if (actualAt.value)
+    return 'original'
+  const shown = view.value
+  const size = natural.value
+  if (size && !shown)
+    return null
+  const edge = (shown && size ? Math.max(size.width, size.height) * shown.scale : Math.max(now.width, now.height)) * pixelRatio.value
+  const zoom = shown && size && !isFitted(shown, size, now) ? shown.scale : undefined
+  return pictureDetail(edge, zoom)
+})
+const picture = usePicture(
+  () => props.src, () => props.preview ? props.preview === 'show' : null, () => detail.value, () => props.tile,
+  'viewer', () => emit('failed'),
+)
+const original = computed(() => picture.progressive.value ? picture.size.value ?? props.size : nativeSize.value)
+const pixels = computed(() => {
+  const visible = picture.progressive.value && picture.visible.value
+  return original.value ?? (visible ? proportions(visible.pixels) : null)
+})
 /** The picture at its actual size, in page px: one of its pixels on one device pixel. */
 const natural = computed<PixelSize | null>(() => pixels.value
   ? { width: pixels.value.width / pixelRatio.value, height: pixels.value.height / pixelRatio.value }
   : null)
-const view = shallowRef<ImageView | null>(null)
 /** The layer the picture slides on while a finger swipes it (`swipe-layer.ts`). */
 const slider = ref<HTMLElement | null>(null)
 const swipe = useSwipeLayer(slider, () => room.value, {
@@ -114,27 +146,29 @@ const swipe = useSwipeLayer(slider, () => room.value, {
 })
 
 watch(() => props.src, () => {
-  pixels.value = null
+  actualAt.value = null
+  nativeSize.value = null
   view.value = null
   swipe.reset()
 })
 
-// A display with another pixel ratio, such as the window moved to it, changes the zoom the picture
-// reads at, not its size on the page: the picture stays as large as it was.
-watch(pixelRatio, (now, before) => {
-  if (view.value)
-    view.value = rescaledView(view.value, now / before)
-}, { flush: 'sync' })
-
-// The picture opens fitted once both its size and its frame's are known, and follows the frame's size after.
-watch(
-  [natural, room],
-  ([size, now], [, before]) => {
-    if (!size || !now)
-      return
-    view.value = view.value && before ? resizedView(view.value, size, before, now) : fittedView(size, now)
-  },
-)
+// A change of display density or the real dimensions arriving for an old
+// attachment changes what scale means, not where the picture stands.
+watch([natural, room, original], ([size, now, source], [previous, before, known]) => {
+  if (!size || !now)
+    return
+  const shown = view.value
+  if (actualAt.value && source && !known) {
+    view.value = zoomAbout(fittedView(size, now), 1, actualAt.value, size, now)
+    return
+  }
+  if (!shown || !previous || !before || isFitted(shown, previous, before)) {
+    view.value = fittedView(size, now)
+    return
+  }
+  const ratio = Math.max(previous.width, previous.height) / Math.max(size.width, size.height)
+  view.value = resizedView(rescaledView(shown, ratio), size, before, now)
+})
 
 watch(() => view.value?.scale, (scale) => {
   if (scale !== undefined)
@@ -186,11 +220,18 @@ function loaded(): void {
   const element = image.value
   if (!element)
     return
+  if (picture.progressive.value) {
+    if (original.value)
+      emit('size', original.value.width, original.value.height)
+    else if (pixels.value)
+      emit('proportions', pixels.value)
+    return
+  }
   const { naturalWidth: width, naturalHeight: height } = element
   // An SVG with no size of its own has none to scale from: it takes its frame's, or CSS's default
   // object size, 300 × 150, while the frame is not measured yet, in page px.
   const own = room.value ?? { width: 300, height: 150 }
-  pixels.value = width > 0 && height > 0
+  nativeSize.value = width > 0 && height > 0
     ? { width, height }
     : { width: own.width * pixelRatio.value, height: own.height * pixelRatio.value }
   emit('size', width, height)
@@ -229,6 +270,7 @@ function onWheel(event: WheelEvent): void {
     return
   // The wheel zooms the picture, never the page behind it; a pinch comes as a wheel with Control.
   event.preventDefault()
+  actualAt.value = null
   view.value = zoomAbout(shown, wheelScale(shown.scale, wheelPixels(event), event.ctrlKey), framePoint(event), size, now)
 }
 
@@ -260,6 +302,9 @@ function onPress(event: PointerEvent): void {
   let axis: SwipeAxis = 'click'
   let last = { dx: 0, dy: 0 }
   let dragged = false
+  // An upgrade may change the scale between two pointer events. Keep the
+  // grab point in frame pixels and always pan the current image.
+  let origin = start
   stopPress = startPointerDrag(event, {
     cursor: movable.value ? 'grabbing' : cursor.value,
     move(dx, dy) {
@@ -273,9 +318,13 @@ function onPress(event: PointerEvent): void {
         swipe.follow(axis, dx, dy)
         return
       }
-      dragged ||= !isClick(dx, dy)
-      if (dragged && room.value)
-        view.value = pannedView(start, dx, dy, size, room.value)
+      if (!dragged && !isClick(dx, dy)) {
+        actualAt.value = null
+        origin = view.value ?? start
+        dragged = true
+      }
+      if (dragged && room.value && natural.value && view.value)
+        view.value = pannedView({ ...origin, scale: view.value.scale }, dx, dy, natural.value, room.value)
     },
     end(cancelled, released) {
       stopPress = null
@@ -293,14 +342,20 @@ function onPress(event: PointerEvent): void {
         return
       // A tap acts only when the finger itself lifted: a press the system cancelled, or one cut short,
       // neither zooms nor closes.
-      if (cancelled)
-        view.value = start
-      else if (!released)
+      const current = view.value
+      const pixels = natural.value
+      if (!current || !pixels || !room.value)
         return
-      else if (!dragged && props.dismissible && !onPicture(at))
+      if (cancelled && dragged)
+        view.value = pannedView({ ...origin, scale: current.scale }, 0, 0, pixels, room.value)
+      else if (cancelled || !released || dragged)
+        return
+      else if (props.dismissible && !onPicture(at))
         emit('dismiss')
-      else if (!dragged && room.value)
-        view.value = toggledView(view.value ?? start, at, size, room.value)
+      else {
+        actualAt.value = isFitted(current, pixels, room.value) ? at : null
+        view.value = toggledView(current, at, pixels, room.value)
+      }
     },
   })
 }
@@ -331,6 +386,7 @@ function onTouchMove(event: TouchEvent): void {
   if (!pinch || !next || !size || !shown || !now || pinch.distance === 0)
     return
   event.preventDefault()
+  actualAt.value = null
   // The picture grows about the fingers' midpoint and follows it as it moves.
   const zoomed = zoomAbout(shown, shown.scale * (next.distance / pinch.distance), next.at, size, now)
   view.value = pannedView(zoomed, next.at.x - pinch.at.x, next.at.y - pinch.at.y, size, now)
@@ -371,11 +427,12 @@ onBeforeUnmount(() => {
       <div ref="slider" class="absolute inset-0" :style="swipe.style.value">
         <img
           ref="image"
-          :src="src"
+          :src="picture.url.value"
+          :data-full-src="picture.progressive.value ? src : undefined"
           :alt="name"
           draggable="false"
           class="checkerboard absolute left-0 top-0 max-w-none"
-          :class="imageStyle ? '' : 'invisible'"
+          :class="imageStyle && picture.url.value ? '' : 'invisible'"
           :style="imageStyle"
           @load="loaded"
           @error="emit('failed')"

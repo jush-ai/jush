@@ -27,6 +27,8 @@ function blobRoute(path: string) {
       return undefined
     const card = (type === 'image/png' || type === 'image/webp') && (preset === 'sm' || preset === 'md')
     address.searchParams.set('thumb', card ? 'lg' : preset)
+    if (type.startsWith('image/'))
+      address.searchParams.set('preview', 'only')
     return address.href
   }
 
@@ -41,6 +43,7 @@ function blobRoute(path: string) {
       return url
     address.searchParams.delete('type')
     address.searchParams.delete('thumb')
+    address.searchParams.delete('preview')
     return address.href
   }
   return { preview, derived, download }

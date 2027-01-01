@@ -51,7 +51,7 @@ const open = computed(() => {
     return capsuleOpening(file, current)
   return (event: MouseEvent) => {
     const row = transcriptRowOf(event.currentTarget instanceof Element ? event.currentTarget : null)
-    viewer.show({ ...medium, row }, transcript?.pictures)
+    viewer.show({ ...medium, row }, transcript?.pictures, event.currentTarget)
   }
 })
 </script>

@@ -22,7 +22,7 @@ provideTranscript({
   liveStart: () => props.blocks[0]?.id ?? null,
   requests: () => requests.value,
   directory: () => null,
-  pictures: () => transcriptPictures(props.blocks, { files, address }),
+  pictures: { items: () => transcriptPictures(props.blocks, { files, address }) },
 })
 useGalleryTranscripts(() => ({ blocks: props.blocks, subagents: [] }))
 </script>

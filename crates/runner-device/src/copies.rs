@@ -241,7 +241,10 @@ impl CopyReader {
             }
             Bytes::from(data)
         };
-        thumbnails::generate(&source, preset).map(|bytes| Prepared::Ready(bytes.into())).ok_or_else(unavailable)
+        match thumbnails::generate(&source, preset) {
+            Some(thumbnails::Picture::Still(preview)) => Ok(Prepared::Ready(preview)),
+            _ => Err(unavailable()),
+        }
     }
 
     fn next(&mut self, at: u64) -> io::Result<Bytes> {

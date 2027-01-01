@@ -156,7 +156,11 @@ async function resumeAt(
   if (file && !receipt)
     throw new ReadFailed('unsupported')
   const end = part.offset + part.length
-  const through = file ? Math.min(end, offset + UPLOAD_CHUNK_BYTES) : end
+  // A relay can hand off at any byte. End the first direct blob read
+  // on a cache boundary so every following window is reusable. File
+  // receipts instead cover a full window from the consumer's position.
+  const window = file ? UPLOAD_CHUNK_BYTES : UPLOAD_CHUNK_BYTES - offset % UPLOAD_CHUNK_BYTES
+  const through = file || direct ? Math.min(end, offset + window) : end
   const range = `bytes=${offset}-${through - 1}`
   const proof = await resume
   signal.throwIfAborted()
@@ -196,7 +200,9 @@ function stream(
   const { signal, cancel, transfer, file } = read
   const { response } = answer
   const { status, statusText, headers } = response
-  const movable = part && initial !== 'cache' && (!file || receipt)
+  // A page cache hit can be just the first window. A native cache hit
+  // already owns the whole response stream.
+  const movable = part && (initial !== 'cache' || answer.window) && (!file || receipt)
   let offset = part?.offset ?? 0
   const end = part ? offset + part.length : answer.window?.length ?? null
   let path = initial
@@ -223,9 +229,11 @@ function stream(
     offer?.close()
     offer = undefined
   }
-  if (!reader && !first) {
+  // Chromium can expose an empty stream for a 204, but Response rejects
+  // even an empty stream for a status that cannot have a body.
+  if ((!reader && !first) || status === 204 || status === 205 || status === 304) {
     finish(response.ok || status === 304 ? 'complete' : 'failed')
-    return response
+    return new Response(null, { status, statusText, headers })
   }
   let rejoining: Recovery | undefined
   const next = async (): Promise<Uint8Array | undefined> => {
@@ -296,7 +304,7 @@ function stream(
         throw new ReadFailed('failed')
       return chunk.value
     }
-    if (path === 'direct' || offer?.offered) {
+    if (path === 'direct' || path === 'cache' || offer?.offered) {
       offer?.close()
       offer = undefined
       try {
