@@ -7,6 +7,7 @@ import { codeBlockHtml } from './highlight'
 import { WEB_LINK_REL, commitFolder, isHttpUrl, linkedCommit, linkedConversation, messageFileTarget, messageImage } from './filePath'
 import { attachmentBlockAt, attachmentBlockStart } from './attachment-block'
 import { boardBlockAt, boardBlockStart } from './board-block'
+import { choicesBlockAt, choicesBlockStart } from './choices-block'
 import { credentialBlockAt, credentialBlockStart } from './credential-block'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE, replyBlockAt, replyBlockStart } from './reply-block'
 import { linkedAgent } from '../agent/agent-links'
@@ -723,6 +724,16 @@ export const CREDENTIAL_FIELD_ATTRIBUTE = 'data-credential-field'
 /** The attribute of a task board block's place, where `BoardCard` shows the live board. */
 export const BOARD_CARD_ATTRIBUTE = 'data-board-card'
 
+/** The token of a choices block (`choices-block.ts`). */
+const CHOICES_BLOCK = 'choicesBlock'
+
+/**
+ * The attributes of a choices block's place, which hold its options as JSON
+ * and whether several can be picked, where `ChoicesBlock` offers them.
+ */
+export const CHOICES_ATTRIBUTE = 'data-choices'
+export const CHOICES_MULTIPLE_ATTRIBUTE = 'data-choices-multiple'
+
 /**
  * Whether a run of marks opens, as the message's reader reads it beside the
  * same two characters with a closing run after them: the reader's rules for
@@ -801,6 +812,21 @@ agentMarked.use({
     },
     renderer() {
       return `<div class="reply-block" data-no-anchor ${BOARD_CARD_ATTRIBUTE}></div>\n`
+    },
+  }, {
+    // A question's choices, ahead of an HTML block too: their place, which
+    // `ChoicesBlock` fills (`StreamedMarkdown.vue`). Their words are
+    // controls, so no comment's anchor counts them.
+    name: CHOICES_BLOCK,
+    level: 'block',
+    start: choicesBlockStart,
+    tokenizer(src) {
+      const block = choicesBlockAt(src)
+      return block ? { type: CHOICES_BLOCK, raw: block.raw, options: block.options, multiple: block.multiple } : undefined
+    },
+    renderer(token) {
+      const multiple = token.multiple ? ` ${CHOICES_MULTIPLE_ATTRIBUTE}` : ''
+      return `<div class="reply-block" data-no-anchor ${CHOICES_ATTRIBUTE}="${escapeHtml(JSON.stringify(token.options))}"${multiple}></div>\n`
     },
   }, {
     // A plugin's block, ahead of an HTML block too: its place, which the

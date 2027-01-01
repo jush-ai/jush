@@ -899,7 +899,27 @@ impl<H: DeviceResolver> SessionRuntime for NodeRuntime<H> {
                     }
                     capability = self.subagent_capability.get();
                 }
-                let entries: Vec<_> = capability.entry().into_iter().collect();
+                // A subagent's replies go to an agent, a side question's
+                // stand on its card: neither has what answers the user.
+                let of_root = if self.role == NodeRole::Root && !tree.is_subagent() {
+                    server.root_capabilities().current().await
+                } else {
+                    Ok(Vec::new())
+                };
+                let of_root = match of_root {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "root_capabilities.failed",
+                            conversation = %self.root,
+                            %error,
+                            retry = "before_next_request",
+                            "the root's capabilities could not be read"
+                        );
+                        return news;
+                    }
+                };
+                let entries: Vec<_> = capability.entry().into_iter().chain(of_root).collect();
                 let own_seen: Vec<SeenBlock<'_>> = seen
                     .iter()
                     .filter(|seen| seen.source == NODE_CAPABILITIES_SOURCE)

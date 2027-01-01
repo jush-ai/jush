@@ -20,8 +20,10 @@ import FileIcon from '@jush-ai/web-ui/files/FileIcon.vue'
 import AudioPlayer from '@jush-ai/web-ui/files/AudioPlayer.vue'
 import AttachmentCard from '@jush-ai/web-ui/files/AttachmentCard.vue'
 import BoardCard from '@jush-ai/web-ui/board/BoardCard.vue'
+import ChoicesBlock from '../agent/comments/ChoicesBlock.vue'
+import { askedAt, type AskedAnchor } from '../agent/comments/choices'
 import CredentialCard from '@jush-ai/web-ui/markdown/CredentialCard.vue'
-import { ATTACHMENT_AUDIO_ATTRIBUTE, ATTACHMENT_CARD_ATTRIBUTE, BOARD_CARD_ATTRIBUTE, CREDENTIAL_CARD_ATTRIBUTE, CREDENTIAL_FIELD_ATTRIBUTE, messageAttachment } from '@jush-ai/web-ui/markdown/render'
+import { ATTACHMENT_AUDIO_ATTRIBUTE, ATTACHMENT_CARD_ATTRIBUTE, BOARD_CARD_ATTRIBUTE, CHOICES_ATTRIBUTE, CHOICES_MULTIPLE_ATTRIBUTE, CREDENTIAL_CARD_ATTRIBUTE, CREDENTIAL_FIELD_ATTRIBUTE, messageAttachment } from '@jush-ai/web-ui/markdown/render'
 import { ICON_PX } from '@jush-ai/web-ui/ui/icon-metrics'
 import { REPLY_BLOCK_ATTRIBUTE, REPLY_BLOCK_ID_ATTRIBUTE } from '@jush-ai/web-ui/markdown/reply-block'
 import { PageScope, useReplyBlocks, type ReplyBlockCommenting } from '@jush-ai/web-ui/plugins/page'
@@ -168,6 +170,8 @@ interface Places {
   credentials: HTMLElement[]
   /** The places of task board blocks' cards. */
   boards: HTMLElement[]
+  /** The places of questions' choices, whose order numbers them. */
+  choices: HTMLElement[]
   /** The places of plugins' reply blocks. */
   blocks: HTMLElement[]
   media: (HTMLImageElement | HTMLVideoElement)[]
@@ -179,6 +183,7 @@ const audios = shallowRef<HTMLElement[]>([])
 const cards = shallowRef<HTMLElement[]>([])
 const credentialCards = shallowRef<HTMLElement[]>([])
 const boardCards = shallowRef<HTMLElement[]>([])
+const choicesPlaces = shallowRef<HTMLElement[]>([])
 const blocks = shallowRef<HTMLElement[]>([])
 /** The message's pictures, each a tile with its preview on hover. */
 const pictures = shallowRef<MessagePicture[]>([])
@@ -219,6 +224,7 @@ function placesIn(nodes: readonly ChildNode[], fresh: readonly ChildNode[]): Pla
     cards: within(`[${ATTACHMENT_CARD_ATTRIBUTE}]`),
     credentials: within(`[${CREDENTIAL_CARD_ATTRIBUTE}]`),
     boards: within(`[${BOARD_CARD_ATTRIBUTE}]`),
+    choices: within(`[${CHOICES_ATTRIBUTE}]`),
     blocks: within(`[${REPLY_BLOCK_ATTRIBUTE}]`),
     media: elements.flatMap((element) => messagePictures(element).map((picture) => picture.element)),
   }
@@ -242,6 +248,7 @@ const markdown = useMarkdownBlocks({
     cards.value = found.flatMap((places) => places.cards)
     credentialCards.value = found.flatMap((places) => places.credentials)
     boardCards.value = found.flatMap((places) => places.boards)
+    choicesPlaces.value = found.flatMap((places) => places.choices)
     blocks.value = found.flatMap((places) => places.blocks)
     pictures.value = found.flatMap((places) => places.media).map((medium) => {
       const picture = pictureOf.get(medium) ?? messagePicture(medium)
@@ -292,6 +299,16 @@ async function openCard(place: HTMLElement): Promise<void> {
 }
 
 const failedMedia = useFailedMedia()
+
+/** The options a choices block's place offers, and what they ask, read from the reply as an answer is made. */
+function choicesProps(place: HTMLElement): { options: string[]; multiple: boolean; asked: () => AskedAnchor | null } {
+  const options = JSON.parse(place.getAttribute(CHOICES_ATTRIBUTE) ?? '[]') as string[]
+  return {
+    options,
+    multiple: place.hasAttribute(CHOICES_MULTIPLE_ATTRIBUTE),
+    asked: () => (root.value ? askedAt(root.value, place, options) : null),
+  }
+}
 
 /** The page block a reply block's place names; null for a tag no page draws now. */
 function placeBlock(place: HTMLElement) {
@@ -397,6 +414,9 @@ function onMediumLoad(event: Event): void {
   </Teleport>
   <Teleport v-for="(place, index) in boardCards" :key="index" :to="place">
     <BoardCard />
+  </Teleport>
+  <Teleport v-for="(place, index) in choicesPlaces" :key="index" :to="place">
+    <ChoicesBlock :block-id="blockId ?? ''" :number="index + 1" v-bind="choicesProps(place)" />
   </Teleport>
   <AgentLinkMark
     v-for="(link, index) in agentLinks"

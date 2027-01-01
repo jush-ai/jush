@@ -23,7 +23,7 @@ import { profileMissing } from './subagent-profiles'
 import SettingsGroup from './SettingsGroup.vue'
 import SettingsPage from './SettingsPage.vue'
 import SettingsRow from './SettingsRow.vue'
-import type { IdleLifetime, SmallModelChoice } from './types'
+import type { IdleLifetime, QuickReplies, SmallModelChoice } from './types'
 import type { InlineDetailText } from '../ui/inline-detail'
 
 /**
@@ -33,6 +33,8 @@ import type { InlineDetailText } from '../ui/inline-detail'
  *   picks with the composer's model menu.
  * - Whether small requests stay on the conversation's provider.
  * - What Enter does with a message while the agent works.
+ * - How the user answers the agent by a click: suggested replies, questions
+ *   with choices that the composer counts, or neither.
  * - Whether a stopped turn goes on by itself.
  * - Whether the agent and its browser learn the user's local time.
  * - How the agent picks up the work after compaction.
@@ -63,7 +65,7 @@ const props = defineProps<{
 
 const smallModel = defineModel<SmallModelChoice | null>('smallModel', { required: true })
 const sameProvider = defineModel<boolean>('sameProvider', { required: true })
-const suggestedReplies = defineModel<boolean>('suggestedReplies', { required: true })
+const quickReplies = defineModel<QuickReplies>('quickReplies', { required: true })
 const outputSpeed = defineModel<boolean>('outputSpeed', { required: true })
 const sendWhileRunning = defineModel<SendWhileRunning>('sendWhileRunning', { required: true })
 const enterOnPhone = defineModel<EnterOnPhone>('enterOnPhone', { required: true })
@@ -166,6 +168,12 @@ const sendOptions = computed<readonly SegmentedOption<SendWhileRunning>[]>(() =>
   { value: 'queue', label: sendWayLabel('queue') },
 ])
 
+const quickRepliesOptions = computed<readonly SegmentedOption<QuickReplies>[]>(() => [
+  { value: 'off', label: t('settings.agent.quickRepliesOff') },
+  { value: 'suggested', label: t('settings.agent.suggestedReplies') },
+  { value: 'todos', label: t('settings.agent.todos') },
+])
+
 const enterOnPhoneOptions = computed<readonly SegmentedOption<EnterOnPhone>[]>(() => [
   { value: 'new_line', label: t('settings.agent.newLine') },
   { value: 'send', label: t('settings.agent.send') },
@@ -230,10 +238,10 @@ const enterOnPhoneOptions = computed<readonly SegmentedOption<EnterOnPhone>[]>((
         />
       </SettingsRow>
       <SettingsRow
-        :label="t('settings.agent.suggestedReplies')"
-        :description="t('settings.agent.suggestedRepliesDescription')"
+        :label="t('settings.agent.quickReplies')"
+        :description="t('settings.agent.quickRepliesDescription')"
       >
-        <Switch v-model="suggestedReplies" size="sm" :aria-label="t('settings.agent.suggestedReplies')" />
+        <Segmented v-model="quickReplies" size="sm" :options="quickRepliesOptions" />
       </SettingsRow>
       <SettingsRow
         :label="t('settings.agent.outputSpeed')"

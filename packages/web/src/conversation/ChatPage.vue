@@ -374,6 +374,8 @@ const card = useContextCard(() => files.value?.open)
 
 /** What the replies' comments do in the conversation's draft; an archived conversation takes none. */
 const commenting = computed(() => (conversation.value ? store.commenting(conversation.value) : undefined))
+/** What answering the replies' questions does, where they take comments. */
+const choosing = computed(() => (conversation.value ? store.choosing(conversation.value) : undefined))
 /** The side questions on the replies; a conversation without a backend record has none yet. */
 const asking = computed(() => {
   const shown = conversation.value
@@ -454,7 +456,8 @@ async function fork(request: MessageForkRequest): Promise<void> {
     :select-edit="selectEdit"
     :file-pills="conversation.projectId !== null"
     :commenting="conversation.archived ? undefined : commenting"
-    :suggested-replies="preferences.suggestedReplies ? conversation.suggestedReplies : undefined"
+    :choosing="conversation.archived ? undefined : choosing"
+    :suggested-replies="preferences.quickReplies === 'suggested' ? conversation.suggestedReplies : undefined"
     :output-speed="preferences.outputSpeed"
     @send-suggestion="(text: string) => conversation && store.sendSuggestion(conversation, text)"
     @edit-suggestion="(text: string) => conversation && store.reportSuggestion(conversation, text, 'edited')"

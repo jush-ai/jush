@@ -84,6 +84,8 @@ export function sameDocument(a: CommentOn, b: CommentOn): boolean {
       return b.kind === 'reply' && a.blockId === b.blockId
     case 'reply_block':
       return sameOn(a, b)
+    case 'choices':
+      return b.kind === 'choices' && a.blockId === b.blockId && a.number === b.number
     case 'file':
       return b.kind === 'file' && a.device === b.device && a.path === b.path
     case 'attachment':
@@ -92,11 +94,17 @@ export function sameDocument(a: CommentOn, b: CommentOn): boolean {
 }
 
 /**
- * The reply's text block a comment belongs to (directly on the reply or on a
- * reply block inside it); null for a comment on a file or attachment.
+ * The reply's text block a comment belongs to (directly on the reply, on a
+ * reply block inside it or on its choices); null for a comment on a file or
+ * attachment.
  */
 export function replyOf(on: CommentOn): string | null {
-  return on.kind === 'reply' || on.kind === 'reply_block' ? on.blockId : null
+  return on.kind === 'file' || on.kind === 'attachment' ? null : on.blockId
+}
+
+/** Whether a comment answers a reply's question (`choices.ts`), rather than remarks on its words. */
+export function isAnswer(comment: Pick<CommentPlace, 'on'>): boolean {
+  return comment.on.kind === 'choices'
 }
 
 /**
@@ -205,7 +213,7 @@ export interface CommentPlace {
   on: CommentOn
 }
 
-/** Brings a comment's box into view and marks it (`WaitingComments.vue`). */
+/** Brings a comment's box into view and marks it (`CountPill.vue`). */
 export type CommentRevealer = (comment: CommentPlace) => void
 
 const commentRevealerKey: InjectionKey<CommentRevealer> = Symbol('comment-revealer')
@@ -276,6 +284,12 @@ export function shownComment({ content, ...comment }: MessageComment): ShownComm
   return { ...comment, markdown, attachments: capsules }
 }
 
+/** What a comment says: the options an answer picked, several as a list, then its own message. */
+export function commentWords({ picked = [], markdown }: Pick<ShownComment, 'picked' | 'markdown'>): string {
+  const options = picked.length > 1 ? picked.map((option) => `- ${option}`).join('\n') : picked[0] ?? ''
+  return [options, markdown].filter((part) => part !== '').join('\n\n')
+}
+
 /**
  * `comments` as one message before a message's own, as the model reads them:
  * each quoted text as a `>` quote, in bold among the text around it
@@ -301,7 +315,7 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
     } else {
       parts.push(markdownQuote(inContext(comment)))
     }
-    parts.push(comment.markdown)
+    parts.push(commentWords(comment))
     capsules.push(...comment.attachments)
   }
   return { markdown: parts.filter((part) => part !== '').join('\n\n'), capsules }
@@ -314,12 +328,13 @@ export function commentsMessage(comments: readonly ShownComment[]): { markdown: 
  * a Windows path as `device:<id>/C:/Users/…`, an attachment as
  * `` `plan.md` (attachment a7): ``, a document's block before its document
  * as ``The `jush-widget` block 2, `Weekly orders`, of `plan.md` (attachment a7):``;
- * null for a reply.
+ * null for a reply and its choices.
  */
 export function documentHeading(on: CommentOn): string | null {
   let document: string
   switch (on.kind) {
     case 'reply':
+    case 'choices':
       return null
     case 'reply_block':
       return `\`${on.title}\` (${on.tag} ${on.id}):`
@@ -363,8 +378,9 @@ function markdownQuote(text: string): string {
 export type OrderedTranscriptBlock = string | { id: string; text?: string }
 
 /**
- * `comments` in the order the conversation reads: reply prose comments first,
- * by the place of their reply among `blocks` (unloaded replies after them);
+ * `comments` in the order the conversation reads: comments on a reply's prose
+ * and answers to its choices first, by the place of their reply among
+ * `blocks` (unloaded replies after them);
  * then reply-block comments (such as widgets), by their reply's place and then
  * by the block's position in that reply's text (falling back to first-comment
  * order when the reply's text is absent); then document comments, each
@@ -388,7 +404,7 @@ export function inReadingOrder<T extends CommentAnchor>(comments: readonly T[], 
   /** The tags of the documents' blocks, in the order of their first comments. */
   const blockTags: string[] = []
   const key = (comment: T): [number, number, number, number] => {
-    if (comment.on.kind === 'reply')
+    if (comment.on.kind === 'reply' || comment.on.kind === 'choices')
       return [0, place.get(comment.on.blockId) ?? blocks.length, 0, 0]
     if (comment.on.kind === 'reply_block') {
       let seen = replyBlocks.findIndex((on) => sameOn(on, comment.on))

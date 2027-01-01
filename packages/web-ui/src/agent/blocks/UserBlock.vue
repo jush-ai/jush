@@ -9,7 +9,7 @@ import { useCopy } from '../../composables/useCopy'
 import { vContextMenu, type ContextMenuDeclaration } from '../../ui/context-menu'
 import { sendEntry, textWords, useSendTargets } from '../send-to-conversation'
 import { contentCopy, messageClipboard, type CopiedMessage } from '../message-input/copied-message'
-import { commentsMessage, sameOn, type ShownComment } from '../comments/comments'
+import { commentsMessage, commentWords, sameOn, type ShownComment } from '../comments/comments'
 import CommentDocumentLink from '../comments/CommentDocumentLink.vue'
 import { messageSchema } from '../message-editor/extensions'
 import { useMessageClipboard } from '../message-editor/message-clipboard'
@@ -494,7 +494,7 @@ watch(() => props.pending, measure, { flush: 'post' })
             -->
             <div v-if="comments?.length" class="markdown-body" data-sent-comments>
               <template v-for="(comment, index) in comments" :key="comment.id">
-                <CommentDocumentLink v-if="comment.on.kind !== 'reply' && startsRun(index)" :on="comment.on" :comment-id="comment.id" />
+                <CommentDocumentLink v-if="comment.on.kind !== 'reply' && comment.on.kind !== 'choices' && startsRun(index)" :on="comment.on" :comment-id="comment.id" />
                 <blockquote v-if="comment.picture" data-comment-picture>
                   <img
                     :src="mediaAddress(comment.picture, 'md')"
@@ -504,7 +504,7 @@ watch(() => props.pending, measure, { flush: 'post' })
                   >
                 </blockquote>
                 <blockquote v-else><p class="whitespace-pre-wrap">{{ comment.quote }}</p></blockquote>
-                <SentMessage :markdown="comment.markdown" :attachments="comment.attachments" />
+                <SentMessage :markdown="commentWords(comment)" :attachments="comment.attachments" />
               </template>
             </div>
             <SentMessage

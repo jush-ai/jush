@@ -5,7 +5,7 @@ import { deferred, type Deferred } from '@jush-ai/utils'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
 import type { ChatSessionState } from '@jush-ai/web-ui/agent/types'
 import Button from '@jush-ai/web-ui/ui/Button.vue'
-import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
+import CountPill from '@jush-ai/web-ui/agent/comments/CountPill.vue'
 import { commentsReplaced, inReadingOrder, type CommentAnchor, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
 import { galleryMessageFiles } from '../fixtures/written-files'
 import GalleryComposer from './GalleryComposer.vue'
@@ -317,8 +317,9 @@ onBeforeUnmount(() => {
           >
             <!-- The edit's own comments, as the product's composer lists them. -->
             <template v-if="carried.length > 0" #carried>
-              <WaitingComments
-                :comments="carried"
+              <CountPill
+                kind="comments"
+                :places="carried"
                 :readonly="sentEdit !== null && sentEdit.phase !== 'editing'"
                 @clear="sentEdit ? changeComments(() => []) : (waiting = [])"
               />

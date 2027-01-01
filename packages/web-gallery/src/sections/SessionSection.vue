@@ -142,6 +142,7 @@ import GalleryStreamingText from '../components/GalleryStreamingText.vue'
 import GalleryTranscriptMotion from '../components/GalleryTranscriptMotion.vue'
 import GalleryConnectedSession from '../components/GalleryConnectedSession.vue'
 import GalleryComments from '../components/GalleryComments.vue'
+import GalleryChoices from '../components/GalleryChoices.vue'
 import GallerySuggestedReplies from '../components/GallerySuggestedReplies.vue'
 import GallerySuggestedReplyStates from '../components/GallerySuggestedReplyStates.vue'
 import GalleryAsks from '../components/GalleryAsks.vue'
@@ -3845,6 +3846,21 @@ onBeforeUnmount(() => {
       </GallerySection>
       <GallerySection title="Suggested Replies: States" note="The row in each of its states. Every pill shows its words whole: one that does not fit beside the others goes to the next line, and one wider than the row wraps its words, its corners as round as a one-line pill’s ends.">
         <GallerySuggestedReplyStates />
+      </GallerySection>
+      <GallerySection title="Questions with Choices" note="A long piece of work ended with three questions, each with the replies it offers and Something Else, which the page adds. A chip over the composer counts them as 3 To-Dos; each click on it brings the next one into view and marks it. Click a reply to the first two: it lights, the count goes down, and the answers wait in the composer, in a pill whose click steps through them and whose × takes them back. The others stay: click one to say it instead. The × at the row’s end becomes Undo, which takes the answer back. The third takes several: each click adds one to the answer or takes it out, and the composer sends them. Something Else becomes a field for other words. The × at a row’s end ignores the question: it dims, leaves the count and can still be answered. The last open question’s answer sends them all in one message, unless it takes several, a comment or a draft waits or another answer is unfinished.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryChoices seed="open" />
+        </div>
+      </GallerySection>
+      <GallerySection title="Questions with Choices: While the Reply’s Turn Runs" note="The replies stand in their final place, dimmer, and take no click, and no chip counts them: a later part of the reply may still ask more.">
+        <div class="h-[40rem] overflow-hidden rounded-xl border border-line">
+          <GalleryChoices seed="locked" />
+        </div>
+      </GallerySection>
+      <GallerySection title="Questions with Choices: Sent and Ignored" note="The first was answered by a message, whose bubble quotes the question over the reply, and stays lit here without taking a click. The second was ignored, and the third is open.">
+        <div class="h-[44rem] overflow-hidden rounded-xl border border-line">
+          <GalleryChoices seed="sent" />
+        </div>
       </GallerySection>
       <GallerySection title="Comments" note="Two comments waiting in the draft: each marks its words yellow, and its box stands under the line they end on, the rest of the paragraph going on under it: the comment's yellow mark, its message as a sent message shows it, its files as capsules, and Delete and Edit; Edit edits it in place, in the composer's editor. The composer shows 2 Comments at the start of the message's line. Select other words of the reply, write a comment in the field under them, paste or drop files as in the composer, and press Return to add it, and the composer takes the focus, so the next Return sends it; while a reply is still being written, its buttons say to wait. Make the frame narrower or wider: the lines wrap again and each box moves under its new line. A click on the pill brings the next comment's box into view and marks it, from the first again after the last, and × removes them all. Send sends them with the typed text, or alone.">
         <div class="h-[36rem] overflow-hidden rounded-xl border border-line">

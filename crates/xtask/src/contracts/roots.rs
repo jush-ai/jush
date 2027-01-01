@@ -323,6 +323,7 @@ pub fn web() -> Vec<Root> {
         receives::<work::WorkAnswer>(),
         receives::<workflows::NewConversationWorkflows>(),
         sends::<conversations::SuggestedReplyUsed>(),
+        sends::<conversations::IgnoredChoices>(),
         sends::<drafts::DraftSave>(),
         receives::<drafts::DraftAnswer>(),
         receives::<drafts::DraftWritten>(),

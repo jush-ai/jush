@@ -199,11 +199,12 @@ export function composerWriting(
   const own = writtenMessage(conversation.draft, conversation.attachmentIds, conversation.files)
   let complete = own.complete
   // A comment of files alone, none of them in yet, says nothing a save could
-  // keep: it is saved once one is in.
+  // keep: it is saved once one is in. An answer that picked an option does.
   const comments = conversation.comments.flatMap(({ content, ...comment }): DraftComment[] => {
     const written = writtenMessage(content.text, content.fileIds, conversation.files)
     complete &&= written.complete
-    const saysSomething = written.message.files.length > 0 || written.message.text.replaceAll(ATTACHMENT_MARK, '').trim() !== ''
+    const saysSomething = (comment.picked?.length ?? 0) > 0
+      || written.message.files.length > 0 || written.message.text.replaceAll(ATTACHMENT_MARK, '').trim() !== ''
     return saysSomething ? [{ ...comment, content: written.message }] : []
   })
   return { writing: { ...own.message, comments }, complete }

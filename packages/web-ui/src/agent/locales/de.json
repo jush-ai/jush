@@ -15,6 +15,17 @@
     "pictureFailed": "Bild konnte nicht kommentiert werden",
     "lost": "Zitierter Text geändert: „{quote}“"
   },
+  "choices": {
+    "label": "Auswahl",
+    "other": "Etwas anderes …",
+    "otherPlaceholder": "Antwort eingeben",
+    "ignore": "Ignorieren",
+    "todos": "{count} offene Frage | {count} offene Fragen",
+    "nextTodo": "Nächste offene Frage",
+    "answers": "{count} Antwort | {count} Antworten",
+    "nextAnswer": "Nächste Antwort",
+    "removeAnswers": "Antwort entfernen | Antworten entfernen"
+  },
   "ask": {
     "ask": "Fragen",
     "placeholder": "Dazu fragen",

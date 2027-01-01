@@ -8,7 +8,7 @@ import { provideResumeAtRetry } from './resume-at-retry'
 import { provideCredentialKinds, type CredentialKinds } from './credential-kinds'
 import { provideMessageFiles } from '../markdown/message-files'
 import type { ConversationFiles } from '../markdown/types'
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, toRaw, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { useResizeObserver } from '@vueuse/core'
 import { AlarmClock, ArrowRightLeft, ChevronDown, Ellipsis, Menu as MenuLines, MessageCircleQuestionMark, Play, Search, Settings2, Share, TextCursorInput } from '@lucide/vue'
 import type { InstructionEntry, Version } from '@jush-ai/protocol'
@@ -22,7 +22,9 @@ import {
 } from './message-editing'
 import { nextWaitingSend, provideSendNextWaiting, type WaitingSend } from './pending-steers'
 import AgentMessageList from '@jush-ai/web-ui/agent/AgentMessageList.vue'
-import type { ReplyCommenting } from './comments/comments'
+import type { DraftMessage, MessageFiles, ReplyCommenting } from './comments/comments'
+import CountPill from './comments/CountPill.vue'
+import { provideChoices, standsOnChoices, type ChoicesField, type ChoicesPlace, type ReplyChoosing } from './comments/choices'
 import type { ReplyAsking } from './comments/asks'
 import SideQuestionWindow from './comments/SideQuestionWindow.vue'
 import SessionSurface from '@jush-ai/web-ui/agent/SessionSurface.vue'
@@ -43,7 +45,7 @@ import { provideLiveCalls, type SetTerminalService } from './live-calls'
 import { useCallTerminals, useDockTerminals, type TerminalRecord } from './terminals'
 import { provideCommandRevealer } from './command-reports'
 import { provideOriginRevealer } from './agent-receipts'
-import { provideCommentRevealer, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
+import { provideCommentRevealer, saysSomething, sentByMessages, type CommentPlace, type ShownComment } from './comments/comments'
 import { provideConversationComments } from './comments/document-comments'
 import { highlightFound } from '../ui/found-highlight'
 import { findAgent, provideMessageAgents, type PoolAgentView } from './agent-links'
@@ -280,6 +282,8 @@ const props = withDefaults(defineProps<{
    * none.
    */
   commenting?: ReplyCommenting
+  /** What answering the replies' questions with choices does; absent with `commenting`. */
+  choosing?: ReplyChoosing
   /**
    * The conversation's side questions and what to do with them, which the
    * replies take. The full conversation of a question opens in the subagent
@@ -795,7 +799,7 @@ const list = ref<{
   savePlace: () => void
   isAtBottom: boolean
   scrollToBottom: () => void
-  revealComment: (comment: { id: string; blockId: string; block?: { tag: string; id: string } }) => boolean
+  revealComment: (comment: { id: string; blockId: string; block?: { tag: string; id: string }; choices?: number }) => boolean
   waiting: readonly WaitingSend[]
 }>()
 defineExpose({ savePlace: () => list.value?.savePlace() })
@@ -809,18 +813,103 @@ provideSendNextWaiting(() => {
     ? () => emit('interruptPendingSteer', next.id)
     : () => emit('sendQueued', next.id)
 })
+/** The comments and the answers the conversation's messages sent. */
+const sent = keptComputed<ShownComment[]>(() => sentByMessages({
+  blocks: props.conversation.history.windows.flatMap((window) => window.blocks),
+  edited: props.commenting?.edited ?? null,
+  waiting: [
+    ...props.conversation.pendingSteers,
+    ...props.conversation.queue,
+    ...(props.conversation.starting ? [props.conversation.starting] : []),
+  ],
+  submitting: props.pendingSubmissions ?? [],
+}))
+/** Those the replies mark dimmer; none while the page takes no comments. */
+const sentComments = keptComputed<ShownComment[]>(() => (props.commenting ? sent.value : []))
 /**
- * The comments the conversation's messages sent, which the replies mark
- * dimmer; none while the page takes no comments.
+ * The questions' open fields, by place, each with the files of its
+ * conversation, which outlives a switch to another.
  */
-const sentComments = keptComputed<ShownComment[]>(() => props.commenting
-  ? sentByMessages({
-    blocks: props.conversation.history.windows.flatMap((window) => window.blocks),
-    edited: props.commenting.edited ?? null,
-    waiting: [...props.conversation.pendingSteers, ...props.conversation.queue],
-    submitting: props.pendingSubmissions ?? [],
-  })
-  : [])
+const choicesFields = shallowReactive(new Map<string, { field: ChoicesField; files: MessageFiles }>())
+/** A question of this conversation; a fork's blocks have the ids of the original's. */
+const choicesKeyOf = ({ blockId, number }: ChoicesPlace): string => `${props.conversation.id}:${blockId}:${number}`
+/** Opens a question's field and holds the files it has of its own, or closes it. */
+function showChoicesField(place: ChoicesPlace, field: ChoicesField | null): void {
+  const key = choicesKeyOf(place)
+  const files = choicesFields.get(key)?.files ?? props.commenting?.files
+  if (!files)
+    return
+  if (field)
+    choicesFields.set(key, { field, files })
+  else if (!choicesFields.delete(key))
+    return
+  files.hold(`choices:${key}`, field && field.left.fileIds)
+}
+/** What a question's open field holds: its answer's words, or without one, those it was left with. */
+function choicesWriting(place: ChoicesPlace): DraftMessage | null {
+  const open = choicesFields.get(choicesKeyOf(place))
+  return open ? waitingAnswer(place)?.content ?? open.field.left : null
+}
+/** Whether the user still writes the question's answer. */
+function choicesUnfinished(place: ChoicesPlace): boolean {
+  const written = choicesWriting(place)
+  return written !== null && saysSomething(written)
+    && (choicesFields.get(choicesKeyOf(place))!.field.sends || !waitingAnswer(place))
+}
+onBeforeUnmount(() => {
+  for (const [key, { files }] of choicesFields)
+    files.hold(`choices:${key}`, null)
+})
+const waitingAnswer = (place: ChoicesPlace) => props.commenting?.waiting.find(({ on }) => standsOnChoices(on, place))
+provideChoices({
+  state: (place) => {
+    const answered = sent.value.find(({ on }) => standsOnChoices(on, place))
+    if (answered)
+      return { phase: 'sent', ignored: false, answer: answered, content: null }
+    const asked = props.commenting && props.choosing?.unanswered.find((each) => each.blockId === place.blockId && each.number === place.number)
+    if (!asked)
+      return { phase: 'locked', ignored: false, answer: null, content: null }
+    const waiting = waitingAnswer(place)
+    if (!waiting)
+      return { phase: 'open', ignored: asked.ignored, answer: null, content: null }
+    const { content, ...answer } = waiting
+    return {
+      phase: 'open',
+      ignored: asked.ignored,
+      answer: { ...answer, markdown: content.text, attachments: props.commenting!.files.capsules(content.fileIds) },
+      content,
+    }
+  },
+  files: () => props.commenting?.files ?? null,
+  answer: ({ blockId, number }, asked, answer, sends) => {
+    const place = { blockId, number }
+    const unfinished = props.choosing?.unanswered.some((each) =>
+      choicesKeyOf(each) !== choicesKeyOf(place) && choicesUnfinished(each)) ?? false
+    const open = choicesFields.get(choicesKeyOf(place))
+    props.choosing?.answer({
+      id: waitingAnswer(place)?.id ?? crypto.randomUUID(),
+      on: { kind: 'choices', ...place },
+      ...asked,
+      ...answer,
+    }, !sends || unfinished)
+    // The answer has the words now, and holds their files.
+    if (open)
+      showChoicesField(place, { ...open.field, left: { text: '', fileIds: [] } })
+  },
+  takeBack: (place, field) => {
+    // Shown first, as the answer's files go with it unless something holds them.
+    showChoicesField(place, field)
+    const waiting = waitingAnswer(place)
+    if (waiting)
+      props.commenting?.remove(waiting.id)
+  },
+  ignore: (place) => {
+    showChoicesField(place, null)
+    props.choosing?.ignore(place)
+  },
+  writing: choicesWriting,
+  showField: showChoicesField,
+})
 /** The comment on a document the pill last asked to show (`ConversationComments.revealing`). */
 const revealingComment = shallowRef<{ comment: CommentPlace } | null>(null)
 // The documents the windows preview take comments as the replies do.
@@ -839,7 +928,7 @@ let revealingDocument: AbortController | null = null
 async function revealOnDocument(comment: CommentPlace): Promise<void> {
   const { on } = comment
   const files = props.files
-  if (on.kind === 'reply' || on.kind === 'reply_block' || !files)
+  if (on.kind === 'reply' || on.kind === 'reply_block' || on.kind === 'choices' || !files)
     return
   if (on.kind === 'file') {
     files.open?.({ path: on.path, line: null, ...(on.device === files.device ? {} : { device: on.device }) })
@@ -864,9 +953,9 @@ onBeforeUnmount(() => revealingDocument?.abort())
 // a document opens it.
 provideCommentRevealer((comment) => {
   const { on } = comment
-  if (on.kind === 'reply' || on.kind === 'reply_block') {
+  if (on.kind === 'reply' || on.kind === 'reply_block' || on.kind === 'choices') {
     const block = on.kind === 'reply_block' ? { tag: on.tag, id: on.id } : undefined
-    if (!list.value?.revealComment({ id: comment.id, blockId: on.blockId, block }))
+    if (!list.value?.revealComment({ id: comment.id, blockId: on.blockId, block, choices: on.kind === 'choices' ? on.number : undefined }))
       emit('reveal', { node: null, blockId: on.blockId })
     return
   }
@@ -1376,6 +1465,7 @@ watch(
                   @open="(pin) => files?.open?.({ path: pin.path, line: null })"
                   @unpin="(id) => emit('unpin', id)"
                 />
+                <CountPill v-if="choosing && choosing.open.length > 0" kind="todos" :places="choosing.open" />
                 <SessionDockChip v-if="recovery" @click="recover">
                   <Play :size="ICON_PX.in28" />
                   {{ recovery === 'resume' ? t('dock.resume') : t('dock.continue') }}

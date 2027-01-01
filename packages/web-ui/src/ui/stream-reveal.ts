@@ -3,6 +3,7 @@ import { openBlockMathAt } from '../markdown/math-syntax'
 import { isHttpUrl } from '../markdown/filePath'
 import { ATTACHMENT_TAG } from '../markdown/attachment-block'
 import { BOARD_TAG } from '../markdown/board-block'
+import { CHOICES_LINES, openChoicesAt } from '../markdown/choices-block'
 import { CREDENTIAL_TAG } from '../markdown/credential-block'
 import type { TextArrival } from '@jush-ai/conversation-client'
 
@@ -156,6 +157,7 @@ const MARKDOWN_SYNTAX = new RegExp([
   String.raw`^ {0,3}${ATTACHMENT_TAG}$`,
   String.raw`^ {0,3}${BOARD_TAG}$`,
   String.raw`^ {0,3}${CREDENTIAL_TAG}$`,
+  ...CHOICES_LINES,
   String.raw`^ {0,3}(?:\`{3,}|~{3,}).*$|^ {0,3}(?:-{3,}|\|?(?: *:?-+:? *\|)+(?: *:?-+:? *)?) *$|^ {0,3}\| *| *\|(?<=^ {0,3}\|.*\|) *|\]\([^)\n]*\)|^ {0,3}(?:#{1,6} |> ?|[-*+] |\d+[.)] )|[*_~\`[\]\n]`,
 ].join('|'), 'gm')
 
@@ -238,7 +240,8 @@ export function alignShown(shown: string, target: string): string {
  * close, and a block's opening line out until its first text. What the text
  * written so far would draw taller than what its next characters make of it
  * stays out too: a formula until its closing line, a table's delimiter row
- * until it is whole, a number until a `.` follows or does not.
+ * until it is whole, a number until a `.` follows or does not, a question's
+ * choices until they close.
  */
 export function holdIncompleteMarkdown(text: string): {
   visible: string;
@@ -268,6 +271,9 @@ function holdLast(text: string): { visible: string; held: string } {
   const mathAt = openBlockMathAt(text)
   if (mathAt >= 0)
     return { visible: text.slice(0, mathAt), held: text.slice(mathAt) }
+  const choicesAt = openChoicesAt(text)
+  if (choicesAt >= 0)
+    return { visible: text.slice(0, choicesAt), held: text.slice(choicesAt) }
   const delimiterAt = openTableDelimiterAt(text)
   if (delimiterAt >= 0)
     return { visible: text.slice(0, delimiterAt), held: text.slice(delimiterAt) }

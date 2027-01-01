@@ -35,6 +35,15 @@ pub enum CommentOn {
         #[garde(length(min = 1))]
         title: String,
     },
+    /// The choices a text block of the agent's reply offers after a question
+    /// (`<choices>`), by their place among the block's choices, from 1: the
+    /// comment is the user's answer, and quotes the question.
+    Choices {
+        #[garde(skip)]
+        block_id: BlockId,
+        #[garde(range(min = 1))]
+        number: u32,
+    },
     /// A file of a device, by its absolute path, as Files or another
     /// device's tab previews it; `block` for a block its preview draws.
     File {
@@ -102,8 +111,11 @@ pub struct DocumentBlock {
 /// picture the offset in the block's rendered text where the picture stands.
 /// The comments on one place go in the order of `at`.
 ///
+/// `picked` is the options an answer to choices picked, in their order; empty
+/// for any other comment, and for an answer written in the user's own words.
+///
 /// `content` is what was written about it, text and files as a message's:
-/// something, a word or a file.
+/// something, a word or a file, unless the comment picked an option.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
     rename_all = "camelCase",
@@ -137,7 +149,10 @@ pub struct Comment<Stage: CommentStage> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[garde(dive)]
     pub picture: Option<MediaSource>,
-    #[garde(dive, custom(says_something::<Stage>))]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(inner(length(min = 1)), custom(picks_of(&self.on)))]
+    pub picked: Vec<String>,
+    #[garde(dive, custom(says_something::<Stage>(&self.picked)))]
     pub content: Stage::Content,
 }
 
@@ -155,6 +170,7 @@ impl<Stage: CommentStage> Comment<Stage> {
             prefix: self.prefix,
             suffix: self.suffix,
             picture: self.picture,
+            picked: self.picked,
             content,
         }
     }
@@ -225,11 +241,23 @@ fn after_start(start: &u64) -> impl FnOnce(&u64, &()) -> garde::Result + '_ {
     }
 }
 
-fn says_something<Stage: CommentStage>(content: &Stage::Content, _: &()) -> garde::Result {
-    if content.says_something() {
-        Ok(())
-    } else {
-        Err(garde::Error::new("holds no words and no file"))
+fn picks_of(on: &CommentOn) -> impl FnOnce(&Vec<String>, &()) -> garde::Result + '_ {
+    move |picked, _| {
+        if picked.is_empty() || matches!(on, CommentOn::Choices { .. }) {
+            Ok(())
+        } else {
+            Err(garde::Error::new("picks an option of no choices"))
+        }
+    }
+}
+
+fn says_something<Stage: CommentStage>(picked: &[String]) -> impl FnOnce(&Stage::Content, &()) -> garde::Result + '_ {
+    move |content, _| {
+        if !picked.is_empty() || content.says_something() {
+            Ok(())
+        } else {
+            Err(garde::Error::new("holds no words, no file and no picked option"))
+        }
     }
 }
 
@@ -238,7 +266,9 @@ fn says_something<Stage: CommentStage>(content: &Stage::Content, _: &()) -> gard
 /// as an image the message carries, with the comment's content after it,
 /// its text joined to the text around it by a blank line; none for a message
 /// without comments. A run of comments on one document follows a line that
-/// names it ([`CommentOn::heading`]); a comment on a reply names nothing.
+/// names it ([`CommentOn::heading`]); a comment on a reply names nothing. An
+/// answer's picked options stand between the question and its content, several
+/// as a list.
 pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
     let mut content = Vec::new();
     let mut previous: Option<&CommentOn> = None;
@@ -252,6 +282,14 @@ pub fn comments_content(comments: &[MessageComment]) -> Vec<UserContentBlock> {
         match &comment.picture {
             None => push_text(&mut content, &markdown_quote(&in_context(comment))),
             Some(source) => content.push(UserContentBlock::Image { source: source.clone() }),
+        }
+        match comment.picked.as_slice() {
+            [] => {}
+            [option] => push_text(&mut content, option),
+            options => {
+                let list: Vec<String> = options.iter().map(|option| format!("- {option}")).collect();
+                push_text(&mut content, &list.join("\n"));
+            }
         }
         for part in &comment.content {
             match part {
@@ -278,7 +316,7 @@ impl CommentOn {
     /// wrote and knows.
     pub fn heading(&self) -> Option<String> {
         let (document, block) = match self {
-            Self::Reply { .. } => return None,
+            Self::Reply { .. } | Self::Choices { .. } => return None,
             Self::ReplyBlock { tag, id, title, .. } => return Some(format!("`{title}` ({tag} {id}):")),
             Self::File { device, path, block } => {
                 if path.starts_with('/') {

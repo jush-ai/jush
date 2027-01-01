@@ -28,6 +28,7 @@ use jush_backend_device_access::root_of;
 use jush_backend_page_sync::{Part, UserMarks};
 use jush_shared_types::{BlockId, ModelSelection, Timestamp};
 use jush_web_api_protocol::ids::{ConversationId, UserId};
+use jush_web_api_protocol::settings::QuickReplies;
 use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -103,7 +104,7 @@ impl SuggestedReplies {
                 // The small model, once resolved, which the end's log line names.
                 let mut small = None;
                 let ended = async {
-                    if !control.preferences(user).await?.suggests_replies() {
+                    if control.preferences(user).await?.quick_replies() != QuickReplies::Suggested {
                         return Ok::<_, Failure>("off");
                     }
                     let answering = small.insert(small_requests.resolve(&selection).await?).clone();

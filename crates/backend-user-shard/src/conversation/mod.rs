@@ -16,6 +16,7 @@ pub(crate) mod agents;
 pub use agents::PoolSwitchError;
 mod announcement;
 pub mod subscription_cli;
+mod choices;
 mod cloud_project;
 pub use cloud_project::CloudProject;
 mod connection_test;
@@ -98,6 +99,7 @@ use self::product::{
 };
 use self::providers::ConversationProviders;
 use self::small_requests::SmallRequests;
+use self::choices::QuestionsWithChoices;
 use self::suggested_replies::SuggestedReplies;
 use self::titles::Titles;
 use crate::services::Services;
@@ -194,6 +196,7 @@ pub(crate) fn conversation_parts(
             shard: shard.clone(),
         }),
         context: context_sources(&shard, &services),
+        root_capabilities: Rc::new(QuestionsWithChoices { shard: shard.clone() }),
         providers,
         shells: Rc::new(ShardShellEnvironments::new(devices, catalog)),
         stores,

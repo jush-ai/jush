@@ -28,7 +28,7 @@ use jush_agent_store::media::HeldMedia;
 use jush_agent_store::{AgentTreeStore, NodeRecord, Placement, SideOf, StoreError};
 use jush_conversation_lane_protocol::{AgentEntry, CacheChart, Version};
 use jush_agent_tools::{
-    AgentCoordinator, CALL_WINDOW_MS, ContextSource, DeviceResolver, ProfileModel,
+    AgentCoordinator, CALL_WINDOW_MS, CapabilityEntry, ContextSource, DeviceResolver, ProfileModel,
     ShellEnvironmentFactory, SubagentSource, Toolset, ToolsetSource, Unavailable,
 };
 use jush_agent_transcript::{ForkEnd, IdSource};
@@ -206,6 +206,8 @@ pub struct ServerDeps<H: DeviceResolver> {
     pub devices: Rc<H>,
     /// What the model must learn before each request, in this order.
     pub context: Rc<[Rc<dyn ContextSource>]>,
+    /// What only an agent that answers the user can do.
+    pub root_capabilities: Rc<dyn RootCapabilities>,
     pub providers: Rc<dyn ProviderResolver>,
     /// Makes each node's shell environment on each device it uses.
     pub shells: Rc<dyn ShellEnvironmentFactory<H::Device>>,
@@ -232,6 +234,22 @@ pub struct ServerDeps<H: DeviceResolver> {
     /// Which paths a complete text's code spans name are files on the
     /// conversation's device (`crates/agent-server/src/node/reply_files.rs`).
     pub reply_files: Rc<dyn crate::node::ReplyFiles>,
+}
+
+/// The product's capabilities of a root whose replies the user reads, beside
+/// those every node has: its `node_capabilities` block announces them, so the
+/// prefix it shares with its subagents stays the same.
+pub trait RootCapabilities {
+    /// The capabilities on now, or why they cannot be read, which announces
+    /// no change before that request.
+    fn current(&self) -> LocalBoxFuture<'_, Result<Vec<CapabilityEntry>, String>>;
+}
+
+/// A server whose roots have no capability of their own.
+impl RootCapabilities for () {
+    fn current(&self) -> LocalBoxFuture<'_, Result<Vec<CapabilityEntry>, String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 /// What the product keeps of a conversation's agents: what each has cost and
@@ -399,6 +417,11 @@ impl<H: DeviceResolver> AgentServer<H> {
             Some(coordinator) => coordinator.has_subagents(root).await,
             None => false,
         }
+    }
+
+    /// What only a root whose replies the user reads can do.
+    pub(crate) fn root_capabilities(&self) -> &dyn RootCapabilities {
+        &*self.deps.root_capabilities
     }
 
     /// Whether `root`'s project currently runs in project worker pool mode.

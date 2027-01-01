@@ -1030,6 +1030,11 @@ impl AgentSession {
         self.shared.read(SessionCore::phase)
     }
 
+    /// The turn of the running action; none while no action runs.
+    pub fn running_turn(&self) -> Option<TurnId> {
+        self.shared.read(SessionCore::running_turn)
+    }
+
     /// How long the node has waited for the model's answer, while it
     /// waits.
     pub fn waited_ms(&self) -> Option<u64> {

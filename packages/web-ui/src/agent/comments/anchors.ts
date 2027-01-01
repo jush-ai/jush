@@ -153,7 +153,7 @@ export function picturesOf(root: HTMLElement): Element[] {
  * The offset in `root`'s own text where `element` stands: the length of the
  * reply's words before it.
  */
-function offsetBefore(root: HTMLElement, element: Element): number {
+export function offsetBefore(root: HTMLElement, element: Element): number {
   let count = 0
   for (const node of textNodes(root)) {
     if (element.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)

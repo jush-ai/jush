@@ -16,24 +16,31 @@ import MessageField from './MessageField.vue'
  * allows.
  *
  * - Return sends, Shift-Return starts a new line; Escape does nothing, as in
- *   the composer.
+ *   the composer, unless the field is `cancelable`.
  * - It grows with its message up to a few lines.
+ * - Without a `sendLabel` it has no send button, for an owner that takes the
+ *   message as it is written: Return then only says that it is finished.
  * - While it cannot send, it still takes what is typed, and its send button
  *   and Return send nothing.
  */
 const props = withDefaults(defineProps<{
   files: MessageFiles
   placeholder: PlaceholderText
-  /** The send button's name, such as Reply. */
-  sendLabel: TitleText
+  /** The send button's name, such as Reply; without one there is no button. */
+  sendLabel?: TitleText
   /** It may send now; false while what it would send to is busy. */
   canSend?: boolean
+  /** Takes the focus once it shows. */
+  autofocus?: boolean
+  /** Escape ends the field. */
+  cancelable?: boolean
 }>(), { canSend: true })
 
 const message = defineModel<DraftMessage>({ default: () => ({ text: '', fileIds: [] }) })
 
 const emit = defineEmits<{
   send: [message: DraftMessage]
+  cancel: []
 }>()
 
 const field = ref<InstanceType<typeof MessageField>>()
@@ -51,7 +58,10 @@ defineExpose({ focus: () => field.value?.focus() })
 </script>
 
 <template>
-  <div class="flex items-end gap-1 rounded-[18px] bg-surface-raised py-1 pl-3 pr-1 ring-1 ring-line focus-within:ring-line-focus">
+  <div
+    class="flex gap-1 rounded-[18px] bg-surface-raised py-1 pl-3 ring-1 ring-line focus-within:ring-line-focus"
+    :class="sendLabel ? 'items-end pr-1' : 'min-h-9 items-center pr-3 phone:min-h-11'"
+  >
     <!--
       The text starts clear of the pill's round end; the send button sits
       close to the other, as the composer's does.
@@ -62,10 +72,13 @@ defineExpose({ focus: () => field.value?.focus() })
         v-model="message"
         :files="files"
         :placeholder="placeholder"
+        :autofocus="autofocus"
+        :cancelable="cancelable"
         @submit="send"
+        @cancel="emit('cancel')"
       />
     </div>
-    <Tooltip :content="sendLabel">
+    <Tooltip v-if="sendLabel" :content="sendLabel">
       <IconButton
         :icon="ArrowUp"
         :variant="disabled ? 'ghost' : 'accent'"

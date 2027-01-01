@@ -47,7 +47,7 @@ use crate::shares;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params, params_from_iter};
 
-use super::StorageError;
+use super::{StorageError, choices};
 use super::columns::{count, decode, instant, integer, json, to_json};
 use super::command_outputs::{self, OutputRow};
 use super::contents;
@@ -292,6 +292,20 @@ fn copy_prefix(
              FROM temp.fork_rows AS copy JOIN {schema}.block_attachments AS named ON named.node_id = ?2 AND named.idx = copy.source"
         ),
         params![node.as_str(), prefix.node.as_str()],
+    )?;
+    for (table, columns) in [("block_choices", "number"), ("block_answers", "block_id, number")] {
+        transaction.execute(
+            &format!(
+                "INSERT INTO main.{table} (node_id, idx, {columns})
+                 SELECT ?1, copy.idx, {columns}
+                 FROM temp.fork_rows AS copy JOIN {schema}.{table} AS named ON named.node_id = ?2 AND named.idx = copy.source"
+            ),
+            params![node.as_str(), prefix.node.as_str()],
+        )?;
+    }
+    transaction.execute(
+        &format!("INSERT OR IGNORE INTO main.ignored_choices (block_id, number) SELECT block_id, number FROM {schema}.ignored_choices"),
+        [],
     )?;
     transaction.execute(
         "INSERT INTO path_runs (node_id, start, first, length) VALUES (?1, 0, 0, ?2)",
@@ -1211,8 +1225,9 @@ fn write_checkpoint(
 }
 
 /// Lists what the block at `index` of `node` names, in place of what its
-/// row named: the blobs, in `block_blobs`, and for a text the attachments,
-/// in `block_attachments`, so neither is found by reading block text.
+/// row named: the blobs, in `block_blobs`, for a text the attachments, in
+/// `block_attachments`, and the choices it offers or answers
+/// ([`choices::list_choices`]), so none is found by reading block text.
 pub(crate) fn name_block(
     transaction: &Transaction<'_>,
     node: &str,
@@ -1242,6 +1257,7 @@ pub(crate) fn name_block(
             }
         }
     }
+    choices::list_choices(transaction, node, index, block)?;
     Ok(())
 }
 

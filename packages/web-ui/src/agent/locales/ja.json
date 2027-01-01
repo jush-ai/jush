@@ -15,6 +15,17 @@
     "pictureFailed": "画像にコメントできませんでした",
     "lost": "引用した文が変更されました：「{quote}」"
   },
+  "choices": {
+    "label": "選択肢",
+    "other": "自分で書く…",
+    "otherPlaceholder": "回答を入力",
+    "ignore": "無視",
+    "todos": "要対応 {count} 件",
+    "nextTodo": "次の要対応",
+    "answers": "回答 {count} 件",
+    "nextAnswer": "次の回答",
+    "removeAnswers": "回答を削除"
+  },
   "ask": {
     "ask": "質問",
     "placeholder": "これについて質問",

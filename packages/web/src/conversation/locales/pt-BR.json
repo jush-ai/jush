@@ -20,6 +20,7 @@
     "reorderConversations": "Não foi possível reordenar as conversas",
     "updateReadStatus": "Não foi possível atualizar o status de leitura",
     "unpin": "Não foi possível desafixar o documento",
+    "ignoreChoices": "Não foi possível ignorar a pergunta",
     "detachDevice": "Não foi possível desanexar o dispositivo",
     "changeModel": "Não foi possível alterar o modelo",
     "changeWorkflow": "Não foi possível alterar o fluxo de trabalho",

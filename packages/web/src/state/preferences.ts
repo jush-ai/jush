@@ -140,8 +140,8 @@ export const usePreferences = defineStore('preferences', () => {
   const smallModel = computed(() => product.snapshot?.preferences?.smallModel ?? null)
   /** Whether small requests stay on the conversation's provider; absent means no. */
   const smallModelSameProvider = computed(() => product.snapshot?.preferences?.smallModelSameProvider ?? false)
-  /** Whether answers offer suggested replies (Settings › Agent); absent means yes. */
-  const suggestedReplies = computed(() => product.snapshot?.preferences?.suggestedReplies ?? true)
+  /** How the user answers the agent by a click (Settings › Agent); absent means suggested replies. */
+  const quickReplies = computed(() => product.snapshot?.preferences?.quickReplies ?? 'suggested')
   /** Whether conversations show the model's output speed (Settings › Agent); absent means yes. */
   const outputSpeed = computed(() => product.snapshot?.preferences?.outputSpeed ?? true)
   /** Whether the agent and its browser learn the user's local time (Settings › Agent); absent means yes. */
@@ -412,7 +412,7 @@ export const usePreferences = defineStore('preferences', () => {
     multiAccountWarned,
     smallModel,
     smallModelSameProvider,
-    suggestedReplies,
+    quickReplies,
     outputSpeed,
     shareLocalTime,
     taskbarPins,

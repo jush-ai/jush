@@ -3,7 +3,8 @@ import { defineStore } from 'pinia'
 import { SerialQueue, deferred, delay, isAbortError, moveBefore } from '@jush-ai/utils'
 import type { HeadlineText, TitleText } from '@jush-ai/web-ui/ui/ui-text'
 import { FIRST_BLOCKS, type ClientComment, type ClientContent, type MessageComment } from '@jush-ai/protocol'
-import { commentsReplaced, inReadingOrder, type DraftMessage, type MessageFiles, type ReplyCommenting, type ShownComment, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
+import { openChoices, type ChoicesPlace, type ReplyChoosing } from '@jush-ai/web-ui/agent/comments/choices'
+import { commentsReplaced, inReadingOrder, isAnswer, sentComments as blockComments, type CommentPlace, type DraftMessage, type MessageFiles, type ReplyCommenting, type ShownComment, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
 import { ConversationCache, type CachedConversation } from '@jush-ai/web-ui/agent/conversation-cache'
 import { isRunning } from '@jush-ai/web-ui/agent/conversation-status'
 import { NO_COST, agentCost, conversationCost, recentOf, type CostShown, type CostWindow } from '@jush-ai/web-ui/agent/context-cost'
@@ -82,6 +83,7 @@ import { ApiError, REQUEST_ID_HEADER, apiRequest, jsonBody, logReadAnswered, log
 import { readSaved } from '../api/saved'
 import type { z } from 'zod'
 import { loadDraft } from '../api/drafts'
+import { reportIgnoredChoices } from '../api/choices'
 import { reportSuggestedReplyUsed } from '../api/suggested-replies'
 import {
   batchAnswerSchema,
@@ -512,6 +514,7 @@ export const useConversations = defineStore('conversations', () => {
     conversation.workflow = shown.workflow
     conversation.turnSpeed = shown.turnSpeed
     conversation.suggestedReplies = shown.suggestedReplies
+    conversation.unansweredChoices = shown.unansweredChoices
     const { role, assignment } = shown
     conversation.roleRevision = role.revision
     conversation.pool = role.kind === 'pool_worker' ? {
@@ -617,6 +620,7 @@ export const useConversations = defineStore('conversations', () => {
       cwd: local.cwd ?? '',
       turnSpeed: null,
       suggestedReplies: null,
+      unansweredChoices: [],
       workflows: null,
       history: EMPTY_TRANSCRIPT,
       shownAt: null,
@@ -1616,6 +1620,64 @@ export const useConversations = defineStore('conversations', () => {
     }
   }
 
+  /**
+   * The questions that wait for the user's pick, in reading order. An answer the transcript holds counts before the backend
+   * lists its question as answered.
+   */
+  function openQuestions(conversation: Conversation): CommentPlace[] {
+    if (conversation.unansweredChoices.length === 0) {
+      return []
+    }
+    return openChoices(conversation.unansweredChoices, [
+      ...conversation.history.windows.flatMap((window) => window.blocks).flatMap(blockComments),
+      ...conversation.comments,
+      ...conversation.pendingSends.flatMap((send) => send.comments),
+      ...conversation.delivered.flatMap((send) => send.comments),
+      ...[...conversation.queue, ...conversation.pendingSteers, ...(conversation.starting ? [conversation.starting] : [])]
+        .flatMap((message) => message.comments ?? []),
+    ])
+  }
+
+  /** What answering the replies' questions does in the conversation (`ReplyChoosing`). */
+  function choosing(conversation: Conversation): ReplyChoosing {
+    return {
+      get unanswered() {
+        return conversation.unansweredChoices
+      },
+      get open() {
+        return openQuestions(conversation)
+      },
+      answer: (answer, waits) => {
+        setComments(conversation, [...conversation.comments.filter((comment) => comment.id !== answer.id), answer])
+        // The last answer sends them all, unless the message holds something
+        // the user still writes.
+        const unfinished = waits
+          || conversation.messageEdit !== null
+          || !isEmptyMessage(conversation.draft, conversation.attachmentIds.length)
+          || conversation.comments.some((comment) => !isAnswer(comment))
+        if (!unfinished && openQuestions(conversation).length === 0) {
+          void send(conversation, chooseSendWay(agentWorks(conversation.phase, conversation.pendingSends), preferences.sendWhileRunning, false))
+        }
+      },
+      ignore: (place) => void ignoreQuestion(conversation, place),
+    }
+  }
+
+  /** × on a question: it leaves the count at once, and comes back when the backend did not take it. */
+  async function ignoreQuestion(conversation: Conversation, { blockId, number }: ChoicesPlace): Promise<void> {
+    const mark = (ignored: boolean) => {
+      conversation.unansweredChoices = conversation.unansweredChoices.map((each) =>
+        each.blockId === blockId && each.number === number ? { ...each, ignored } : each)
+    }
+    mark(true)
+    try {
+      await reportIgnoredChoices(conversation.id, { blockId, number })
+    } catch (error) {
+      mark(false)
+      report('failures.ignoreChoices', t('failures.ignoreChoices'), error)
+    }
+  }
+
   /** The waiting comments a change at `blockId` replaces the replies of (`commentsReplaced`). */
   function commentsAfter(conversation: Conversation, blockId: string): string[] {
     return commentsReplaced(conversation.history, conversation.comments, blockId)
@@ -1637,9 +1699,9 @@ export const useConversations = defineStore('conversations', () => {
     })
   }
 
-  /** × on the composer's pill: every waiting comment goes. */
-  function clearComments(conversation: Conversation): void {
-    setComments(conversation, [])
+  /** × on a pill of the composer: the waiting comments `gone` picks out go. */
+  function clearComments(conversation: Conversation, gone: (comment: WaitingComment) => boolean): void {
+    setComments(conversation, conversation.comments.filter((comment) => !gone(comment)))
   }
 
 
@@ -5167,6 +5229,7 @@ export const useConversations = defineStore('conversations', () => {
     deleteUnsent,
     submissions,
     commenting,
+    choosing,
     sendSuggestion,
     reportSuggestion,
     clearComments,

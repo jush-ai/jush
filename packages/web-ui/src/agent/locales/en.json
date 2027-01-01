@@ -15,6 +15,17 @@
     "pictureFailed": "Could Not Comment on the Picture",
     "lost": "Quoted text changed: “{quote}”"
   },
+  "choices": {
+    "label": "Choices",
+    "other": "Something Else…",
+    "otherPlaceholder": "Type your answer",
+    "ignore": "Ignore",
+    "todos": "{count} To-Do | {count} To-Dos",
+    "nextTodo": "Next To-Do",
+    "answers": "{count} Answer | {count} Answers",
+    "nextAnswer": "Next Answer",
+    "removeAnswers": "Remove Answer | Remove Answers"
+  },
   "ask": {
     "ask": "Ask",
     "placeholder": "Ask about this",

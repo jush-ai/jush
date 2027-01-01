@@ -9,8 +9,8 @@ import { appOverlayStore } from '@jush-ai/web-ui/overlay/appOverlay'
 import SessionComposer from '@jush-ai/web-ui/agent/SessionComposer.vue'
 import { loadedInstructions } from '@jush-ai/web-ui/agent/instructions'
 import { latestBlocks } from '@jush-ai/web-ui/agent/history'
-import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
-import { inReadingOrder } from '@jush-ai/web-ui/agent/comments/comments'
+import CountPill from '@jush-ai/web-ui/agent/comments/CountPill.vue'
+import { inReadingOrder, isAnswer } from '@jush-ai/web-ui/agent/comments/comments'
 import { changeEditComments, editComments } from '@jush-ai/web-ui/agent/message-editing'
 import { nothingToClear, refusedForSize } from '@jush-ai/web-ui/agent/session-status'
 import { isCompacting } from '@jush-ai/web-ui/agent/conversation-status'
@@ -156,6 +156,18 @@ const carriedComments = keptComputed(() => {
   }
   return props.conversation.messageEdit?.kind === 'saved' ? [] : waitingComments.value
 })
+/** What the message carries, a pill each: the comments on the conversation's text, and the answers to its questions. */
+const carried = computed(() => [
+  { kind: 'comments' as const, places: carriedComments.value.filter((comment) => !isAnswer(comment)) },
+  { kind: 'answers' as const, places: carriedComments.value.filter(isAnswer) },
+].filter(({ places }) => places.length > 0))
+function clearCarried(kind: 'comments' | 'answers'): void {
+  const goes = (comment: Parameters<typeof isAnswer>[0]) => isAnswer(comment) === (kind === 'answers')
+  if (sentEdit.value)
+    changeEdit((comments) => comments.filter((comment) => !goes(comment)))
+  else
+    store.clearComments(props.conversation, goes)
+}
 /** Changes the shown edit's comments by `change`. */
 function changeEdit(change: Parameters<typeof changeEditComments>[1]): void {
   if (sentEdit.value) {
@@ -455,11 +467,14 @@ function attachRemote(file: { deviceId: string; device: string; path: string }) 
       @clear="store.clear(conversation)"
       @open-instruction="card.openInstruction"
     >
-      <template v-if="carriedComments.length > 0" #carried>
-        <WaitingComments
-          :comments="carriedComments"
+      <template v-if="carried.length > 0" #carried>
+        <CountPill
+          v-for="{ kind, places } in carried"
+          :key="kind"
+          :kind="kind"
+          :places="places"
           :readonly="sentEdit !== null && sentEdit.phase !== 'editing'"
-          @clear="sentEdit ? changeEdit(() => []) : store.clearComments(conversation)"
+          @clear="clearCarried(kind)"
         />
       </template>
     </SessionComposer>

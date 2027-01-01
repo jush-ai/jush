@@ -299,6 +299,9 @@ pub struct ConversationMetadata {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schemars(with = "Nullable<SuggestedReplies>")]
     pub suggested_replies: Option<SuggestedReplies>,
+    /// The questions of the root's ended turns that no sent message answers,
+    /// in reading order.
+    pub unanswered_choices: Vec<UnansweredChoices>,
     /// Whether the conversation shows the card that asks the user to turn
     /// notifications on, as its agent found that no browser of the user
     /// takes them.
@@ -611,6 +614,28 @@ pub struct SuggestedReplies {
     pub block_id: BlockId,
     /// At most three, the most likely first; empty when none was likely.
     pub replies: Vec<String>,
+}
+
+/// A question of a reply no sent message answers: the choices `number`, from
+/// 1, of the text block `block_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UnansweredChoices {
+    pub block_id: BlockId,
+    pub number: u32,
+    /// Whether the user ignored it: it can still be answered, and the
+    /// composer does not count it.
+    pub ignored: bool,
+}
+
+/// `POST /conversations/:id/choices/ignored`: the user ignores a question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IgnoredChoices {
+    #[garde(skip)]
+    pub block_id: BlockId,
+    #[garde(range(min = 1))]
+    pub number: u32,
 }
 
 /// `POST /conversations/:id/suggested-replies/used`: the user took one of the

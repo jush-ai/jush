@@ -534,6 +534,7 @@ impl Conversation {
             guide: Rc::from(""),
             devices: Rc::new(NoDevices),
             context: Rc::new([]),
+            root_capabilities: Rc::new(()),
             providers: deepseek,
             shells: Rc::new(NoShells),
             stores: Rc::new(move |_: &NodeId| store.clone() as Rc<dyn AgentTreeStore>),

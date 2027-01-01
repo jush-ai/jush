@@ -102,6 +102,7 @@ mod state;
 mod storage;
 mod streams;
 mod subagents;
+mod choices;
 mod suggested_replies;
 mod sync;
 mod transfer;
@@ -659,6 +660,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
         .route("/conversations/{id}/search", get(search::search_in))
         .route("/conversations/{id}/work/changes", post(work::change))
         .route("/conversations/{id}/suggested-replies/used", post(suggested_replies::used))
+        .route("/conversations/{id}/choices/ignored", post(choices::ignore))
         .route(
             "/conversations/{id}/draft",
             get(drafts::read).put(drafts::save),

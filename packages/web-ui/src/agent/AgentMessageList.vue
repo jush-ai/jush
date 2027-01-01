@@ -563,6 +563,8 @@ interface ReplyComment {
   id: string
   blockId: string
   block?: { tag: string; id: string }
+  /** The choices it answers, by their place in the reply: they show the answer, which has no box. */
+  choices?: number
 }
 
 /**
@@ -587,7 +589,9 @@ function revealComment(comment: ReplyComment): boolean {
     return false
   }
   awaitedComment = null
-  const selector = props.commenting
+  const selector = comment.choices !== undefined
+    ? `[data-choices-number="${comment.choices}"]`
+    : props.commenting
     ? `[data-comment-id="${CSS.escape(comment.id)}"]`
     : comment.block
       ? `[data-reply-block="${CSS.escape(comment.block.tag)}"][data-reply-block-id="${CSS.escape(comment.block.id)}"]`

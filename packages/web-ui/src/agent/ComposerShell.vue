@@ -158,7 +158,7 @@ onBeforeUnmount(() => {
         <slot name="attach" />
       </div>
       <div class="composer-editor">
-        <div v-if="$slots.carried" ref="carried" class="composer-carried flex items-center">
+        <div v-if="$slots.carried" ref="carried" class="composer-carried flex items-center gap-1.5">
           <slot name="carried" />
         </div>
         <div class="composer-editor-text">

@@ -563,6 +563,9 @@ function deleteSaved(id: string) {
   })
 }
 
+/** Whether the composer holds text or a file, which the page reads before it sends on its own. */
+defineExpose({ holdsDraft: () => !isEmptyMessage(draft.value, carried.value.length) })
+
 const slots = useSlots()
 
 /**

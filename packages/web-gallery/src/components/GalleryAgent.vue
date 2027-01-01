@@ -24,7 +24,7 @@ defineProps<{
   <SettingsAgent
     v-model:small-model="state.choice"
     v-model:same-provider="state.sameProvider"
-    v-model:suggested-replies="state.suggestedReplies"
+    v-model:quick-replies="state.quickReplies"
     v-model:output-speed="state.outputSpeed"
     v-model:send-while-running="galleryMessages.sendWhileRunning"
     v-model:enter-on-phone="galleryMessages.enterOnPhone"

@@ -4,7 +4,7 @@ import type { MessageComment, UserContentBlock } from '@jush-ai/protocol'
 import { showToast } from '@jush-ai/web-ui/infra/toast'
 import { galleryMessageFiles } from '../fixtures/written-files'
 import ChatSession from '@jush-ai/web-ui/agent/ChatSession.vue'
-import WaitingComments from '@jush-ai/web-ui/agent/comments/WaitingComments.vue'
+import CountPill from '@jush-ai/web-ui/agent/comments/CountPill.vue'
 import { anchorOfText, ownTextOf, pictureAnchor, picturesOf } from '@jush-ai/web-ui/agent/comments/anchors'
 import { quoteContext } from '@jush-ai/web-ui/agent/comments/match-quote'
 import { inReadingOrder, sentComments as commentsOf, type EditedComments, type ReplyCommenting, type WaitingComment } from '@jush-ai/web-ui/agent/comments/comments'
@@ -445,7 +445,7 @@ onMounted(async () => {
           @compact="flow.compact"
         >
           <template v-if="ordered.length > 0" #carried>
-            <WaitingComments :comments="ordered" @clear="waiting = []" />
+            <CountPill kind="comments" :places="ordered" @clear="waiting = []" />
           </template>
         </GalleryComposer>
       </template>

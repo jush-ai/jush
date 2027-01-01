@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 import type { ModelInfo } from '@jush-ai/web-ui/transport/protocol'
-import type { SmallModelChoice } from '@jush-ai/web-ui/settings/types'
+import type { QuickReplies, SmallModelChoice } from '@jush-ai/web-ui/settings/types'
 import { composerModels } from './context-limits'
 
 /** The state of Settings › Agent's Small Model group in a specimen. */
@@ -8,13 +8,13 @@ export interface SmallModelState {
   choice: SmallModelChoice | null
   sameProvider: boolean
   /** Suggested replies, on as the product's default. */
-  suggestedReplies: boolean
+  quickReplies: QuickReplies
   /** Output speed, on as the product's default. */
   outputSpeed: boolean
 }
 
 export function createSmallModelState(choice: SmallModelChoice | null = null, sameProvider = false): SmallModelState {
-  return reactive({ choice, sameProvider, suggestedReplies: true, outputSpeed: true })
+  return reactive({ choice, sameProvider, quickReplies: 'suggested', outputSpeed: true })
 }
 
 /** Claude Haiku, which the gallery's Anthropic entry lists beside the composer's models for the small model's menu. */

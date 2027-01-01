@@ -211,6 +211,34 @@ CREATE TABLE block_attachments (
   FOREIGN KEY (node_id, idx) REFERENCES blocks (node_id, idx) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;
 
+-- Each choices a text offers after a question, by the block's node and index
+-- and the choices' place among the block's, from 1; written with the block
+-- like block_blobs.
+CREATE TABLE block_choices (
+  node_id TEXT NOT NULL,
+  idx     INTEGER NOT NULL,
+  number  INTEGER NOT NULL CHECK (number >= 1),
+  PRIMARY KEY (node_id, idx, number),
+  FOREIGN KEY (node_id, idx) REFERENCES blocks (node_id, idx) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+-- Each choices a message or a steer answers, by the message's node and index
+-- and the text block and place that name the choices; written with the
+-- message like block_blobs.
+CREATE TABLE block_answers (
+  node_id  TEXT NOT NULL,
+  idx      INTEGER NOT NULL,
+  block_id TEXT NOT NULL,
+  number   INTEGER NOT NULL CHECK (number >= 1),
+  PRIMARY KEY (node_id, idx, block_id, number),
+  FOREIGN KEY (node_id, idx) REFERENCES blocks (node_id, idx) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+-- The choices the user ignored, which the composer counts no more.
+CREATE TABLE ignored_choices (
+  block_id TEXT NOT NULL,
+  number   INTEGER NOT NULL CHECK (number >= 1),
+  PRIMARY KEY (block_id, number)
+) STRICT, WITHOUT ROWID;
+
 -- Each share's list (`sharing.md` § Storage and routes): what it shows, by
 -- the share's token and the position in it, from 0: a message or a text of
 -- the root's transcript, by the row that holds it, its node and index, or,

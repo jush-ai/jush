@@ -23,7 +23,7 @@ import type { SubagentRecord } from '@jush-ai/web-ui/agent/subagents'
 import type { EndedOutputRead, EndedOutputText, TerminalRecord } from '@jush-ai/web-ui/agent/terminals'
 import type { Raw } from 'vue'
 import type { Slot } from '@jush-ai/web-ui/infra/slot'
-import type { AttachedDevice, ConversationMetadata, ConversationTarget, DeviceKind, ConversationWorkflowList, SuggestedReplies } from '../api/generated/web-api'
+import type { AttachedDevice, ConversationMetadata, ConversationTarget, DeviceKind, ConversationWorkflowList, SuggestedReplies, UnansweredChoices } from '../api/generated/web-api'
 import type { WorkflowChoice } from '@jush-ai/protocol'
 import type { HeldTranscript } from '@jush-ai/web-ui/transport/protocol'
 import type { RecordSlot } from '../conversation/record'
@@ -86,6 +86,8 @@ export interface Conversation extends Omit<SidebarConversation, 'device'> {
   turnSpeed: TurnSpeed | null
   /** The replies the user is likely to send after the root's latest answer, as the metadata brings them; null while none are kept. */
   suggestedReplies: SuggestedReplies | null
+  /** The questions of the root's ended turns that no sent message answers, as the metadata brings them, with those just ignored. */
+  unansweredChoices: UnansweredChoices[]
   /**
    * The workflows the backend keeps for the conversation's project, and the
    * linked worktree's it works in while they differ, which the Workflow menu

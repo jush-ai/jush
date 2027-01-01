@@ -557,6 +557,16 @@ pub fn named_blocks(text: &str, tag: &str) -> BTreeSet<String> {
     })
 }
 
+/// How many choices a text offers: each `<choices>` or `<choices multiple>`
+/// that starts a line and holds only `<option>`s, each on one line with some
+/// words, placed by the rule attachment blocks follow ([`named_attachments`]).
+/// Their places, from 1, name them. The web app's renderer follows the same
+/// rule (`packages/web-ui/src/markdown/choices-block.ts`).
+pub fn offered_choices(text: &str) -> u32 {
+    let offered = named_tags(text, CHOICES_TAG, |ordinal| ordinal.parse::<u32>().ok());
+    u32::try_from(offered.len()).unwrap_or(u32::MAX)
+}
+
 /// What a text names in its lines that are the tag `<tag id="..." />`, each
 /// id that `read` takes.
 fn named_tags<T: Ord>(text: &str, tag: &str, read: impl Fn(&str) -> Option<T>) -> BTreeSet<T> {
@@ -653,13 +663,51 @@ fn is_block_tag(name: &str) -> bool {
 /// number.
 const TAG_MARK: char = '\u{E000}';
 
+/// The tag of a question's choices, the one block tag that holds others.
+const CHOICES_TAG: &str = "choices";
+
+/// What follows a choices tag that starts `text`; none when none does. In a
+/// quote (`quoted`), a `>` starts each later line of it.
+fn after_choices(text: &str, quoted: bool) -> Option<&str> {
+    let between = |rest: &str| {
+        let blank = rest.len() - rest.trim_start().len();
+        if quoted && rest[..blank].contains('\n') {
+            rest.len() - rest.trim_start_matches(|c: char| c.is_whitespace() || c == '>').len()
+        } else {
+            blank
+        }
+    };
+    let tail = text.strip_prefix("<choices")?;
+    let mut rest = tail.strip_prefix(" multiple").unwrap_or(tail).strip_prefix('>')?;
+    rest = &rest[between(rest)..];
+    let mut options = 0;
+    while let Some(option) = rest.strip_prefix("<option>") {
+        let (words, tail) = option.split_once("</option>")?;
+        if words.trim().is_empty() || words.contains('\n') {
+            return None;
+        }
+        options += 1;
+        rest = &tail[between(tail)..];
+    }
+    rest.strip_prefix("</choices>").filter(|_| options > 0)
+}
+
 /// `text` with each block's tag, such as `<attachment id="a3" />`, as its
-/// name and id between two [`TAG_MARK`]s.
+/// name and id between two [`TAG_MARK`]s; each choices tag, its options
+/// included, with its place among them as its id.
 fn mark_tags(text: &str) -> String {
     let mut marked = String::with_capacity(text.len());
     let mut rest = text;
+    let mut choices = 0_u32;
     while let Some(start) = rest.find('<') {
         marked.push_str(&rest[..start]);
+        let line = marked.rsplit('\n').next().unwrap_or_default();
+        if let Some(tail) = after_choices(&rest[start..], line.contains('>')) {
+            choices += 1;
+            marked.push_str(&format!("{TAG_MARK}{CHOICES_TAG}:{choices}{TAG_MARK}"));
+            rest = tail;
+            continue;
+        }
         let after = &rest[start + 1..];
         let name_end = after
             .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))

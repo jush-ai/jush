@@ -694,6 +694,7 @@ fn comment_on(reply: &str, id: &str, text: &str) -> jush_shared_types::MessageCo
     jush_shared_types::MessageComment {
         id: id.to_owned(),
         on: jush_shared_types::CommentOn::Reply { block_id: BlockId::try_from(reply).unwrap() },
+        picked: Vec::new(),
         start: 0,
         end: 8,
         at: 0,

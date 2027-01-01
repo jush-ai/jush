@@ -15,7 +15,7 @@
 //! The store shares just the saved facts a list needs. A live tree, its
 //! children, and a pending resume can all change without a checkpoint.
 
-use jush_backend_database::StorageError;
+use jush_backend_database::{StorageError, choices};
 use jush_backend_database::columns::decode;
 use jush_backend_database::conversation_index::ConversationRecord;
 use jush_backend_database::tree::{self, EndedTurn, ListFacts, SummaryFacts, Terminal};
@@ -26,6 +26,7 @@ use jush_web_api_protocol::conversations::{
 };
 use jush_web_api_protocol::attached_devices::{AttachedDevice, ConversationDevices};
 use jush_web_api_protocol::ids::{ConversationId, ProviderId};
+use jush_web_api_protocol::conversations::UnansweredChoices;
 use jush_web_api_protocol::work::Work;
 use jush_web_api_protocol::shares::ConversationShare;
 use futures_util::future::try_join_all;
@@ -204,6 +205,7 @@ impl Shard {
             last_turn: facts.last_turn.as_ref().map(last_turn),
             turn_speed: facts.turn_speed,
             suggested_replies: services.control.suggested_replies(record.id.clone()).await?,
+            unanswered_choices: self.unanswered_choices(&record.id).await,
             notifications_card,
             other_cost,
             first_call_at,
@@ -227,6 +229,30 @@ impl Shard {
             subagent_costs,
             id: record.id,
         })
+    }
+
+    /// The questions no message answers yet
+    /// (`jush_backend_database::choices`); none, as for its facts, when its
+    /// database cannot be read, so the rest of its metadata shows.
+    async fn unanswered_choices(&self, id: &ConversationId) -> Vec<UnansweredChoices> {
+        let running = self.agent().tree(&root_of(id)).and_then(|tree| tree.root().session().running_turn());
+        let read = self
+            .services()
+            .conversations
+            .read(id, move |connection| choices::unanswered_choices(connection, running.as_ref()))
+            .await;
+        match read {
+            Ok(unanswered) => unanswered.unwrap_or_default(),
+            Err(error) => {
+                tracing::error!(
+                    event = "conversation_choices.read_failed",
+                    conversation = %id,
+                    error = &error as &dyn std::error::Error,
+                    "a conversation's database could not be read for its unanswered choices"
+                );
+                Vec::new()
+            }
+        }
     }
 
     /// The commands the conversation's calls left running that ended

@@ -617,6 +617,20 @@ pub enum EnterOnPhone {
     Send,
 }
 
+/// How the user answers the agent by a click, one way at a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickReplies {
+    Off,
+    /// An answer offers the replies the user is likely to send next
+    /// (`crates/agent-server/src/suggested_replies.rs`).
+    #[default]
+    Suggested,
+    /// The agent puts choices after its questions, and the composer counts
+    /// those still open (`crates/backend-database/src/choices.rs`).
+    Todos,
+}
+
 /// The least prompt cache lifetime for which an idle conversation compacts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum IdleLifetime {
@@ -974,17 +988,16 @@ pub struct Preferences {
     #[schemars(with = "bool")]
     #[garde(skip)]
     pub small_model_same_provider: Option<bool>,
-    /// Whether a root's answer offers the replies the user is likely to send
-    /// next (`crates/agent-server/src/suggested_replies.rs`). Absent means
-    /// yes.
+    /// How the user answers the agent by a click. Absent means suggested
+    /// replies.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "unwrap_or_skip"
     )]
-    #[schemars(with = "bool")]
+    #[schemars(with = "QuickReplies")]
     #[garde(skip)]
-    pub suggested_replies: Option<bool>,
+    pub quick_replies: Option<QuickReplies>,
     /// Whether a conversation shows the model's output over its composer:
     /// the tokens and the speed of the request running, then the last
     /// turn's speed. Absent means yes.
@@ -1071,10 +1084,9 @@ pub struct SmallModelSettings {
 }
 
 impl Preferences {
-    /// Whether answers offer suggested replies, Settings › Agent's switch,
-    /// on unless the user turned it off.
-    pub fn suggests_replies(&self) -> bool {
-        self.suggested_replies.unwrap_or(true)
+    /// How the user answers the agent by a click, Settings › Agent's choice.
+    pub fn quick_replies(&self) -> QuickReplies {
+        self.quick_replies.unwrap_or_default()
     }
 
     /// Whether the model and the pages of the conversation's browser learn
@@ -1359,9 +1371,9 @@ pub struct PreferencesPatch {
         skip_serializing_if = "Option::is_none",
         with = "unwrap_or_skip"
     )]
-    #[schemars(with = "bool")]
+    #[schemars(with = "QuickReplies")]
     #[garde(skip)]
-    pub suggested_replies: Option<bool>,
+    pub quick_replies: Option<QuickReplies>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

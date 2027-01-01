@@ -17,7 +17,7 @@ import { useCommentRevealer } from './comments'
  * reveals it, its name stays text.
  */
 const props = defineProps<{
-  on: Exclude<CommentOn, { kind: 'reply' }>
+  on: Exclude<CommentOn, { kind: 'reply' | 'choices' }>
   /** The first comment's ID in the run, used to reveal a reply block comment. */
   commentId?: string
 }>()

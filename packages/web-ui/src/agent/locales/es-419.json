@@ -15,6 +15,17 @@
     "pictureFailed": "No se pudo comentar la imagen",
     "lost": "Texto citado modificado: “{quote}”"
   },
+  "choices": {
+    "label": "Opciones",
+    "other": "Otra cosa…",
+    "otherPlaceholder": "Escribe tu respuesta",
+    "ignore": "Ignorar",
+    "todos": "{count} pendiente | {count} pendientes",
+    "nextTodo": "Siguiente pendiente",
+    "answers": "{count} respuesta | {count} respuestas",
+    "nextAnswer": "Siguiente respuesta",
+    "removeAnswers": "Eliminar respuesta | Eliminar respuestas"
+  },
   "ask": {
     "ask": "Preguntar",
     "placeholder": "Pregunta sobre esto",

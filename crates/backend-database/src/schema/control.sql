@@ -115,10 +115,11 @@ CREATE TABLE passkey_challenges (
 ) STRICT;
 CREATE INDEX passkey_challenges_expiry ON passkey_challenges (expires_at);
 
--- user_preferences.preferences: preferences format 3, the `Preferences` of
+-- user_preferences.preferences: preferences format 4, the `Preferences` of
 -- the web contract, whose shortcuts are two sets, `mac` and `pc`, each of
 -- overrides in its own notation (format 1 held one set, format 2 named the
--- last project device `lastProjectHost`).
+-- last project device `lastProjectHost`, format 3 held the switch
+-- `suggestedReplies` in place of `quickReplies`).
 CREATE TABLE user_preferences (
   user_id     TEXT PRIMARY KEY REFERENCES users (id),
   preferences TEXT NOT NULL

@@ -26,6 +26,9 @@ import type { VerificationHost } from '../auth/verification'
 /** The least prompt cache lifetime for which an idle conversation compacts. */
 export type IdleLifetime = '30m' | '1h'
 
+/** How the user answers the agent by a click: suggested replies, questions with choices the composer counts, or neither. */
+export type QuickReplies = 'off' | 'suggested' | 'todos'
+
 export type SmallModelChoice = Pick<ModelSettings, 'providerId' | 'modelId' | 'thinkingEffort'>
 
 /** A kind of media an entry may make, in the order its sections follow. */

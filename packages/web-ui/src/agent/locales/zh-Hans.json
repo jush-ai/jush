@@ -1,6 +1,6 @@
 {
   "suggestions": {
-    "label": "建议回复",
+    "label": "简易回复",
     "edit": "编辑"
   },
   "comments": {
@@ -14,6 +14,17 @@
     "next": "下一条评论",
     "pictureFailed": "无法评论图片",
     "lost": "原文已改动：“{quote}”"
+  },
+  "choices": {
+    "label": "选项",
+    "other": "自己说…",
+    "otherPlaceholder": "输入你的回答",
+    "ignore": "忽略",
+    "todos": "{count} 个待办",
+    "nextTodo": "下一个待办",
+    "answers": "{count} 个答案",
+    "nextAnswer": "下一个答案",
+    "removeAnswers": "移除答案"
   },
   "ask": {
     "ask": "提问",

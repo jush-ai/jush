@@ -15,6 +15,17 @@
     "pictureFailed": "이미지에 댓글을 달 수 없음",
     "lost": "인용한 텍스트가 변경됨: ‘{quote}’"
   },
+  "choices": {
+    "label": "옵션",
+    "other": "직접 입력…",
+    "otherPlaceholder": "답변 입력",
+    "ignore": "무시",
+    "todos": "할 일 {count}개",
+    "nextTodo": "다음 할 일",
+    "answers": "답변 {count}개",
+    "nextAnswer": "다음 답변",
+    "removeAnswers": "답변 삭제"
+  },
   "ask": {
     "ask": "질문",
     "placeholder": "이 부분에 대해 질문",

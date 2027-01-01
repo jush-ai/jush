@@ -140,7 +140,7 @@ pub fn merge(mut preferences: Preferences, CheckedPatch(patch): CheckedPatch) ->
     preferences.small_model_same_provider = patch
         .small_model_same_provider
         .or(preferences.small_model_same_provider);
-    preferences.suggested_replies = patch.suggested_replies.or(preferences.suggested_replies);
+    preferences.quick_replies = patch.quick_replies.or(preferences.quick_replies);
     preferences.output_speed = patch.output_speed.or(preferences.output_speed);
     preferences.share_local_time = patch.share_local_time.or(preferences.share_local_time);
     preferences.taskbar_pins = patch.taskbar_pins.or(preferences.taskbar_pins);
