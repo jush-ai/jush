@@ -31,6 +31,15 @@ use crate::plugin_files::{Written, write_directory};
 /// device's one connection.
 const FILES_AT_ONCE: usize = 8;
 
+/// The files a command named to publish, each with its size in bytes.
+pub struct NamedFiles {
+    pub files: Vec<(DirectoryFile, u64)>,
+    /// The paths left out.
+    pub left_out: Vec<String>,
+    /// Whether the command named a file, the only one of `files`.
+    pub single: bool,
+}
+
 /// Why a command's directory was not read or written.
 #[derive(Debug, thiserror::Error)]
 pub enum JobDirectoryError {
@@ -63,6 +72,36 @@ impl dyn DeviceShard + '_ {
         let read = self.with_device(id, Some(device), cancel, async |admitted| {
             let root = admitted.device.identity().paths.resolve(directory, path);
             read(&admitted.device, &blobs, &root, except).await
+        });
+        until_stopped(cancel, read).await??
+    }
+
+    /// Reads the file or the directory `path`, against `directory`, on the
+    /// conversation's device `device`, without what `except` names in it. A
+    /// file named by itself is read whatever its name.
+    pub async fn read_named_files(
+        &self,
+        id: &ConversationId,
+        device: &DeviceId,
+        directory: &str,
+        path: &str,
+        except: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<NamedFiles, JobDirectoryError> {
+        let blobs = self.blobs();
+        let read = self.with_device(id, Some(device), cancel, async |admitted| {
+            let device = &admitted.device;
+            let root = device.identity().paths.resolve(directory, path);
+            let look = LookAt { path: root.clone(), limit: 0 };
+            if let Some(Look::File { .. }) = device.look(&[look]).await?.0.into_iter().next() {
+                let name = root.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+                let parent = root[..root.len() - name.len()].to_owned();
+                let files = read_files(device, &blobs, &parent, vec![name]).await?;
+                return Ok(NamedFiles { files, left_out: Vec::new(), single: true });
+            }
+            let (found, left_out) = list(device, &root, except).await?;
+            let files = read_files(device, &blobs, &root, found).await?;
+            Ok(NamedFiles { files, left_out, single: false })
         });
         until_stopped(cancel, read).await??
     }
@@ -116,10 +155,27 @@ async fn read(
     root: &str,
     except: &[String],
 ) -> Result<JobDirectory, JobDirectoryError> {
+    let (found, left_out) = list(device, root, except).await?;
+    let read = read_files(device, blobs, root, found).await?;
+    Ok(JobDirectory {
+        size: read.iter().map(|(_, size)| size).sum(),
+        files: read.into_iter().map(|(file, _)| file).collect(),
+        left_out,
+        keeps_executable: device.identity().paths != DevicePaths::Windows,
+    })
+}
+
+/// Hashes the files `found` below `root`, and stores those the user's blobs
+/// lack: each file by its path, with its size.
+async fn read_files(
+    device: &RemoteDevice,
+    blobs: &UserBlobs,
+    root: &str,
+    mut found: Vec<String>,
+) -> Result<Vec<(DirectoryFile, u64)>, JobDirectoryError> {
     let paths = device.identity().paths;
-    let (mut found, left_out) = list(device, root, except).await?;
     found.sort();
-    let read: Vec<(DirectoryFile, u64)> = futures_util::stream::iter(found)
+    futures_util::stream::iter(found)
         .map(|path| async move {
             let full = paths.join(root, &path);
             let mode = device.fs().stat(&full).await?.mode;
@@ -145,13 +201,7 @@ async fn read(
         })
         .buffered(FILES_AT_ONCE)
         .try_collect()
-        .await?;
-    Ok(JobDirectory {
-        size: read.iter().map(|(_, size)| size).sum(),
-        files: read.into_iter().map(|(file, _)| file).collect(),
-        left_out,
-        keeps_executable: paths != DevicePaths::Windows,
-    })
+        .await
 }
 
 /// The files below `root` and the paths left out, each relative to it with `/`

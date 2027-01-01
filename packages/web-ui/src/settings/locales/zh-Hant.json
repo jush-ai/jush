@@ -246,6 +246,34 @@
     "unpriced": "有 {count} 次請求的模型沒有價格，未計入價格。",
     "otherCurrency": "未計入價格：以其他貨幣計價的媒體 {amount}。"
   },
+  "published": {
+    "title": "已發布",
+    "description": "智慧體發布的檔案。任何拿到位址的人都可以讀取。",
+    "loading": "正在載入已發布的檔案…",
+    "none": "尚未發布任何內容。可以讓智慧體發布一個檔案或檔案夾。",
+    "version": "版本 {number}",
+    "copy": "拷貝位址",
+    "more": "更多",
+    "moreFor": "「{name}」的更多操作",
+    "open": "打開",
+    "history": "歷史記錄",
+    "reset": "重置位址…",
+    "delete": "刪除…",
+    "resetTitle": "要重置「{name}」的位址嗎？",
+    "resetBody": "它會換成新位址。所有人手中的目前位址都會失效。",
+    "resetAction": "重置",
+    "deleteTitle": "要刪除「{name}」嗎？",
+    "deleteBody": "它的位址會失效，所有版本都會被刪除。",
+    "deleteAction": "刪除",
+    "historyTitle": "「{name}」的歷史記錄",
+    "historyLoading": "正在載入歷史記錄…",
+    "historyFailed": "無法載入歷史記錄。",
+    "restored": "還原了版本 {number}",
+    "files": "{count} 個檔案",
+    "inUse": "使用中",
+    "restore": "還原",
+    "kept": "被取代的版本會保留 30 天。"
+  },
   "portForwards": {
     "title": "連接埠轉送",
     "description": "讓一台裝置上的程式連到另一台裝置的連接埠，就像 ssh -L。",
@@ -508,6 +536,9 @@
       "keywords": "新增裝置,配對碼,認領,撤銷,執行器,電腦",
       "cloudKeywords": "雲端,重設環境",
       "storageKeywords": "磁碟,空間"
+    },
+    "published": {
+      "keywords": "發布,託管,靜態,網站,網頁,訂閱源,rss,json,位址,連結"
     },
     "portForwards": {
       "keywords": "連接埠轉送,通道,ssh -L,localhost,監聽,連線,ollama"

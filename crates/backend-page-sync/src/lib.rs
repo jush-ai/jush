@@ -82,6 +82,8 @@ pub enum Part {
     Credentials,
     /// The user's port forwards with what their runners announced.
     PortForwards,
+    /// The user's publications, each with its version in use.
+    Publications,
     /// The user's passkeys.
     Passkeys,
     /// The user's sessions, the signed-in browsers.

@@ -17,6 +17,11 @@
     "saveFailed": "Could Not Change the Setting",
     "cleanUpFailed": "Could Not Clean Up"
   },
+  "published": {
+    "restoreFailed": "Could Not Restore the Version",
+    "resetFailed": "Could Not Reset the Address",
+    "removeFailed": "Could Not Delete the Publication"
+  },
   "portForwards": {
     "addFailed": "Could Not Add the Forward",
     "saveFailed": "Could Not Change the Forward",

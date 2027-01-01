@@ -10,6 +10,7 @@ import {
   CloudCog,
   Code,
   Database,
+  Globe,
   HardDrive,
   Info,
   KeyRound,
@@ -199,6 +200,12 @@ export function settingsSections(): SettingsNavGroup[] {
           label: t('portForwards.title'),
           icon: Plug,
           keywords: words(t('sections.portForwards.keywords')),
+        },
+        {
+          id: 'published',
+          label: t('published.title'),
+          icon: Globe,
+          keywords: words(t('sections.published.keywords')),
         },
         {
           id: 'archived',

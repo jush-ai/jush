@@ -17,6 +17,11 @@
     "saveFailed": "Einstellung konnte nicht geändert werden",
     "cleanUpFailed": "Aufräumen fehlgeschlagen"
   },
+  "published": {
+    "restoreFailed": "Version konnte nicht wiederhergestellt werden",
+    "resetFailed": "Adresse konnte nicht zurückgesetzt werden",
+    "removeFailed": "Veröffentlichung konnte nicht gelöscht werden"
+  },
   "portForwards": {
     "addFailed": "Weiterleitung konnte nicht hinzugefügt werden",
     "saveFailed": "Weiterleitung konnte nicht geändert werden",

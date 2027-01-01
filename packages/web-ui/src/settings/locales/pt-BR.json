@@ -246,6 +246,34 @@
     "unpriced": "{count} solicitação a um modelo sem preço não está incluída no preço. | {count} solicitações a modelos sem preço não estão incluídas no preço.",
     "otherCurrency": "Não incluído no preço: {amount} de mídia cobrada em outra moeda."
   },
+  "published": {
+    "title": "Publicados",
+    "description": "Arquivos que seus agentes publicaram. Qualquer pessoa com um endereço pode lê-los.",
+    "loading": "Carregando arquivos publicados…",
+    "none": "Nada publicado. Peça a um agente para publicar um arquivo ou uma pasta.",
+    "version": "Versão {number}",
+    "copy": "Copiar endereço",
+    "more": "Mais",
+    "moreFor": "Mais para {name}",
+    "open": "Abrir",
+    "history": "Histórico",
+    "reset": "Redefinir endereço…",
+    "delete": "Apagar…",
+    "resetTitle": "Redefinir o endereço de “{name}”?",
+    "resetBody": "Ele recebe um novo endereço. O atual deixa de funcionar para todos que o têm.",
+    "resetAction": "Redefinir",
+    "deleteTitle": "Apagar “{name}”?",
+    "deleteBody": "O endereço deixa de funcionar e todas as versões são apagadas.",
+    "deleteAction": "Apagar",
+    "historyTitle": "Histórico de “{name}”",
+    "historyLoading": "Carregando histórico…",
+    "historyFailed": "Não foi possível carregar o histórico.",
+    "restored": "Versão {number} restaurada",
+    "files": "{count} arquivo | {count} arquivos",
+    "inUse": "Em uso",
+    "restore": "Restaurar",
+    "kept": "As versões substituídas são mantidas por 30 dias."
+  },
   "portForwards": {
     "title": "Encaminhamento de portas",
     "description": "Programas em um dos seus dispositivos acessam uma porta em outro, como com ssh -L.",
@@ -508,6 +536,9 @@
       "keywords": "adicionar dispositivo,código de pareamento,reivindicar,revogar,runner,máquina",
       "cloudKeywords": "nuvem,redefinir ambiente",
       "storageKeywords": "disco,espaço"
+    },
+    "published": {
+      "keywords": "publicar,hospedar,artefato,estático,site,feed,rss,json,endereço,link"
     },
     "portForwards": {
       "keywords": "encaminhamento de porta,túnel,ssh -L,localhost,escutar,conectar,ollama"

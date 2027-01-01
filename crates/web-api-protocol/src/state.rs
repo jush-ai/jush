@@ -126,6 +126,7 @@ pub enum SyncFollowed {
     Subagents,
     Credentials,
     PortForwards,
+    Publications,
     Passkeys,
     Sessions,
     Users,
@@ -295,6 +296,13 @@ pub enum SyncEvent {
     PortForwards {
         #[serde(rename = "portForwards")]
         port_forwards: Vec<crate::port_forwards::PortForwardDto>,
+        /// The entity tag of the list's route's answer; empty when it has none.
+        etag: String,
+    },
+    /// A publication has a new version or address, or was deleted: the user's
+    /// publications.
+    Publications {
+        publications: Vec<crate::publications::PublicationDto>,
         /// The entity tag of the list's route's answer; empty when it has none.
         etag: String,
     },

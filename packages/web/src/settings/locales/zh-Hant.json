@@ -17,6 +17,11 @@
     "saveFailed": "無法更改設定",
     "cleanUpFailed": "無法清理"
   },
+  "published": {
+    "restoreFailed": "無法還原版本",
+    "resetFailed": "無法重置位址",
+    "removeFailed": "無法刪除已發布的內容"
+  },
   "portForwards": {
     "addFailed": "無法加入轉送",
     "saveFailed": "無法變更轉送",

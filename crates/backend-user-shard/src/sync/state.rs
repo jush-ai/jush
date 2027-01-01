@@ -17,6 +17,7 @@ use jush_plugin_interface::PluginError;
 use jush_web_api_protocol::auth::{Role, UserDto};
 use jush_web_api_protocol::instructions::InstructionsAnswer;
 use jush_web_api_protocol::port_forwards::PortForwardList;
+use jush_web_api_protocol::publications::PublicationList;
 use jush_web_api_protocol::users::Users;
 use jush_web_api_protocol::providers::{ProviderReading, ProviderState};
 use jush_web_api_protocol::state::{ProductState, SyncEvent};
@@ -281,6 +282,13 @@ impl Shard {
                 SyncEvent::PortForwards {
                     etag: etag_of(&list),
                     port_forwards: list.forwards,
+                }
+            }
+            Part::Publications => {
+                let list = PublicationList { publications: self.publication_list().await? };
+                SyncEvent::Publications {
+                    etag: etag_of(&list),
+                    publications: list.publications,
                 }
             }
             Part::Passkeys => {

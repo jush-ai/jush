@@ -121,7 +121,7 @@ pub fn protocol() -> Vec<Root> {
 /// `packages/web/src/api/generated`: every REST request and response body.
 pub fn web() -> Vec<Root> {
     use api::{
-        attachments, auth, cloud, conversations, credential_requests, credentials, devices, diagnostics, drafts, error, files, instructions, port_forwards,
+        attachments, auth, cloud, conversations, credential_requests, credentials, devices, diagnostics, drafts, error, files, instructions, port_forwards, publications,
         work,
         passkeys,
         plugins, providers, push, saved, schedules, search, server_upgrade, sessions, storage, settings, shares, side_questions, sidebar, state, subagents, usage, users, workflows, projects, workspaces,
@@ -195,6 +195,10 @@ pub fn web() -> Vec<Root> {
         receives::<port_forwards::PortForwardList>(),
         receives::<port_forwards::PortForwardAnswer>(),
         sends::<port_forwards::PortForwardPatch>(),
+        receives::<publications::PublicationList>(),
+        receives::<publications::PublicationAnswer>(),
+        receives::<publications::PublicationVersions>(),
+        sends::<publications::PublicationRestore>(),
         sends::<schedules::ScheduleChange>(),
         receives::<subagents::SubagentSettings>(),
         sends::<subagents::SubagentsPatch>(),

@@ -217,6 +217,11 @@ export default defineConfig({
       '/hooks': {
         target: process.env.JUSH_BACKEND_URL ?? 'http://127.0.0.1:3271',
       },
+      // Published files, which share the app's origin on a server. A pattern,
+      // since a plain `/p` is also the start of the app's other paths.
+      '^/p/': {
+        target: process.env.JUSH_BACKEND_URL ?? 'http://127.0.0.1:3271',
+      },
     },
   },
 })

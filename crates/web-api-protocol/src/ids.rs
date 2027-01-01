@@ -64,6 +64,18 @@ jush_shared_types::id!(
 );
 
 jush_shared_types::id!(
+    /// A publication's id, which the backend assigns and its address never
+    /// shows.
+    PublicationId
+);
+
+jush_shared_types::id!(
+    /// The key in a publication's address: 128 random bits in URL-safe
+    /// base64, the only key to its files.
+    PublicationKey
+);
+
+jush_shared_types::id!(
     /// An upload's id, which the backend assigns and a frame names the
     /// upload by.
     AttachmentId

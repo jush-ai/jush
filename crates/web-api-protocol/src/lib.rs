@@ -42,6 +42,7 @@ pub mod plugins;
 pub mod port_forwards;
 pub mod providers;
 pub mod proxies;
+pub mod publications;
 pub mod push;
 pub mod query;
 pub mod saved;

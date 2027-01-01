@@ -7,6 +7,8 @@ import {
   passkeyListSchema,
   portForwardDtoSchema,
   portForwardListSchema,
+  publicationDtoSchema,
+  publicationListSchema,
   productStateSchema,
   sessionDtoSchema,
   sessionListSchema,
@@ -31,6 +33,7 @@ export const heldListsShape = {
   sessions: z.array(sessionDtoSchema).optional(),
   users: usersSchema.optional(),
   portForwards: z.array(portForwardDtoSchema).optional(),
+  publications: z.array(publicationDtoSchema).optional(),
   cloudIsolation: cloudIsolationSchema.optional(),
 }
 
@@ -53,6 +56,7 @@ export type ListPart =
   | 'sessions'
   | 'users'
   | 'port_forwards'
+  | 'publications'
   | 'cloud_isolation'
 
 /** `event` without the entity tag a list's message carries, which an answer of a write has none of. */
@@ -107,6 +111,11 @@ export const LIST_ROUTES = {
     route: '/port-forwards',
     schema: portForwardListSchema,
     event: ({ forwards }) => ({ type: 'port_forwards', portForwards: forwards }),
+  }),
+  publications: route({
+    route: '/publications',
+    schema: publicationListSchema,
+    event: ({ publications }) => ({ type: 'publications', publications }),
   }),
   cloud_isolation: route({
     route: '/settings/cloud-isolation',

@@ -246,6 +246,34 @@
     "unpriced": "{count} request to a model without a price isn’t in the price. | {count} requests to models without a price aren’t in the price.",
     "otherCurrency": "Not in the price: {amount} of media priced in another currency."
   },
+  "published": {
+    "title": "Published",
+    "description": "Files your agents published. Anyone with an address can read them.",
+    "loading": "Loading published files…",
+    "none": "Nothing published. Ask an agent to publish a file or a folder.",
+    "version": "Version {number}",
+    "copy": "Copy Address",
+    "more": "More",
+    "moreFor": "More for {name}",
+    "open": "Open",
+    "history": "History",
+    "reset": "Reset Address…",
+    "delete": "Delete…",
+    "resetTitle": "Reset the address of “{name}”?",
+    "resetBody": "It gets a new address. The current one stops working for everyone who has it.",
+    "resetAction": "Reset",
+    "deleteTitle": "Delete “{name}”?",
+    "deleteBody": "Its address stops working, and all its versions are deleted.",
+    "deleteAction": "Delete",
+    "historyTitle": "History of “{name}”",
+    "historyLoading": "Loading history…",
+    "historyFailed": "Couldn’t load the history.",
+    "restored": "Restored version {number}",
+    "files": "{count} file | {count} files",
+    "inUse": "In Use",
+    "restore": "Restore",
+    "kept": "Replaced versions are kept for 30 days."
+  },
   "portForwards": {
     "title": "Port Forwarding",
     "description": "Programs on one of your devices reach a port on another, as through ssh -L.",
@@ -508,6 +536,9 @@
       "keywords": "add device,pairing code,claim,revoke,runner,machine",
       "cloudKeywords": "cloud,reset environment",
       "storageKeywords": "disk,space"
+    },
+    "published": {
+      "keywords": "publish,host,artifact,static,site,feed,rss,json,address,link"
     },
     "portForwards": {
       "keywords": "port forward,tunnel,ssh -L,localhost,listen,connect,ollama"

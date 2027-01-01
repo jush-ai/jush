@@ -41,7 +41,7 @@ use super::listener::Peer;
 /// What a name in a URL's path keeps encoded: what would end it or start a
 /// query or a fragment, a `:`, which would make a redirect's relative URL,
 /// `a:b/`, read as a scheme, and what is not printable.
-const NAME: &AsciiSet = &CONTROLS
+pub(super) const NAME: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'#')

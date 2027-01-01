@@ -246,6 +246,34 @@
     "unpriced": "有 {count} 次请求的模型没有价格，未计入价格。",
     "otherCurrency": "未计入价格：以其他货币计价的媒体 {amount}。"
   },
+  "published": {
+    "title": "已发布",
+    "description": "智能体发布的文件。任何拿到地址的人都可以读取。",
+    "loading": "正在加载已发布的文件…",
+    "none": "还没有发布任何内容。可以让智能体发布一个文件或文件夹。",
+    "version": "版本 {number}",
+    "copy": "复制地址",
+    "more": "更多",
+    "moreFor": "“{name}”的更多操作",
+    "open": "打开",
+    "history": "历史记录",
+    "reset": "重置地址…",
+    "delete": "删除…",
+    "resetTitle": "要重置“{name}”的地址吗？",
+    "resetBody": "它会换成新地址。所有人手中的当前地址都会失效。",
+    "resetAction": "重置",
+    "deleteTitle": "要删除“{name}”吗？",
+    "deleteBody": "它的地址会失效，所有版本都会被删除。",
+    "deleteAction": "删除",
+    "historyTitle": "“{name}”的历史记录",
+    "historyLoading": "正在加载历史记录…",
+    "historyFailed": "无法加载历史记录。",
+    "restored": "恢复了版本 {number}",
+    "files": "{count} 个文件",
+    "inUse": "使用中",
+    "restore": "恢复",
+    "kept": "被替换的版本会保留 30 天。"
+  },
   "portForwards": {
     "title": "端口转发",
     "description": "让一台设备上的程序连接到另一台设备的端口，如同 ssh -L。",
@@ -508,6 +536,9 @@
       "keywords": "添加设备,配对码,认领,撤销,运行器,电脑",
       "cloudKeywords": "云端,云,重置环境",
       "storageKeywords": "磁盘,空间"
+    },
+    "published": {
+      "keywords": "发布,托管,静态,网站,网页,订阅源,rss,json,地址,链接"
     },
     "portForwards": {
       "keywords": "端口转发,隧道,ssh -L,localhost,监听,连接,ollama"

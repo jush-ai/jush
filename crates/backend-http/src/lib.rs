@@ -74,6 +74,7 @@ mod page_client;
 mod work;
 mod plugins;
 mod port_forwards;
+mod publications;
 mod provider_cli;
 mod providers;
 mod proxies;
@@ -716,6 +717,11 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
             patch(port_forwards::patch).delete(port_forwards::delete),
         )
         .route("/port-forwards/{id}/retry", post(port_forwards::retry))
+        .route("/publications", get(publications::list))
+        .route("/publications/{id}", axum::routing::delete(publications::delete))
+        .route("/publications/{id}/versions", get(publications::versions))
+        .route("/publications/{id}/restore", post(publications::restore))
+        .route("/publications/{id}/reset", post(publications::reset))
         .route("/credentials", get(credentials::list).post(credentials::create))
         .route(
             "/credentials/{id}",
@@ -846,6 +852,7 @@ fn router(state: AppState, closing: CancellationToken, web_directory: Option<Pat
     let app = Router::new()
         .merge(runners_and_downloads())
         .merge(hooks())
+        .merge(published())
         .merge(relay())
         .merge(web_app_routes);
     let app = match web_directory {
@@ -898,6 +905,17 @@ fn html_views() -> Router<AppState> {
         .route("/api/html/{token}/", get(html_view::serve_root))
         .route("/api/html/{token}/{*place}", get(html_view::serve))
         .layer(middleware::map_response(html_view::headers))
+}
+
+/// The published files: no session gate, the key in the address their only
+/// key, each answer in the sandbox.
+fn published() -> Router<AppState> {
+    Router::new()
+        .route("/p/{site}", get(publications::serve_root))
+        .route("/p/{site}/", get(publications::serve_root))
+        .route("/p/{site}/{*path}", get(publications::serve))
+        .method_not_allowed_fallback(no_route)
+        .layer(middleware::map_response(publications::sandboxed))
 }
 
 /// The schedules' URLs: no session gate and no check of the page they come

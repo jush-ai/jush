@@ -246,6 +246,34 @@
     "unpriced": "価格のないモデルへの {count} 件のリクエストは価格に含まれていません。",
     "otherCurrency": "価格に含まれていないもの：他の通貨で請求されたメディア {amount}。"
   },
+  "published": {
+    "title": "公開済み",
+    "description": "エージェントが公開したファイルです。アドレスを知っている人は誰でも読めます。",
+    "loading": "公開済みのファイルを読み込み中…",
+    "none": "公開しているものはありません。ファイルやフォルダの公開をエージェントに頼めます。",
+    "version": "バージョン{number}",
+    "copy": "アドレスをコピー",
+    "more": "その他",
+    "moreFor": "{name}のその他の操作",
+    "open": "開く",
+    "history": "履歴",
+    "reset": "アドレスをリセット…",
+    "delete": "削除…",
+    "resetTitle": "「{name}」のアドレスをリセットしますか？",
+    "resetBody": "新しいアドレスに変わります。今のアドレスは誰も使えなくなります。",
+    "resetAction": "リセット",
+    "deleteTitle": "「{name}」を削除しますか？",
+    "deleteBody": "アドレスは使えなくなり、すべてのバージョンが削除されます。",
+    "deleteAction": "削除",
+    "historyTitle": "「{name}」の履歴",
+    "historyLoading": "履歴を読み込み中…",
+    "historyFailed": "履歴を読み込めませんでした。",
+    "restored": "バージョン{number}を復元",
+    "files": "{count}個のファイル",
+    "inUse": "使用中",
+    "restore": "復元",
+    "kept": "置き換えられたバージョンは30日間保持されます。"
+  },
   "portForwards": {
     "title": "ポート転送",
     "description": "あるデバイスのプログラムから別のデバイスのポートに、ssh -L のように接続できます。",
@@ -508,6 +536,9 @@
       "keywords": "デバイスを追加,ペアリングコード,登録,アクセスを取り消す,ランナー,マシン",
       "cloudKeywords": "クラウド,環境をリセット",
       "storageKeywords": "ディスク,容量"
+    },
+    "published": {
+      "keywords": "公開,ホスティング,静的,サイト,フィード,rss,json,アドレス,リンク"
     },
     "portForwards": {
       "keywords": "ポート転送,トンネル,ssh -L,localhost,待ち受け,接続,ollama"

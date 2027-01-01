@@ -17,6 +17,11 @@
     "saveFailed": "Não foi possível alterar o ajuste",
     "cleanUpFailed": "Não foi possível limpar"
   },
+  "published": {
+    "restoreFailed": "Não foi possível restaurar a versão",
+    "resetFailed": "Não foi possível redefinir o endereço",
+    "removeFailed": "Não foi possível apagar a publicação"
+  },
   "portForwards": {
     "addFailed": "Não foi possível adicionar o encaminhamento",
     "saveFailed": "Não foi possível alterar o encaminhamento",

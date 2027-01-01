@@ -17,6 +17,11 @@
     "saveFailed": "설정을 변경할 수 없습니다",
     "cleanUpFailed": "정리할 수 없습니다"
   },
+  "published": {
+    "restoreFailed": "버전을 복원할 수 없음",
+    "resetFailed": "주소를 재설정할 수 없음",
+    "removeFailed": "게시 항목을 삭제할 수 없음"
+  },
   "portForwards": {
     "addFailed": "전달을 추가할 수 없습니다",
     "saveFailed": "전달을 변경할 수 없습니다",

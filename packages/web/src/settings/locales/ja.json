@@ -17,6 +17,11 @@
     "saveFailed": "設定を変更できませんでした",
     "cleanUpFailed": "整理できませんでした"
   },
+  "published": {
+    "restoreFailed": "バージョンを復元できませんでした",
+    "resetFailed": "アドレスをリセットできませんでした",
+    "removeFailed": "公開したものを削除できませんでした"
+  },
   "portForwards": {
     "addFailed": "転送を追加できませんでした",
     "saveFailed": "転送を変更できませんでした",

@@ -246,6 +246,34 @@
     "unpriced": "{count} requête vers un modèle sans prix n’est pas comptée dans le prix. | {count} requêtes vers des modèles sans prix ne sont pas comptées dans le prix.",
     "otherCurrency": "Non compris dans le prix : {amount} de médias facturés dans une autre devise."
   },
+  "published": {
+    "title": "Publications",
+    "description": "Fichiers publiés par vos agents. Toute personne disposant d’une adresse peut les lire.",
+    "loading": "Chargement des fichiers publiés…",
+    "none": "Aucune publication. Demandez à un agent de publier un fichier ou un dossier.",
+    "version": "Version {number}",
+    "copy": "Copier l’adresse",
+    "more": "Plus",
+    "moreFor": "Plus pour {name}",
+    "open": "Ouvrir",
+    "history": "Historique",
+    "reset": "Réinitialiser l’adresse…",
+    "delete": "Supprimer…",
+    "resetTitle": "Réinitialiser l’adresse de « {name} » ?",
+    "resetBody": "Une nouvelle adresse est créée. L’adresse actuelle cesse de fonctionner pour tous ceux qui l’ont.",
+    "resetAction": "Réinitialiser",
+    "deleteTitle": "Supprimer « {name} » ?",
+    "deleteBody": "Son adresse cesse de fonctionner et toutes ses versions sont supprimées.",
+    "deleteAction": "Supprimer",
+    "historyTitle": "Historique de « {name} »",
+    "historyLoading": "Chargement de l’historique…",
+    "historyFailed": "Impossible de charger l’historique.",
+    "restored": "Version {number} restaurée",
+    "files": "{count} fichier | {count} fichiers",
+    "inUse": "Utilisée",
+    "restore": "Restaurer",
+    "kept": "Les versions remplacées sont conservées pendant 30 jours."
+  },
   "portForwards": {
     "title": "Redirection de port",
     "description": "Les programmes d’un de vos appareils atteignent un port d’un autre, comme avec ssh -L.",
@@ -508,6 +536,9 @@
       "keywords": "ajouter un appareil,code de jumelage,revendiquer,révoquer,runner,machine",
       "cloudKeywords": "cloud,réinitialiser l’environnement",
       "storageKeywords": "disque,espace"
+    },
+    "published": {
+      "keywords": "publier,héberger,artefact,statique,site,flux,rss,json,adresse,lien"
     },
     "portForwards": {
       "keywords": "redirection de port,tunnel,ssh -L,localhost,écouter,connecter,ollama"

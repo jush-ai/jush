@@ -6,7 +6,8 @@
 //! - the drafts of the user's conversations and the messages they keep saved for
 //!   later;
 //! - the plugins' values and device directories;
-//! - the files of the media jobs no call collected yet.
+//! - the files of the media jobs no call collected yet;
+//! - the versions of the user's publications.
 //!
 //! In each of the user's conversation databases:
 //!
@@ -35,6 +36,7 @@ use super::shares;
 use super::drafts::draft_blobs;
 use super::media_jobs::media_job_blobs;
 use super::plugin_values::plugin_blobs;
+use super::publications::publication_blobs;
 
 /// What the control database says about a user's blobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,6 +65,7 @@ impl ControlService {
             references.blobs.extend(draft_blobs(&transaction, &owner)?);
             references.blobs.extend(plugin_blobs(&transaction, &owner)?);
             references.blobs.extend(media_job_blobs(&transaction, &owner)?);
+            references.blobs.extend(publication_blobs(&transaction, &owner)?);
             {
                 let mut uploads = transaction.prepare(
                     "SELECT sha256 FROM attachments WHERE user_id = ?1 AND created_at > ?2",

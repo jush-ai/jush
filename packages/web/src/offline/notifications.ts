@@ -128,7 +128,7 @@ export interface SitePage {
  * (`/s/…`), which is no product page. None when no product page is open.
  */
 export function productPage<P extends SitePage>(pages: readonly P[]): P | undefined {
-  const product = pages.filter((page) => !new URL(page.url).pathname.startsWith('/s/'))
+  const product = pages.filter((page) => !/^\/[sp]\//.test(new URL(page.url).pathname))
   return product.find((page) => page.focused)
     ?? product.find((page) => page.visibilityState === 'visible')
     ?? product[0]

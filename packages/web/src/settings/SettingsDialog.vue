@@ -51,6 +51,7 @@ import DevicesPanel from './DevicesPanel.vue'
 import WorkspacesPanel from './WorkspacesPanel.vue'
 import { useWorkspaces } from '../state/workspaces'
 import PortForwardsPanel from './PortForwardsPanel.vue'
+import PublishedPanel from './PublishedPanel.vue'
 import StoragePanel from './StoragePanel.vue'
 import UsagePanel from './UsagePanel.vue'
 import { ensureSettingsEntry, useSettingsAddress } from './address'
@@ -495,6 +496,7 @@ function resetShortcuts(): void {
     <StoragePanel v-else-if="section === 'storage'" />
     <UsagePanel v-else-if="section === 'usage'" />
     <PortForwardsPanel v-else-if="section === 'portForwards'" />
+    <PublishedPanel v-else-if="section === 'published'" />
     <UsersPanel v-else-if="section === 'users' && product.snapshot?.user?.role !== 'user'" />
     <CloudPanel v-else-if="section === 'cloud' && product.snapshot?.user?.role === 'master'" />
     <ProxiesPanel v-else-if="section === 'proxies' && product.snapshot?.user?.role !== 'user'" />

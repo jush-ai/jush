@@ -41,6 +41,7 @@ import GalleryUpdates from './GalleryUpdates.vue'
 import GalleryCloud from './GalleryCloud.vue'
 import GalleryProxies from './GalleryProxies.vue'
 import GalleryPortForwards from './GalleryPortForwards.vue'
+import GalleryPublished from './GalleryPublished.vue'
 import GalleryStorage from './GalleryStorage.vue'
 import GalleryUsage from './GalleryUsage.vue'
 import { slow } from '../fixtures/slow'
@@ -410,6 +411,7 @@ function resetShortcuts() {
   <GalleryStorage v-else-if="tab === 'storage'" />
   <GalleryUsage v-else-if="tab === 'usage'" />
   <GalleryPortForwards v-else-if="tab === 'portForwards'" />
+  <GalleryPublished v-else-if="tab === 'published'" />
 
   <SettingsKeyboard
     v-else-if="tab === 'keyboard'"

@@ -17,6 +17,11 @@
     "saveFailed": "无法更改设置",
     "cleanUpFailed": "无法清理"
   },
+  "published": {
+    "restoreFailed": "无法恢复版本",
+    "resetFailed": "无法重置地址",
+    "removeFailed": "无法删除已发布的内容"
+  },
   "portForwards": {
     "addFailed": "无法添加转发",
     "saveFailed": "无法更改转发",

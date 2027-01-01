@@ -219,6 +219,8 @@ pub enum ErrorCode {
     CredentialNameTaken,
     /// The caller has no port forward of that id.
     PortForwardNotFound,
+    /// The caller has no publication of that id, or it has no such version.
+    PublicationNotFound,
     /// A credential of the requested name is saved with other fields: its
     /// new values would not fit them.
     CredentialFieldsDiffer,

@@ -51,6 +51,7 @@ use crate::shard::Shard;
 use crate::schedules::commands::schedule_group;
 use crate::shard::credential_commands::credentials_group;
 use crate::shard::notify_commands::notify_group;
+use crate::shard::publication_commands::publish_group;
 
 /// The product's instructions, the identity that opens every node's system
 /// prompt, which a subagent profile's replace.
@@ -104,6 +105,7 @@ impl ToolsetSource for ShardToolsets {
                     schedule_group(self.shard.clone()),
                     providers_group(self.shard.clone()),
                     notify_group(self.shard.clone()),
+                    publish_group(self.shard.clone()),
                 ])
                 .await
                 .map_err(|error| error.to_string())?;

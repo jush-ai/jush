@@ -16,6 +16,7 @@ use jush_backend_database::conversation_index::{ConversationStart, SwitchEnds, S
 use jush_backend_database::conversations::{ConversationBlobs, ConversationStores};
 use jush_backend_database::legacy_subagents::{ExtractionSummary, extract_legacy_subagents};
 use jush_backend_database::providers::ResealSealed;
+use jush_backend_database::publications::{NewVersion, PublicationRecord, Published, PublishedFile};
 use jush_backend_database::subagent_conversations::{
     NewSubagentConversation, SubagentOutcome, SubagentSetupUpdate,
 };
@@ -23,9 +24,9 @@ use jush_backend_database::testing::{current, history, migrate, migrate_control,
 use jush_backend_database::usage::UsageRow;
 use jush_backend_database::{DatabaseKind, Selection};
 use jush_runner_protocol::wire::RunnerPlatform;
-use jush_shared_types::{BlobRef, BlockId, Clock, SystemClock, TokenUsage, WorkflowChoice};
+use jush_shared_types::{BlobRef, BlockId, Clock, SystemClock, Timestamp, TokenUsage, WorkflowChoice};
 use jush_web_api_protocol::conversations::ConversationTarget;
-use jush_web_api_protocol::ids::{ConversationId, ProjectId, ProviderId};
+use jush_web_api_protocol::ids::{ConversationId, ProjectId, ProviderId, PublicationId, PublicationKey};
 use jush_web_api_protocol::text::EmailAddress;
 use rusqlite::{Connection, params};
 use uuid::Uuid;
@@ -1377,6 +1378,93 @@ fn control_migration_isolates_boards_by_workflow_and_adopts_legacy_rows() {
             .expect("legacy board adopted");
         assert_eq!(adopted.rows.len(), 1);
         assert_eq!(adopted.rows[0].key, "r2");
+        control.close().await.unwrap();
+    });
+}
+
+#[test]
+fn a_publication_keeps_its_address_and_the_files_of_its_versions() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let dir = TempDir::new("publications");
+        let control = ControlService::open(
+            &dir.0.join("control.sqlite"),
+            Arc::new(SystemClock),
+            Arc::new(KeepSeals),
+        )
+        .await
+        .unwrap();
+        let user = control
+            .create_master(
+                "Alex".to_owned(),
+                EmailAddress::try_from("alex@example.com".to_owned()).unwrap(),
+                PasswordHash::parse("$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaA".to_owned()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        let at = |ms: i64| Timestamp::from_millisecond(ms).unwrap();
+        let key = |text: &str| PublicationKey::try_from(text.to_owned()).unwrap();
+        let blob = |digit: &str| BlobRef::try_from(digit.repeat(64)).unwrap();
+        let publish = async |digit: &str, fresh: &str, ms: i64| {
+            let file = PublishedFile {
+                path: "feed.xml".to_owned(),
+                blob: blob(digit),
+                size: 1,
+                media_type: "application/xml".to_owned(),
+            };
+            let fresh = (PublicationId::try_from(fresh.to_owned()).unwrap(), key(fresh));
+            let version = NewVersion { published_at: at(ms), conversation: None, files: vec![file] };
+            control.publish(user.clone(), "news".to_owned(), fresh, version).await.unwrap()
+        };
+        let new = |published: Published| -> PublicationRecord {
+            match published {
+                Published::New { publication, .. } => publication,
+                Published::Unchanged(_) => panic!("there is a new version"),
+            }
+        };
+
+        let first = new(publish("1", "first", 100).await);
+        assert_eq!((first.current.number, first.key.as_str()), (1, "first"));
+        assert!(matches!(publish("1", "second", 200).await, Published::Unchanged(same) if same == first));
+        // The next versions keep the id and the address of the first.
+        let third = { publish("2", "third", 300).await; new(publish("3", "fourth", 400).await) };
+        assert_eq!((third.current.number, &third.id, &third.key), (3, &first.id, &first.key));
+
+        let blobs = control.blob_references(user.clone(), at(0)).await.unwrap().blobs;
+        assert!(["1", "2", "3"].iter().all(|digit| blobs.contains(&blob(digit))));
+        // Version 1 was replaced at 300, and version 2 at 400.
+        assert_eq!(control.remove_replaced_versions(user.clone(), at(400)).await.unwrap(), 1);
+        let numbers = |versions: Vec<_>| versions.iter().map(|version: &jush_backend_database::publications::PublicationVersion| version.number).collect::<Vec<_>>();
+        assert_eq!(numbers(control.publication_versions(user.clone(), first.id.clone()).await.unwrap()), [3, 2]);
+        let blobs = control.blob_references(user.clone(), at(0)).await.unwrap().blobs;
+        assert!(!blobs.contains(&blob("1")) && blobs.contains(&blob("2")));
+        // The version in use stays however old it is.
+        assert_eq!(control.remove_replaced_versions(user.clone(), at(i64::from(i32::MAX))).await.unwrap(), 1);
+        assert_eq!(control.publication(key("first")).await.unwrap().unwrap().current, third.current);
+
+        assert!(control.reset_publication_key(user.clone(), first.id.clone(), key("reset")).await.unwrap());
+        assert_eq!(control.publication(key("first")).await.unwrap(), None);
+        assert_eq!(control.publication(key("reset")).await.unwrap().unwrap().id, first.id);
+
+        // A restore makes a version even of the files in use, and none of a
+        // version that is gone or of a publication deleted meanwhile, whose
+        // name another has by then.
+        let restore = async |number: u32| {
+            control.restore_version(user.clone(), first.id.clone(), number, at(500), None).await.unwrap()
+        };
+        let restored = new(restore(3).await.unwrap());
+        assert_eq!((restored.current.number, restored.current.restores), (4, Some(3)));
+        assert_eq!(restored.current.files, third.current.files);
+        assert_eq!(restore(1).await, None);
+        assert!(control.remove_publication(user.clone(), first.id.clone()).await.unwrap());
+        let other = new(publish("4", "other", 600).await);
+        assert_eq!(restore(4).await, None);
+        assert_eq!(control.publication(key("other")).await.unwrap().unwrap(), other);
+        assert!(control.remove_publication(user.clone(), other.id).await.unwrap());
+        assert_eq!(control.publication(key("reset")).await.unwrap(), None);
+        assert!(control.blob_references(user, at(0)).await.unwrap().blobs.is_empty());
         control.close().await.unwrap();
     });
 }

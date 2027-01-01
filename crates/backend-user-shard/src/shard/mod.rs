@@ -31,6 +31,8 @@ mod plugins;
 pub mod device_requests;
 mod policy;
 pub mod port_forwards;
+pub(crate) mod publication_commands;
+pub mod publications;
 mod realtime;
 pub mod storage;
 pub mod subagents;

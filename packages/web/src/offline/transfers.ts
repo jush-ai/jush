@@ -370,7 +370,7 @@ export async function answerRead(
   const url = new URL(request.url)
   const git = gitRoute(url.pathname)
   const file = !blobRoute(url.pathname)
-  if (!client || new URL(client.url).origin !== url.origin || new URL(client.url).pathname.startsWith('/s/')
+  if (!client || new URL(client.url).origin !== url.origin || /^\/[sp]\//.test(new URL(client.url).pathname)
     || request.headers.has('authorization') || request.credentials === 'omit' || request.headers.has('if-range')
     || request.headers.has('x-jush-resume') || request.cache === 'only-if-cached')
     return fetch(request)

@@ -148,6 +148,9 @@ async fn revalidated_shared_page(path: PathBuf, policy: String, request: Request
 /// send it on to: a plugin's reply block, such as a widget, is a page they
 /// serve with its own sandbox.
 ///
+/// Scripts come from the build's own directory alone: the origin also serves
+/// what users publish.
+///
 /// Styles may be inline: the transcript's Markdown renders KaTeX and sized
 /// media with `style` attributes, and a style cannot run code. Fonts and
 /// images may be `data:` URLs, as the build inlines its smallest fonts and the
@@ -157,6 +160,7 @@ fn shared_page_policy(token: &str, public: Option<&url::Url>) -> String {
     let routes = public
         .and_then(|public| public.join(&format!("api/shares/{encoded}")).ok())
         .map(|route| format!("{route} {route}/"));
+    let scripts = public.and_then(|public| public.join("assets/").ok()).map_or("'none'".to_owned(), String::from);
     // And `GET /api/update`, which the page asks while the backend updates.
     let update = public.and_then(|public| public.join("api/update").ok());
     let connect = match (&routes, &update) {
@@ -171,7 +175,7 @@ fn shared_page_policy(token: &str, public: Option<&url::Url>) -> String {
         _ => "'none'".to_owned(),
     };
     format!(
-        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; \
+        "default-src 'none'; script-src {scripts}; style-src 'self' 'unsafe-inline'; font-src 'self' data:; \
          img-src {media}blob: data:; media-src {media}blob:; frame-src {frames}; connect-src {connect}; \
          base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     )

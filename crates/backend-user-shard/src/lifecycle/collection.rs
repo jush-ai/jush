@@ -93,6 +93,7 @@ impl Shard {
         let now = services.clock.now();
         let cutoff = Timestamp::from_millisecond(now.as_millisecond() - GRACE_MS)
             .map_err(|error| error.to_string())?;
+        self.drop_replaced_publications(now).await.map_err(|error| error.to_string())?;
         let stored = blobs
             .list()
             .await

@@ -58,6 +58,7 @@ http.workspace = true
 garde.workspace = true
 object_store.workspace = true
 sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
+mime_guess = { version = "2", default-features = false }
 rand = "0.9"
 reqwest = { workspace = true, features = ["rustls", "stream"] }
 schemars.workspace = true

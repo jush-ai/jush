@@ -246,6 +246,34 @@
     "unpriced": "{count} solicitud a un modelo sin precio no está incluida en el precio. | {count} solicitudes a modelos sin precio no están incluidas en el precio.",
     "otherCurrency": "No incluido en el precio: {amount} de contenido multimedia cobrado en otra moneda."
   },
+  "published": {
+    "title": "Publicado",
+    "description": "Archivos que publicaron tus agentes. Cualquiera que tenga una dirección puede leerlos.",
+    "loading": "Cargando archivos publicados…",
+    "none": "No hay nada publicado. Pídele a un agente que publique un archivo o una carpeta.",
+    "version": "Versión {number}",
+    "copy": "Copiar dirección",
+    "more": "Más",
+    "moreFor": "Más de {name}",
+    "open": "Abrir",
+    "history": "Historial",
+    "reset": "Restablecer dirección…",
+    "delete": "Eliminar…",
+    "resetTitle": "¿Restablecer la dirección de “{name}”?",
+    "resetBody": "Tendrá una dirección nueva. La actual dejará de funcionar para todos los que la tengan.",
+    "resetAction": "Restablecer",
+    "deleteTitle": "¿Eliminar “{name}”?",
+    "deleteBody": "Su dirección dejará de funcionar y se eliminarán todas sus versiones.",
+    "deleteAction": "Eliminar",
+    "historyTitle": "Historial de “{name}”",
+    "historyLoading": "Cargando historial…",
+    "historyFailed": "No se pudo cargar el historial.",
+    "restored": "Se restauró la versión {number}",
+    "files": "{count} archivo | {count} archivos",
+    "inUse": "En uso",
+    "restore": "Restaurar",
+    "kept": "Las versiones reemplazadas se conservan durante 30 días."
+  },
   "portForwards": {
     "title": "Reenvío de puertos",
     "description": "Los programas de uno de tus dispositivos llegan a un puerto de otro, como con ssh -L.",
@@ -508,6 +536,9 @@
       "keywords": "agregar dispositivo,código de vinculación,reclamar,revocar,runner,equipo",
       "cloudKeywords": "nube,restablecer entorno",
       "storageKeywords": "disco,espacio"
+    },
+    "published": {
+      "keywords": "publicar,alojar,artefacto,estático,sitio,feed,rss,json,dirección,enlace"
     },
     "portForwards": {
       "keywords": "reenvío de puertos,túnel,ssh -L,localhost,escuchar,conectar,ollama"

@@ -224,6 +224,8 @@ function partEvent(state: ProductState, part: Part): PartEvent {
       return { type: 'users', ...known(state.users, part) }
     case 'port_forwards':
       return { type: 'port_forwards', portForwards: known(state.portForwards, part) }
+    case 'publications':
+      return { type: 'publications', publications: known(state.publications, part) }
     case 'cloud_isolation':
       return { type: 'cloud_isolation', isolation: known(state.cloudIsolation, part) }
     case 'models':
@@ -290,6 +292,8 @@ export function withPart(state: ProductState, event: PartEvent): ProductState {
       return { ...state, users: { users: event.users, cloudStorageLimits: event.cloudStorageLimits } }
     case 'port_forwards':
       return { ...state, portForwards: event.portForwards }
+    case 'publications':
+      return { ...state, publications: event.publications }
     case 'cloud_isolation':
       return { ...state, cloudIsolation: event.isolation }
     case 'models':
@@ -390,6 +394,7 @@ const LIST_FIELDS = {
   sessions: 'sessions',
   users: 'users',
   port_forwards: 'portForwards',
+  publications: 'publications',
   cloud_isolation: 'cloudIsolation',
 } as const satisfies Record<ListPart, keyof PageState>
 

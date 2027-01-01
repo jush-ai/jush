@@ -898,6 +898,31 @@ CREATE UNIQUE INDEX shares_of_answer ON shares (conversation_id, block_id) WHERE
 CREATE UNIQUE INDEX shares_of_reply_block ON shares (conversation_id, reply_block_tag, reply_block_id)
   WHERE kind = 'reply_block';
 
+-- The files an agent published, each publication behind the key in its
+-- address, the only key to it: its owner and the name the owner gave it. Its
+-- id stays when its key is made anew.
+CREATE TABLE publications (
+  id         TEXT PRIMARY KEY,
+  key        TEXT NOT NULL UNIQUE,
+  user_id    TEXT NOT NULL REFERENCES users (id),
+  name       TEXT NOT NULL,
+  UNIQUE (user_id, name)
+) STRICT;
+
+-- Each version of a publication, the one with the highest number in use: when
+-- it was published, the conversation that did, none for the user, the version
+-- whose files it brought back, and its files, a JSON array of each one's path,
+-- SHA-256, size and media type.
+CREATE TABLE publication_versions (
+  publication_id  TEXT NOT NULL REFERENCES publications (id) ON DELETE CASCADE,
+  number          INTEGER NOT NULL CHECK (number >= 1),
+  published_at    INTEGER NOT NULL,
+  conversation_id TEXT,
+  restores        INTEGER,
+  files           TEXT NOT NULL,
+  PRIMARY KEY (publication_id, number)
+) STRICT, WITHOUT ROWID;
+
 -- A conversation's deletion that has not reached its last step: its record
 -- is gone, and a start finishes what is left (`storage.md` § Deleting a
 -- conversation). The id is compared as the index compares it.

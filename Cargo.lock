@@ -5409,6 +5409,7 @@ dependencies = [
  "jush-shared-gates",
  "jush-shared-types",
  "jush-web-api-protocol",
+ "mime_guess",
  "object_store",
  "rand 0.9.5",
  "reqwest",

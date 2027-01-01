@@ -17,6 +17,11 @@
     "saveFailed": "Impossible de modifier le réglage",
     "cleanUpFailed": "Impossible de nettoyer"
   },
+  "published": {
+    "restoreFailed": "Impossible de restaurer la version",
+    "resetFailed": "Impossible de réinitialiser l’adresse",
+    "removeFailed": "Impossible de supprimer la publication"
+  },
   "portForwards": {
     "addFailed": "Impossible d’ajouter la redirection",
     "saveFailed": "Impossible de modifier la redirection",

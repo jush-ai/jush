@@ -281,11 +281,12 @@ async function openConversation(conversationId: string): Promise<void> {
 
 /**
  * Whether a navigation to `path` is one of the app's pages, which the
- * backend answers with `index.html`: an extensionless path outside the API
- * and a share's page.
+ * backend answers with `index.html`: an extensionless path outside the API,
+ * a share's page and the published files. What a user published is never the
+ * app's page: kept as one, it would run with the app's origin.
  */
 function isAppPage(path: string): boolean {
-  if (path.startsWith('/api/') || path.startsWith('/s/'))
+  if (path.startsWith('/api/') || path.startsWith('/s/') || path.startsWith('/p/'))
     return false
   return !/\.[^/]*$/.test(path)
 }

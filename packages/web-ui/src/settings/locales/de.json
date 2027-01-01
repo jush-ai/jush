@@ -246,6 +246,34 @@
     "unpriced": "{count} Anfrage an ein Modell ohne Preis ist nicht im Preis enthalten. | {count} Anfragen an Modelle ohne Preis sind nicht im Preis enthalten.",
     "otherCurrency": "Nicht im Preis enthalten: {amount} für Medien in einer anderen Währung."
   },
+  "published": {
+    "title": "Veröffentlicht",
+    "description": "Dateien, die deine Agenten veröffentlicht haben. Jeder mit einer Adresse kann sie lesen.",
+    "loading": "Veröffentlichte Dateien werden geladen …",
+    "none": "Nichts veröffentlicht. Bitte einen Agenten, eine Datei oder einen Ordner zu veröffentlichen.",
+    "version": "Version {number}",
+    "copy": "Adresse kopieren",
+    "more": "Mehr",
+    "moreFor": "Mehr für {name}",
+    "open": "Öffnen",
+    "history": "Verlauf",
+    "reset": "Adresse zurücksetzen …",
+    "delete": "Löschen …",
+    "resetTitle": "Adresse von „{name}“ zurücksetzen?",
+    "resetBody": "Es gibt eine neue Adresse. Die aktuelle funktioniert dann für niemanden mehr.",
+    "resetAction": "Zurücksetzen",
+    "deleteTitle": "„{name}“ löschen?",
+    "deleteBody": "Die Adresse funktioniert nicht mehr, und alle Versionen werden gelöscht.",
+    "deleteAction": "Löschen",
+    "historyTitle": "Verlauf von „{name}“",
+    "historyLoading": "Verlauf wird geladen …",
+    "historyFailed": "Der Verlauf konnte nicht geladen werden.",
+    "restored": "Version {number} wiederhergestellt",
+    "files": "{count} Datei | {count} Dateien",
+    "inUse": "In Verwendung",
+    "restore": "Wiederherstellen",
+    "kept": "Ersetzte Versionen werden 30 Tage lang aufbewahrt."
+  },
   "portForwards": {
     "title": "Portweiterleitung",
     "description": "Programme auf einem deiner Geräte erreichen einen Port auf einem anderen, wie mit ssh -L.",
@@ -508,6 +536,9 @@
       "keywords": "Gerät hinzufügen,Kopplungscode,beanspruchen,entkoppeln,Runner,Rechner,pairing",
       "cloudKeywords": "Cloud,Umgebung zurücksetzen",
       "storageKeywords": "Festplatte,Speicherplatz,disk"
+    },
+    "published": {
+      "keywords": "veröffentlichen,hosten,artefakt,statisch,website,feed,rss,json,adresse,link"
     },
     "portForwards": {
       "keywords": "Portweiterleitung,Tunnel,ssh -L,localhost,lauschen,verbinden,ollama,port forward"
